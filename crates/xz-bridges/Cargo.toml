@@ -1,0 +1,12 @@
+[package]
+name = "xz-bridges"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+base64.workspace = true
+sysinfo.workspace = true
+xz-core = { path = "../xz-core" }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

@@ -4,13 +4,17 @@
   "designSystemId": "assets/6566062164326310017",
   "screens": [
     {
-      "id": "2c3ce619002041a280599a0aeeec4998",
-      "title": "XzIsland Desktop Preview Stage",
-      "name": "projects/16362539813304980644/screens/2c3ce619002041a280599a0aeeec4998",
-      "width": 2560,
-      "height": 2048,
-      "referenceHtmlSpill": "C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/.system_generated/steps/78/output.txt"
+      "id": "51a6f029e0954321b92201a749e522a0",
+      "title": "XzIsland Native 3-State Showcase",
+      "name": "projects/16362539813304980644/screens/51a6f029e0954321b92201a749e522a0",
+      "localRef": "docs/design-refs/stitch-3state-showcase.png"
+    },
+    {
+      "id": "20922f5e89f04eec9196615f914923a6",
+      "title": "XzIsland Settings Center",
+      "name": "projects/16362539813304980644/screens/20922f5e89f04eec9196615f914923a6",
+      "localRef": "docs/design-refs/stitch-settings-center.png"
     }
   ],
-  "status": "generated"
+  "status": "native-v2-generated"
 }

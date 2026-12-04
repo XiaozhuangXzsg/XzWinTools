@@ -1,6 +1,6 @@
-# XzWinTools (`XzIsland`) — 双 AI 协同开发规范
+# XzWinTools (`XzIsland Native`) — 纯 Rust 双 AI 协同规范
 
-本项目是一个面向 Windows 10/11 的 **macOS / iOS 极简液态玻璃（Liquid Glass）灵动岛与桌面小组件插件平台**，采用 **Tauri v2（Rust 后端）+ React / TypeScript / Tailwind CSS / Motion（前端与插件）**。
+本项目是一款面向 Windows 10/11 的 **100% 纯 Rust 原生极简液态玻璃灵动岛与拓展插件平台**（彻底无 WebView / Node / HTML 依赖），借鉴 `AsamiAkito/wisland` 的三态贴顶平滑凹弧交互，底层采用 **Win32 + DirectComposition + Direct2D/DirectWrite（灵动岛主渲染）+ Iced/wgpu（按需独立原生设置中心）+ TOML/MCP/WASM 沙箱插件**。
 
 本文件是 **Antigravity** 与 **Codex** 共同遵守的单一事实来源。
 
@@ -10,81 +10,58 @@
 
 | 目录 | 职责 | 写入主导方 | 协同约束 |
 | :--- | :--- | :--- | :--- |
-| `AGENTS.md`, `docs/` | 工程规范、产品规格、视觉规范、交接单 | Antigravity 主维护，双方更新 `docs/HANDOFF.md` | 里程碑结束必更新 `HANDOFF.md` |
-| `packages/contract/` | 前后端 IPC Commands、事件、PluginManifest 类型与校验 | 共同遵守 | Phase 0 由 Antigravity 定初版；Phase 1 由 Codex 通过 `tauri-specta` 自动对齐 |
-| `packages/plugin-sdk/` | `IslandSDK` 客户端上下文、`definePlugin` 与 `@xz-island/ui` 液态玻璃原语 | Antigravity | Codex 负责权限边界与沙箱安全审计 |
-| `apps/shell/` | 灵动岛主外壳、独立悬浮窗宿主、设置中心与浏览器原型舞台 | Antigravity | 必须保留 `HostBridge` 抽象，保证纯浏览器 Mock 模式与 Tauri 模式均可运行 |
-| `plugins/` | 4 大官方标杆 L1 插件 | Antigravity（UI）+ Codex（Rust 底层能力） | 与第三方插件同构 |
-| `src-tauri/` | Tauri v2 核心、Win32/WinRT 桥接、多窗口调度、插件运行时 | **Codex 独占** | Antigravity 在并行阶段严禁直接改写 `src-tauri/`；需要新能力时写入契约与 `HANDOFF.md` |
+| `AGENTS.md`, `docs/` | 工程规范、产品规格、视觉规范、AI 插件 Prompt、交接单 | Antigravity 主维护，双方更新 `docs/HANDOFF.md` | 里程碑结束必更新 `docs/HANDOFF.md` |
+| `crates/xz-core/` | 三态状态机、物理弹簧、智能/手动帧率引擎、TOML 配置、声明式 `UiNode` AST | Antigravity 主导 | Codex 只读消费，契约变动需写入 `HANDOFF.md` |
+| `crates/xz-bridges/` | 纯 Rust Win32/WinRT 原生能力（SMTC、CoreAudio、`sysinfo`、剪贴板、通知探测、全屏与电源） | Codex / 双方维护 | 严禁在无 Package Identity 时 panic |
+| `crates/xz-plugins/` | 插件扫描器、安全校验、TOML 配置卡、MCP 桥接、AI Agent Prompt 模板、WASM 沙箱 | Antigravity + Codex（安全审计） | 严格校验路径防穿越与 HTTPS/命令白名单 |
+| `crates/xz-render/` | **Win32 + DirectComposition 凹弧毛玻璃 + Direct2D/DirectWrite 高刷主岛渲染与命中测试** | **Codex 独占** | Antigravity 在并行阶段严禁直接改写 `crates/xz-render/` |
+| `crates/xz-settings/`, `crates/xz-app/` | **后台系统托盘 + 按需独立 `iced` 设置中心 + 可执行入口** | **Antigravity** | 必须显式加载 `Microsoft YaHei UI` 中文字体防方框乱码 |
 
 ---
 
 ## 2. 视觉审美与设计流水线约束（Mandatory）
 
-- **Antigravity UI 开发流水线**：所有前端界面、插件 UI 与视觉改动必须遵循 `taste-design` + `impeccable` + `ui-ux-pro-max` + Stitch MCP（`enhance-prompt` -> `stitch::manage-design-system` -> `stitch::generate-design` -> `stitch::react-components`），并在真实浏览器渲染截图中核验通过后方可交付。
-- **Codex 视觉边界**：Codex **禁止**擅自修改 `docs/DESIGN.md`、`apps/shell/src/styles/liquid-glass.css` 或前端布局与视觉 Token；`docs/DESIGN.md` 是唯一视觉权威。
-- **硬性审美红线**：禁用 `Inter` 字体、禁用通用衬线体、禁用纯黑 `#000000`、禁用廉价紫粉霓虹渐变与外部光晕、禁用 UI 中的 Emoji、数字展示统一使用 `tabular-nums`。
+- **Antigravity UI 流水线**：所有视觉方案与界面调整必须遵循 `taste-design` + `impeccable` + Stitch MCP（`enhance-prompt` -> `stitch::generate-design` -> `docs/DESIGN.md` / `docs/design-refs/`）。
+- **Codex 视觉边界**：Codex 在编写 `xz-render` 时必须严格还原 `docs/DESIGN.md` 定义的三态几何比例、贝塞尔内凹耳翼曲线、Obsidian Glass 配色、`Microsoft YaHei UI` + `Cascadia Mono` 字体及弹簧参数。
+- **硬性审美红线**：禁用 `Inter` 字体、禁用通用衬线体、禁用纯黑 `#000000`、禁用廉价紫粉霓虹渐变、禁用 UI 中的 Emoji、数字展示统一使用等宽数字。
 
 ---
 
-## 3. Pebrel + Codex 联动与 ChatGPT Plus 省额度规则
+## 3. 双 Worktree + Codex 省额度协作规则
 
-本项目采用 **Git Worktree 并行 + Pebrel 终端联动 Codex** 模式：
 - 主目录 `d:\Project\XzWinTools`：`feat/ui` 分支（Antigravity 主导）。
-- 核心 Worktree `d:\Project\XzWinTools-core`：`feat/core` 分支（Codex 主导，运行 `scripts/setup-worktrees.ps1` 创建）。
-
-### 3.1 Pebrel 派单标准命令
-```powershell
-pebrel agent list
-pebrel agent paste codex --from-file docs/HANDOFF.md --wait
-pebrel agent read codex --lines 120
-```
-
-### 3.2 Plus 订阅三级选模策略（严禁开 `Fast` / `service_tier = "priority"`）
-- **轻量级（脚手架、单测、clippy 修复、样板代码）**：
-  `codex -m gpt-6-luna -c model_reasoning_effort="low"`（或 `"medium"`）
-- **主力级（约 80% 任务：Tauri Commands、SMTC/sysinfo/clipboard 桥接、Manifest 解析）**：
-  `codex -m gpt-6.2-sol -c model_reasoning_effort="medium"`（简单模块可用 `"low"`）
-- **攻坚级（仅 5–10% 硬核 Win32 问题：WorkerW 贴桌面抗 Win+D、穿透竞态、Sparse Package）**：
-  `codex -m gpt-6.2-sol -c model_reasoning_effort="high"` 或 `codex -m gpt-6.2-astra -c model_reasoning_effort="medium"`
-
-> 上下文卫生：单次只派一个边界清晰的原子任务，避免让 Codex 反复探索前端代码或长对话滚雪球。
+- 核心 Worktree `D:\Project\XzWinTools-core`：`feat/core` 分支（Codex 主导）。
+- **离线编译策略**：由于 Codex `workspace-write` 沙箱阻断联网，宿主提前运行 `cargo fetch` 缓存依赖，Codex 运行命令统一带 `--offline` 且前置 `$env:USERPROFILE\.cargo\bin` 到 `PATH`。
+- **Plus 订阅省额度**：默认使用 `codex -m gpt-6.2-sol -c 'model_reasoning_effort="medium"'`（仅 DirectComposition COM 疑难排错临时用 `"high"`），严禁开启 `Fast`。
 
 ---
 
 ## 4. 常用命令（Windows PowerShell 必读）
 
-> [!CAUTION]
-> 本机 PowerShell 执行策略禁止直接运行 `npm.ps1` / `npx.ps1`。**所有终端命令必须使用 `npm.cmd` 与 `npx.cmd`**。
-
 ```powershell
-# 安装全仓依赖
-npm.cmd install
+# 前置 Cargo PATH（新开终端如找不到 cargo 请先执行）
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 
-# 启动浏览器可交互视觉原型
-npm.cmd run dev
+# 格式、静态检查与全仓单元测试（离线可用）
+cargo --offline fmt --check
+cargo clippy --offline --workspace --all-targets -- -D warnings
+cargo test --workspace --offline
 
-# 全仓 TypeScript 类型检查
-npm.cmd run typecheck
+# 编译独立单文件原生桌面程序
+cargo build --offline --release -p xz-app
+# 产物：target\release\xz-island.exe
 
-# 运行 Vitest 单元测试
-npm.cmd run test
-
-# 前端生产构建
-npm.cmd run build
-
-# Phase 1 Rust 门禁（在 src-tauri/ 或 core worktree 下运行）
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+# 快速冒烟命令
+.\target\release\xz-island.exe --check-config
+.\target\release\xz-island.exe --print-prompt mcp
 ```
 
 ---
 
-## 5. Windows 已知底层陷阱（Gotchas）
+## 5. Windows 原生底层已知陷阱（Gotchas）
 
-1. **无焦点置顶防打扰**：主灵动岛窗口必须同时设置 `WS_EX_NOACTIVATE` 与 `WS_EX_TOOLWINDOW`，避免点击媒体暂停或切换按钮时抢走当前编辑器/游戏焦点，同时不出现在 `Alt+Tab` 与任务栏。
-2. **精准点击穿透（Hit-Testing）**：由于胶囊展开/收起尺寸变化，推荐固定透明宿主安全包围盒，由前端通过 IPC 上报当前可见胶囊的精确 `Rect`，Rust 侧结合鼠标指针轮询或 `WM_NCHITTEST` 动态切换 `WS_EX_TRANSPARENT`，确保胶囊外空白区 100% 穿透到底层浏览器标签页。
-3. **全屏自动隐身**：通过 Win32 `SHQueryUserNotificationState`（检测 `QUNS_BUSY` / `QUNS_RUNNING_D3D_FULL_SCREEN` / `QUNS_PRESENTATION_MODE`）结合前台窗口矩形与屏幕尺寸比对，检测到全屏游戏或全屏视频时平滑隐身。
-4. **Windows Toast 通知监听权限**：WinRT `UserNotificationListener` 必须具备 **Package Identity**（MSIX 或 Sparse Package 外部位置清单）。无 Identity 时必须优雅降级至内部通知总线 + Webhook/UIA 兜底，绝不允许 panic。
-5. **独立悬浮窗「贴桌面层」抗 `Win+D`**：挂载贴桌面层时需谨慎处理桌面 `Progman` / `WorkerW` 层级与 `WM_WINDOWPOSCHANGING` 拦截，避免按下 `Win+D` 显示桌面时悬浮小组件被最小化。
+1. **中文字体方框（Tofu）**：DirectWrite 与 `iced` 默认英文字体均不含完整 CJK 字形，必须显式绑定 `Microsoft YaHei UI`（`C:\Windows\Fonts\msyh.ttc`）。
+2. **自定义凹弧裁剪**：`DwmSetWindowAttribute` 圆角仅支持矩形/胶囊，顶部左右内凹弧耳翼必须使用 DirectComposition `IDCompositionDevice` + `CreateSwapChainForComposition`（或高精度 D2D 分层绘制）精确裁剪。
+3. **无焦点置顶防打扰与零抢占**：主岛窗口必须携带 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，且在微刘海空白外区动态启用 `WS_EX_TRANSPARENT`。
+4. **0 FPS 事件休眠**：默认微刘海静态无动画时必须进入 `MsgWaitForMultipleObjectsEx` / 事件阻塞休眠，不准空转定时刷新消耗 GPU/CPU。
+5. **Windows Toast 通知权限**：WinRT `UserNotificationListener` 需要 Package Identity，未打包运行必须优雅降级至内部队列，禁止 panic。

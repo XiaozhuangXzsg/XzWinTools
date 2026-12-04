@@ -1,0 +1,15 @@
+[package]
+name = "xz-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "xz-island"
+path = "src/main.rs"
+
+[dependencies]
+xz-bridges = { path = "../xz-bridges" }
+xz-core = { path = "../xz-core" }
+xz-plugins = { path = "../xz-plugins" }
+xz-render = { path = "../xz-render" }
+xz-settings = { path = "../xz-settings" }

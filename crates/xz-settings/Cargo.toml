@@ -1,0 +1,15 @@
+[package]
+name = "xz-settings"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+iced.workspace = true
+image.workspace = true
+tray-icon.workspace = true
+xz-bridges = { path = "../xz-bridges" }
+xz-core = { path = "../xz-core" }
+xz-plugins = { path = "../xz-plugins" }
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

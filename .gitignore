@@ -1,28 +1,15 @@
-# Dependencies
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
 node_modules/
-.pnpm-store/
-
-# Build & Vite
-dist/
-dist-ssr/
-.vite/
-*.local
-
-# Rust / Tauri
-src-tauri/target/
-src-tauri/gen/
-
-# Test & Coverage
-coverage/
-.vitest/
 
 # Logs & OS
 *.log
-npm-debug.log*
 .DS_Store
 Thumbs.db
 
-# Env & Secrets
+# Env & Local Secrets
 .env
 .env.*
 !.env.example
