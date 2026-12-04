@@ -4,7 +4,56 @@
 
 ---
 
-## 当前里程碑状态：v2.1 边缘顺滑、Wisland 毛玻璃、纯黑双主题与设置中心 UI 重塑已完成
+## 当前里程碑状态：v2.2 双进程单实例、双主题设置中心、iOS 27 悬浮窗、模块自由排布与 `tiny-skia` 极限内存瘦身已完成
+
+- **核心升级与交付清单（v2.2）**：
+  1. **Bug #1 修复：双进程互斥单实例 + 窗口唤醒（`crates/xz-bridges/src/environment.rs`, `crates/xz-app/src/main.rs`）**：
+     - 独立守护 `Local\XzIsland.Main.SingleInstance` 与 `Local\XzIsland.Settings.SingleInstance` 命名 Win32 互斥锁；重复点击托盘/灵动岛打开设置或重复启动主岛时自动通过 `focus_window_by_title("XzIsland 设置中心")`（`ShowWindow(SW_RESTORE)` + `SetForegroundWindow`）激活已有窗口后立即退出，杜绝多设置窗口堆积。
+  2. **设置中心 UI 重塑与 iOS 27 弹簧引擎（`crates/xz-settings/src/{window.rs, ui/}`）**：
+     - 新增独立于灵动岛玻璃材质的双设置皮肤 `SettingsUiTheme`（`ObsidianGlass` 液态暗夜玻璃默认 | `FluentMica` Win11 原生云母 + DWM 暗色 Mica 标题栏同步）。
+     - 在 `crates/xz-settings/src/ui/motion.rs` 实现 240Hz 子步进二阶弹簧引擎，内置 `PRESS_TACTILE`、`LIQUID_PILL`、`TOGGLE_JELLY`、`PAGE_SETTLE` 4 组调参常量；动画收敛后切回 `Subscription::none()` 实现 0 FPS 休眠。
+     - `220px` 侧边栏采用 6 枚 16×16 矢量几何图标替换 `01–06` 数字编号；全页面控件替换为左文右开关 `toggle_row`、`4px` 精细滑块与物理滑动分段控制器。
+  3. **悬浮窗内部 iOS 27 深空黑曜 Bento 重构与矢量图标化（`crates/xz-render/src/{dcomp.rs, renderer.rs, window.rs, panel_icons.rs}`）**：
+     - 收紧默认展开高度至 `expanded_height = 276.0`，移除旧底栏并居中底部 `36×4px` 胶囊把手；新增 `ID2D1LinearGradientBrush` 1px 渐变边框与缓存机制。
+     - 三栏 Bento 主页卡片：媒体卡（专辑取色氛围辐射 + 5 柱波形 + 渐变进度条与左右独立时间 + 矢量播控按钮）、时钟与双环（`CPU`/`VOL` `4px` 圆帽渐变圆环 + `8px` 辉光弧）、`2×2` 控制中心磁贴（`悬停展开`、`可穿透`、`静音`、`专注模式`），同步保留实时点击回弹。
+  4. **主页模块与控制磁贴自由编辑（`crates/xz-core/src/config.rs`, `crates/xz-render/`, `crates/xz-settings/`）**：
+     - `HomeLayoutConfig { columns: [HomeModuleKind; 3], quick_tiles: [QuickTileKind; 4] }` 支持 `sanitize()` 去重校验并持久化至 `config.toml`。
+     - 展开态顶栏新增「布局」切换模式：直接拖拽 Bento 专栏或 `2×2` 磁贴进行交换保存并广播同步；设置中心「个性化 -> 悬浮窗模块排布」提供双向同步排序按钮与恢复默认。
+  5. **全链路内存与冷启动优化（`Cargo.toml`, `crates/xz-render/src/{renderer.rs, backdrop.rs}`, `crates/xz-settings/`）**：
+     - `iced` 从 `wgpu`（DX12 + Vulkan + NV Pbuffer）彻底切换至纯软件 `tiny-skia` + `[profile.release]`（`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = true`）。
+     - `xz-render` 在 Dormant 静止休眠时释放后台 backdrop 位图缓冲区、缓存 D2D 笔刷/描边/文字格式并调用 `trim_working_set()`（`K32EmptyWorkingSet`）。
+
+---
+
+## v2.2 实测对比与门禁记录（`d:\Project\XzWinTools`）
+
+| 指标 | v2.1 基线（`wgpu`） | v2.2 实测（`tiny-skia` + D2D 缓存） | 变化幅度 |
+| :--- | :--- | :--- | :--- |
+| 单文件 Release 体积 (`target\release\xz-island.exe`) | `12,680,192 bytes` (`12.09 MB`) | `6,784,512 bytes` (`6.47 MB`) | **-46.5%** |
+| 设置进程常驻内存 (`WorkingSet64` / `Private`) | `287.1 MB`（含 `wgpu` 开销） | `25.25–32.10 MB`（Private `16.19–21.76 MB`） | **-88.8% ~ -91.2%** |
+| 设置窗口冷启动就绪耗时（`cua-driver` 实测） | `~5.2 s` | `~1–2 s` | **-65%+** |
+| 连续 3 次重复启动 `--settings` 进程数 | 多开堆积（Bug #1） | 严格 `1` 个（激活原窗口） | **已闭环修复** |
+
+- **全仓质量门禁（最终代码态）**：
+  - `cargo --offline fmt --check`：退出码 `0`
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`：退出码 `0`
+  - `cargo test --offline --workspace`：**29/29** 非忽略单元测试通过（`xz-bridges` 4、`xz-core` 15、`xz-plugins` 2、`xz-render` 7 + 1 ignored、`xz-settings` 1、`xz-app` 0）
+  - 宿主机渲染集成测试 `composition_window_presents_handles_clicks_and_returns_to_idle`：在真实桌面通过（Dormant `0.000%` CPU）
+  - Release CLI 冒烟（`--check-config`、`--print-prompt mcp`）：退出码均 `0`
+- **视觉实机复验（`cua-driver` 150% DPI / `1622×1125` 原生截屏）**：
+  - 实测发现并绕过上游 `iced_tiny_skia 0.13.0` 两项缺陷（`Canvas` `clip_bounds` 未乘 `group.transformation()` 与 `Svg` 双重乘以 `scale_factor`），改用全原生 `renderer.fill_quad` 自定义 `Widget`（`NavIconQuad`、`ToggleQuad`、`SegmentedQuad`、`SidebarPillQuad`、`PreviewStageQuad`）；实测 `ObsidianGlass`、`FluentMica` 与「性能与帧率」全部控件像素级对齐、无方框字、无偏移。
+
+---
+
+## 弹簧物理参数与关键 Gotchas
+
+- **设置中心弹簧调参入口**：[crates/xz-settings/src/ui/motion.rs](file:///d:/Project/XzWinTools/crates/xz-settings/src/ui/motion.rs)（可调 `PRESS_TACTILE`、`LIQUID_PILL`、`TOGGLE_JELLY`、`PAGE_SETTLE` 的 `damping` 与 `response`）。
+- **主灵动岛弹簧调参入口**：[crates/xz-core/src/state.rs](file:///d:/Project/XzWinTools/crates/xz-core/src/state.rs)。
+- **新增渲染陷阱（`iced_tiny_skia 0.13.0`）**：禁止在设置中心使用 `Canvas` 与 `Svg`（`tiny-skia` 后端在滚动区或 >100% DPI 下会引发裁剪偏移与双重缩放），新增图形或指示器请统一继承 `renderer.fill_quad` 模式。
+
+---
+
+## 历史记录：v2.1 边缘顺滑、Wisland 毛玻璃、纯黑双主题与设置中心 UI 重塑（归档）
 
 - 旧版 Tauri/Web 原型保留于 `archive/tauri-prototype`（`2cee4f8`）。
 - **核心架构与视觉升级要点（v2.1）**：
