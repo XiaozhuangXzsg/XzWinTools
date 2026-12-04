@@ -9,4 +9,11 @@ xz-core = { path = "../xz-core" }
 xz-plugins = { path = "../xz-plugins" }
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = [
+    "Foundation_Numerics",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_SystemInformation",
+] }

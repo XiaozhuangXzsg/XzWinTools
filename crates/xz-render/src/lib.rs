@@ -1,3 +1,11 @@
+#[cfg(windows)]
+mod dcomp;
+pub mod geometry;
+#[cfg(windows)]
+mod renderer;
+#[cfg(windows)]
+mod window;
+
 use std::sync::{Arc, Mutex};
 use xz_bridges::{MediaCommand, SharedRuntime};
 use xz_core::PluginCardSnapshot;
@@ -19,10 +27,25 @@ pub struct NotchCallbacks {
     pub on_reload_plugins: Arc<dyn Fn() + Send + Sync>,
 }
 
+impl RenderWakeup {
+    pub fn post(self) -> Result<(), String> {
+        #[cfg(windows)]
+        return window::post(self).map_err(|error| error.to_string());
+        #[cfg(not(windows))]
+        Err("Notch wakeup messages require Windows".into())
+    }
+}
+
 pub fn run_notch_loop(
-    _runtime: SharedRuntime,
-    _plugins: SharedPlugins,
-    _callbacks: NotchCallbacks,
+    runtime: SharedRuntime,
+    plugins: SharedPlugins,
+    callbacks: NotchCallbacks,
 ) -> Result<(), String> {
-    Ok(())
+    #[cfg(windows)]
+    return window::run(runtime, plugins, callbacks).map_err(|error| error.to_string());
+    #[cfg(not(windows))]
+    {
+        drop((runtime, plugins, callbacks));
+        Err("The native notch requires Windows".into())
+    }
 }
