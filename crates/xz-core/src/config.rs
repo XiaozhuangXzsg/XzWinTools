@@ -16,17 +16,12 @@ pub enum MonitorStrategy {
     ActiveCursor,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "mode", content = "fps", rename_all = "kebab-case")]
 pub enum FpsMode {
+    #[default]
     Auto,
     Manual(u32),
-}
-
-impl Default for FpsMode {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 pub const MANUAL_FPS_PRESETS: [u32; 7] = [30, 60, 90, 120, 144, 165, 240];

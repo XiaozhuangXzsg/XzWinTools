@@ -135,15 +135,20 @@ fn is_private_ipv4(host: &str) -> bool {
     let Ok(b) = parts[1].parse::<u8>() else {
         return false;
     };
-    a == 10 || a == 127 || a == 0 || (a == 192 && b == 168) || (a == 169 && b == 254) || (a == 172 && (16..=31).contains(&b))
+    a == 10
+        || a == 127
+        || a == 0
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
 }
 
 pub fn validate_manifest(m: &PluginManifest) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     let valid_id = m.id.contains('.')
-        && m.id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'));
+        && m.id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+        });
     if !valid_id {
         errors.push("Invalid plugin id: must follow lowercase reverse-DNS format.".to_string());
     }

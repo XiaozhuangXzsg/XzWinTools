@@ -33,6 +33,7 @@
 - 核心 Worktree `D:\Project\XzWinTools-core`：`feat/core` 分支（Codex 主导）。
 - **离线编译策略**：由于 Codex `workspace-write` 沙箱阻断联网，宿主提前运行 `cargo fetch` 缓存依赖，Codex 运行命令统一带 `--offline` 且前置 `$env:USERPROFILE\.cargo\bin` 到 `PATH`。
 - **Plus 订阅省额度**：默认使用 `codex -m gpt-6.2-sol -c 'model_reasoning_effort="medium"'`（仅 DirectComposition COM 疑难排错临时用 `"high"`），严禁开启 `Fast`。
+- **双模型分工比例**：前端、设置中心 UI 与视觉打磨提高 **Gemini 4 Neon** 比例；Windows 底层桥接与 DirectComposition 渲染内核提高 **Codex `gpt-6.2-sol`** 比例，按模块边界保持平衡协同。
 
 ---
 

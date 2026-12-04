@@ -91,9 +91,7 @@ impl FramePacer {
         if target_fps == 0 {
             FrameBudget::SleepUntilEvent
         } else {
-            FrameBudget::Interval(Duration::from_nanos(
-                1_000_000_000 / u64::from(target_fps),
-            ))
+            FrameBudget::Interval(Duration::from_nanos(1_000_000_000 / u64::from(target_fps)))
         }
     }
 }
@@ -105,7 +103,8 @@ mod tests {
     #[test]
     fn auto_mode_sleeps_at_zero_fps_when_dormant_and_static() {
         let perf = PerformanceConfig::default();
-        let b = FramePacer::compute_budget(&perf, NotchState::Dormant, false, true, 165, false, false);
+        let b =
+            FramePacer::compute_budget(&perf, NotchState::Dormant, false, true, 165, false, false);
         assert_eq!(b, FrameBudget::SleepUntilEvent);
         assert_eq!(b.target_fps(), 0);
     }
@@ -127,8 +126,10 @@ mod tests {
 
     #[test]
     fn manual_mode_locks_to_user_fps() {
-        let mut perf = PerformanceConfig::default();
-        perf.fps_mode = FpsMode::Manual(144);
+        let perf = PerformanceConfig {
+            fps_mode: FpsMode::Manual(144),
+            ..Default::default()
+        };
         let b = FramePacer::compute_budget(
             &perf,
             NotchState::ExpandedPanel,
