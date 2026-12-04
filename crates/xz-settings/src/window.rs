@@ -3,8 +3,8 @@ use std::time::Instant;
 use iced::{
     border,
     widget::{
-        button, canvas, column, container, horizontal_space, mouse_area, row, scrollable, stack,
-        text, vertical_space, Canvas,
+        button, column, container, horizontal_space, mouse_area, row, scrollable, stack, text,
+        vertical_space,
     },
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Subscription,
     Task, Vector,
@@ -28,8 +28,8 @@ use crate::ui::{
     motion::MotionController,
     theme::ThemeTokens,
     widgets::{
-        card_box, divider_line, heading, primary_button, secondary_button, segmented_control,
-        thin_slider_row, toggle_row, PreviewStage, SidebarPillBackdrop,
+        card_box, divider_line, heading, preview_stage_view, primary_button, secondary_button,
+        segmented_control, sidebar_pill_backdrop, thin_slider_row, toggle_row,
     },
 };
 
@@ -148,7 +148,6 @@ struct SettingsApp {
     status_banner: Option<(String, bool)>,
     memory_mb: f32,
     motion: MotionController,
-    preview_cache: canvas::Cache,
     backdrop_synced: bool,
     fps_seg_pos: crate::ui::motion::SpringValue,
     preview_seg_pos: crate::ui::motion::SpringValue,
@@ -166,6 +165,10 @@ impl SettingsApp {
         };
         let preview_dims = preview_target(NotchState::HoverPeek, p);
         let fps_idx = fps_preset_index(config.performance.fps_mode) as f32;
+        let mut motion = MotionController::new(initial_blend, preview_dims);
+        motion.trigger_page_enter();
+        trim_working_set();
+        let initial_mem = xz_bridges::system::current_process_memory_mb();
         let mut app = Self {
             active_tab: SettingsTab::Personalization,
             preview_state: NotchState::HoverPeek,
@@ -174,16 +177,13 @@ impl SettingsApp {
             plugins,
             prompt_kind: AgentPromptKind::TomlCard,
             status_banner: None,
-            memory_mb: 0.0,
-            motion: MotionController::new(initial_blend, preview_dims),
-            preview_cache: canvas::Cache::default(),
+            memory_mb: initial_mem,
+            motion,
             backdrop_synced: false,
             fps_seg_pos: crate::ui::motion::SpringValue::settled(fps_idx),
             preview_seg_pos: crate::ui::motion::SpringValue::settled(1.0),
         };
         app.sync_all_toggles();
-        trim_working_set();
-        app.memory_mb = xz_bridges::system::current_process_memory_mb();
         (app, Task::none())
     }
 
@@ -238,13 +238,13 @@ impl SettingsApp {
         self.motion.preview_height.set_target(dims.0);
         self.motion.preview_ear.set_target(dims.1);
         self.motion.preview_bottom.set_target(dims.2);
-        self.preview_cache.clear();
     }
 
     fn persist_and_broadcast(&mut self) {
         self.config.sanitize();
         self.sync_all_toggles();
         self.refresh_preview_targets();
+        self.memory_mb = xz_bridges::system::current_process_memory_mb();
         if let Err(err) = save_config(&self.config) {
             self.status_banner = Some((format!("保存失败: {err}"), false));
             return;
@@ -278,16 +278,12 @@ impl SettingsApp {
                     .motion
                     .last_tick
                     .map_or(1.0 / 120.0, |prev| now.duration_since(prev).as_secs_f32());
-                let preview_moving = self.motion.preview_height.is_moving()
-                    || self.motion.preview_ear.is_moving()
-                    || self.motion.preview_bottom.is_moving()
-                    || self.motion.theme_blend.is_moving();
                 self.motion.step(now);
                 self.fps_seg_pos.step(dt, crate::ui::motion::LIQUID_PILL);
                 self.preview_seg_pos
                     .step(dt, crate::ui::motion::LIQUID_PILL);
-                if preview_moving {
-                    self.preview_cache.clear();
+                if !self.motion.is_animating() {
+                    self.memory_mb = xz_bridges::system::current_process_memory_mb();
                 }
             }
             Message::SelectTab(tab) => {
@@ -618,15 +614,14 @@ impl SettingsApp {
             SettingsTab::ALL.len() as f32 * row_h + (SettingsTab::ALL.len() - 1) as f32 * row_gap;
 
         let nav_stack = stack![
-            Canvas::new(SidebarPillBackdrop {
+            sidebar_pill_backdrop(
                 tokens,
-                index_pos: self.motion.nav_index.value,
-                index_vel: self.motion.nav_index.velocity,
-                row_height: row_h,
-                spacing: row_gap,
-            })
-            .width(Length::Fill)
-            .height(Length::Fixed(nav_total_h)),
+                self.motion.nav_index.value,
+                self.motion.nav_index.velocity,
+                row_h,
+                row_gap,
+                nav_total_h,
+            ),
             nav_rows,
         ]
         .width(Length::Fill)
@@ -864,21 +859,6 @@ impl SettingsApp {
 
     fn view_personalization(&self, tokens: ThemeTokens) -> Element<'_, Message> {
         let p = &self.config.personalization;
-        let preview = PreviewStage {
-            cache: &self.preview_cache,
-            ui_theme: p.settings_ui_theme,
-            tokens,
-            notch_theme: p.theme_mode,
-            preview_state: self.preview_state,
-            anim_height: self.motion.preview_height.value,
-            anim_ear: self.motion.preview_ear.value,
-            anim_bottom: self.motion.preview_bottom.value,
-            island_width: p.island_width,
-            glass_opacity: p.glass_opacity,
-            blur_downscale: p.blur_downscale,
-            layout: p.home_layout.clone(),
-        };
-
         let preview_height = match self.preview_state {
             NotchState::Dormant => p.dormant_height,
             NotchState::HoverPeek => p.hover_height,
@@ -887,9 +867,19 @@ impl SettingsApp {
 
         let preview_card = container(
             column![
-                Canvas::new(preview)
-                    .width(Length::Fill)
-                    .height(Length::Fixed(186.0)),
+                preview_stage_view(
+                    p.settings_ui_theme,
+                    tokens,
+                    p.theme_mode,
+                    self.preview_state,
+                    self.motion.preview_height.value,
+                    self.motion.preview_ear.value,
+                    self.motion.preview_bottom.value,
+                    p.island_width,
+                    p.glass_opacity,
+                    p.blur_downscale,
+                    p.home_layout.clone(),
+                ),
                 container(
                     row![
                         container(segmented_control(

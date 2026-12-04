@@ -1,17 +1,16 @@
 use iced::{
-    border, mouse,
+    advanced::{layout, renderer, widget::Tree, Layout, Widget},
+    border, gradient, mouse,
     widget::{
-        button, canvas, column, container, horizontal_space, mouse_area, row, slider, stack, text,
-        vertical_space, Canvas,
+        button, column, container, horizontal_space, mouse_area, row, slider, stack, text,
+        vertical_space,
     },
-    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Shadow, Size, Theme,
-    Vector,
+    Alignment, Background, Border, Color, Element, Gradient, Length, Point, Radians, Rectangle,
+    Shadow, Size, Theme, Vector,
 };
 use xz_core::{HomeLayoutConfig, HomeModuleKind, NotchState, SettingsUiTheme, ThemeMode};
 
 use super::theme::ThemeTokens;
-
-const KAPPA: f32 = 0.552_284_8;
 
 pub fn card_box<'a, M: 'a>(
     tokens: ThemeTokens,
@@ -213,24 +212,41 @@ pub fn thin_slider_row<'a, M: Clone + 'a>(
     .into()
 }
 
-struct ToggleProgram {
+#[derive(Clone, Copy)]
+struct ToggleQuad {
     tokens: ThemeTokens,
     progress: f32,
     stretch: f32,
 }
 
-impl<M> canvas::Program<M> for ToggleProgram {
-    type State = ();
+impl<M, Renderer> Widget<M, Theme, Renderer> for ToggleQuad
+where
+    Renderer: renderer::Renderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(44.0), Length::Fixed(24.0))
+    }
+
+    fn layout(
+        &self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fixed(44.0), Length::Fixed(24.0), Size::ZERO))
+    }
 
     fn draw(
         &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
+        _tree: &Tree,
+        renderer: &mut Renderer,
         _theme: &Theme,
-        bounds: Rectangle,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
         _cursor: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
         let w = bounds.width;
         let h = bounds.height;
         let p = self.progress.clamp(0.0, 1.0);
@@ -245,29 +261,33 @@ impl<M> canvas::Program<M> for ToggleProgram {
                 + (self.tokens.accent.b - self.tokens.toggle_off_bg.b) * p,
             a: self.tokens.toggle_off_bg.a + (1.0 - self.tokens.toggle_off_bg.a) * p,
         };
-        let track_path = rounded_rect_path(0.5, 0.5, w - 1.0, h - 1.0, (h - 1.0) / 2.0);
-        frame.fill(&track_path, bg);
-
         let border_alpha = (1.0 - p) * self.tokens.toggle_off_border.a;
-        if border_alpha > 0.01 {
-            frame.stroke(
-                &track_path,
-                canvas::Stroke::default()
-                    .with_color(Color {
-                        a: border_alpha,
-                        ..self.tokens.toggle_off_border
-                    })
-                    .with_width(1.2),
-            );
-        }
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                border: Border {
+                    color: if border_alpha > 0.01 {
+                        Color {
+                            a: border_alpha,
+                            ..self.tokens.toggle_off_border
+                        }
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if border_alpha > 0.01 { 1.2 } else { 0.0 },
+                    radius: border::radius(h / 2.0),
+                },
+                shadow: Shadow::default(),
+            },
+            Background::Color(bg),
+        );
 
         // Jelly horizontal squash-stretch (18px -> 23px when pressed)
-        let knob_h = h - 6.0;
+        let knob_h = (h - 6.0).max(4.0);
         let knob_w = knob_h + 5.0 * stretch;
         let travel = (w - 6.0 - knob_w).max(0.0);
-        let kx = 3.0 + travel * p;
-        let ky = 3.0;
-
+        let kx = bounds.x + 3.0 + travel * p;
+        let ky = bounds.y + 3.0;
         let knob_color = Color {
             r: self.tokens.toggle_off_knob.r
                 + (self.tokens.toggle_on_knob.r - self.tokens.toggle_off_knob.r) * p,
@@ -277,9 +297,18 @@ impl<M> canvas::Program<M> for ToggleProgram {
                 + (self.tokens.toggle_on_knob.b - self.tokens.toggle_off_knob.b) * p,
             a: 1.0,
         };
-        let knob_path = rounded_rect_path(kx, ky, knob_w, knob_h, knob_h / 2.0);
-        frame.fill(&knob_path, knob_color);
-        vec![frame.into_geometry()]
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle::new(Point::new(kx, ky), Size::new(knob_w, knob_h)),
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: border::radius(knob_h / 2.0),
+                },
+                shadow: Shadow::default(),
+            },
+            Background::Color(knob_color),
+        );
     }
 }
 
@@ -295,15 +324,13 @@ pub fn toggle_row<'a, M: Clone + 'a>(
     on_down: M,
     on_up: M,
 ) -> Element<'a, M> {
-    let switch = Canvas::new(ToggleProgram {
+    let _ = on;
+    let switch: Element<'a, M> = Element::new(ToggleQuad {
         tokens,
         progress,
         stretch,
-    })
-    .width(Length::Fixed(44.0))
-    .height(Length::Fixed(24.0));
+    });
 
-    let _ = on;
     mouse_area(
         row![
             column![
@@ -324,62 +351,77 @@ pub fn toggle_row<'a, M: Clone + 'a>(
     .into()
 }
 
-struct SegmentedBackdrop {
+#[derive(Clone, Copy)]
+struct SegmentedQuad {
     tokens: ThemeTokens,
     count: usize,
     pos: f32,
     vel: f32,
 }
 
-impl<M> canvas::Program<M> for SegmentedBackdrop {
-    type State = ();
+impl<M, Renderer> Widget<M, Theme, Renderer> for SegmentedQuad
+where
+    Renderer: renderer::Renderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fill, Length::Fill, Size::ZERO))
+    }
 
     fn draw(
         &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
+        _tree: &Tree,
+        renderer: &mut Renderer,
         _theme: &Theme,
-        bounds: Rectangle,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
         _cursor: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
         let w = bounds.width;
         let h = bounds.height;
-        let outer = rounded_rect_path(0.0, 0.0, w, h, tokens_radius(self.tokens));
-        frame.fill(&outer, self.tokens.nested_bg);
-        frame.stroke(
-            &outer,
-            canvas::Stroke::default()
-                .with_color(self.tokens.border_subtle)
-                .with_width(1.0),
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                border: Border {
+                    color: self.tokens.border_subtle,
+                    width: 1.0,
+                    radius: border::radius(self.tokens.control_radius),
+                },
+                shadow: Shadow::default(),
+            },
+            Background::Color(self.tokens.nested_bg),
         );
 
         let n = self.count.max(1) as f32;
         let pad = 3.0;
-        let slot_w = (w - pad * 2.0) / n;
+        let slot_w = ((w - pad * 2.0) / n).max(4.0);
         let stretch = (self.vel.abs() * 0.45).min(6.0);
-        let x = pad + self.pos * slot_w - stretch * 0.5;
-        let pill = rounded_rect_path(
-            x.clamp(pad, w - pad - slot_w),
-            pad,
-            (slot_w + stretch).min(w - pad * 2.0),
-            (h - pad * 2.0).max(4.0),
-            (tokens_radius(self.tokens) - 2.0).max(4.0),
+        let x = bounds.x + (pad + self.pos * slot_w - stretch * 0.5).clamp(pad, w - pad - slot_w);
+        let pill_w = (slot_w + stretch).min((w - pad * 2.0).max(4.0));
+        let pill_h = (h - pad * 2.0).max(4.0);
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle::new(Point::new(x, bounds.y + pad), Size::new(pill_w, pill_h)),
+                border: Border {
+                    color: self.tokens.active_border,
+                    width: 1.0,
+                    radius: border::radius((self.tokens.control_radius - 2.0).max(4.0)),
+                },
+                shadow: Shadow::default(),
+            },
+            Background::Color(self.tokens.nav_active_bg),
         );
-        frame.fill(&pill, self.tokens.nav_active_bg);
-        frame.stroke(
-            &pill,
-            canvas::Stroke::default()
-                .with_color(self.tokens.active_border)
-                .with_width(1.0),
-        );
-
-        vec![frame.into_geometry()]
     }
-}
-
-fn tokens_radius(tokens: ThemeTokens) -> f32 {
-    tokens.control_radius
 }
 
 pub fn segmented_control<'a, M: Clone + 'a>(
@@ -417,14 +459,12 @@ pub fn segmented_control<'a, M: Clone + 'a>(
     }
 
     stack![
-        Canvas::new(SegmentedBackdrop {
+        Element::new(SegmentedQuad {
             tokens,
             count,
             pos: spring_pos,
             vel: spring_vel,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill),
+        }),
         buttons,
     ]
     .width(Length::Fill)
@@ -432,410 +472,603 @@ pub fn segmented_control<'a, M: Clone + 'a>(
     .into()
 }
 
-pub struct SidebarPillBackdrop {
-    pub tokens: ThemeTokens,
-    pub index_pos: f32,
-    pub index_vel: f32,
-    pub row_height: f32,
-    pub spacing: f32,
+#[derive(Clone, Copy)]
+struct SidebarPillQuad {
+    tokens: ThemeTokens,
+    index_pos: f32,
+    index_vel: f32,
+    row_height: f32,
+    spacing: f32,
 }
 
-impl<M> canvas::Program<M> for SidebarPillBackdrop {
-    type State = ();
+impl<M, Renderer> Widget<M, Theme, Renderer> for SidebarPillQuad
+where
+    Renderer: renderer::Renderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fill, Length::Fill, Size::ZERO))
+    }
 
     fn draw(
         &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
+        _tree: &Tree,
+        renderer: &mut Renderer,
         _theme: &Theme,
-        bounds: Rectangle,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
         _cursor: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
         let stride = self.row_height + self.spacing;
-        let y = self.index_pos * stride;
+        let y = bounds.y + self.index_pos * stride;
         let stretch = (self.index_vel.abs() * 0.5).min(6.0);
-        let pill = rounded_rect_path(
-            0.0,
-            y,
-            bounds.width,
-            self.row_height,
-            self.tokens.control_radius,
-        );
-        frame.fill(&pill, self.tokens.nav_active_bg);
 
-        if self.tokens.kind == SettingsUiTheme::ObsidianGlass {
-            frame.stroke(
-                &pill,
-                canvas::Stroke::default()
-                    .with_color(self.tokens.active_border)
-                    .with_width(1.0),
-            );
-        } else {
-            // FluentMica left 3x16 rounded sky-blue vertical bar that stretches slightly during glide
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle::new(
+                    Point::new(bounds.x, y),
+                    Size::new(bounds.width, self.row_height),
+                ),
+                border: Border {
+                    color: if self.tokens.kind == SettingsUiTheme::ObsidianGlass {
+                        self.tokens.active_border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if self.tokens.kind == SettingsUiTheme::ObsidianGlass {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    radius: border::radius(self.tokens.control_radius),
+                },
+                shadow: Shadow::default(),
+            },
+            Background::Color(self.tokens.nav_active_bg),
+        );
+
+        if self.tokens.kind == SettingsUiTheme::FluentMica {
             let bar_h = 16.0 + stretch;
             let bar_y = y + (self.row_height - bar_h) / 2.0;
-            let bar = rounded_rect_path(2.0, bar_y, 3.0, bar_h, 1.5);
-            frame.fill(&bar, self.tokens.nav_indicator);
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle::new(
+                        Point::new(bounds.x + 2.0, bar_y),
+                        Size::new(3.0, bar_h),
+                    ),
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: border::radius(1.5),
+                    },
+                    shadow: Shadow::default(),
+                },
+                Background::Color(self.tokens.nav_indicator),
+            );
         }
-
-        vec![frame.into_geometry()]
     }
 }
 
-pub struct PreviewStage<'a> {
-    pub cache: &'a canvas::Cache,
-    pub ui_theme: SettingsUiTheme,
-    pub tokens: ThemeTokens,
-    pub notch_theme: ThemeMode,
-    pub preview_state: NotchState,
-    pub anim_height: f32,
-    pub anim_ear: f32,
-    pub anim_bottom: f32,
-    pub island_width: f32,
-    pub glass_opacity: f32,
-    pub blur_downscale: u32,
-    pub layout: HomeLayoutConfig,
+pub fn sidebar_pill_backdrop<'a, M: 'a>(
+    tokens: ThemeTokens,
+    index_pos: f32,
+    index_vel: f32,
+    row_height: f32,
+    spacing: f32,
+    total_height: f32,
+) -> Element<'a, M> {
+    container(Element::new(SidebarPillQuad {
+        tokens,
+        index_pos,
+        index_vel,
+        row_height,
+        spacing,
+    }))
+    .width(Length::Fill)
+    .height(Length::Fixed(total_height))
+    .into()
 }
 
-impl<M> canvas::Program<M> for PreviewStage<'_> {
-    type State = ();
+#[derive(Clone)]
+struct PreviewStageQuad {
+    ui_theme: SettingsUiTheme,
+    tokens: ThemeTokens,
+    notch_theme: ThemeMode,
+    preview_state: NotchState,
+    anim_height: f32,
+    anim_ear: f32,
+    anim_bottom: f32,
+    island_width: f32,
+    glass_opacity: f32,
+    blur_downscale: u32,
+    layout: HomeLayoutConfig,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qrect<Renderer: renderer::Renderer>(
+    renderer: &mut Renderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: border::Radius,
+    bg: Background,
+    border_color: Color,
+    border_width: f32,
+    shadow: Shadow,
+) {
+    if w <= 0.2 || h <= 0.2 {
+        return;
+    }
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: Rectangle::new(Point::new(x, y), Size::new(w, h)),
+            border: Border {
+                color: border_color,
+                width: border_width,
+                radius,
+            },
+            shadow,
+        },
+        bg,
+    );
+}
+
+impl<M, Renderer> Widget<M, Theme, Renderer> for PreviewStageQuad
+where
+    Renderer: renderer::Renderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fixed(186.0))
+    }
+
+    fn layout(
+        &self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fill, Length::Fixed(186.0), Size::ZERO))
+    }
 
     fn draw(
         &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
+        _tree: &Tree,
+        renderer: &mut Renderer,
         _theme: &Theme,
-        bounds: Rectangle,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
         _cursor: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let geometry = self.cache.draw(renderer, bounds.size(), |frame| {
-            let w = bounds.width;
-            let h = bounds.height;
+        _viewport: &Rectangle,
+    ) {
+        let b = layout.bounds();
+        let w = b.width;
+        let h = b.height;
 
-            // Simulated atmospheric desktop wallpaper (zero blocky rectangles)
-            let (base_top, base_bot, glow_a, glow_b) = match (self.ui_theme, self.notch_theme) {
-                (_, ThemeMode::Light) => (
-                    Color::from_rgb8(194, 212, 236),
-                    Color::from_rgb8(216, 226, 240),
-                    Color::from_rgba(0.29, 0.56, 0.96, 0.28),
-                    Color::from_rgba(0.18, 0.72, 0.92, 0.20),
-                ),
-                (SettingsUiTheme::FluentMica, _) => (
-                    Color::from_rgb8(15, 25, 44), // Win11 Bloom deep silk blue
-                    Color::from_rgb8(24, 42, 72),
-                    Color::from_rgba(0.24, 0.68, 0.98, 0.24),
-                    Color::from_rgba(0.15, 0.45, 0.88, 0.22),
-                ),
-                (SettingsUiTheme::ObsidianGlass, _) => (
-                    Color::from_rgb8(11, 15, 26),
-                    Color::from_rgb8(19, 28, 48),
-                    Color::from_rgba(0.22, 0.48, 0.96, 0.26),
-                    Color::from_rgba(0.10, 0.65, 0.92, 0.16),
-                ),
-            };
-            frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), base_top);
-            frame.fill_rectangle(Point::new(0.0, h * 0.42), Size::new(w, h * 0.58), base_bot);
+        let (base_top, base_bot, glow_a, glow_b) = match (self.ui_theme, self.notch_theme) {
+            (_, ThemeMode::Light) => (
+                Color::from_rgb8(194, 212, 236),
+                Color::from_rgb8(216, 226, 240),
+                Color::from_rgba(0.29, 0.56, 0.96, 0.26),
+                Color::from_rgba(0.18, 0.72, 0.92, 0.18),
+            ),
+            (SettingsUiTheme::FluentMica, _) => (
+                Color::from_rgb8(13, 22, 38),
+                Color::from_rgb8(24, 42, 72),
+                Color::from_rgba(0.24, 0.68, 0.98, 0.22),
+                Color::from_rgba(0.15, 0.45, 0.88, 0.18),
+            ),
+            (SettingsUiTheme::ObsidianGlass, _) => (
+                Color::from_rgb8(10, 14, 24),
+                Color::from_rgb8(18, 28, 48),
+                Color::from_rgba(0.22, 0.48, 0.96, 0.24),
+                Color::from_rgba(0.10, 0.65, 0.92, 0.15),
+            ),
+        };
 
-            // Soft layered curved bloom aura behind the glass notch
-            frame.fill(
-                &canvas::Path::circle(Point::new(w * 0.34, h * 0.55), h * 0.75),
-                glow_a,
+        let wp_grad = gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_4))
+            .add_stop(0.0, base_top)
+            .add_stop(0.55, glow_a)
+            .add_stop(1.0, base_bot);
+        qrect(
+            renderer,
+            b.x,
+            b.y,
+            w,
+            h,
+            border::radius(self.tokens.card_radius),
+            Background::Gradient(Gradient::Linear(wp_grad)),
+            Color::TRANSPARENT,
+            0.0,
+            Shadow::default(),
+        );
+
+        qrect(
+            renderer,
+            b.x + w * 0.20,
+            b.y + 12.0,
+            160.0,
+            160.0,
+            border::radius(999),
+            Background::Color(Color { a: 0.16, ..glow_a }),
+            Color::TRANSPARENT,
+            0.0,
+            Shadow::default(),
+        );
+        qrect(
+            renderer,
+            b.x + w * 0.56,
+            b.y + 20.0,
+            150.0,
+            150.0,
+            border::radius(999),
+            Background::Color(Color { a: 0.14, ..glow_b }),
+            Color::TRANSPARENT,
+            0.0,
+            Shadow::default(),
+        );
+
+        let scale = ((w - 72.0) / self.island_width.max(360.0))
+            .min((h - 22.0) / 276.0)
+            .clamp(0.34, 0.66);
+        let nw = self.island_width * scale;
+        let nh = (self.anim_height * scale).max(5.0);
+        let ear = (self.anim_ear * scale).max(4.0);
+        let corner = (self.anim_bottom * scale).min(nw / 2.0);
+        let cx = b.x + w / 2.0;
+        let l = cx - nw / 2.0;
+        let r = cx + nw / 2.0;
+        let top = b.y;
+
+        if self.notch_theme != ThemeMode::PureBlack {
+            let frost_alpha = (0.18 * (self.blur_downscale as f32 / 12.0)).clamp(0.08, 0.28);
+            qrect(
+                renderer,
+                l,
+                top,
+                nw,
+                nh,
+                border::Radius {
+                    top_left: 0.0,
+                    top_right: 0.0,
+                    bottom_left: corner,
+                    bottom_right: corner,
+                },
+                Background::Color(Color::from_rgba(0.32, 0.56, 0.94, frost_alpha)),
+                Color::TRANSPARENT,
+                0.0,
+                Shadow::default(),
             );
-            frame.fill(
-                &canvas::Path::circle(Point::new(w * 0.68, h * 0.48), h * 0.68),
-                glow_b,
+        }
+
+        let fill_color = match self.notch_theme {
+            ThemeMode::PureBlack => Color::BLACK,
+            ThemeMode::PureBlackGlass => Color::from_rgba(0.0, 0.0, 0.0, self.glass_opacity),
+            ThemeMode::Dark | ThemeMode::Auto => Color {
+                r: 11.0 / 255.0,
+                g: 14.0 / 255.0,
+                b: 21.0 / 255.0,
+                a: self.glass_opacity.max(0.86),
+            },
+            ThemeMode::Light => Color {
+                r: 238.0 / 255.0,
+                g: 240.0 / 255.0,
+                b: 245.0 / 255.0,
+                a: self.glass_opacity.max(0.80),
+            },
+        };
+        let rim_color = match self.notch_theme {
+            ThemeMode::PureBlack => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+            ThemeMode::Light => Color::from_rgba(0.06, 0.09, 0.16, 0.18),
+            _ => Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+        };
+        let ear_w = (ear * 0.7).clamp(2.0, 14.0);
+        qrect(
+            renderer,
+            l - ear_w,
+            top,
+            nw + ear_w * 2.0,
+            (nh * 0.22).clamp(2.0, 8.0),
+            border::Radius {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_left: 4.0,
+                bottom_right: 4.0,
+            },
+            Background::Color(Color {
+                a: (fill_color.a * 0.72).clamp(0.15, 0.9),
+                ..fill_color
+            }),
+            Color::TRANSPARENT,
+            0.0,
+            Shadow::default(),
+        );
+        qrect(
+            renderer,
+            l,
+            top,
+            nw,
+            nh,
+            border::Radius {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_left: corner,
+                bottom_right: corner,
+            },
+            Background::Color(fill_color),
+            rim_color,
+            1.1,
+            Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 10.0,
+            },
+        );
+
+        let accent = self.tokens.accent_bright;
+        let ink = if self.notch_theme == ThemeMode::Light {
+            Color::from_rgb8(16, 18, 24)
+        } else {
+            Color::from_rgb8(244, 246, 250)
+        };
+        let card = if self.notch_theme == ThemeMode::Light {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.60)
+        } else {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.065)
+        };
+
+        if nh < 14.0 {
+            let bar_w = (nw * 0.16).clamp(24.0, 58.0);
+            qrect(
+                renderer,
+                cx - bar_w / 2.0,
+                top + (nh - 2.2).max(1.2) * 0.5,
+                bar_w,
+                2.2,
+                border::radius(999),
+                Background::Color(accent),
+                Color::TRANSPARENT,
+                0.0,
+                Shadow::default(),
             );
-            frame.fill(
-                &canvas::Path::circle(Point::new(w * 0.50, 10.0), h * 0.45),
-                Color::from_rgba(0.38, 0.75, 1.0, 0.08),
+        } else if self.preview_state != NotchState::ExpandedPanel && nh < 64.0 {
+            let cover = (nh - 8.0).clamp(10.0, 22.0);
+            qrect(
+                renderer,
+                l + 10.0,
+                top + (nh - cover) / 2.0,
+                cover,
+                cover,
+                border::radius(4),
+                Background::Color(accent),
+                Color::TRANSPARENT,
+                0.0,
+                Shadow::default(),
             );
-
-            // Proportional notch geometry driven by spring values
-            let scale = ((w - 72.0) / self.island_width.max(360.0))
-                .min((h - 26.0) / 276.0)
-                .clamp(0.34, 0.66);
-
-            let nw = self.island_width * scale;
-            let nh = (self.anim_height * scale).max(4.5);
-            let ear = (self.anim_ear * scale).max(4.0);
-            let corner = (self.anim_bottom * scale).min(nw / 2.0);
-            let squash = (nh / (ear + corner).max(1.0)).min(1.0);
-            let eh = ear * squash;
-            let ch = corner * squash;
-
-            let cx = w / 2.0;
-            let l = cx - nw / 2.0;
-            let r = cx + nw / 2.0;
-            let b = nh;
-
-            let fill_path = notch_fill_path(l, r, b, ear, eh, corner, ch);
-            let rim_path = notch_rim_path(l, r, b, ear, eh, corner, ch);
-
-            if self.notch_theme != ThemeMode::PureBlack {
-                let frost_alpha = (0.16 * (self.blur_downscale as f32 / 12.0)).clamp(0.08, 0.28);
-                frame.fill(&fill_path, Color::from_rgba(0.35, 0.58, 0.94, frost_alpha));
+            qrect(
+                renderer,
+                l + 18.0 + cover,
+                top + nh * 0.38,
+                nw * 0.36,
+                (nh * 0.22).max(3.5),
+                border::radius(2),
+                Background::Color(Color { a: 0.72, ..ink }),
+                Color::TRANSPARENT,
+                0.0,
+                Shadow::default(),
+            );
+            for (i, amp) in [0.35_f32, 0.65, 0.48, 0.80, 0.56, 0.72, 0.40, 0.58]
+                .iter()
+                .enumerate()
+            {
+                let bh = *amp * nh * 0.65;
+                qrect(
+                    renderer,
+                    r - 56.0 + i as f32 * 5.2,
+                    top + (nh - bh) / 2.0,
+                    2.5,
+                    bh,
+                    border::radius(999),
+                    Background::Color(accent),
+                    Color::TRANSPARENT,
+                    0.0,
+                    Shadow::default(),
+                );
+            }
+        } else if nh > 52.0 {
+            qrect(
+                renderer,
+                l + 12.0,
+                top + 7.0,
+                38.0,
+                13.0,
+                border::radius(5),
+                Background::Color(Color { a: 0.30, ..accent }),
+                Color { a: 0.65, ..accent },
+                0.8,
+                Shadow::default(),
+            );
+            for i in 1..5 {
+                qrect(
+                    renderer,
+                    l + 55.0 + (i - 1) as f32 * 24.0,
+                    top + 8.0,
+                    18.0,
+                    11.0,
+                    border::radius(4),
+                    Background::Color(card),
+                    Color::TRANSPARENT,
+                    0.0,
+                    Shadow::default(),
+                );
             }
 
-            let fill_color = match self.notch_theme {
-                ThemeMode::PureBlack => Color::BLACK,
-                ThemeMode::PureBlackGlass => Color::from_rgba(0.0, 0.0, 0.0, self.glass_opacity),
-                ThemeMode::Dark | ThemeMode::Auto => {
-                    Color::from_rgba8(11, 14, 21, self.glass_opacity.max(0.84))
-                }
-                ThemeMode::Light => Color::from_rgba8(238, 240, 245, self.glass_opacity.max(0.78)),
-            };
-            frame.fill(&fill_path, fill_color);
-
-            let rim_color = match self.notch_theme {
-                ThemeMode::PureBlack => Color::from_rgba(1.0, 1.0, 1.0, 0.09),
-                ThemeMode::Light => Color::from_rgba(0.06, 0.09, 0.16, 0.18),
-                _ => Color::from_rgba(1.0, 1.0, 1.0, 0.16),
-            };
-            frame.stroke(
-                &rim_path,
-                canvas::Stroke::default()
-                    .with_color(rim_color)
-                    .with_width(1.1),
-            );
-
-            let accent = self.tokens.accent_bright;
-            let ink = if self.notch_theme == ThemeMode::Light {
-                Color::from_rgb8(16, 18, 24)
-            } else {
-                Color::from_rgb8(244, 246, 250)
-            };
-            let card = if self.notch_theme == ThemeMode::Light {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.60)
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.06)
-            };
-
-            if nh < 14.0 {
-                let bar_w = (nw * 0.16).clamp(24.0, 58.0);
-                frame.fill_rectangle(
-                    Point::new(cx - bar_w / 2.0, (nh - 2.0).max(1.5) * 0.5),
-                    Size::new(bar_w, 2.0),
-                    accent,
+            let body_y = top + 26.0;
+            let body_h = (nh - 40.0).max(20.0);
+            let inner_w = nw - 24.0;
+            let gap = 7.0;
+            let col_w = ((inner_w - gap * 2.0) / 3.0).max(16.0);
+            for (slot_idx, kind) in self.layout.columns.iter().enumerate() {
+                let x = l + 12.0 + slot_idx as f32 * (col_w + gap);
+                qrect(
+                    renderer,
+                    x,
+                    body_y,
+                    col_w,
+                    body_h,
+                    border::radius(8),
+                    Background::Color(card),
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                    0.8,
+                    Shadow::default(),
                 );
-            } else if self.preview_state != NotchState::ExpandedPanel && nh < 64.0 {
-                let cover = (nh - 8.0).clamp(10.0, 22.0);
-                let cover_path = rounded_rect_path(l + 10.0, (nh - cover) / 2.0, cover, cover, 4.0);
-                frame.fill(&cover_path, accent);
-
-                let text_bar = rounded_rect_path(
-                    l + 18.0 + cover,
-                    nh * 0.38,
-                    nw * 0.36,
-                    (nh * 0.22).max(3.5),
-                    2.0,
-                );
-                frame.fill(&text_bar, Color::from_rgba(ink.r, ink.g, ink.b, 0.72));
-
-                for i in 0..8 {
-                    let bh = [0.35, 0.65, 0.48, 0.80, 0.56, 0.72, 0.40, 0.58][i] * nh * 0.65;
-                    let bar = rounded_rect_path(
-                        r - 56.0 + i as f32 * 5.2,
-                        (nh - bh) / 2.0,
-                        2.5,
-                        bh,
-                        1.25,
-                    );
-                    frame.fill(&bar, accent);
-                }
-            } else if b > 52.0 {
-                // Top nav preview pills
-                let nav_pill = rounded_rect_path(l + 12.0, 7.0, 38.0, 13.0, 5.0);
-                frame.fill(
-                    &nav_pill,
-                    Color::from_rgba(accent.r, accent.g, accent.b, 0.28),
-                );
-                for i in 1..5 {
-                    let p =
-                        rounded_rect_path(l + 55.0 + (i - 1) as f32 * 24.0, 8.0, 18.0, 11.0, 4.0);
-                    frame.fill(&p, card);
-                }
-
-                // 3 Bento preview columns matching home_layout.columns
-                let body_y = 26.0;
-                let body_h = (b - body_y - 14.0).max(20.0);
-                let inner_w = nw - 24.0;
-                let gap = 7.0;
-                let col_w = ((inner_w - gap * 2.0) / 3.0).max(16.0);
-                for (slot_idx, kind) in self.layout.columns.iter().enumerate() {
-                    let x = l + 12.0 + slot_idx as f32 * (col_w + gap);
-                    let card_p = rounded_rect_path(x, body_y, col_w, body_h, 8.0);
-                    frame.fill(&card_p, card);
-                    frame.stroke(
-                        &card_p,
-                        canvas::Stroke::default()
-                            .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.08))
-                            .with_width(0.8),
-                    );
-                    match kind {
-                        HomeModuleKind::Media => {
-                            let cov = rounded_rect_path(x + 7.0, body_y + 7.0, 22.0, 22.0, 4.0);
-                            frame.fill(&cov, Color::from_rgba(accent.r, accent.g, accent.b, 0.65));
-                            let prog = rounded_rect_path(
-                                x + 7.0,
-                                body_y + body_h * 0.56,
-                                col_w - 14.0,
-                                3.0,
-                                1.5,
-                            );
-                            frame.fill(&prog, accent);
-                            frame.fill(
-                                &canvas::Path::circle(
-                                    Point::new(x + col_w / 2.0, body_y + body_h - 14.0),
-                                    8.0,
-                                ),
+                match kind {
+                    HomeModuleKind::Media => {
+                        qrect(
+                            renderer,
+                            x + 7.0,
+                            body_y + 7.0,
+                            22.0,
+                            22.0,
+                            border::radius(4),
+                            Background::Color(Color { a: 0.72, ..accent }),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                        qrect(
+                            renderer,
+                            x + 7.0,
+                            body_y + body_h * 0.56,
+                            col_w - 14.0,
+                            3.0,
+                            border::radius(999),
+                            Background::Color(accent),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                        qrect(
+                            renderer,
+                            x + col_w / 2.0 - 8.0,
+                            body_y + body_h - 22.0,
+                            16.0,
+                            16.0,
+                            border::radius(999),
+                            Background::Color(accent),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                    }
+                    HomeModuleKind::ClockTelemetry => {
+                        qrect(
+                            renderer,
+                            x + col_w * 0.22,
+                            body_y + 12.0,
+                            col_w * 0.56,
+                            12.0,
+                            border::radius(4),
+                            Background::Color(Color { a: 0.78, ..ink }),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                        for ring in 0..2 {
+                            let rx = x + col_w * (0.30 + ring as f32 * 0.40) - 11.0;
+                            let ry = body_y + body_h - 31.0;
+                            qrect(
+                                renderer,
+                                rx,
+                                ry,
+                                22.0,
+                                22.0,
+                                border::radius(999),
+                                Background::Color(Color::TRANSPARENT),
                                 accent,
+                                2.2,
+                                Shadow::default(),
                             );
                         }
-                        HomeModuleKind::ClockTelemetry => {
-                            let clk = rounded_rect_path(
-                                x + col_w * 0.22,
-                                body_y + 12.0,
-                                col_w * 0.56,
-                                12.0,
-                                4.0,
+                    }
+                    HomeModuleKind::QuickTiles => {
+                        let tw = (col_w - 18.0) / 2.0;
+                        let th = (body_h - 18.0) / 2.0;
+                        for ti in 0..4 {
+                            let tx = x + 6.0 + (ti % 2) as f32 * (tw + 6.0);
+                            let ty = body_y + 6.0 + (ti / 2) as f32 * (th + 6.0);
+                            let tile_bg = if ti == 0 || ti == 3 {
+                                Color { a: 0.72, ..accent }
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                            };
+                            qrect(
+                                renderer,
+                                tx,
+                                ty,
+                                tw,
+                                th,
+                                border::radius(6),
+                                Background::Color(tile_bg),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
                             );
-                            frame.fill(&clk, Color::from_rgba(ink.r, ink.g, ink.b, 0.78));
-                            for ring in 0..2 {
-                                let rx = x + col_w * (0.30 + ring as f32 * 0.40);
-                                let ry = body_y + body_h - 20.0;
-                                frame.stroke(
-                                    &canvas::Path::circle(Point::new(rx, ry), 11.0),
-                                    canvas::Stroke::default().with_color(accent).with_width(2.2),
-                                );
-                            }
-                        }
-                        HomeModuleKind::QuickTiles => {
-                            let tw = (col_w - 18.0) / 2.0;
-                            let th = (body_h - 18.0) / 2.0;
-                            for ti in 0..4 {
-                                let tx = x + 6.0 + (ti % 2) as f32 * (tw + 6.0);
-                                let ty = body_y + 6.0 + (ti / 2) as f32 * (th + 6.0);
-                                let tile_p = rounded_rect_path(tx, ty, tw, th, 6.0);
-                                let tile_bg = if ti == 0 || ti == 3 {
-                                    Color::from_rgba(accent.r, accent.g, accent.b, 0.72)
-                                } else {
-                                    Color::from_rgba(1.0, 1.0, 1.0, 0.09)
-                                };
-                                frame.fill(&tile_p, tile_bg);
-                            }
                         }
                     }
                 }
-
-                // Centered 36x4 bottom pill handle
-                let handle = rounded_rect_path(cx - 14.0, b - 7.0, 28.0, 3.0, 1.5);
-                frame.fill(&handle, Color::from_rgba(1.0, 1.0, 1.0, 0.24));
             }
-        });
-        vec![geometry]
+            qrect(
+                renderer,
+                cx - 14.0,
+                top + nh - 7.0,
+                28.0,
+                3.0,
+                border::radius(999),
+                Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.28)),
+                Color::TRANSPARENT,
+                0.0,
+                Shadow::default(),
+            );
+        }
     }
 }
 
-fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, radius: f32) -> canvas::Path {
-    let r = radius.min(w / 2.0).min(h / 2.0).max(0.0);
-    canvas::Path::new(|b| {
-        b.move_to(Point::new(x + r, y));
-        b.line_to(Point::new(x + w - r, y));
-        b.bezier_curve_to(
-            Point::new(x + w - r * (1.0 - KAPPA), y),
-            Point::new(x + w, y + r * (1.0 - KAPPA)),
-            Point::new(x + w, y + r),
-        );
-        b.line_to(Point::new(x + w, y + h - r));
-        b.bezier_curve_to(
-            Point::new(x + w, y + h - r * (1.0 - KAPPA)),
-            Point::new(x + w - r * (1.0 - KAPPA), y + h),
-            Point::new(x + w - r, y + h),
-        );
-        b.line_to(Point::new(x + r, y + h));
-        b.bezier_curve_to(
-            Point::new(x + r * (1.0 - KAPPA), y + h),
-            Point::new(x, y + h - r * (1.0 - KAPPA)),
-            Point::new(x, y + h - r),
-        );
-        b.line_to(Point::new(x, y + r));
-        b.bezier_curve_to(
-            Point::new(x, y + r * (1.0 - KAPPA)),
-            Point::new(x + r * (1.0 - KAPPA), y),
-            Point::new(x + r, y),
-        );
-        b.close();
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
-fn notch_fill_path(
-    l: f32,
-    r: f32,
-    b: f32,
-    ear: f32,
-    eh: f32,
-    corner: f32,
-    ch: f32,
-) -> canvas::Path {
-    canvas::Path::new(|builder| {
-        builder.move_to(Point::new(l - ear, -1.5));
-        builder.line_to(Point::new(r + ear, -1.5));
-        builder.line_to(Point::new(r + ear, 0.0));
-        builder.bezier_curve_to(
-            Point::new(r + ear * (1.0 - KAPPA), 0.0),
-            Point::new(r, eh * (1.0 - KAPPA)),
-            Point::new(r, eh),
-        );
-        builder.line_to(Point::new(r, b - ch));
-        builder.bezier_curve_to(
-            Point::new(r, b - ch * (1.0 - KAPPA)),
-            Point::new(r - corner * (1.0 - KAPPA), b),
-            Point::new(r - corner, b),
-        );
-        builder.line_to(Point::new(l + corner, b));
-        builder.bezier_curve_to(
-            Point::new(l + corner * (1.0 - KAPPA), b),
-            Point::new(l, b - ch * (1.0 - KAPPA)),
-            Point::new(l, b - ch),
-        );
-        builder.line_to(Point::new(l, eh));
-        builder.bezier_curve_to(
-            Point::new(l, eh * (1.0 - KAPPA)),
-            Point::new(l - ear * (1.0 - KAPPA), 0.0),
-            Point::new(l - ear, 0.0),
-        );
-        builder.close();
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn notch_rim_path(l: f32, r: f32, b: f32, ear: f32, eh: f32, corner: f32, ch: f32) -> canvas::Path {
-    canvas::Path::new(|builder| {
-        builder.move_to(Point::new(r + ear, 0.0));
-        builder.bezier_curve_to(
-            Point::new(r + ear * (1.0 - KAPPA), 0.0),
-            Point::new(r, eh * (1.0 - KAPPA)),
-            Point::new(r, eh),
-        );
-        builder.line_to(Point::new(r, b - ch));
-        builder.bezier_curve_to(
-            Point::new(r, b - ch * (1.0 - KAPPA)),
-            Point::new(r - corner * (1.0 - KAPPA), b),
-            Point::new(r - corner, b),
-        );
-        builder.line_to(Point::new(l + corner, b));
-        builder.bezier_curve_to(
-            Point::new(l + corner * (1.0 - KAPPA), b),
-            Point::new(l, b - ch * (1.0 - KAPPA)),
-            Point::new(l, b - ch),
-        );
-        builder.line_to(Point::new(l, eh));
-        builder.bezier_curve_to(
-            Point::new(l, eh * (1.0 - KAPPA)),
-            Point::new(l - ear * (1.0 - KAPPA), 0.0),
-            Point::new(l - ear, 0.0),
-        );
+pub fn preview_stage_view<'a, M: 'a>(
+    ui_theme: SettingsUiTheme,
+    tokens: ThemeTokens,
+    notch_theme: ThemeMode,
+    preview_state: NotchState,
+    anim_height: f32,
+    anim_ear: f32,
+    anim_bottom: f32,
+    island_width: f32,
+    glass_opacity: f32,
+    blur_downscale: u32,
+    layout: HomeLayoutConfig,
+) -> Element<'a, M> {
+    Element::new(PreviewStageQuad {
+        ui_theme,
+        tokens,
+        notch_theme,
+        preview_state,
+        anim_height,
+        anim_ear,
+        anim_bottom,
+        island_width,
+        glass_opacity,
+        blur_downscale,
+        layout,
     })
 }

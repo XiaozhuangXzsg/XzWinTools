@@ -1,22 +1,8 @@
 use iced::{
-    widget::{svg, Svg},
-    Color, Length, Theme,
+    advanced::{layout, renderer, widget::Tree, Layout, Widget},
+    border, mouse, Background, Border, Color, Element, Length, Point, Rectangle, Shadow, Size,
+    Theme,
 };
-
-// Crisp 16x16 minimal stroke SVG icons replacing numeric 01-06 sidebar tags
-const SVG_GEAR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.6v1.3M8 13.1v1.3M3.5 3.5l.9.9M11.6 11.6l.9.9M1.6 8h1.3M13.1 8h1.3M3.5 12.5l.9-.9M11.6 4.4l.9-.9"/></svg>"#;
-
-const SVG_BRUSH: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M12.8 2.2l1 1L6.6 10.4l-1.4.4.4-1.4z"/><path d="M4.6 10.6c-1.4.2-2.2 1.1-2.2 2.2 0 .6-.4 1-.9 1.2.8.4 2.1.4 3.2-.3.8-.5 1.1-1.3.9-2.1"/></svg>"#;
-
-const SVG_GAUGE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 11.8a6 6 0 1 1 10.8 0"/><path d="M8 8.5l2.7-2.7"/><circle cx="8" cy="9" r="1"/></svg>"#;
-
-const SVG_PLUGIN: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M6 2.5v2H3.5v3h1.6a1.4 1.4 0 0 1 0 2.8H3.5v3.2h3v-1.6a1.4 1.4 0 0 1 2.8 0v1.6h3.2V10.3h-1.6a1.4 1.4 0 0 1 0-2.8h1.6v-3H10v-2a1.4 1.4 0 0 0-4 0z"/></svg>"#;
-
-const SVG_MONITOR: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="2.6" width="12.4" height="8.4" rx="1.6"/><path d="M5.5 13.5h5M8 11v2.5"/></svg>"#;
-
-const SVG_INFO: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 7.2v3.6M8 4.9h.01"/></svg>"#;
-
-const SVG_MEMORY: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="9" height="9" rx="1.5"/><path d="M6 1.6v1.9M10 1.6v1.9M6 12.5v1.9M10 12.5v1.9M1.6 6h1.9M1.6 10h1.9M12.5 6h1.9M12.5 10h1.9"/></svg>"#;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NavIcon {
@@ -30,22 +16,321 @@ pub enum NavIcon {
 }
 
 impl NavIcon {
-    fn bytes(self) -> &'static [u8] {
-        match self {
-            Self::General => SVG_GEAR,
-            Self::Personalization => SVG_BRUSH,
-            Self::Performance => SVG_GAUGE,
-            Self::Plugins => SVG_PLUGIN,
-            Self::Display => SVG_MONITOR,
-            Self::About => SVG_INFO,
-            Self::Memory => SVG_MEMORY,
-        }
+    pub fn view<'a, M: 'a>(self, color: Color, size: f32) -> Element<'a, M> {
+        Element::new(NavIconQuad {
+            kind: self,
+            color,
+            size,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NavIconQuad {
+    kind: NavIcon,
+    color: Color,
+    size: f32,
+}
+
+fn fill_solid<Renderer: renderer::Renderer>(
+    renderer: &mut Renderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    color: Color,
+) {
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: Rectangle::new(Point::new(x, y), Size::new(w, h)),
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: border::radius(radius),
+            },
+            shadow: Shadow::default(),
+        },
+        Background::Color(color),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_box<Renderer: renderer::Renderer>(
+    renderer: &mut Renderer,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+    width: f32,
+    color: Color,
+) {
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: Rectangle::new(Point::new(x, y), Size::new(w, h)),
+            border: Border {
+                color,
+                width,
+                radius: border::radius(radius),
+            },
+            shadow: Shadow::default(),
+        },
+        Background::Color(Color::TRANSPARENT),
+    );
+}
+
+impl<M, Renderer> Widget<M, Theme, Renderer> for NavIconQuad
+where
+    Renderer: renderer::Renderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
     }
 
-    pub fn view<'a>(self, color: Color, size: f32) -> Svg<'a, Theme> {
-        svg(svg::Handle::from_memory(self.bytes()))
-            .width(Length::Fixed(size))
-            .height(Length::Fixed(size))
-            .style(move |_, _| svg::Style { color: Some(color) })
+    fn layout(
+        &self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(
+            Length::Fixed(self.size),
+            Length::Fixed(self.size),
+            Size::ZERO,
+        ))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let b = layout.bounds();
+        let x = b.x;
+        let y = b.y;
+        let s = b.width.min(b.height);
+        let c = self.color;
+        let muted = Color { a: c.a * 0.45, ..c };
+        let stroke = (s * 0.095).max(1.3);
+
+        match self.kind {
+            NavIcon::General => {
+                for (ry, kx) in [(0.24_f32, 0.34_f32), (0.50, 0.66), (0.76, 0.42)] {
+                    let ly = y + s * ry - stroke * 0.5;
+                    fill_solid(renderer, x + s * 0.10, ly, s * 0.80, stroke, 999.0, muted);
+                    let r = stroke * 1.45;
+                    fill_solid(
+                        renderer,
+                        x + s * kx - r,
+                        y + s * ry - r,
+                        r * 2.0,
+                        r * 2.0,
+                        999.0,
+                        c,
+                    );
+                }
+            }
+            NavIcon::Personalization => {
+                stroke_box(
+                    renderer,
+                    x + s * 0.10,
+                    y + s * 0.14,
+                    s * 0.56,
+                    s * 0.56,
+                    3.0,
+                    stroke,
+                    muted,
+                );
+                stroke_box(
+                    renderer,
+                    x + s * 0.32,
+                    y + s * 0.32,
+                    s * 0.58,
+                    s * 0.58,
+                    3.0,
+                    stroke,
+                    c,
+                );
+                fill_solid(
+                    renderer,
+                    x + s * 0.50,
+                    y + s * 0.50,
+                    s * 0.22,
+                    s * 0.22,
+                    999.0,
+                    c,
+                );
+            }
+            NavIcon::Performance => {
+                for (i, amp) in [0.34_f32, 0.58, 0.82, 0.52].iter().enumerate() {
+                    let bw = s * 0.14;
+                    let gap = s * 0.09;
+                    let bx = x + s * 0.09 + i as f32 * (bw + gap);
+                    let bh = s * (*amp);
+                    let by = y + s * 0.88 - bh;
+                    let col = if i == 2 { c } else { muted };
+                    fill_solid(renderer, bx, by, bw, bh, 999.0, col);
+                }
+            }
+            NavIcon::Plugins => {
+                let cell = s * 0.34;
+                stroke_box(
+                    renderer,
+                    x + s * 0.12,
+                    y + s * 0.12,
+                    cell,
+                    cell,
+                    2.2,
+                    stroke,
+                    c,
+                );
+                fill_solid(renderer, x + s * 0.56, y + s * 0.10, cell, cell, 2.2, c);
+                stroke_box(
+                    renderer,
+                    x + s * 0.12,
+                    y + s * 0.54,
+                    cell,
+                    cell,
+                    2.2,
+                    stroke,
+                    muted,
+                );
+                stroke_box(
+                    renderer,
+                    x + s * 0.54,
+                    y + s * 0.54,
+                    cell,
+                    cell,
+                    2.2,
+                    stroke,
+                    c,
+                );
+            }
+            NavIcon::Display => {
+                stroke_box(
+                    renderer,
+                    x + s * 0.08,
+                    y + s * 0.16,
+                    s * 0.84,
+                    s * 0.54,
+                    2.6,
+                    stroke,
+                    c,
+                );
+                fill_solid(
+                    renderer,
+                    x + s * 0.43,
+                    y + s * 0.70,
+                    s * 0.14,
+                    s * 0.12,
+                    0.0,
+                    muted,
+                );
+                fill_solid(
+                    renderer,
+                    x + s * 0.28,
+                    y + s * 0.82,
+                    s * 0.44,
+                    stroke,
+                    999.0,
+                    c,
+                );
+            }
+            NavIcon::About => {
+                stroke_box(
+                    renderer,
+                    x + s * 0.10,
+                    y + s * 0.10,
+                    s * 0.80,
+                    s * 0.80,
+                    999.0,
+                    stroke,
+                    c,
+                );
+                fill_solid(
+                    renderer,
+                    x + s * 0.44,
+                    y + s * 0.27,
+                    s * 0.12,
+                    s * 0.12,
+                    999.0,
+                    c,
+                );
+                fill_solid(
+                    renderer,
+                    x + s * 0.44,
+                    y + s * 0.46,
+                    s * 0.12,
+                    s * 0.28,
+                    999.0,
+                    c,
+                );
+            }
+            NavIcon::Memory => {
+                stroke_box(
+                    renderer,
+                    x + s * 0.22,
+                    y + s * 0.22,
+                    s * 0.56,
+                    s * 0.56,
+                    2.2,
+                    stroke,
+                    c,
+                );
+                fill_solid(
+                    renderer,
+                    x + s * 0.36,
+                    y + s * 0.36,
+                    s * 0.28,
+                    s * 0.28,
+                    1.2,
+                    muted,
+                );
+                for pin in [0.35_f32, 0.65] {
+                    fill_solid(
+                        renderer,
+                        x + s * pin - stroke * 0.5,
+                        y + s * 0.08,
+                        stroke,
+                        s * 0.14,
+                        1.0,
+                        c,
+                    );
+                    fill_solid(
+                        renderer,
+                        x + s * pin - stroke * 0.5,
+                        y + s * 0.78,
+                        stroke,
+                        s * 0.14,
+                        1.0,
+                        c,
+                    );
+                    fill_solid(
+                        renderer,
+                        x + s * 0.08,
+                        y + s * pin - stroke * 0.5,
+                        s * 0.14,
+                        stroke,
+                        1.0,
+                        c,
+                    );
+                    fill_solid(
+                        renderer,
+                        x + s * 0.78,
+                        y + s * pin - stroke * 0.5,
+                        s * 0.14,
+                        stroke,
+                        1.0,
+                        c,
+                    );
+                }
+            }
+        }
     }
 }
