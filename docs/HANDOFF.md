@@ -66,3 +66,18 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 完成后在本文件底部追加「Codex 交付记录」（改动文件、新增/变更契约字段、测试命令实测输出、遗留注意点），再由 Antigravity 做联调与视觉验收。
+
+---
+
+## Phase 1 双 AI 交付记录（2026-12-04）
+
+- **Codex (`feat/core` · `D:\Project\XzWinTools-core`)**：完成 Task 1.1 – 1.3，交付完整 `src-tauri/` 原生桌面引擎：
+  - `src-tauri/src/contract.rs` & `state.rs`：1:1 对齐 `@xz-island/contract` 强类型 DTO 与 26 个规范 IPC 命令，广播 `xz://snapshot`。
+  - `src-tauri/src/window_manager.rs`：主岛无焦点置顶（`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`）、基于 `report_island_hit_rect` 的动态 `WS_EX_TRANSPARENT` 穿透、全屏避让（`SHQueryUserNotificationState` + 前台窗口比对）、多屏定位，以及真实透明独立悬浮窗动态创建/关闭与单窗层切换（`HWND_TOPMOST` vs `HWND_BOTTOM`）。
+  - `src-tauri/src/bridges/`：`system.rs`（`sysinfo` + Core Audio `IAudioEndpointVolume`）、`media.rs`（WinRT SMTC）、`clipboard.rs`（`GetClipboardSequenceNumber` 监听与读写）、`notifications.rs`（WinRT `UserNotificationListener` 探测与无 Package Identity 安全降级）。
+  - `src-tauri/src/plugin_runtime.rs`：扫描 `%APPDATA%\XzIsland\plugins`，强制目录隔离与入口规范化防穿越检验，接入 `list_external_plugins`。
+- **Antigravity (`feat/ui` · `d:\Project\XzWinTools`)**：
+  - 新增 `apps/shell/src/bridge/TauriHostBridge.ts`（含 `isTauriRuntime()`、`parseSurfaceRoute()`、`createHostBridge()`）及多宿主路由（`preview` / `island` / `widget`），在 `IslandHost` 增加展开态设置入口，保持纯浏览器预览与 Tauri 透明窗体双模共存。
+  - 已与 `feat/core` 零冲突合并，并在本地通过：`npm.cmd run typecheck`、`npm.cmd run test`（10/10）、`npm.cmd run build`、`cargo --offline fmt --check`、`cargo clippy --offline --all-targets -- -D warnings`、`cargo test --offline`（9/9）、`cargo build --offline`（生成 `src-tauri/target/debug/xz-island.exe`）与浏览器回归验收。
+- **待用户桌面实机体验核验项**：实际桌面运行 `xz-island.exe` 时的 SMTC 播放器联动、最大化浏览器标签页点击穿透、混合 DPI 多屏定位与 `Win+D` 行为。
+
