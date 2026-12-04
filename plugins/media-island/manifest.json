@@ -1,0 +1,19 @@
+{
+  "id": "com.xzisland.media",
+  "name": "媒体灵动岛",
+  "description": "Windows SMTC 播放控制、专辑动态取色与桌面迷你黑胶卡",
+  "version": "0.1.0",
+  "apiVersion": "1",
+  "entry": "./src/index.tsx",
+  "surfaces": {
+    "islandCompact": { "enabled": true, "priority": 90, "minWidth": 216 },
+    "islandExpanded": { "enabled": true, "width": 392, "height": 176 },
+    "floatingWidget": {
+      "enabled": true,
+      "defaultSize": { "width": 324, "height": 146 },
+      "defaultLayer": "always-on-top",
+      "resizable": false
+    }
+  },
+  "permissions": ["media.read", "media.control"]
+}

@@ -1,0 +1,19 @@
+{
+  "id": "com.xzisland.notifications",
+  "name": "Windows 通知胶囊",
+  "description": "接管/镜像系统 Toast 通知到灵动岛丝滑弹出，支持静音特定应用",
+  "version": "0.1.0",
+  "apiVersion": "1",
+  "entry": "./src/index.tsx",
+  "surfaces": {
+    "islandCompact": { "enabled": true, "priority": 100, "minWidth": 252 },
+    "islandExpanded": { "enabled": true, "width": 396, "height": 190 },
+    "floatingWidget": {
+      "enabled": true,
+      "defaultSize": { "width": 332, "height": 212 },
+      "defaultLayer": "desktop",
+      "resizable": true
+    }
+  },
+  "permissions": ["notifications.read"]
+}

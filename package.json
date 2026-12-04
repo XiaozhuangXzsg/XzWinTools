@@ -1,0 +1,25 @@
+{
+  "name": "xz-island-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "description": "XzIsland — Windows 11 Liquid Glass Dynamic Island & Modular Desktop Widget Platform",
+  "workspaces": [
+    "packages/*",
+    "plugins/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm.cmd --workspace @xz-island/shell run dev",
+    "build": "npm.cmd --workspace @xz-island/shell run build",
+    "typecheck": "npm.cmd run --workspaces --if-present typecheck",
+    "test": "npx.cmd vitest run"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  }
+}
