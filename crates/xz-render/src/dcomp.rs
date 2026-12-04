@@ -1,7 +1,10 @@
+#[path = "panel_icons.rs"]
+mod panel_icons;
 use crate::{
     backdrop::{BackdropFrame, ScreenRect},
     geometry::{radii, Rect, KAPPA},
 };
+use panel_icons::PanelIcons;
 use windows::{
     core::{w, Error, Interface, Result},
     Foundation::Numerics::Matrix3x2,
@@ -48,7 +51,18 @@ pub(crate) struct Graphics {
     pub ctx: ID2D1DeviceContext,
     pub factory: ID2D1Factory,
     brush: ID2D1SolidColorBrush,
-    write: IDWriteFactory,
+    icons: PanelIcons,
+    shell: Option<ShellPaths>,
+    round_stroke: ID2D1StrokeStyle,
+    dash_stroke: ID2D1StrokeStyle,
+    progress: ID2D1LinearGradientBrush,
+    tile: ID2D1LinearGradientBrush,
+    telemetry: ID2D1LinearGradientBrush,
+    ring_paths: std::cell::RefCell<Vec<([f32; 4], ID2D1PathGeometry)>>,
+    album_mask: std::cell::RefCell<Option<([f32; 5], ID2D1Geometry)>>,
+    rim: Option<(D2D1_COLOR_F, D2D1_COLOR_F, ID2D1LinearGradientBrush)>,
+    album_accent: Option<u32>,
+    ambient: Option<ID2D1RadialGradientBrush>,
     formats: [IDWriteTextFormat; 5],
     wic: Option<IWICImagingFactory>,
     artwork: Option<ID2D1Bitmap1>,
@@ -57,6 +71,12 @@ pub(crate) struct Graphics {
     swap: IDXGISwapChain1,
     _target: IDCompositionTarget,
     _composition: IDCompositionDevice,
+}
+
+struct ShellPaths {
+    geometry: [f32; 7],
+    fill: ID2D1PathGeometry,
+    rim: ID2D1PathGeometry,
 }
 
 impl Graphics {
@@ -130,6 +150,26 @@ impl Graphics {
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let factory = ctx.GetFactory()?;
             let brush = ctx.CreateSolidColorBrush(&color(0xF4F6FA, 1.), None)?;
+            let icons = PanelIcons::new(&factory)?;
+            let stroke = |dash| {
+                factory.CreateStrokeStyle(
+                    &D2D1_STROKE_STYLE_PROPERTIES {
+                        startCap: D2D1_CAP_STYLE_ROUND,
+                        endCap: D2D1_CAP_STYLE_ROUND,
+                        dashCap: D2D1_CAP_STYLE_ROUND,
+                        lineJoin: D2D1_LINE_JOIN_ROUND,
+                        dashStyle: dash,
+                        miterLimit: 1.,
+                        ..Default::default()
+                    },
+                    None,
+                )
+            };
+            let round_stroke = stroke(D2D1_DASH_STYLE_SOLID)?;
+            let dash_stroke = stroke(D2D1_DASH_STYLE_DASH)?;
+            let progress = linear(&ctx, color(0x3B82F6, 1.), color(0x60CDFF, 1.))?;
+            let tile = linear(&ctx, color(0x2563EB, 1.), color(0x3B82F6, 1.))?;
+            let telemetry = linear(&ctx, color(0x38BDF8, 1.), color(0x60CDFF, 1.))?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut collection: Option<IDWriteFontCollection> = None;
             write.GetSystemFontCollection(&mut collection, false)?;
@@ -141,6 +181,19 @@ impl Graphics {
                 w!("Cascadia Mono")
             } else {
                 w!("Consolas")
+            };
+            let mut variable = BOOL(0);
+            if let Some(collection) = &collection {
+                collection.FindFamilyName(
+                    w!("Segoe UI Variable Display"),
+                    &mut 0,
+                    &mut variable,
+                )?;
+            }
+            let clock = if variable.as_bool() {
+                w!("Segoe UI Variable Display")
+            } else {
+                w!("Segoe UI")
             };
             let ui = w!("Microsoft YaHei UI");
             let format = |family, size, weight| -> Result<IDWriteTextFormat> {
@@ -170,13 +223,24 @@ impl Graphics {
                 format(ui, 12., DWRITE_FONT_WEIGHT_NORMAL)?,
                 format(ui, 15., DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 format(mono, 11., DWRITE_FONT_WEIGHT_NORMAL)?,
-                format(mono, 36., DWRITE_FONT_WEIGHT_NORMAL)?,
+                format(clock, 38., DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
             ];
             Ok(Self {
                 ctx,
                 factory,
                 brush,
-                write,
+                icons,
+                shell: None,
+                round_stroke,
+                dash_stroke,
+                progress,
+                tile,
+                telemetry,
+                ring_paths: std::cell::RefCell::new(Vec::with_capacity(2)),
+                album_mask: Default::default(),
+                rim: None,
+                album_accent: None,
+                ambient: None,
                 formats,
                 swap,
                 _target: target,
@@ -208,22 +272,32 @@ impl Graphics {
         unsafe { self.swap.GetLastPresentCount().unwrap_or_default() }
     }
 
-    pub fn outline(
-        &self,
+    pub fn shell_paths(
+        &mut self,
         rect: Rect,
         geom: &NotchGeometry,
         tilt: f32,
-    ) -> Result<ID2D1PathGeometry> {
-        self.notch_path(rect, geom, tilt, true)
-    }
-
-    pub fn rim_outline(
-        &self,
-        rect: Rect,
-        geom: &NotchGeometry,
-        tilt: f32,
-    ) -> Result<ID2D1PathGeometry> {
-        self.notch_path(rect, geom, tilt, false)
+    ) -> Result<(ID2D1PathGeometry, ID2D1PathGeometry)> {
+        let geometry = [
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            geom.ear_radius,
+            geom.bottom_radius,
+            tilt,
+        ];
+        if let Some(shell) = self.shell.as_ref().filter(|s| s.geometry == geometry) {
+            return Ok((shell.fill.clone(), shell.rim.clone()));
+        }
+        let fill = self.notch_path(rect, geom, tilt, true)?;
+        let rim = self.notch_path(rect, geom, tilt, false)?;
+        self.shell = Some(ShellPaths {
+            geometry,
+            fill: fill.clone(),
+            rim: rim.clone(),
+        });
+        Ok((fill, rim))
     }
 
     fn notch_path(
@@ -286,6 +360,9 @@ impl Graphics {
         }
     }
 
+    pub fn release_backdrop(&mut self) {
+        self.backdrop = None;
+    }
     pub fn update_backdrop(&mut self, frame: &BackdropFrame) -> Result<()> {
         if self
             .backdrop
@@ -328,7 +405,7 @@ impl Graphics {
     }
 
     pub fn glass_layered(
-        &self,
+        &mut self,
         fill_path: &ID2D1PathGeometry,
         rim_path: &ID2D1PathGeometry,
         style: &GlassStyle,
@@ -342,29 +419,16 @@ impl Graphics {
         });
         let geometric_mask: ID2D1Geometry = fill_path.cast()?;
         unsafe {
-            let stops = ID2D1RenderTarget::CreateGradientStopCollection(
-                &self.ctx,
-                &[
-                    D2D1_GRADIENT_STOP {
-                        position: 0.,
-                        color: style.rim_top,
-                    },
-                    D2D1_GRADIENT_STOP {
-                        position: 1.,
-                        color: style.rim_bottom,
-                    },
-                ],
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )?;
-            let rim = self.ctx.CreateLinearGradientBrush(
-                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: point(0., 0.),
-                    endPoint: point(0., bottom),
-                },
-                None,
-                &stops,
-            )?;
+            let (top, end) = (style.rim_top, style.rim_bottom);
+            if !self
+                .rim
+                .as_ref()
+                .is_some_and(|(a, b, _)| *a == top && *b == end)
+            {
+                self.rim = Some((top, end, linear(&self.ctx, top, end)?));
+            }
+            let rim = &self.rim.as_ref().unwrap().2;
+            rim.SetEndPoint(point(0., bottom));
             self.begin();
             let mut tint = style.tint;
             if let Some((bitmap, region)) = background {
@@ -395,8 +459,7 @@ impl Graphics {
             self.brush.SetColor(&style.outline);
             self.ctx
                 .DrawGeometry(rim_path, &self.brush, 1. / dpi_scale, None);
-            self.ctx
-                .DrawGeometry(rim_path, &rim, 0.65 / dpi_scale, None);
+            self.ctx.DrawGeometry(rim_path, rim, 1. / dpi_scale, None);
         }
         Ok(())
     }
@@ -462,31 +525,141 @@ impl Graphics {
     }
 
     pub fn text(&self, text: &str, rect: Rect, font: Font, fill: D2D1_COLOR_F, center: bool) {
+        self.text_aligned(
+            text,
+            rect,
+            font,
+            fill,
+            if center {
+                DWRITE_TEXT_ALIGNMENT_CENTER
+            } else {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            },
+        );
+    }
+    pub fn text_right(&self, text: &str, rect: Rect, font: Font, fill: D2D1_COLOR_F) {
+        self.text_aligned(text, rect, font, fill, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    }
+    fn text_aligned(
+        &self,
+        text: &str,
+        rect: Rect,
+        font: Font,
+        fill: D2D1_COLOR_F,
+        align: DWRITE_TEXT_ALIGNMENT,
+    ) {
         if rect.left >= rect.right || rect.top >= rect.bottom {
             return;
         }
-        let units: Vec<_> = text.encode_utf16().take(1024).collect();
+        let mut units = [0u16; 1024];
+        let mut len = 0;
+        for (slot, unit) in units.iter_mut().zip(text.encode_utf16()) {
+            *slot = unit;
+            len += 1;
+        }
         unsafe {
-            if let Ok(layout) = self.write.CreateTextLayout(
-                &units,
-                &self.formats[font as usize],
-                rect.right - rect.left,
-                rect.bottom - rect.top,
-            ) {
-                if center {
-                    let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                }
-                self.brush.SetColor(&fill);
-                self.ctx.DrawTextLayout(
-                    point(rect.left, rect.top),
-                    &layout,
-                    &self.brush,
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                );
-            }
+            let format = &self.formats[font as usize];
+            let _ = format.SetTextAlignment(align);
+            self.brush.SetColor(&fill);
+            self.ctx.DrawText(
+                &units[..len],
+                format,
+                &d2rect(rect),
+                &self.brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
         }
     }
-
+    pub fn border(&self, rect: Rect, radius: f32, fill: D2D1_COLOR_F, dashed: bool) {
+        unsafe {
+            self.brush.SetColor(&fill);
+            self.ctx.DrawRoundedRectangle(
+                &rounded(rect, radius),
+                &self.brush,
+                1.,
+                if dashed {
+                    &self.dash_stroke
+                } else {
+                    &self.round_stroke
+                },
+            );
+        }
+    }
+    pub fn gradient(&self, rect: Rect, radius: f32, tile: bool) {
+        let brush = if tile { &self.tile } else { &self.progress };
+        unsafe {
+            brush.SetStartPoint(point(rect.left, rect.top));
+            brush.SetEndPoint(if tile {
+                point(rect.left, rect.bottom)
+            } else {
+                point(rect.right, rect.top)
+            });
+            self.ctx.FillRoundedRectangle(&rounded(rect, radius), brush);
+        }
+    }
+    pub fn ring(&self, x: f32, y: f32, radius: f32, fraction: f32, track: D2D1_COLOR_F) {
+        let ellipse = D2D1_ELLIPSE {
+            point: point(x, y),
+            radiusX: radius,
+            radiusY: radius,
+        };
+        unsafe {
+            self.brush.SetColor(&track);
+            self.ctx.DrawEllipse(&ellipse, &self.brush, 4., None);
+            let fraction = fraction.clamp(0., 1.);
+            if fraction <= 0. {
+                return;
+            }
+            self.telemetry.SetStartPoint(point(x - radius, y));
+            self.telemetry.SetEndPoint(point(x + radius, y));
+            let key = [x, y, radius, fraction];
+            let mut cached = self.ring_paths.borrow_mut();
+            let index = if let Some(index) = cached.iter().position(|(old, _)| *old == key) {
+                index
+            } else {
+                let Ok(path) = self.factory.CreatePathGeometry() else {
+                    return;
+                };
+                let Ok(sink) = path.Open() else { return };
+                sink.BeginFigure(point(x, y - radius), D2D1_FIGURE_BEGIN_HOLLOW);
+                for part in 1..=2 {
+                    let angle = fraction * std::f32::consts::PI * part as f32;
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: point(x + radius * angle.sin(), y - radius * angle.cos()),
+                        size: D2D_SIZE_F {
+                            width: radius,
+                            height: radius,
+                        },
+                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                        rotationAngle: 0.,
+                    });
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                if sink.Close().is_err() {
+                    return;
+                }
+                if let Some(index) = cached.iter().position(|(old, _)| old[..2] == key[..2]) {
+                    cached[index] = (key, path);
+                    index
+                } else {
+                    if cached.len() == 2 {
+                        cached.remove(0);
+                    }
+                    cached.push((key, path));
+                    cached.len() - 1
+                }
+            };
+            let path = &cached[index].1;
+            self.telemetry.SetOpacity(0.18);
+            self.ctx
+                .DrawGeometry(path, &self.telemetry, 8., &self.round_stroke);
+            self.telemetry.SetOpacity(1.);
+            self.ctx
+                .DrawGeometry(path, &self.telemetry, 4., &self.round_stroke);
+        }
+    }
     pub fn artwork_changed(&self, bytes: &[u8]) -> bool {
         self.artwork_bytes != bytes
     }
@@ -497,10 +670,29 @@ impl Graphics {
         }
         self.artwork_bytes.clear();
         self.artwork_bytes.extend_from_slice(bytes);
-        self.artwork = self.decode(bytes).ok();
+        let (bitmap, accent) = self
+            .decode(bytes)
+            .map(|(b, a)| (Some(b), a))
+            .unwrap_or_default();
+        self.artwork = bitmap;
+        self.album_accent = accent;
+        self.ambient = self.album_accent.and_then(|rgb| unsafe {
+            let stops = stops(&self.ctx, color(rgb, 0.20), color(rgb, 0.)).ok()?;
+            self.ctx
+                .CreateRadialGradientBrush(
+                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        radiusX: 52.,
+                        radiusY: 52.,
+                        ..Default::default()
+                    },
+                    None,
+                    &stops,
+                )
+                .ok()
+        });
     }
 
-    fn decode(&self, bytes: &[u8]) -> Result<ID2D1Bitmap1> {
+    fn decode(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap1, Option<u32>)> {
         let wic = self
             .wic
             .as_ref()
@@ -529,19 +721,71 @@ impl Graphics {
                 0.,
                 WICBitmapPaletteTypeCustom,
             )?;
-            self.ctx.CreateBitmapFromWicBitmap(&converter, None)
+            let accent = (|| -> Result<Option<u32>> {
+                let scaler = wic.CreateBitmapScaler()?;
+                scaler.Initialize(&converter, 16, 16, WICBitmapInterpolationModeFant)?;
+                let mut bgra = [0u8; 1024];
+                scaler.CopyPixels(std::ptr::null(), 64, &mut bgra)?;
+                Ok(dominant(&bgra))
+            })()
+            .ok()
+            .flatten();
+            let bitmap = if width.max(height) > 256 {
+                let clip = wic.CreateBitmapClipper()?;
+                let side = width.min(height);
+                clip.Initialize(
+                    &converter,
+                    &WICRect {
+                        X: ((width - side) / 2) as i32,
+                        Y: ((height - side) / 2) as i32,
+                        Width: side as i32,
+                        Height: side as i32,
+                    },
+                )?;
+                let scaler = wic.CreateBitmapScaler()?;
+                let size = side.min(256);
+                scaler.Initialize(&clip, size, size, WICBitmapInterpolationModeFant)?;
+                self.ctx.CreateBitmapFromWicBitmap(&scaler, None)?
+            } else {
+                self.ctx.CreateBitmapFromWicBitmap(&converter, None)?
+            };
+            Ok((bitmap, accent))
         }
     }
 
     pub fn album(&self, rect: Rect, radius: f32, accent: D2D1_COLOR_F) {
+        if let Some(brush) = &self.ambient {
+            let center = point(
+                (rect.left + rect.right) * 0.5,
+                (rect.top + rect.bottom) * 0.5,
+            );
+            unsafe {
+                brush.SetCenter(center);
+                self.ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: center,
+                        radiusX: 52.,
+                        radiusY: 52.,
+                    },
+                    brush,
+                );
+            }
+        }
         self.rounded(rect, radius, accent);
         let image = self.artwork.as_ref().and_then(|bitmap| {
-            let shape = unsafe {
-                self.factory
-                    .CreateRoundedRectangleGeometry(&rounded(rect, radius))
+            let key = [rect.left, rect.top, rect.right, rect.bottom, radius];
+            let mut cached = self.album_mask.borrow_mut();
+            if !cached.as_ref().is_some_and(|(old, _)| *old == key) {
+                let shape = unsafe {
+                    self.factory
+                        .CreateRoundedRectangleGeometry(&rounded(rect, radius))
+                }
+                .ok()?
+                .cast()
+                .ok()?;
+                *cached = Some((key, shape));
             }
-            .ok()?;
-            Some((bitmap, shape.cast::<ID2D1Geometry>().ok()?))
+            Some((bitmap, cached.as_ref()?.1.clone()))
         });
         if let Some((bitmap, shape)) = image {
             self.mask(&shape, 1.);
@@ -613,4 +857,59 @@ fn identity() -> Matrix3x2 {
         M22: 1.,
         ..Default::default()
     }
+}
+
+fn stops(
+    ctx: &ID2D1DeviceContext,
+    a: D2D1_COLOR_F,
+    b: D2D1_COLOR_F,
+) -> Result<ID2D1GradientStopCollection> {
+    unsafe {
+        ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &[
+                D2D1_GRADIENT_STOP {
+                    position: 0.,
+                    color: a,
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.,
+                    color: b,
+                },
+            ],
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )
+    }
+}
+fn linear(
+    ctx: &ID2D1DeviceContext,
+    a: D2D1_COLOR_F,
+    b: D2D1_COLOR_F,
+) -> Result<ID2D1LinearGradientBrush> {
+    unsafe {
+        ctx.CreateLinearGradientBrush(
+            &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: point(0., 0.),
+                endPoint: point(1., 1.),
+            },
+            None,
+            &stops(ctx, a, b)?,
+        )
+    }
+}
+
+fn dominant(pixels: &[u8]) -> Option<u32> {
+    let mut bins = [[0u32; 4]; 512];
+    for pixel in pixels.as_chunks::<4>().0.iter().filter(|p| p[3] >= 128) {
+        let unpremultiply = |v: u8| (u32::from(v) * 255 / u32::from(pixel[3])).min(255);
+        let [b, g, r] = [pixel[0], pixel[1], pixel[2]].map(unpremultiply);
+        let bin = &mut bins[(((r >> 5) << 6) | ((g >> 5) << 3) | (b >> 5)) as usize];
+        bin[0] += 1;
+        bin[1] += r;
+        bin[2] += g;
+        bin[3] += b;
+    }
+    let [n, r, g, b] = bins.into_iter().max_by_key(|bin| bin[0])?;
+    (n != 0).then(|| ((r / n) << 16) | ((g / n) << 8) | (b / n))
 }
