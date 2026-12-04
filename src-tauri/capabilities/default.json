@@ -1,0 +1,15 @@
+{
+  "identifier": "default",
+  "windows": [
+    "island-main",
+    "widget-*"
+  ],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-set-position",
+    "core:window:allow-set-size",
+    "core:window:allow-close"
+  ]
+}
