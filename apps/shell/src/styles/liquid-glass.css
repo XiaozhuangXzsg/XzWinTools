@@ -44,6 +44,7 @@ body,
 #root {
   height: 100%;
   margin: 0;
+  background: transparent;
   font-family: var(--xz-font-sans);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;

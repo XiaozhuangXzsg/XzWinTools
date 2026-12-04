@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@tauri-apps/api": "^2.3.0",
     "@xz-island/contract": "*",
     "@xz-island/plugin-media": "*",
     "@xz-island/plugin-notifications": "*",

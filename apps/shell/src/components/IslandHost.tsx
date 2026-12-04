@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { ChevronUp, Activity, Bell, Clipboard, Disc3 } from 'lucide-react';
+import { ChevronUp, Activity, Bell, Clipboard, Disc3, SlidersHorizontal } from 'lucide-react';
 import { resolveActiveIslandSurface } from '@xz-island/contract';
 import { GlassIconButton, useHostBridge, useIslandSnapshot } from '@xz-island/plugin-sdk';
 import { BUILTIN_PLUGINS, PLUGIN_MAP } from '../plugins/registry';
@@ -44,7 +44,11 @@ function NotchEar({ side, fill }: { side: 'left' | 'right'; fill: string }) {
   );
 }
 
-export function IslandHost(): React.ReactElement {
+export function IslandHost({
+  onOpenSettings,
+}: {
+  onOpenSettings?: () => void;
+} = {}): React.ReactElement {
   const snapshot = useIslandSnapshot();
   const bridge = useHostBridge();
   const capsuleRef = useRef<HTMLDivElement | null>(null);
@@ -201,16 +205,30 @@ export function IslandHost(): React.ReactElement {
                       );
                     })}
                   </div>
-                  <GlassIconButton
-                    aria-label="收起灵动岛"
-                    title="收起为紧凑胶囊"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      bridge.setIslandState('compact');
-                    }}
-                  >
-                    <ChevronUp className="h-3.5 w-3.5" />
-                  </GlassIconButton>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {onOpenSettings && (
+                      <GlassIconButton
+                        aria-label="打开设置"
+                        title="设置与插件管理"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenSettings();
+                        }}
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                      </GlassIconButton>
+                    )}
+                    <GlassIconButton
+                      aria-label="收起灵动岛"
+                      title="收起为紧凑胶囊"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        bridge.setIslandState('compact');
+                      }}
+                    >
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    </GlassIconButton>
+                  </div>
                 </div>
 
                 {/* Active plugin expanded surface */}
