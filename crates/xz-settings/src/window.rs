@@ -1,101 +1,40 @@
+use std::time::Instant;
+
 use iced::{
-    border, mouse,
+    border,
     widget::{
-        button, canvas, checkbox, column, container, horizontal_space, row, scrollable, slider,
+        button, canvas, column, container, horizontal_space, mouse_area, row, scrollable, stack,
         text, vertical_space, Canvas,
     },
-    Alignment, Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle, Size,
-    Task, Theme,
+    Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Subscription,
+    Task, Vector,
 };
 use xz_bridges::{
     clipboard::write_clipboard_text,
-    environment::{broadcast_reload_config, get_autostart, set_autostart},
+    environment::{
+        apply_settings_window_backdrop, broadcast_reload_config, get_autostart, set_autostart,
+        trim_working_set,
+    },
 };
 use xz_core::{
-    config_path, load_config, plugins_dir, save_config, AppConfig, FpsMode, MonitorStrategy,
-    NotchState, PluginCardSnapshot, ThemeMode, MANUAL_FPS_PRESETS,
+    config_path, load_config, plugins_dir, save_config, AppConfig, FpsMode, HomeLayoutConfig,
+    HomeModuleKind, MonitorStrategy, NotchState, PluginCardSnapshot, QuickTileKind,
+    SettingsUiTheme, ThemeMode, MANUAL_FPS_PRESETS,
 };
 use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
 
+use crate::ui::{
+    icons::NavIcon,
+    motion::MotionController,
+    theme::ThemeTokens,
+    widgets::{
+        card_box, divider_line, heading, primary_button, secondary_button, segmented_control,
+        thin_slider_row, toggle_row, PreviewStage, SidebarPillBackdrop,
+    },
+};
+
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/128x128.png");
-const KAPPA: f32 = 0.552_284_8;
-
-#[derive(Clone, Copy)]
-struct SettingsPalette {
-    is_light: bool,
-    bg_canvas: Color,
-    bg_sidebar: Color,
-    bg_card: Color,
-    bg_control: Color,
-    bg_control_hover: Color,
-    border: Color,
-    border_strong: Color,
-    ink_primary: Color,
-    ink_secondary: Color,
-    ink_muted: Color,
-    accent: Color,
-    accent_soft: Color,
-    success: Color,
-    danger: Color,
-}
-
-impl SettingsPalette {
-    fn for_theme(mode: ThemeMode) -> Self {
-        match mode {
-            ThemeMode::PureBlack | ThemeMode::PureBlackGlass => Self {
-                is_light: false,
-                bg_canvas: Color::from_rgb8(5, 6, 8),
-                bg_sidebar: Color::from_rgb8(10, 11, 15),
-                bg_card: Color::from_rgb8(16, 18, 24),
-                bg_control: Color::from_rgb8(24, 27, 36),
-                bg_control_hover: Color::from_rgb8(33, 38, 50),
-                border: Color::from_rgba(1.0, 1.0, 1.0, 0.09),
-                border_strong: Color::from_rgba(0.231, 0.510, 0.965, 0.65),
-                ink_primary: Color::from_rgb8(244, 246, 250),
-                ink_secondary: Color::from_rgb8(152, 162, 179),
-                ink_muted: Color::from_rgb8(102, 112, 133),
-                accent: Color::from_rgb8(59, 130, 246),
-                accent_soft: Color::from_rgba(0.231, 0.510, 0.965, 0.20),
-                success: Color::from_rgb8(34, 197, 94),
-                danger: Color::from_rgb8(239, 68, 68),
-            },
-            ThemeMode::Dark | ThemeMode::Auto => Self {
-                is_light: false,
-                bg_canvas: Color::from_rgb8(11, 13, 18),
-                bg_sidebar: Color::from_rgb8(16, 19, 26),
-                bg_card: Color::from_rgb8(21, 25, 35),
-                bg_control: Color::from_rgb8(30, 36, 51),
-                bg_control_hover: Color::from_rgb8(40, 48, 68),
-                border: Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-                border_strong: Color::from_rgba(0.231, 0.510, 0.965, 0.65),
-                ink_primary: Color::from_rgb8(244, 246, 250),
-                ink_secondary: Color::from_rgb8(154, 163, 181),
-                ink_muted: Color::from_rgb8(108, 118, 137),
-                accent: Color::from_rgb8(59, 130, 246),
-                accent_soft: Color::from_rgba(0.231, 0.510, 0.965, 0.18),
-                success: Color::from_rgb8(34, 197, 94),
-                danger: Color::from_rgb8(239, 68, 68),
-            },
-            ThemeMode::Light => Self {
-                is_light: true,
-                bg_canvas: Color::from_rgb8(242, 244, 248),
-                bg_sidebar: Color::from_rgb8(233, 237, 244),
-                bg_card: Color::from_rgb8(255, 255, 255),
-                bg_control: Color::from_rgb8(240, 243, 248),
-                bg_control_hover: Color::from_rgb8(226, 232, 242),
-                border: Color::from_rgba(0.059, 0.090, 0.165, 0.10),
-                border_strong: Color::from_rgba(0.184, 0.435, 0.878, 0.65),
-                ink_primary: Color::from_rgb8(16, 18, 24),
-                ink_secondary: Color::from_rgb8(75, 85, 101),
-                ink_muted: Color::from_rgb8(114, 123, 142),
-                accent: Color::from_rgb8(47, 111, 224),
-                accent_soft: Color::from_rgba(0.184, 0.435, 0.878, 0.14),
-                success: Color::from_rgb8(8, 135, 90),
-                danger: Color::from_rgb8(212, 44, 37),
-            },
-        }
-    }
-}
+const SETTINGS_TITLE: &str = "XzIsland 设置中心";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingsTab {
@@ -128,22 +67,37 @@ impl SettingsTab {
         }
     }
 
-    fn tag(self) -> &'static str {
+    fn index(self) -> usize {
         match self {
-            Self::General => "01",
-            Self::Personalization => "02",
-            Self::Performance => "03",
-            Self::Plugins => "04",
-            Self::Display => "05",
-            Self::About => "06",
+            Self::General => 0,
+            Self::Personalization => 1,
+            Self::Performance => 2,
+            Self::Plugins => 3,
+            Self::Display => 4,
+            Self::About => 5,
+        }
+    }
+
+    fn icon(self) -> NavIcon {
+        match self {
+            Self::General => NavIcon::General,
+            Self::Personalization => NavIcon::Personalization,
+            Self::Performance => NavIcon::Performance,
+            Self::Plugins => NavIcon::Plugins,
+            Self::Display => NavIcon::Display,
+            Self::About => NavIcon::About,
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub enum Message {
+    Tick(Instant),
     SelectTab(SettingsTab),
+    SetUiTheme(SettingsUiTheme),
     SetPreviewState(NotchState),
+    TogglePress(&'static str, bool),
+    CardPress(&'static str, bool),
     // General
     ToggleAutostart(bool),
     ToggleIslandVisible(bool),
@@ -162,6 +116,9 @@ pub enum Message {
     ToggleLiquidMotion(bool),
     ToggleWheelCycle(bool),
     TogglePeekOnActivity(bool),
+    MoveColumn(usize, isize),
+    MoveTile(usize, isize),
+    ResetHomeLayout,
     ResetPersonalization,
     // Performance & FPS
     SetFpsMode(FpsMode),
@@ -181,283 +138,6 @@ pub enum Message {
     ToggleClickThrough(bool),
 }
 
-struct PreviewStage {
-    theme_mode: ThemeMode,
-    preview_state: NotchState,
-    island_width: f32,
-    dormant_height: f32,
-    hover_height: f32,
-    expanded_height: f32,
-    ear_radius: f32,
-    bottom_radius: f32,
-    glass_opacity: f32,
-    blur_downscale: u32,
-}
-
-impl canvas::Program<Message> for PreviewStage {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &iced::Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<canvas::Geometry> {
-        let mut frame = canvas::Frame::new(renderer, bounds.size());
-        let w = bounds.width;
-        let h = bounds.height;
-
-        // Subtle simulated desktop wallpaper horizon (slate/cobalt tones, never purple)
-        let sky_color = match self.theme_mode {
-            ThemeMode::Light => Color::from_rgb8(204, 217, 236),
-            _ => Color::from_rgb8(24, 34, 52),
-        };
-        let ground_color = match self.theme_mode {
-            ThemeMode::Light => Color::from_rgb8(226, 232, 242),
-            _ => Color::from_rgb8(34, 49, 72),
-        };
-        let accent_bar = match self.theme_mode {
-            ThemeMode::Light => Color::from_rgba(0.184, 0.435, 0.878, 0.28),
-            _ => Color::from_rgba(0.231, 0.510, 0.965, 0.28),
-        };
-
-        frame.fill_rectangle(Point::ORIGIN, Size::new(w, h), sky_color);
-        frame.fill_rectangle(
-            Point::new(0.0, h * 0.48),
-            Size::new(w, h * 0.52),
-            ground_color,
-        );
-        // Backdrop depth bands so PureBlack vs PureBlackGlass vs Dark/Light blur difference is obvious
-        frame.fill_rectangle(
-            Point::new(w * 0.14, 18.0),
-            Size::new(w * 0.30, h - 42.0),
-            accent_bar,
-        );
-        frame.fill_rectangle(
-            Point::new(w * 0.52, 10.0),
-            Size::new(w * 0.28, h - 34.0),
-            Color::from_rgba(
-                1.0,
-                1.0,
-                1.0,
-                if self.theme_mode == ThemeMode::Light {
-                    0.38
-                } else {
-                    0.08
-                },
-            ),
-        );
-
-        let (logical_h, target_ear, target_bottom) = match self.preview_state {
-            NotchState::Dormant => (
-                self.dormant_height,
-                (self.ear_radius * 0.55).clamp(5.0, 14.0),
-                self.dormant_height,
-            ),
-            NotchState::HoverPeek => (
-                self.hover_height,
-                (self.ear_radius * 0.85).clamp(8.0, 20.0),
-                (self.hover_height * 0.48).clamp(14.0, 22.0),
-            ),
-            NotchState::ExpandedPanel => {
-                (self.expanded_height, self.ear_radius, self.bottom_radius)
-            }
-        };
-
-        // Scale proportionally inside preview stage while preserving true aspect ratios
-        let scale = ((w - 84.0) / self.island_width.max(360.0))
-            .min((h - 46.0) / self.expanded_height.max(240.0))
-            .clamp(0.32, 0.72);
-
-        let nw = self.island_width * scale;
-        let nh = (logical_h * scale).max(4.5);
-        let ear = (target_ear * scale).max(4.0);
-        let corner = (target_bottom * scale).min(nw / 2.0);
-        let squash = (nh / (ear + corner).max(1.0)).min(1.0);
-        let eh = ear * squash;
-        let ch = corner * squash;
-
-        let cx = w / 2.0;
-        let l = cx - nw / 2.0;
-        let r = cx + nw / 2.0;
-        let b = nh;
-
-        // Same Wisland y = -1.5 top extension as xz-render so top edge has zero seam
-        let fill_path = canvas::Path::new(|builder| {
-            builder.move_to(Point::new(l - ear, -1.5));
-            builder.line_to(Point::new(r + ear, -1.5));
-            builder.line_to(Point::new(r + ear, 0.0));
-            builder.bezier_curve_to(
-                Point::new(r + ear * (1.0 - KAPPA), 0.0),
-                Point::new(r, eh * (1.0 - KAPPA)),
-                Point::new(r, eh),
-            );
-            builder.line_to(Point::new(r, b - ch));
-            builder.bezier_curve_to(
-                Point::new(r, b - ch * (1.0 - KAPPA)),
-                Point::new(r - corner * (1.0 - KAPPA), b),
-                Point::new(r - corner, b),
-            );
-            builder.line_to(Point::new(l + corner, b));
-            builder.bezier_curve_to(
-                Point::new(l + corner * (1.0 - KAPPA), b),
-                Point::new(l, b - ch * (1.0 - KAPPA)),
-                Point::new(l, b - ch),
-            );
-            builder.line_to(Point::new(l, eh));
-            builder.bezier_curve_to(
-                Point::new(l, eh * (1.0 - KAPPA)),
-                Point::new(l - ear * (1.0 - KAPPA), 0.0),
-                Point::new(l - ear, 0.0),
-            );
-            builder.close();
-        });
-
-        let open_rim_path = canvas::Path::new(|builder| {
-            builder.move_to(Point::new(r + ear, 0.0));
-            builder.bezier_curve_to(
-                Point::new(r + ear * (1.0 - KAPPA), 0.0),
-                Point::new(r, eh * (1.0 - KAPPA)),
-                Point::new(r, eh),
-            );
-            builder.line_to(Point::new(r, b - ch));
-            builder.bezier_curve_to(
-                Point::new(r, b - ch * (1.0 - KAPPA)),
-                Point::new(r - corner * (1.0 - KAPPA), b),
-                Point::new(r - corner, b),
-            );
-            builder.line_to(Point::new(l + corner, b));
-            builder.bezier_curve_to(
-                Point::new(l + corner * (1.0 - KAPPA), b),
-                Point::new(l, b - ch * (1.0 - KAPPA)),
-                Point::new(l, b - ch),
-            );
-            builder.line_to(Point::new(l, eh));
-            builder.bezier_curve_to(
-                Point::new(l, eh * (1.0 - KAPPA)),
-                Point::new(l - ear * (1.0 - KAPPA), 0.0),
-                Point::new(l - ear, 0.0),
-            );
-        });
-
-        // Simulated frosted backdrop inside notch when blur-enabled theme is chosen
-        let blur_active = self.theme_mode != ThemeMode::PureBlack;
-        if blur_active {
-            let frosted_tint = match self.theme_mode {
-                ThemeMode::Light => Color::from_rgba(0.88, 0.92, 0.97, 0.45),
-                _ => Color::from_rgba(
-                    0.26,
-                    0.37,
-                    0.56,
-                    (0.32 * (self.blur_downscale as f32 / 12.0).clamp(0.6, 1.3)).min(0.45),
-                ),
-            };
-            frame.fill(&fill_path, frosted_tint);
-        }
-
-        let fill_color = match self.theme_mode {
-            ThemeMode::PureBlack => Color::BLACK,
-            ThemeMode::PureBlackGlass => Color::from_rgba(0.0, 0.0, 0.0, self.glass_opacity),
-            ThemeMode::Dark | ThemeMode::Auto => Color::from_rgba8(28, 28, 34, self.glass_opacity),
-            ThemeMode::Light => Color::from_rgba8(238, 240, 245, self.glass_opacity.max(0.76)),
-        };
-        frame.fill(&fill_path, fill_color);
-
-        let rim_color = match self.theme_mode {
-            ThemeMode::PureBlack => Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-            ThemeMode::PureBlackGlass | ThemeMode::Dark | ThemeMode::Auto => {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.22)
-            }
-            ThemeMode::Light => Color::from_rgba(0.06, 0.09, 0.16, 0.18),
-        };
-        frame.stroke(
-            &open_rim_path,
-            canvas::Stroke::default()
-                .with_color(rim_color)
-                .with_width(1.2),
-        );
-
-        // Preview mock internals proportional to current state
-        let ink = if self.theme_mode == ThemeMode::Light {
-            Color::from_rgb8(16, 18, 24)
-        } else {
-            Color::from_rgb8(244, 246, 250)
-        };
-        let well = if self.theme_mode == ThemeMode::Light {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.62)
-        } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.11)
-        };
-        let cobalt = Color::from_rgb8(59, 130, 246);
-
-        match self.preview_state {
-            NotchState::Dormant => {
-                let bar_w = (nw * 0.14).clamp(24.0, 56.0);
-                frame.fill_rectangle(
-                    Point::new(cx - bar_w / 2.0, (nh - 2.0).max(1.5) * 0.5),
-                    Size::new(bar_w, 2.0),
-                    cobalt,
-                );
-            }
-            NotchState::HoverPeek => {
-                let cover = (nh - 10.0).max(12.0);
-                frame.fill_rectangle(
-                    Point::new(l + 10.0, (nh - cover) / 2.0),
-                    Size::new(cover, cover),
-                    cobalt,
-                );
-                frame.fill_rectangle(
-                    Point::new(l + 18.0 + cover, nh * 0.38),
-                    Size::new(nw * 0.42, (nh * 0.24).max(4.0)),
-                    Color::from_rgba(ink.r, ink.g, ink.b, 0.78),
-                );
-                for i in 0..6 {
-                    let bh = [0.35, 0.62, 0.48, 0.70, 0.42, 0.55][i] * nh * 0.75;
-                    frame.fill_rectangle(
-                        Point::new(r - 48.0 + i as f32 * 4.5, (nh - bh) / 2.0),
-                        Size::new(2.2, bh),
-                        cobalt,
-                    );
-                }
-            }
-            NotchState::ExpandedPanel => {
-                // Top nav pill bar
-                frame.fill_rectangle(
-                    Point::new(l + 14.0, 8.0),
-                    Size::new(42.0, 14.0),
-                    Color::from_rgba(cobalt.r, cobalt.g, cobalt.b, 0.28),
-                );
-                for i in 1..5 {
-                    frame.fill_rectangle(
-                        Point::new(l + 64.0 + (i - 1) as f32 * 26.0, 10.0),
-                        Size::new(16.0, 10.0),
-                        well,
-                    );
-                }
-                // 3-column Home preview cards
-                let body_y = 30.0;
-                let col_h = (b - body_y - 26.0).max(24.0);
-                let inner_w = nw - 28.0;
-                let col_w = (inner_w - 16.0) / 3.0;
-                for c in 0..3 {
-                    let x = l + 14.0 + c as f32 * (col_w + 8.0);
-                    frame.fill_rectangle(Point::new(x, body_y), Size::new(col_w, col_h), well);
-                }
-                // Bottom plugin strip
-                frame.fill_rectangle(
-                    Point::new(l + 14.0, b - 18.0),
-                    Size::new(inner_w, 10.0),
-                    well,
-                );
-            }
-        }
-
-        vec![frame.into_geometry()]
-    }
-}
-
 struct SettingsApp {
     active_tab: SettingsTab,
     preview_state: NotchState,
@@ -467,6 +147,11 @@ struct SettingsApp {
     prompt_kind: AgentPromptKind,
     status_banner: Option<(String, bool)>,
     memory_mb: f32,
+    motion: MotionController,
+    preview_cache: canvas::Cache,
+    backdrop_synced: bool,
+    fps_seg_pos: crate::ui::motion::SpringValue,
+    preview_seg_pos: crate::ui::motion::SpringValue,
 }
 
 impl SettingsApp {
@@ -474,36 +159,92 @@ impl SettingsApp {
         let config = load_config();
         let plugins = load_external_plugins(&config.plugins);
         let autostart = get_autostart();
-        let memory_mb = xz_bridges::system::current_process_memory_mb();
-        (
-            Self {
-                active_tab: SettingsTab::Personalization,
-                preview_state: NotchState::HoverPeek,
-                config,
-                autostart,
-                plugins,
-                prompt_kind: AgentPromptKind::TomlCard,
-                status_banner: None,
-                memory_mb,
-            },
-            Task::none(),
-        )
+        let p = &config.personalization;
+        let initial_blend = match p.settings_ui_theme {
+            SettingsUiTheme::ObsidianGlass => 0.0,
+            SettingsUiTheme::FluentMica => 1.0,
+        };
+        let preview_dims = preview_target(NotchState::HoverPeek, p);
+        let fps_idx = fps_preset_index(config.performance.fps_mode) as f32;
+        let mut app = Self {
+            active_tab: SettingsTab::Personalization,
+            preview_state: NotchState::HoverPeek,
+            config,
+            autostart,
+            plugins,
+            prompt_kind: AgentPromptKind::TomlCard,
+            status_banner: None,
+            memory_mb: 0.0,
+            motion: MotionController::new(initial_blend, preview_dims),
+            preview_cache: canvas::Cache::default(),
+            backdrop_synced: false,
+            fps_seg_pos: crate::ui::motion::SpringValue::settled(fps_idx),
+            preview_seg_pos: crate::ui::motion::SpringValue::settled(1.0),
+        };
+        app.sync_all_toggles();
+        trim_working_set();
+        app.memory_mb = xz_bridges::system::current_process_memory_mb();
+        (app, Task::none())
     }
 
-    fn palette(&self) -> SettingsPalette {
-        SettingsPalette::for_theme(self.config.personalization.theme_mode)
-    }
-
-    fn iced_theme(&self) -> Theme {
-        if self.config.personalization.theme_mode == ThemeMode::Light {
-            Theme::Light
-        } else {
-            Theme::Dark
+    fn sync_all_toggles(&mut self) {
+        let g = &self.config.general;
+        let p = &self.config.personalization;
+        let perf = &self.config.performance;
+        let d = &self.config.display;
+        self.motion.sync_toggle("autostart", self.autostart);
+        self.motion.sync_toggle("island_visible", g.island_visible);
+        self.motion
+            .sync_toggle("liquid_motion", p.enable_liquid_motion);
+        self.motion.sync_toggle("wheel_cycle", p.enable_wheel_cycle);
+        self.motion.sync_toggle("peek_activity", p.peek_on_activity);
+        self.motion
+            .sync_toggle("zero_fps_sleep", perf.dormant_zero_fps_sleep);
+        self.motion
+            .sync_toggle("battery_throttle", perf.battery_saver_throttle);
+        self.motion
+            .sync_toggle("fullscreen_pause", perf.fullscreen_pause);
+        self.motion
+            .sync_toggle("perf_overlay", perf.show_perf_overlay);
+        self.motion
+            .sync_toggle("hide_fullscreen", d.hide_in_fullscreen);
+        self.motion
+            .sync_toggle("click_through", d.click_through_when_dormant);
+        for key in [
+            "autostart",
+            "island_visible",
+            "liquid_motion",
+            "wheel_cycle",
+            "peek_activity",
+            "zero_fps_sleep",
+            "battery_throttle",
+            "fullscreen_pause",
+            "perf_overlay",
+            "hide_fullscreen",
+            "click_through",
+        ] {
+            self.motion.toggle_stretch(key, false);
         }
+    }
+
+    fn tokens(&self) -> ThemeTokens {
+        let a = ThemeTokens::for_theme(SettingsUiTheme::ObsidianGlass);
+        let b = ThemeTokens::for_theme(SettingsUiTheme::FluentMica);
+        ThemeTokens::lerp(a, b, self.motion.theme_blend.value)
+    }
+
+    fn refresh_preview_targets(&mut self) {
+        let dims = preview_target(self.preview_state, &self.config.personalization);
+        self.motion.preview_height.set_target(dims.0);
+        self.motion.preview_ear.set_target(dims.1);
+        self.motion.preview_bottom.set_target(dims.2);
+        self.preview_cache.clear();
     }
 
     fn persist_and_broadcast(&mut self) {
         self.config.sanitize();
+        self.sync_all_toggles();
+        self.refresh_preview_targets();
         if let Err(err) = save_config(&self.config) {
             self.status_banner = Some((format!("保存失败: {err}"), false));
             return;
@@ -511,14 +252,81 @@ impl SettingsApp {
         broadcast_reload_config();
     }
 
+    fn subscription(&self) -> Subscription<Message> {
+        let animating = self.motion.is_animating()
+            || self.fps_seg_pos.is_moving()
+            || self.preview_seg_pos.is_moving();
+        if animating {
+            iced::window::frames().map(Message::Tick)
+        } else {
+            Subscription::none()
+        }
+    }
+
     fn update(&mut self, msg: Message) -> Task<Message> {
+        if !self.backdrop_synced {
+            self.backdrop_synced = true;
+            apply_settings_window_backdrop(
+                SETTINGS_TITLE,
+                self.config.personalization.settings_ui_theme == SettingsUiTheme::FluentMica,
+            );
+        }
+
         match msg {
+            Message::Tick(now) => {
+                let dt = self
+                    .motion
+                    .last_tick
+                    .map_or(1.0 / 120.0, |prev| now.duration_since(prev).as_secs_f32());
+                let preview_moving = self.motion.preview_height.is_moving()
+                    || self.motion.preview_ear.is_moving()
+                    || self.motion.preview_bottom.is_moving()
+                    || self.motion.theme_blend.is_moving();
+                self.motion.step(now);
+                self.fps_seg_pos.step(dt, crate::ui::motion::LIQUID_PILL);
+                self.preview_seg_pos
+                    .step(dt, crate::ui::motion::LIQUID_PILL);
+                if preview_moving {
+                    self.preview_cache.clear();
+                }
+            }
             Message::SelectTab(tab) => {
-                self.active_tab = tab;
+                if self.active_tab != tab {
+                    self.active_tab = tab;
+                    self.motion.nav_index.set_target(tab.index() as f32);
+                    self.motion.trigger_page_enter();
+                }
                 self.memory_mb = xz_bridges::system::current_process_memory_mb();
+            }
+            Message::SetUiTheme(theme) => {
+                self.config.personalization.settings_ui_theme = theme;
+                let blend = match theme {
+                    SettingsUiTheme::ObsidianGlass => 0.0,
+                    SettingsUiTheme::FluentMica => 1.0,
+                };
+                self.motion.theme_blend.set_target(blend);
+                self.motion.style_seg.set_target(blend);
+                apply_settings_window_backdrop(
+                    SETTINGS_TITLE,
+                    theme == SettingsUiTheme::FluentMica,
+                );
+                self.persist_and_broadcast();
             }
             Message::SetPreviewState(state) => {
                 self.preview_state = state;
+                let idx = match state {
+                    NotchState::Dormant => 0.0,
+                    NotchState::HoverPeek => 1.0,
+                    NotchState::ExpandedPanel => 2.0,
+                };
+                self.preview_seg_pos.set_target(idx);
+                self.refresh_preview_targets();
+            }
+            Message::TogglePress(key, down) => {
+                self.motion.toggle_stretch(key, down);
+            }
+            Message::CardPress(key, down) => {
+                self.motion.card_scale(key, down);
             }
             Message::ToggleAutostart(val) => match set_autostart(val) {
                 Ok(()) => {
@@ -591,13 +399,45 @@ impl SettingsApp {
                 self.config.personalization.peek_on_activity = v;
                 self.persist_and_broadcast();
             }
-            Message::ResetPersonalization => {
-                self.config.personalization = Default::default();
+            Message::MoveColumn(idx, delta) => {
+                let target = idx as isize + delta;
+                if (0..3).contains(&target) {
+                    self.config
+                        .personalization
+                        .home_layout
+                        .columns
+                        .swap(idx, target as usize);
+                    self.persist_and_broadcast();
+                }
+            }
+            Message::MoveTile(idx, delta) => {
+                let target = idx as isize + delta;
+                if (0..4).contains(&target) {
+                    self.config
+                        .personalization
+                        .home_layout
+                        .quick_tiles
+                        .swap(idx, target as usize);
+                    self.persist_and_broadcast();
+                }
+            }
+            Message::ResetHomeLayout => {
+                self.config.personalization.home_layout = HomeLayoutConfig::default();
                 self.persist_and_broadcast();
-                self.status_banner = Some(("已恢复 560 px 等宽三态默认参数".into(), true));
+                self.status_banner = Some(("悬浮窗主页三栏与快捷磁贴排布已恢复默认".into(), true));
+            }
+            Message::ResetPersonalization => {
+                let ui_theme = self.config.personalization.settings_ui_theme;
+                self.config.personalization = xz_core::PersonalizationConfig {
+                    settings_ui_theme: ui_theme,
+                    ..Default::default()
+                };
+                self.persist_and_broadcast();
+                self.status_banner = Some(("已恢复推荐 560 px 三态参数".into(), true));
             }
             Message::SetFpsMode(mode) => {
                 self.config.performance.fps_mode = mode;
+                self.fps_seg_pos.set_target(fps_preset_index(mode) as f32);
                 self.persist_and_broadcast();
                 self.status_banner = Some((
                     match mode {
@@ -682,9 +522,9 @@ impl SettingsApp {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let pal = self.palette();
-        let sidebar = self.view_sidebar(pal);
-        let content = self.view_content(pal);
+        let tokens = self.tokens();
+        let sidebar = self.view_sidebar(tokens);
+        let content = self.view_content(tokens);
 
         container(
             row![sidebar, content]
@@ -695,138 +535,168 @@ impl SettingsApp {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_canvas)),
-            text_color: Some(pal.ink_primary),
+            background: Some(Background::Color(tokens.canvas_bg)),
+            text_color: Some(tokens.text_primary),
             ..Default::default()
         })
         .into()
     }
 
-    fn view_sidebar(&self, pal: SettingsPalette) -> Element<'_, Message> {
+    fn view_sidebar(&self, tokens: ThemeTokens) -> Element<'_, Message> {
         let header = column![
             row![
                 container(vertical_space().height(0))
                     .width(Length::Fixed(18.0))
                     .height(Length::Fixed(6.0))
                     .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.accent)),
+                        background: Some(Background::Color(tokens.accent)),
                         border: Border {
                             radius: border::radius(999),
                             ..Default::default()
                         },
                         ..Default::default()
                     }),
-                text("XzIsland Native").size(16).color(pal.ink_primary),
+                text("XzIsland Native").size(16).color(tokens.text_primary),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            text("v2.1 · Pure Rust & DirectComposition")
+            text("v2.2 · Pure Rust & DirectComposition")
                 .size(11)
-                .color(pal.ink_muted),
+                .color(tokens.text_muted),
         ]
         .spacing(4);
 
-        let mut nav = column![].spacing(5);
+        let row_h = 38.0;
+        let row_gap = 6.0;
+        let mut nav_rows = column![].spacing(row_gap).width(Length::Fill);
         for tab in SettingsTab::ALL {
             let active = self.active_tab == tab;
-            let hover_bg = if pal.is_light {
-                Color::from_rgba(0.0, 0.0, 0.0, 0.05)
+            let icon_color = if active {
+                tokens.accent_bright
             } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.05)
+                tokens.text_secondary
             };
             let btn = button(
                 row![
-                    text(tab.tag())
-                        .size(11)
-                        .color(if active { pal.accent } else { pal.ink_muted }),
-                    text(tab.title()).size(13.5),
+                    tab.icon().view(icon_color, 16.0),
+                    text(tab.title()).size(13.5).color(if active {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    }),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center)
-                .padding([1, 4]),
+                .padding([0, 8]),
             )
             .width(Length::Fill)
-            .padding([9, 12])
+            .height(Length::Fixed(row_h))
+            .padding([0, 8])
             .style(move |_, status| button::Style {
-                background: Some(Background::Color(if active {
-                    pal.accent_soft
-                } else if matches!(status, button::Status::Hovered) {
-                    hover_bg
+                background: if !active && matches!(status, button::Status::Hovered) {
+                    Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04)))
                 } else {
-                    Color::TRANSPARENT
-                })),
+                    None
+                },
                 text_color: if active {
-                    pal.ink_primary
+                    tokens.text_primary
                 } else {
-                    pal.ink_secondary
+                    tokens.text_secondary
                 },
                 border: Border {
-                    color: if active {
-                        pal.border_strong
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: 1.0,
-                    radius: border::radius(10),
+                    radius: border::radius(tokens.control_radius),
+                    ..Default::default()
                 },
                 ..Default::default()
             })
             .on_press(Message::SelectTab(tab));
 
-            nav = nav.push(btn);
+            nav_rows = nav_rows.push(btn);
         }
+
+        let nav_total_h =
+            SettingsTab::ALL.len() as f32 * row_h + (SettingsTab::ALL.len() - 1) as f32 * row_gap;
+
+        let nav_stack = stack![
+            Canvas::new(SidebarPillBackdrop {
+                tokens,
+                index_pos: self.motion.nav_index.value,
+                index_vel: self.motion.nav_index.velocity,
+                row_height: row_h,
+                spacing: row_gap,
+            })
+            .width(Length::Fill)
+            .height(Length::Fixed(nav_total_h)),
+            nav_rows,
+        ]
+        .width(Length::Fill)
+        .height(Length::Fixed(nav_total_h));
 
         let fps_label = match self.config.performance.fps_mode {
             FpsMode::Auto => "自动调频 · 0–240Hz".to_string(),
             FpsMode::Manual(fps) => format!("锁定上限 · {fps} FPS"),
         };
 
-        let footer = glass_card(
-            pal,
+        let footer = container(
             column![
                 row![
                     container(vertical_space().height(0))
                         .width(Length::Fixed(7.0))
                         .height(Length::Fixed(7.0))
                         .style(move |_| container::Style {
-                            background: Some(Background::Color(pal.success)),
+                            background: Some(Background::Color(tokens.success)),
                             border: Border {
                                 radius: border::radius(999),
                                 ..Default::default()
+                            },
+                            shadow: Shadow {
+                                color: Color::from_rgba(0.133, 0.773, 0.369, 0.48),
+                                offset: Vector::ZERO,
+                                blur_radius: 8.0,
                             },
                             ..Default::default()
                         }),
                     text(format!("设置进程 {:.1} MB", self.memory_mb))
                         .size(11.5)
-                        .color(pal.ink_primary),
+                        .color(tokens.text_primary),
                 ]
                 .spacing(7)
                 .align_y(Alignment::Center),
-                text(fps_label).size(11).color(pal.ink_muted),
+                text(fps_label).size(11).color(tokens.text_muted),
                 text(theme_mode_label(self.config.personalization.theme_mode))
                     .size(11)
-                    .color(pal.accent),
+                    .color(tokens.accent_bright),
             ]
-            .spacing(4)
-            .into(),
-        );
+            .spacing(4),
+        )
+        .padding(12)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.035))),
+            border: Border {
+                color: tokens.border_subtle,
+                width: 1.0,
+                radius: border::radius(tokens.control_radius + 2.0),
+            },
+            ..Default::default()
+        });
 
         container(
             column![
                 header,
-                vertical_space().height(18),
-                nav,
+                vertical_space().height(20),
+                nav_stack,
                 vertical_space(),
                 footer
             ]
-            .width(Length::Fixed(228.0))
+            .width(Length::Fixed(220.0))
             .height(Length::Fill)
             .padding(18),
         )
         .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_sidebar)),
+            background: Some(Background::Color(tokens.sidebar_bg)),
             border: Border {
-                color: pal.border,
+                color: tokens.border_subtle,
                 width: 1.0,
                 radius: border::radius(0),
             },
@@ -835,12 +705,12 @@ impl SettingsApp {
         .into()
     }
 
-    fn view_content(&self, pal: SettingsPalette) -> Element<'_, Message> {
+    fn view_content(&self, tokens: ThemeTokens) -> Element<'_, Message> {
         let banner: Element<'_, Message> = if let Some((msg, ok)) = &self.status_banner {
             container(text(msg.clone()).size(12.5).color(if *ok {
-                pal.success
+                tokens.success
             } else {
-                pal.danger
+                tokens.danger
             }))
             .padding([8, 14])
             .width(Length::Fill)
@@ -851,9 +721,9 @@ impl SettingsApp {
                     Color::from_rgba(0.937, 0.267, 0.267, 0.12)
                 })),
                 border: Border {
-                    color: pal.border,
+                    color: tokens.border_subtle,
                     width: 1.0,
-                    radius: border::radius(10),
+                    radius: border::radius(tokens.control_radius),
                 },
                 ..Default::default()
             })
@@ -863,18 +733,25 @@ impl SettingsApp {
         };
 
         let body: Element<'_, Message> = match self.active_tab {
-            SettingsTab::General => self.view_general(pal),
-            SettingsTab::Personalization => self.view_personalization(pal),
-            SettingsTab::Performance => self.view_performance(pal),
-            SettingsTab::Plugins => self.view_plugins(pal),
-            SettingsTab::Display => self.view_display(pal),
-            SettingsTab::About => self.view_about(pal),
+            SettingsTab::General => self.view_general(tokens),
+            SettingsTab::Personalization => self.view_personalization(tokens),
+            SettingsTab::Performance => self.view_performance(tokens),
+            SettingsTab::Plugins => self.view_plugins(tokens),
+            SettingsTab::Display => self.view_display(tokens),
+            SettingsTab::About => self.view_about(tokens),
         };
+
+        let top_settle = 24.0 + (1.0 - self.motion.page_enter.value.clamp(0.0, 1.0)) * 10.0;
 
         scrollable(
             column![banner, body]
                 .spacing(16)
-                .padding(Padding::from([24, 28]))
+                .padding(Padding {
+                    top: top_settle,
+                    right: 28.0,
+                    bottom: 24.0,
+                    left: 28.0,
+                })
                 .width(Length::Fill),
         )
         .width(Length::Fill)
@@ -882,58 +759,124 @@ impl SettingsApp {
         .into()
     }
 
-    fn view_general(&self, pal: SettingsPalette) -> Element<'_, Message> {
-        column![
-            section_heading(
-                pal,
-                "常规设置",
-                "管理开机行为、顶边常驻显示与低功耗独立设置进程策略"
-            ),
-            glass_card(
-                pal,
+    fn toggle_item<'a>(
+        &self,
+        tokens: ThemeTokens,
+        key: &'static str,
+        title: &'a str,
+        desc: &'a str,
+        val: bool,
+        on_toggle: fn(bool) -> Message,
+    ) -> Element<'a, Message> {
+        let prog = self
+            .motion
+            .toggles
+            .get(key)
+            .map_or(if val { 1.0 } else { 0.0 }, |s| s.value);
+        let stretch = self.motion.toggle_press.get(key).map_or(0.0, |s| s.value);
+        toggle_row(
+            tokens,
+            title,
+            desc,
+            val,
+            prog,
+            stretch,
+            on_toggle(!val),
+            Message::TogglePress(key, true),
+            Message::TogglePress(key, false),
+        )
+    }
+
+    fn view_general(&self, tokens: ThemeTokens) -> Element<'_, Message> {
+        let info_card = container(
+            row![
+                container(vertical_space().height(0))
+                    .width(Length::Fixed(3.0))
+                    .height(Length::Fixed(42.0))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(tokens.accent)),
+                        border: Border {
+                            radius: border::radius(999),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                NavIcon::Memory.view(tokens.accent_bright, 20.0),
                 column![
-                    checkbox("Windows 开机自动启动（托盘静默常驻）", self.autostart)
-                        .on_toggle(Message::ToggleAutostart)
-                        .text_size(13.5),
-                    checkbox(
-                        "在屏幕中央顶部显示灵动岛",
-                        self.config.general.island_visible
-                    )
-                    .on_toggle(Message::ToggleIslandVisible)
-                    .text_size(13.5),
-                ]
-                .spacing(12)
-                .into(),
-            ),
-            glass_card(
-                pal,
-                column![
-                    text("内存生命周期策略").size(14).color(pal.ink_primary),
-                    text("主灵动岛运行于独立 Win32 + DirectComposition 通道；本设置中心按需子进程启动，关闭窗口即刻释放全部 UI 与 wgpu 显存。")
+                    text("内存生命周期策略").size(14).color(tokens.text_primary),
+                    text("主程序采用纯 Win32 + DirectComposition 渲染并驻留托盘；本设置中心按需独立启动，关闭窗口即自动退出释放 100% 设置页显存与内存。")
                         .size(12.5)
-                        .color(pal.ink_secondary),
+                        .color(tokens.text_secondary),
                 ]
-                .spacing(6)
+                .spacing(4),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding(16)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(tokens.card_bg)),
+            border: Border {
+                color: tokens.border_subtle,
+                width: 1.0,
+                radius: border::radius(tokens.card_radius),
+            },
+            ..Default::default()
+        });
+
+        column![
+            heading(
+                tokens,
+                "常规设置",
+                "管理启动行为、常驻显示与配置文件生命周期"
+            ),
+            card_box(
+                tokens,
+                false,
+                column![
+                    self.toggle_item(
+                        tokens,
+                        "autostart",
+                        "Windows 开机自动启动（托盘静默常驻）",
+                        "写入当前用户 HKCU 注册表自启项，不请求管理员权限",
+                        self.autostart,
+                        Message::ToggleAutostart,
+                    ),
+                    divider_line(tokens),
+                    self.toggle_item(
+                        tokens,
+                        "island_visible",
+                        "在屏幕中央顶部显示灵动岛",
+                        "关闭后主守护与托盘菜单仍保持可用，可随时重新唤出",
+                        self.config.general.island_visible,
+                        Message::ToggleIslandVisible,
+                    ),
+                ]
+                .spacing(4)
                 .into(),
             ),
+            info_card,
         ]
-        .spacing(14)
+        .spacing(16)
         .into()
     }
 
-    fn view_personalization(&self, pal: SettingsPalette) -> Element<'_, Message> {
+    fn view_personalization(&self, tokens: ThemeTokens) -> Element<'_, Message> {
         let p = &self.config.personalization;
         let preview = PreviewStage {
-            theme_mode: p.theme_mode,
+            cache: &self.preview_cache,
+            ui_theme: p.settings_ui_theme,
+            tokens,
+            notch_theme: p.theme_mode,
             preview_state: self.preview_state,
+            anim_height: self.motion.preview_height.value,
+            anim_ear: self.motion.preview_ear.value,
+            anim_bottom: self.motion.preview_bottom.value,
             island_width: p.island_width,
-            dormant_height: p.dormant_height,
-            hover_height: p.hover_height,
-            expanded_height: p.expanded_height,
-            ear_radius: p.ear_radius,
-            bottom_radius: p.bottom_radius,
             glass_opacity: p.glass_opacity,
             blur_downscale: p.blur_downscale,
+            layout: p.home_layout.clone(),
         };
 
         let preview_height = match self.preview_state {
@@ -949,31 +892,36 @@ impl SettingsApp {
                     .height(Length::Fixed(186.0)),
                 container(
                     row![
-                        pill_button(
-                            pal,
-                            "待机细边",
-                            self.preview_state == NotchState::Dormant,
-                            Message::SetPreviewState(NotchState::Dormant),
-                        ),
-                        pill_button(
-                            pal,
-                            "悬停胶囊",
-                            self.preview_state == NotchState::HoverPeek,
-                            Message::SetPreviewState(NotchState::HoverPeek),
-                        ),
-                        pill_button(
-                            pal,
-                            "展开大窗",
-                            self.preview_state == NotchState::ExpandedPanel,
-                            Message::SetPreviewState(NotchState::ExpandedPanel),
-                        ),
+                        container(segmented_control(
+                            tokens,
+                            vec![
+                                (
+                                    "待机细边",
+                                    self.preview_state == NotchState::Dormant,
+                                    Message::SetPreviewState(NotchState::Dormant),
+                                ),
+                                (
+                                    "悬停胶囊",
+                                    self.preview_state == NotchState::HoverPeek,
+                                    Message::SetPreviewState(NotchState::HoverPeek),
+                                ),
+                                (
+                                    "展开大窗",
+                                    self.preview_state == NotchState::ExpandedPanel,
+                                    Message::SetPreviewState(NotchState::ExpandedPanel),
+                                ),
+                            ],
+                            self.preview_seg_pos.value,
+                            self.preview_seg_pos.velocity,
+                        ))
+                        .width(Length::Fixed(276.0)),
                         horizontal_space(),
                         text(format!(
                             "{:.0} × {:.0} px · 等宽纯纵向弹出",
                             p.island_width, preview_height
                         ))
                         .size(11.5)
-                        .color(pal.ink_secondary),
+                        .color(tokens.text_secondary),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -984,50 +932,81 @@ impl SettingsApp {
         )
         .width(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_card)),
+            background: Some(Background::Color(tokens.card_bg)),
             border: Border {
-                color: pal.border,
+                color: tokens.border_subtle,
                 width: 1.0,
-                radius: border::radius(14),
+                radius: border::radius(tokens.card_radius),
             },
             ..Default::default()
         });
 
+        let style_switcher = row![
+            text("设置界面风格").size(12.5).color(tokens.text_secondary),
+            container(segmented_control(
+                tokens,
+                vec![
+                    (
+                        "液态暗夜玻璃",
+                        p.settings_ui_theme == SettingsUiTheme::ObsidianGlass,
+                        Message::SetUiTheme(SettingsUiTheme::ObsidianGlass),
+                    ),
+                    (
+                        "Win11 原生云母",
+                        p.settings_ui_theme == SettingsUiTheme::FluentMica,
+                        Message::SetUiTheme(SettingsUiTheme::FluentMica),
+                    ),
+                ],
+                self.motion.style_seg.value,
+                self.motion.style_seg.velocity,
+            ))
+            .width(Length::Fixed(246.0)),
+            horizontal_space(),
+            secondary_button(tokens, "恢复默认", false, Message::ResetPersonalization),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+
         let theme_cards = row![
-            theme_swatch_card(
-                pal,
+            self.swatch_card(
+                tokens,
+                "sw_auto",
                 "自动适应",
                 "3s 亮度滞回",
                 Color::from_rgb8(34, 42, 60),
                 p.theme_mode == ThemeMode::Auto,
                 Message::SetThemeMode(ThemeMode::Auto),
             ),
-            theme_swatch_card(
-                pal,
+            self.swatch_card(
+                tokens,
+                "sw_pb",
                 "纯黑物理刘海",
                 "#000000 无模糊",
                 Color::BLACK,
                 p.theme_mode == ThemeMode::PureBlack,
                 Message::SetThemeMode(ThemeMode::PureBlack),
             ),
-            theme_swatch_card(
-                pal,
+            self.swatch_card(
+                tokens,
+                "sw_pbg",
                 "暗夜纯黑毛玻璃",
                 "#000000 + 模糊",
                 Color::from_rgb8(10, 12, 16),
                 p.theme_mode == ThemeMode::PureBlackGlass,
                 Message::SetThemeMode(ThemeMode::PureBlackGlass),
             ),
-            theme_swatch_card(
-                pal,
+            self.swatch_card(
+                tokens,
+                "sw_dark",
                 "深色毛玻璃",
                 "Wisland Dark",
                 Color::from_rgb8(28, 28, 34),
                 p.theme_mode == ThemeMode::Dark,
                 Message::SetThemeMode(ThemeMode::Dark),
             ),
-            theme_swatch_card(
-                pal,
+            self.swatch_card(
+                tokens,
+                "sw_light",
                 "浅色毛玻璃",
                 "Wisland Light",
                 Color::from_rgb8(238, 240, 245),
@@ -1038,26 +1017,95 @@ impl SettingsApp {
         .spacing(10)
         .width(Length::Fill);
 
+        // Layout reorder card (synchronized with live in-notch drag edit mode)
+        let mut col_row = row![].spacing(10).width(Length::Fill);
+        for (idx, &kind) in p.home_layout.columns.iter().enumerate() {
+            let label = match kind {
+                HomeModuleKind::Media => "媒体播放卡",
+                HomeModuleKind::ClockTelemetry => "时钟与双环仪表",
+                HomeModuleKind::QuickTiles => "2×2 快捷控制中心",
+            };
+            let slot_name = ["左栏", "中栏", "右栏"][idx];
+            col_row = col_row.push(
+                container(
+                    column![
+                        text(slot_name).size(11).color(tokens.text_muted),
+                        text(label).size(12.5).color(tokens.text_primary),
+                        row![
+                            secondary_button(tokens, "←", false, Message::MoveColumn(idx, -1)),
+                            secondary_button(tokens, "→", false, Message::MoveColumn(idx, 1)),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(6)
+                    .align_x(Alignment::Center),
+                )
+                .padding(10)
+                .width(Length::FillPortion(1))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(tokens.nested_bg)),
+                    border: Border {
+                        color: tokens.border_subtle,
+                        width: 1.0,
+                        radius: border::radius(tokens.control_radius),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
+        let mut tile_row = row![].spacing(8).width(Length::Fill);
+        for (idx, &tile) in p.home_layout.quick_tiles.iter().enumerate() {
+            let tlabel = match tile {
+                QuickTileKind::HoverExpand => "悬停展开",
+                QuickTileKind::ClickThrough => "可穿透",
+                QuickTileKind::Mute => "静音",
+                QuickTileKind::FocusMode => "专注模式",
+            };
+            tile_row = tile_row.push(
+                container(
+                    row![
+                        text(format!("{}. {tlabel}", idx + 1))
+                            .size(12)
+                            .color(tokens.text_primary),
+                        horizontal_space(),
+                        secondary_button(tokens, "↑", false, Message::MoveTile(idx, -1)),
+                        secondary_button(tokens, "↓", false, Message::MoveTile(idx, 1)),
+                    ]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 8])
+                .width(Length::FillPortion(1))
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(tokens.nested_bg)),
+                    border: Border {
+                        color: tokens.border_subtle,
+                        width: 1.0,
+                        radius: border::radius(tokens.control_radius),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
         column![
-            row![
-                section_heading(
-                    pal,
-                    "个性化与外观",
-                    "实时调节灵动岛材质、三态等宽几何与 240Hz 纵向果冻动效"
-                ),
-                horizontal_space(),
-                pill_button(pal, "恢复默认", false, Message::ResetPersonalization),
-            ]
-            .align_y(Alignment::Center),
+            heading(
+                tokens,
+                "个性化与外观",
+                "实时调节灵动岛材质、三态等宽几何与 240Hz 纵向果冻动效"
+            ),
+            style_switcher,
             preview_card,
-            glass_card(
-                pal,
+            card_box(
+                tokens,
+                false,
                 column![
-                    text("主题与毛玻璃材质").size(14).color(pal.ink_primary),
+                    text("主题与毛玻璃材质").size(14).color(tokens.text_primary),
                     theme_cards,
                     row![
-                        slider_row(
-                            pal,
+                        thin_slider_row(
+                            tokens,
                             "毛玻璃不透明度",
                             format!("{:.0}%", p.glass_opacity * 100.0),
                             0.35..=0.98,
@@ -1065,8 +1113,8 @@ impl SettingsApp {
                             0.01,
                             Message::GlassOpacityChanged,
                         ),
-                        slider_row(
-                            pal,
+                        thin_slider_row(
+                            tokens,
                             "背景降采样模糊强度",
                             format!("{}x", p.blur_downscale),
                             6.0..=20.0,
@@ -1080,14 +1128,15 @@ impl SettingsApp {
                 .spacing(12)
                 .into(),
             ),
-            glass_card(
-                pal,
+            card_box(
+                tokens,
+                false,
                 column![
                     text("三态严格同宽与纵向几何 (dp)")
                         .size(14)
-                        .color(pal.ink_primary),
-                    slider_row(
-                        pal,
+                        .color(tokens.text_primary),
+                    thin_slider_row(
+                        tokens,
                         "统一灵动岛宽度（待机 / 悬停 / 展开全程同宽）",
                         format!("{:.0} px", p.island_width),
                         360.0..=760.0,
@@ -1097,8 +1146,8 @@ impl SettingsApp {
                     ),
                     row![
                         column![
-                            slider_row(
-                                pal,
+                            thin_slider_row(
+                                tokens,
                                 "微刘海厚度",
                                 format!("{:.0} px", p.dormant_height),
                                 4.0..=14.0,
@@ -1106,8 +1155,8 @@ impl SettingsApp {
                                 1.0,
                                 Message::DormantHeightChanged,
                             ),
-                            slider_row(
-                                pal,
+                            thin_slider_row(
+                                tokens,
                                 "悬停胶囊高度",
                                 format!("{:.0} px", p.hover_height),
                                 32.0..=56.0,
@@ -1115,8 +1164,8 @@ impl SettingsApp {
                                 1.0,
                                 Message::HoverHeightChanged,
                             ),
-                            slider_row(
-                                pal,
+                            thin_slider_row(
+                                tokens,
                                 "展开大窗高度",
                                 format!("{:.0} px", p.expanded_height),
                                 240.0..=460.0,
@@ -1124,8 +1173,8 @@ impl SettingsApp {
                                 8.0,
                                 Message::ExpandedHeightChanged,
                             ),
-                            slider_row(
-                                pal,
+                            thin_slider_row(
+                                tokens,
                                 "内凹耳翼半径",
                                 format!("{:.0} px", p.ear_radius),
                                 6.0..=28.0,
@@ -1137,8 +1186,8 @@ impl SettingsApp {
                         .spacing(10)
                         .width(Length::FillPortion(1)),
                         column![
-                            slider_row(
-                                pal,
+                            thin_slider_row(
+                                tokens,
                                 "底部大圆角",
                                 format!("{:.0} px", p.bottom_radius),
                                 12.0..=32.0,
@@ -1146,8 +1195,8 @@ impl SettingsApp {
                                 1.0,
                                 Message::CornerRadiusChanged,
                             ),
-                            slider_row(
-                                pal,
+                            thin_slider_row(
+                                tokens,
                                 "悬停弹出延时",
                                 format!("{} ms", p.hover_delay_ms),
                                 0.0..=500.0,
@@ -1155,8 +1204,8 @@ impl SettingsApp {
                                 10.0,
                                 |v| Message::HoverDelayChanged(v.round() as u32),
                             ),
-                            slider_row(
-                                pal,
+                            thin_slider_row(
+                                tokens,
                                 "移出收起延时",
                                 format!("{} ms", p.collapse_delay_ms),
                                 120.0..=1200.0,
@@ -1164,28 +1213,62 @@ impl SettingsApp {
                                 20.0,
                                 |v| Message::CollapseDelayChanged(v.round() as u32),
                             ),
-                            column![
-                                checkbox("启用 240Hz 果冻弹性与指针微牵引", p.enable_liquid_motion)
-                                    .on_toggle(Message::ToggleLiquidMotion)
-                                    .text_size(12.5),
-                                checkbox("悬停时支持鼠标滚轮切换模块", p.enable_wheel_cycle)
-                                    .on_toggle(Message::ToggleWheelCycle)
-                                    .text_size(12.5),
-                            ]
-                            .spacing(8),
                         ]
                         .spacing(10)
                         .width(Length::FillPortion(1)),
                     ]
                     .spacing(18),
-                    checkbox(
+                    divider_line(tokens),
+                    self.toggle_item(
+                        tokens,
+                        "liquid_motion",
+                        "启用 240Hz 果冻弹性与指针微牵引",
+                        "指针靠近顶边微吸出及点击弹性按压回弹",
+                        p.enable_liquid_motion,
+                        Message::ToggleLiquidMotion,
+                    ),
+                    divider_line(tokens),
+                    self.toggle_item(
+                        tokens,
+                        "wheel_cycle",
+                        "悬停时支持鼠标滚轮切换模块",
+                        "快速在媒体、系统状态、剪贴板与通知间切换",
+                        p.enable_wheel_cycle,
+                        Message::ToggleWheelCycle,
+                    ),
+                    divider_line(tokens),
+                    self.toggle_item(
+                        tokens,
+                        "peek_activity",
                         "新音乐播放或通知到达时在微刘海点亮呼吸提示线",
-                        p.peek_on_activity
-                    )
-                    .on_toggle(Message::TogglePeekOnActivity)
-                    .text_size(12.5),
+                        "保持待机静默功耗的同时传达关键动态",
+                        p.peek_on_activity,
+                        Message::TogglePeekOnActivity,
+                    ),
                 ]
-                .spacing(12)
+                .spacing(10)
+                .into(),
+            ),
+            card_box(
+                tokens,
+                false,
+                column![
+                    row![
+                        column![
+                            text("悬浮窗模块排布").size(14).color(tokens.text_primary),
+                            text("与展开态顶栏「布局」拖拽同步：支持自由调整主页三栏与 2×2 控制中心磁贴顺序")
+                                .size(11.5)
+                                .color(tokens.text_muted),
+                        ]
+                        .spacing(2),
+                        horizontal_space(),
+                        secondary_button(tokens, "恢复默认布局", false, Message::ResetHomeLayout),
+                    ]
+                    .align_y(Alignment::Center),
+                    col_row,
+                    tile_row,
+                ]
+                .spacing(10)
                 .into(),
             ),
         ]
@@ -1193,79 +1276,167 @@ impl SettingsApp {
         .into()
     }
 
-    fn view_performance(&self, pal: SettingsPalette) -> Element<'_, Message> {
+    #[allow(clippy::too_many_arguments)]
+    fn swatch_card<'a>(
+        &self,
+        tokens: ThemeTokens,
+        key: &'static str,
+        title: &'a str,
+        subtitle: &'a str,
+        swatch_color: Color,
+        active: bool,
+        on_press: Message,
+    ) -> Element<'a, Message> {
+        let scale = self.motion.card_press.get(key).map_or(1.0, |s| s.value);
+        let pad_v = 10.0 * scale;
+        let pad_h = 10.0 * scale;
+        mouse_area(
+            button(
+                column![
+                    container(vertical_space().height(0))
+                        .width(Length::Fill)
+                        .height(Length::Fixed(28.0 * scale))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(swatch_color)),
+                            border: Border {
+                                color: tokens.border_subtle,
+                                width: 1.0,
+                                radius: border::radius(8.0),
+                            },
+                            ..Default::default()
+                        }),
+                    text(title).size(12.5).color(tokens.text_primary),
+                    text(subtitle).size(10.5).color(tokens.text_muted),
+                ]
+                .spacing(6),
+            )
+            .width(Length::FillPortion(1))
+            .padding(Padding {
+                top: pad_v,
+                right: pad_h,
+                bottom: pad_v,
+                left: pad_h,
+            })
+            .style(move |_, status| button::Style {
+                background: Some(Background::Color(if active {
+                    tokens.nav_active_bg
+                } else if matches!(status, button::Status::Hovered) {
+                    tokens.card_hover_bg
+                } else {
+                    tokens.control_bg
+                })),
+                text_color: tokens.text_primary,
+                border: Border {
+                    color: if active {
+                        tokens.active_border
+                    } else {
+                        tokens.border_subtle
+                    },
+                    width: if active { 1.5 } else { 1.0 },
+                    radius: border::radius(tokens.control_radius + 2.0),
+                },
+                shadow: if active && tokens.kind == SettingsUiTheme::ObsidianGlass {
+                    Shadow {
+                        color: tokens.active_glow,
+                        offset: Vector::new(0.0, 2.0),
+                        blur_radius: 12.0,
+                    }
+                } else {
+                    Shadow::default()
+                },
+            })
+            .on_press(on_press),
+        )
+        .on_press(Message::CardPress(key, true))
+        .on_release(Message::CardPress(key, false))
+        .on_exit(Message::CardPress(key, false))
+        .into()
+    }
+
+    fn view_performance(&self, tokens: ThemeTokens) -> Element<'_, Message> {
         let perf = &self.config.performance;
         let is_auto = matches!(perf.fps_mode, FpsMode::Auto);
 
-        let mut fps_buttons = row![pill_button(
-            pal,
-            "智能自适应",
-            is_auto,
-            Message::SetFpsMode(FpsMode::Auto)
-        )]
-        .spacing(8);
-        for fps in MANUAL_FPS_PRESETS {
-            let active = perf.fps_mode == FpsMode::Manual(fps);
-            fps_buttons = fps_buttons.push(pill_button(
-                pal,
-                format!("{fps} FPS"),
-                active,
+        let mut seg_items = vec![("智能", is_auto, Message::SetFpsMode(FpsMode::Auto))];
+        let labels = ["30", "60", "90", "120", "144", "165", "240"];
+        for (&fps, &lbl) in MANUAL_FPS_PRESETS.iter().zip(labels.iter()) {
+            seg_items.push((
+                lbl,
+                perf.fps_mode == FpsMode::Manual(fps),
                 Message::SetFpsMode(FpsMode::Manual(fps)),
             ));
         }
 
         column![
-            section_heading(
-                pal,
+            heading(
+                tokens,
                 "性能与帧率引擎",
-                "支持智能自适应高刷与手动锁定 30–240 FPS，待机静态零功耗 0 FPS 休眠"
+                "支持智能自适应高刷与手动锁定 30–240 FPS，默认微刘海静态零功耗休眠"
             ),
-            glass_card(
-                pal,
+            card_box(
+                tokens,
+                false,
                 column![
-                    text("渲染帧率策略").size(13.5).color(pal.ink_primary),
-                    fps_buttons,
+                    text("渲染帧率策略 (FPS)").size(14).color(tokens.text_primary),
+                    segmented_control(
+                        tokens,
+                        seg_items,
+                        self.fps_seg_pos.value,
+                        self.fps_seg_pos.velocity,
+                    ),
                     text(if is_auto {
-                        "当前模式：240Hz 弹簧动效期同步显示器原生高刷，展开静止降频，微刘海待机即刻进入 0 FPS 零 GPU 提交休眠。"
+                        "当前模式：弹簧动画期自动同步显示器原生高刷（最高 240Hz），静态浏览自动降频，微刘海静止 0 FPS 事件阻塞休眠。"
                     } else {
-                        "当前模式：活动窗口期间按选定帧率上限驱动 DirectComposition 合成器。"
+                        "当前模式：活动窗口期间按选定帧率上限稳定驱动 DirectComposition 合成器。"
                     })
                     .size(12)
-                    .color(pal.ink_secondary),
+                    .color(tokens.text_secondary),
                 ]
-                .spacing(10)
+                .spacing(12)
                 .into(),
             ),
-            glass_card(
-                pal,
+            card_box(
+                tokens,
+                false,
                 column![
-                    text("精细省电与监控开关").size(13.5).color(pal.ink_primary),
-                    checkbox(
+                    text("精细省电与监控开关").size(14).color(tokens.text_primary),
+                    self.toggle_item(
+                        tokens,
+                        "zero_fps_sleep",
                         "默认微刘海静态时进入 0 FPS 事件阻塞休眠（推荐）",
-                        perf.dormant_zero_fps_sleep
-                    )
-                    .on_toggle(Message::ToggleZeroFpsSleep)
-                    .text_size(13),
-                    checkbox(
-                        "笔记本电池供电时自动限制动画峰值帧率",
-                        perf.battery_saver_throttle
-                    )
-                    .on_toggle(Message::ToggleBatteryThrottle)
-                    .text_size(13),
-                    checkbox(
-                        "全屏游戏或全屏视频时暂停渲染与背景采样",
-                        perf.fullscreen_pause
-                    )
-                    .on_toggle(Message::ToggleFullscreenPause)
-                    .text_size(13),
-                    checkbox(
+                        "动画收敛后零 GPU 提交、零背景采样线程唤醒",
+                        perf.dormant_zero_fps_sleep,
+                        Message::ToggleZeroFpsSleep,
+                    ),
+                    divider_line(tokens),
+                    self.toggle_item(
+                        tokens,
+                        "battery_throttle",
+                        "笔记本电池供电时自动限制动画峰值帧率以延长续航",
+                        "直流电源下自动上限封顶以降低整机功耗",
+                        perf.battery_saver_throttle,
+                        Message::ToggleBatteryThrottle,
+                    ),
+                    divider_line(tokens),
+                    self.toggle_item(
+                        tokens,
+                        "fullscreen_pause",
+                        "全屏游戏或全屏视频时暂停渲染与动画",
+                        "保持低干扰并释放显存带宽",
+                        perf.fullscreen_pause,
+                        Message::ToggleFullscreenPause,
+                    ),
+                    divider_line(tokens),
+                    self.toggle_item(
+                        tokens,
+                        "perf_overlay",
                         "在展开面板角标显示实时 FPS / 帧耗时 / 内存微监控",
-                        perf.show_perf_overlay
-                    )
-                    .on_toggle(Message::TogglePerfOverlay)
-                    .text_size(13),
+                        "右下角极简等宽数值角标",
+                        perf.show_perf_overlay,
+                        Message::TogglePerfOverlay,
+                    ),
                 ]
-                .spacing(10)
+                .spacing(4)
                 .into(),
             ),
         ]
@@ -1273,23 +1444,23 @@ impl SettingsApp {
         .into()
     }
 
-    fn view_plugins(&self, pal: SettingsPalette) -> Element<'_, Message> {
+    fn view_plugins(&self, tokens: ThemeTokens) -> Element<'_, Message> {
         let mut plugin_list = column![].spacing(8);
         if self.plugins.is_empty() {
             plugin_list = plugin_list.push(
                 container(
-                    text("暂未发现外部插件。复制下方任意 AI Agent Prompt 模板，即可生成 TOML 卡片 / MCP 桥接 / WASM 插件到插件目录。")
+                    text("暂未发现外部插件。复制下方任意 AI Agent Prompt 模板，即可自动生成 TOML 卡片 / MCP 桥接 / WASM 插件到插件目录。")
                         .size(12.5)
-                        .color(pal.ink_secondary),
+                        .color(tokens.text_secondary),
                 )
                 .padding(14)
                 .width(Length::Fill)
                 .style(move |_| container::Style {
-                    background: Some(Background::Color(pal.bg_control)),
+                    background: Some(Background::Color(tokens.nested_bg)),
                     border: Border {
-                        color: pal.border,
+                        color: tokens.border_subtle,
                         width: 1.0,
-                        radius: border::radius(12),
+                        radius: border::radius(tokens.control_radius),
                     },
                     ..Default::default()
                 }),
@@ -1309,29 +1480,34 @@ impl SettingsApp {
                                 row![
                                     text(card.manifest.name.clone())
                                         .size(13.5)
-                                        .color(pal.ink_primary),
-                                    container(text(kind_label).size(10.5).color(pal.accent))
-                                        .padding([2, 8])
-                                        .style(move |_| container::Style {
-                                            background: Some(Background::Color(pal.accent_soft)),
+                                        .color(tokens.text_primary),
+                                    container(
+                                        text(kind_label).size(10.5).color(tokens.accent_bright)
+                                    )
+                                    .padding([2, 8])
+                                    .style(move |_| {
+                                        container::Style {
+                                            background: Some(Background::Color(
+                                                tokens.nav_active_bg,
+                                            )),
                                             border: Border {
-                                                color: Color::TRANSPARENT,
-                                                width: 0.0,
                                                 radius: border::radius(999),
+                                                ..Default::default()
                                             },
                                             ..Default::default()
-                                        }),
+                                        }
+                                    }),
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
                                 text(format!("{} · v{}", card.manifest.id, card.manifest.version))
                                     .size(11.5)
-                                    .color(pal.ink_muted),
+                                    .color(tokens.text_muted),
                             ]
                             .spacing(3),
                             horizontal_space(),
-                            pill_button(
-                                pal,
+                            secondary_button(
+                                tokens,
                                 if card.enabled {
                                     "已启用"
                                 } else {
@@ -1346,11 +1522,11 @@ impl SettingsApp {
                     .padding([10, 14])
                     .width(Length::Fill)
                     .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.bg_control)),
+                        background: Some(Background::Color(tokens.nested_bg)),
                         border: Border {
-                            color: pal.border,
+                            color: tokens.border_subtle,
                             width: 1.0,
-                            radius: border::radius(12),
+                            radius: border::radius(tokens.control_radius),
                         },
                         ..Default::default()
                     }),
@@ -1362,69 +1538,75 @@ impl SettingsApp {
 
         column![
             row![
-                section_heading(
-                    pal,
+                heading(
+                    tokens,
                     "插件中心与 AI 扩展工作室",
-                    "由宿主 Direct2D 统一渲染声明式液态玻璃卡片，安全隔离且风格一致"
+                    "由宿主 Direct2D 统一渲染声明式液态玻璃卡片，安全隔离且风格统一"
                 ),
                 horizontal_space(),
-                pill_button(pal, "打开插件目录", false, Message::OpenPluginsFolder),
-                pill_button(pal, "热重载插件", false, Message::ReloadPlugins),
+                secondary_button(tokens, "打开插件目录", false, Message::OpenPluginsFolder),
+                secondary_button(tokens, "热重载插件", false, Message::ReloadPlugins),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            glass_card(pal, plugin_list.into()),
-            glass_card(
-                pal,
+            card_box(tokens, false, plugin_list.into()),
+            card_box(
+                tokens,
+                false,
                 column![
                     row![
                         text("用 AI Agent 快捷生成插件 (Prompt 模板)")
                             .size(14)
-                            .color(pal.ink_primary),
+                            .color(tokens.text_primary),
                         horizontal_space(),
-                        pill_button(
-                            pal,
+                        secondary_button(
+                            tokens,
                             "TOML 卡片",
                             self.prompt_kind == AgentPromptKind::TomlCard,
-                            Message::SelectPromptKind(AgentPromptKind::TomlCard)
+                            Message::SelectPromptKind(AgentPromptKind::TomlCard),
                         ),
-                        pill_button(
-                            pal,
+                        secondary_button(
+                            tokens,
                             "MCP 工具接入",
                             self.prompt_kind == AgentPromptKind::McpBridge,
-                            Message::SelectPromptKind(AgentPromptKind::McpBridge)
+                            Message::SelectPromptKind(AgentPromptKind::McpBridge),
                         ),
-                        pill_button(
-                            pal,
+                        secondary_button(
+                            tokens,
                             "WASM 插件",
                             self.prompt_kind == AgentPromptKind::WasmPlugin,
-                            Message::SelectPromptKind(AgentPromptKind::WasmPlugin)
+                            Message::SelectPromptKind(AgentPromptKind::WasmPlugin),
                         ),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
                     container(
-                        scrollable(text(prompt_text).size(12).color(pal.ink_secondary))
-                            .height(Length::Fixed(185.0))
-                            .width(Length::Fill),
+                        scrollable(
+                            text(prompt_text)
+                                .size(12)
+                                .font(Font::with_name("Cascadia Mono"))
+                                .color(tokens.text_secondary),
+                        )
+                        .height(Length::Fixed(185.0))
+                        .width(Length::Fill),
                     )
-                    .padding(12)
+                    .padding(14)
                     .width(Length::Fill)
                     .style(move |_| container::Style {
-                        background: Some(Background::Color(pal.bg_canvas)),
+                        background: Some(Background::Color(tokens.nested_bg)),
                         border: Border {
-                            color: pal.border,
+                            color: tokens.border_subtle,
                             width: 1.0,
-                            radius: border::radius(10),
+                            radius: border::radius(tokens.control_radius),
                         },
                         ..Default::default()
                     }),
                     row![
                         text("支持 Antigravity / Codex / Claude Code 等主流 Agent，填好最后一行需求即可直接生成插件。")
                             .size(11.5)
-                            .color(pal.ink_muted),
+                            .color(tokens.text_muted),
                         horizontal_space(),
-                        primary_button(pal, "一键复制给 AI Agent", Message::CopyAgentPrompt),
+                        primary_button(tokens, "一键复制给 AI Agent", Message::CopyAgentPrompt),
                     ]
                     .align_y(Alignment::Center),
                 ]
@@ -1436,27 +1618,28 @@ impl SettingsApp {
         .into()
     }
 
-    fn view_display(&self, pal: SettingsPalette) -> Element<'_, Message> {
+    fn view_display(&self, tokens: ThemeTokens) -> Element<'_, Message> {
         let d = &self.config.display;
         column![
-            section_heading(
-                pal,
+            heading(
+                tokens,
                 "多屏定位与防打扰",
                 "控制灵动岛在多显示器间的停靠位置与全屏退避策略"
             ),
-            glass_card(
-                pal,
+            card_box(
+                tokens,
+                false,
                 column![
-                    text("显示屏幕策略").size(13.5).color(pal.ink_primary),
+                    text("显示屏幕策略").size(14).color(tokens.text_primary),
                     row![
-                        pill_button(
-                            pal,
+                        secondary_button(
+                            tokens,
                             "仅主显示器",
                             d.monitor_strategy == MonitorStrategy::Primary,
                             Message::SetMonitorStrategy(MonitorStrategy::Primary),
                         ),
-                        pill_button(
-                            pal,
+                        secondary_button(
+                            tokens,
                             "跟随当前光标所在屏幕",
                             d.monitor_strategy == MonitorStrategy::ActiveCursor,
                             Message::SetMonitorStrategy(MonitorStrategy::ActiveCursor),
@@ -1467,23 +1650,29 @@ impl SettingsApp {
                 .spacing(10)
                 .into(),
             ),
-            glass_card(
-                pal,
+            card_box(
+                tokens,
+                false,
                 column![
-                    checkbox(
+                    self.toggle_item(
+                        tokens,
+                        "hide_fullscreen",
                         "检测到全屏游戏或全屏视频时自动隐藏灵动岛",
-                        d.hide_in_fullscreen
-                    )
-                    .on_toggle(Message::ToggleHideFullscreen)
-                    .text_size(13),
-                    checkbox(
+                        "通过 SHQueryUserNotificationState 与桌面矩形智能判定",
+                        d.hide_in_fullscreen,
+                        Message::ToggleHideFullscreen,
+                    ),
+                    divider_line(tokens),
+                    self.toggle_item(
+                        tokens,
+                        "click_through",
                         "凹弧边缘外区域强制启用鼠标穿透（绝不误触网页标签页）",
-                        d.click_through_when_dormant
-                    )
-                    .on_toggle(Message::ToggleClickThrough)
-                    .text_size(13),
+                        "精确依据三阶贝塞尔几何实时切换 WS_EX_TRANSPARENT",
+                        d.click_through_when_dormant,
+                        Message::ToggleClickThrough,
+                    ),
                 ]
-                .spacing(10)
+                .spacing(4)
                 .into(),
             ),
         ]
@@ -1491,208 +1680,92 @@ impl SettingsApp {
         .into()
     }
 
-    fn view_about(&self, pal: SettingsPalette) -> Element<'_, Message> {
+    fn view_about(&self, tokens: ThemeTokens) -> Element<'_, Message> {
+        let kv_row = |k: &'static str, v: String| -> Element<'_, Message> {
+            row![
+                text(k)
+                    .size(12.5)
+                    .color(tokens.text_muted)
+                    .width(Length::Fixed(130.0)),
+                text(v)
+                    .size(12.5)
+                    .color(tokens.text_primary)
+                    .width(Length::Fill),
+            ]
+            .spacing(12)
+            .padding([8, 4])
+            .align_y(Alignment::Center)
+            .into()
+        };
+
         column![
-            section_heading(
-                pal,
+            heading(
+                tokens,
                 "关于 XzIsland Native",
                 "100% 纯 Rust 原生 Windows 灵动岛与插件扩展平台"
             ),
-            glass_card(
-                pal,
+            card_box(
+                tokens,
+                false,
                 column![
-                    text("架构栈：Win32 + DirectComposition + Direct2D/DirectWrite + Wisland 降采样模糊 + Iced/wgpu")
-                        .size(13)
-                        .color(pal.ink_primary),
-                    text(format!("配置文件路径：{}", config_path().display()))
-                        .size(12)
-                        .color(pal.ink_secondary),
-                    text(format!("外部插件目录：{}", plugins_dir().display()))
-                        .size(12)
-                        .color(pal.ink_secondary),
-                    text(format!(
-                        "当前设置窗口进程内存：{:.1} MB（关闭窗口即完全释放）",
-                        self.memory_mb
-                    ))
-                    .size(12)
-                    .color(pal.ink_muted),
+                    kv_row(
+                        "渲染与底层栈",
+                        "Win32 + DirectComposition + Direct2D + Wisland 模糊 + Iced tiny-skia"
+                            .to_string(),
+                    ),
+                    divider_line(tokens),
+                    kv_row("配置文件路径", config_path().display().to_string()),
+                    divider_line(tokens),
+                    kv_row("外部插件目录", plugins_dir().display().to_string()),
+                    divider_line(tokens),
+                    kv_row(
+                        "当前设置进程内存",
+                        format!("{:.1} MB（关闭窗口即完全释放）", self.memory_mb),
+                    ),
                 ]
-                .spacing(8)
+                .spacing(2)
                 .into(),
             ),
         ]
         .spacing(14)
         .into()
+    }
+}
+
+fn preview_target(state: NotchState, p: &xz_core::PersonalizationConfig) -> (f32, f32, f32) {
+    match state {
+        NotchState::Dormant => (
+            p.dormant_height,
+            (p.ear_radius * 0.55).clamp(5.0, 14.0),
+            p.dormant_height,
+        ),
+        NotchState::HoverPeek => (
+            p.hover_height,
+            (p.ear_radius * 0.85).clamp(8.0, 20.0),
+            (p.hover_height * 0.48).clamp(14.0, 22.0),
+        ),
+        NotchState::ExpandedPanel => (p.expanded_height, p.ear_radius, p.bottom_radius),
+    }
+}
+
+fn fps_preset_index(mode: FpsMode) -> usize {
+    match mode {
+        FpsMode::Auto => 0,
+        FpsMode::Manual(fps) => MANUAL_FPS_PRESETS
+            .iter()
+            .position(|&p| p == fps)
+            .map_or(0, |i| i + 1),
     }
 }
 
 fn theme_mode_label(mode: ThemeMode) -> &'static str {
     match mode {
-        ThemeMode::Auto => "主题：自动亮度滞回",
-        ThemeMode::PureBlack => "主题：纯黑物理刘海",
-        ThemeMode::PureBlackGlass => "主题：暗夜纯黑毛玻璃",
-        ThemeMode::Dark => "主题：深色毛玻璃",
-        ThemeMode::Light => "主题：浅色毛玻璃",
+        ThemeMode::Auto => "岛体：自动亮度滞回",
+        ThemeMode::PureBlack => "岛体：纯黑物理刘海",
+        ThemeMode::PureBlackGlass => "岛体：暗夜纯黑毛玻璃",
+        ThemeMode::Dark => "岛体：深色毛玻璃",
+        ThemeMode::Light => "岛体：浅色毛玻璃",
     }
-}
-
-fn theme_swatch_card<'a>(
-    pal: SettingsPalette,
-    title: &'a str,
-    subtitle: &'a str,
-    swatch_color: Color,
-    active: bool,
-    on_press: Message,
-) -> Element<'a, Message> {
-    button(
-        column![
-            container(vertical_space().height(0))
-                .width(Length::Fill)
-                .height(Length::Fixed(28.0))
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(swatch_color)),
-                    border: Border {
-                        color: pal.border,
-                        width: 1.0,
-                        radius: border::radius(8),
-                    },
-                    ..Default::default()
-                }),
-            text(title).size(12.5).color(pal.ink_primary),
-            text(subtitle).size(10.5).color(pal.ink_muted),
-        ]
-        .spacing(6),
-    )
-    .width(Length::FillPortion(1))
-    .padding(10)
-    .style(move |_, status| button::Style {
-        background: Some(Background::Color(if active {
-            pal.accent_soft
-        } else if matches!(status, button::Status::Hovered) {
-            pal.bg_control_hover
-        } else {
-            pal.bg_control
-        })),
-        text_color: pal.ink_primary,
-        border: Border {
-            color: if active { pal.accent } else { pal.border },
-            width: if active { 1.5 } else { 1.0 },
-            radius: border::radius(12),
-        },
-        ..Default::default()
-    })
-    .on_press(on_press)
-    .into()
-}
-
-fn section_heading<'a>(
-    pal: SettingsPalette,
-    title: &'a str,
-    subtitle: &'a str,
-) -> Element<'a, Message> {
-    column![
-        text(title).size(19).color(pal.ink_primary),
-        text(subtitle).size(12).color(pal.ink_secondary),
-    ]
-    .spacing(3)
-    .into()
-}
-
-fn glass_card<'a>(pal: SettingsPalette, content: Element<'a, Message>) -> Element<'a, Message> {
-    container(content)
-        .padding(16)
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(pal.bg_card)),
-            border: Border {
-                color: pal.border,
-                width: 1.0,
-                radius: border::radius(14),
-            },
-            ..Default::default()
-        })
-        .into()
-}
-
-fn pill_button<'a>(
-    pal: SettingsPalette,
-    label: impl Into<String>,
-    active: bool,
-    on_press: Message,
-) -> Element<'a, Message> {
-    let text_str: String = label.into();
-    button(text(text_str).size(12))
-        .padding([6, 12])
-        .style(move |_, status| button::Style {
-            background: Some(Background::Color(if active {
-                pal.accent_soft
-            } else if matches!(status, button::Status::Hovered) {
-                pal.bg_control_hover
-            } else {
-                pal.bg_control
-            })),
-            text_color: if active { pal.accent } else { pal.ink_primary },
-            border: Border {
-                color: if active {
-                    pal.border_strong
-                } else {
-                    pal.border
-                },
-                width: 1.0,
-                radius: border::radius(999),
-            },
-            ..Default::default()
-        })
-        .on_press(on_press)
-        .into()
-}
-
-fn primary_button<'a>(
-    pal: SettingsPalette,
-    label: &'a str,
-    on_press: Message,
-) -> Element<'a, Message> {
-    button(text(label).size(12.5))
-        .padding([8, 16])
-        .style(move |_, status| button::Style {
-            background: Some(Background::Color(
-                if matches!(status, button::Status::Hovered) {
-                    Color::from_rgb(0.30, 0.57, 0.98)
-                } else {
-                    pal.accent
-                },
-            )),
-            text_color: Color::WHITE,
-            border: Border {
-                color: Color::from_rgba(1.0, 1.0, 1.0, 0.2),
-                width: 1.0,
-                radius: border::radius(999),
-            },
-            ..Default::default()
-        })
-        .on_press(on_press)
-        .into()
-}
-
-fn slider_row<'a>(
-    pal: SettingsPalette,
-    label: &'a str,
-    value_label: String,
-    range: std::ops::RangeInclusive<f32>,
-    value: f32,
-    step: f32,
-    on_change: impl Fn(f32) -> Message + 'a,
-) -> Element<'a, Message> {
-    column![
-        row![
-            text(label).size(12.5).color(pal.ink_secondary),
-            horizontal_space(),
-            text(value_label).size(12.5).color(pal.ink_primary),
-        ],
-        slider(range, value, on_change).step(step),
-    ]
-    .spacing(4)
-    .into()
 }
 
 fn load_window_icon() -> Option<iced::window::Icon> {
@@ -1702,15 +1775,15 @@ fn load_window_icon() -> Option<iced::window::Icon> {
 }
 
 pub fn run_settings_window() -> Result<(), String> {
-    iced::application("XzIsland 设置中心", SettingsApp::update, SettingsApp::view)
-        .theme(SettingsApp::iced_theme)
+    iced::application(SETTINGS_TITLE, SettingsApp::update, SettingsApp::view)
+        .theme(|_| ThemeTokens::iced_theme())
+        .subscription(SettingsApp::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1080.0, 720.0),
             min_size: Some(iced::Size::new(860.0, 600.0)),
             icon: load_window_icon(),
             ..Default::default()
         })
-        // Rely on Windows system fontdb discovery instead of blocking on a 20MB TTC read
         .default_font(Font::with_name("Microsoft YaHei UI"))
         .run_with(SettingsApp::boot)
         .map_err(|e| format!("Iced settings window failed: {e}"))

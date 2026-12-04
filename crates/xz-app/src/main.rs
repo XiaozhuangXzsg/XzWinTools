@@ -4,7 +4,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use xz_bridges::environment::broadcast_reload_config;
+use xz_bridges::environment::{
+    acquire_single_instance, broadcast_reload_config, focus_window_by_title,
+};
 use xz_core::{load_config, RuntimeSnapshot};
 use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
 use xz_render::NotchCallbacks;
@@ -13,7 +15,14 @@ use xz_settings::{
     toggle_island_visibility_config, TrayCommand,
 };
 
+const SETTINGS_MUTEX: &str = "Local\\XzIsland.Settings.SingleInstance";
+const MAIN_MUTEX: &str = "Local\\XzIsland.Main.SingleInstance";
+const SETTINGS_TITLE: &str = "XzIsland 设置中心";
+
 fn spawn_settings_subprocess() {
+    if focus_window_by_title(SETTINGS_TITLE) {
+        return;
+    }
     if let Ok(exe) = std::env::current_exe() {
         let _ = std::process::Command::new(exe).arg("--settings").spawn();
     }
@@ -41,11 +50,20 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--settings") {
+        let Some(_settings_guard) = acquire_single_instance(SETTINGS_MUTEX) else {
+            let _ = focus_window_by_title(SETTINGS_TITLE);
+            return;
+        };
         if let Err(err) = run_settings_window() {
             eprintln!("Failed to open XzIsland settings: {err}");
         }
         return;
     }
+
+    let Some(_main_guard) = acquire_single_instance(MAIN_MUTEX) else {
+        spawn_settings_subprocess();
+        return;
+    };
 
     let cfg = load_config();
     let plugins = Arc::new(Mutex::new(load_external_plugins(&cfg.plugins)));
