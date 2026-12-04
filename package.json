@@ -12,7 +12,9 @@
     "dev": "npm.cmd --workspace @xz-island/shell run dev",
     "build": "npm.cmd --workspace @xz-island/shell run build",
     "typecheck": "npm.cmd run --workspaces --if-present typecheck",
-    "test": "npx.cmd vitest run"
+    "test": "npx.cmd vitest run",
+    "desktop:build": "npm.cmd run build && cargo build --manifest-path src-tauri/Cargo.toml --offline --features custom-protocol",
+    "desktop:release": "npm.cmd run build && cargo build --manifest-path src-tauri/Cargo.toml --offline --release --features custom-protocol"
   },
   "devDependencies": {
     "@types/react": "^19.0.10",
