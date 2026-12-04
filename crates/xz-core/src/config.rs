@@ -5,6 +5,8 @@ use std::{fs, path::PathBuf};
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeMode {
     Auto,
+    PureBlack,
+    PureBlackGlass,
     Dark,
     Light,
 }
@@ -47,6 +49,12 @@ impl Default for GeneralConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct PersonalizationConfig {
+    #[serde(default = "default_island_width")]
+    pub island_width: f32,
+    #[serde(default = "default_blur_downscale")]
+    pub blur_downscale: u32,
+    #[serde(default = "default_liquid_motion")]
+    pub enable_liquid_motion: bool,
     pub dormant_width: f32,
     pub dormant_height: f32,
     pub hover_width: f32,
@@ -64,14 +72,27 @@ pub struct PersonalizationConfig {
     pub peek_on_activity: bool,
 }
 
+fn default_island_width() -> f32 {
+    560.0
+}
+fn default_blur_downscale() -> u32 {
+    12
+}
+fn default_liquid_motion() -> bool {
+    true
+}
+
 impl Default for PersonalizationConfig {
     fn default() -> Self {
         Self {
-            dormant_width: 96.0,
+            island_width: default_island_width(),
+            blur_downscale: default_blur_downscale(),
+            enable_liquid_motion: default_liquid_motion(),
+            dormant_width: default_island_width(),
             dormant_height: 6.0,
-            hover_width: 356.0,
-            hover_height: 38.0,
-            expanded_width: 640.0,
+            hover_width: default_island_width(),
+            hover_height: 42.0,
+            expanded_width: default_island_width(),
             expanded_height: 308.0,
             ear_radius: 16.0,
             bottom_radius: 24.0,
@@ -145,17 +166,22 @@ pub struct AppConfig {
 impl AppConfig {
     pub fn sanitize(&mut self) {
         let p = &mut self.personalization;
-        p.dormant_width = p.dormant_width.clamp(56.0, 220.0);
+        if p.island_width.is_nan() {
+            p.island_width = default_island_width();
+        }
+        p.island_width = p.island_width.clamp(360.0, 760.0);
+        p.dormant_width = p.island_width;
+        p.hover_width = p.island_width;
+        p.expanded_width = p.island_width;
+        p.blur_downscale = p.blur_downscale.clamp(6, 20);
         p.dormant_height = p.dormant_height.clamp(4.0, 14.0);
-        p.hover_width = p.hover_width.clamp(240.0, 520.0);
         p.hover_height = p.hover_height.clamp(32.0, 56.0);
-        p.expanded_width = p.expanded_width.clamp(480.0, 860.0);
         p.expanded_height = p.expanded_height.clamp(240.0, 460.0);
         p.ear_radius = p.ear_radius.clamp(6.0, 28.0);
         p.bottom_radius = p.bottom_radius.clamp(12.0, 32.0);
         p.hover_delay_ms = p.hover_delay_ms.min(500);
         p.collapse_delay_ms = p.collapse_delay_ms.clamp(120, 2000);
-        p.glass_opacity = p.glass_opacity.clamp(0.42, 0.96);
+        p.glass_opacity = p.glass_opacity.clamp(0.35, 0.98);
 
         if let FpsMode::Manual(fps) = self.performance.fps_mode {
             self.performance.fps_mode = FpsMode::Manual(fps.clamp(24, 240));
@@ -206,14 +232,59 @@ mod tests {
     #[test]
     fn config_round_trips_and_clamps_bounds() {
         let mut cfg = AppConfig::default();
-        cfg.personalization.dormant_width = 999.0;
+        cfg.personalization.island_width = 999.0;
         cfg.performance.fps_mode = FpsMode::Manual(500);
         cfg.sanitize();
-        assert_eq!(cfg.personalization.dormant_width, 220.0);
+        let p = &cfg.personalization;
+        assert_eq!(p.island_width, 760.0);
+        assert_eq!(
+            [p.dormant_width, p.hover_width, p.expanded_width],
+            [p.island_width; 3]
+        );
         assert_eq!(cfg.performance.fps_mode, FpsMode::Manual(240));
 
         let raw = toml::to_string_pretty(&cfg).unwrap();
         let parsed: AppConfig = toml::from_str(&raw).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn theme_modes_round_trip_as_kebab_case() {
+        for (mode, name) in [
+            (ThemeMode::Auto, "auto"),
+            (ThemeMode::PureBlack, "pure-black"),
+            (ThemeMode::PureBlackGlass, "pure-black-glass"),
+            (ThemeMode::Dark, "dark"),
+            (ThemeMode::Light, "light"),
+        ] {
+            let config = PersonalizationConfig {
+                theme_mode: mode,
+                ..Default::default()
+            };
+            let raw = toml::to_string(&config).unwrap();
+            assert!(raw.contains(&format!("theme_mode = \"{name}\"")));
+            assert_eq!(
+                toml::from_str::<PersonalizationConfig>(&raw).unwrap(),
+                config
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_widths_deserialize_with_new_defaults() {
+        let mut cfg: AppConfig = toml::from_str(
+            "[personalization]\ndormant_width = 96.0\nhover_width = 356.0\nexpanded_width = 640.0",
+        )
+        .unwrap();
+        assert_eq!(cfg.personalization.dormant_width, 96.0);
+        assert_eq!(cfg.personalization.island_width, 560.0);
+        assert_eq!(cfg.personalization.blur_downscale, 12);
+        assert!(cfg.personalization.enable_liquid_motion);
+        cfg.sanitize();
+        let p = &cfg.personalization;
+        assert_eq!(
+            [p.dormant_width, p.hover_width, p.expanded_width],
+            [560.0; 3]
+        );
     }
 }

@@ -120,22 +120,40 @@ impl SpringChannel {
 
     pub fn step(&mut self, dt_sec: f32, stiffness: f32, damping: f32) -> bool {
         let dt = dt_sec.clamp(0.001, 0.05);
+        self.integrate(dt, stiffness, damping);
+        self.settle(0.15, 0.35)
+    }
+
+    pub fn step_tuned(&mut self, dt_sec: f32, stiffness: f32, damping_ratio: f32) -> bool {
+        let dt = dt_sec.clamp(0.001, 0.05);
+        let n = (dt * 240.0).ceil().clamp(1.0, 16.0) as u32;
+        let h = dt / n as f32;
+        let c = 2.0 * damping_ratio * stiffness.sqrt();
+        for _ in 0..n {
+            self.integrate(h, stiffness, c);
+        }
+        self.settle(0.08, 0.25)
+    }
+
+    fn integrate(&mut self, dt: f32, stiffness: f32, damping: f32) {
         let disp = self.value - self.target;
         let accel = -stiffness * disp - damping * self.velocity;
         self.velocity += accel * dt;
         self.value += self.velocity * dt;
+    }
 
-        if (self.value - self.target).abs() < 0.15 && self.velocity.abs() < 0.35 {
+    fn settle(&mut self, distance: f32, speed: f32) -> bool {
+        if (self.value - self.target).abs() >= distance || self.velocity.abs() >= speed {
+            true
+        } else {
             self.value = self.target;
             self.velocity = 0.0;
             false
-        } else {
-            true
         }
     }
 
     pub fn is_moving(&self) -> bool {
-        (self.value - self.target).abs() >= 0.15 || self.velocity.abs() >= 0.35
+        (self.value - self.target).abs() >= 0.08 || self.velocity.abs() >= 0.25
     }
 }
 
@@ -154,60 +172,113 @@ pub struct NotchAnimator {
     pub ear_radius: SpringChannel,
     pub bottom_radius: SpringChannel,
     pub content_opacity: SpringChannel,
+    pub pull_y: SpringChannel,
+    pub tilt_x: SpringChannel,
+    pub press_recoil: SpringChannel,
+    pub content_offset_y: SpringChannel,
+    pub pulse: SpringChannel,
+    target_state: NotchState,
 }
 
 impl NotchAnimator {
     pub fn new(p: &PersonalizationConfig) -> Self {
         Self {
-            width: SpringChannel::new(p.dormant_width),
+            width: SpringChannel::new(p.island_width),
             height: SpringChannel::new(p.dormant_height),
-            ear_radius: SpringChannel::new(8.0),
+            ear_radius: SpringChannel::new((p.ear_radius * 0.55).clamp(5.0, 14.0)),
             bottom_radius: SpringChannel::new(p.dormant_height),
             content_opacity: SpringChannel::new(0.0),
+            pull_y: SpringChannel::new(0.0),
+            tilt_x: SpringChannel::new(0.0),
+            press_recoil: SpringChannel::new(0.0),
+            content_offset_y: SpringChannel::new(-6.0),
+            pulse: SpringChannel::new(0.0),
+            target_state: NotchState::Dormant,
         }
     }
 
     pub fn set_target(&mut self, state: NotchState, p: &PersonalizationConfig) {
-        match state {
-            NotchState::Dormant => {
-                self.width.target = p.dormant_width;
-                self.height.target = p.dormant_height;
-                self.ear_radius.target = (p.ear_radius * 0.5).clamp(5.0, 12.0);
-                self.bottom_radius.target = p.dormant_height;
-                self.content_opacity.target = 0.0;
-            }
-            NotchState::HoverPeek => {
-                self.width.target = p.hover_width;
-                self.height.target = p.hover_height;
-                self.ear_radius.target = (p.ear_radius * 0.85).clamp(8.0, 18.0);
-                self.bottom_radius.target = (p.hover_height * 0.48).clamp(14.0, 22.0);
-                self.content_opacity.target = 1.0;
-            }
+        self.target_state = state;
+        self.width = SpringChannel::new(p.island_width);
+        let (height, ear, bottom, opacity, offset) = match state {
+            NotchState::Dormant => (
+                p.dormant_height,
+                (p.ear_radius * 0.55).clamp(5.0, 14.0),
+                p.dormant_height,
+                0.0,
+                -6.0,
+            ),
+            NotchState::HoverPeek => (
+                p.hover_height,
+                (p.ear_radius * 0.85).clamp(8.0, 20.0),
+                (p.hover_height * 0.48).clamp(14.0, 22.0),
+                1.0,
+                0.0,
+            ),
             NotchState::ExpandedPanel => {
-                self.width.target = p.expanded_width;
-                self.height.target = p.expanded_height;
-                self.ear_radius.target = p.ear_radius;
-                self.bottom_radius.target = p.bottom_radius;
-                self.content_opacity.target = 1.0;
+                (p.expanded_height, p.ear_radius, p.bottom_radius, 1.0, 0.0)
             }
-        }
+        };
+        self.height.target = height;
+        self.ear_radius.target = ear;
+        self.bottom_radius.target = bottom;
+        self.content_opacity.target = opacity;
+        self.content_offset_y.target = offset;
+    }
+
+    pub fn set_cursor_pull(&mut self, pull_y: f32, tilt_x: f32) {
+        self.pull_y.target = pull_y.clamp(0.0, 4.0);
+        self.tilt_x.target = tilt_x.clamp(-1.0, 1.0);
+    }
+
+    pub fn trigger_press_recoil(&mut self) {
+        self.press_recoil.velocity = 85.0;
+    }
+
+    pub fn trigger_pulse(&mut self) {
+        self.pulse.value = 1.0;
+        self.pulse.velocity = 0.0;
     }
 
     pub fn step(&mut self, dt_sec: f32) -> bool {
-        let a = self.width.step(dt_sec, 380.0, 30.0);
-        let b = self.height.step(dt_sec, 380.0, 30.0);
-        let c = self.ear_radius.step(dt_sec, 380.0, 30.0);
-        let d = self.bottom_radius.step(dt_sec, 380.0, 30.0);
-        let e = self.content_opacity.step(dt_sec, 420.0, 34.0);
-        a || b || c || d || e
+        let channels = [
+            (&mut self.height, 420.0, 0.72),
+            (&mut self.bottom_radius, 330.0, 0.78),
+            (&mut self.ear_radius, 360.0, 0.80),
+            (&mut self.content_opacity, 440.0, 0.92),
+            (&mut self.content_offset_y, 400.0, 0.78),
+        ];
+        let mut moving = false;
+        for (channel, stiffness, ratio) in channels {
+            let (stiffness, ratio) = if self.target_state == NotchState::Dormant {
+                (480.0, 0.88)
+            } else {
+                (stiffness, ratio)
+            };
+            moving |= channel.step_tuned(dt_sec, stiffness, ratio);
+        }
+        moving |= self.pull_y.step_tuned(dt_sec, 260.0, 0.78);
+        moving |= self.tilt_x.step_tuned(dt_sec, 240.0, 0.82);
+        moving |= self.press_recoil.step_tuned(dt_sec, 520.0, 0.58);
+        moving |= self.pulse.step_tuned(dt_sec, 360.0, 0.85);
+        moving
     }
 
     pub fn is_animating(&self) -> bool {
-        self.width.is_moving()
-            || self.height.is_moving()
-            || self.ear_radius.is_moving()
-            || self.bottom_radius.is_moving()
-            || self.content_opacity.is_moving()
+        [
+            &self.width,
+            &self.height,
+            &self.ear_radius,
+            &self.bottom_radius,
+            &self.content_opacity,
+            &self.pull_y,
+            &self.tilt_x,
+            &self.press_recoil,
+            &self.content_offset_y,
+            &self.pulse,
+        ]
+        .into_iter()
+        .any(SpringChannel::is_moving)
     }
 
     pub fn current(&self) -> NotchGeometry {
@@ -285,17 +356,60 @@ mod tests {
     use super::*;
 
     #[test]
-    fn spring_animator_converges_from_dormant_to_expanded() {
-        let p = PersonalizationConfig::default();
+    fn animator_keeps_fixed_width_across_states_and_syncs_settings() {
+        let mut p = PersonalizationConfig::default();
         let mut anim = NotchAnimator::new(&p);
-        anim.set_target(NotchState::ExpandedPanel, &p);
-        assert!(anim.is_animating());
+        assert!(!anim.is_animating());
+        for state in [
+            NotchState::HoverPeek,
+            NotchState::ExpandedPanel,
+            NotchState::Dormant,
+        ] {
+            anim.set_target(state, &p);
+            assert!(anim.is_animating());
+            for _ in 0..180 {
+                anim.step(1.0 / 120.0);
+                assert_eq!(anim.current().width, p.island_width);
+            }
+            assert!(!anim.is_animating());
+            assert_eq!(anim.current().height, anim.height.target);
+        }
+        p.island_width = 760.0;
+        anim.set_target(NotchState::Dormant, &p);
+        assert_eq!(anim.current().width, 760.0);
+        assert!(!anim.is_animating());
+    }
 
-        for _ in 0..180 {
-            anim.step(1.0 / 120.0);
+    #[test]
+    fn tuned_spring_gently_overshoots_and_settles_at_240_hz() {
+        let mut spring = SpringChannel::new(6.0);
+        spring.target = 42.0;
+        let mut peak = spring.value;
+        for _ in 0..240 {
+            spring.step_tuned(1.0 / 240.0, 420.0, 0.72);
+            peak = peak.max(spring.value);
+        }
+        assert!(peak > 42.0 && peak < 45.0);
+        assert_eq!(spring.value, 42.0);
+        assert_eq!(spring.velocity, 0.0);
+        assert!(!spring.is_moving());
+    }
+
+    #[test]
+    fn transient_motion_returns_to_dormant_sleep() {
+        let mut anim = NotchAnimator::new(&PersonalizationConfig::default());
+        anim.set_cursor_pull(4.0, -1.0);
+        anim.trigger_press_recoil();
+        anim.trigger_pulse();
+        assert!(anim.step(1.0 / 60.0));
+        anim.set_cursor_pull(0.0, 0.0);
+        for _ in 0..60 {
+            anim.step(1.0 / 60.0);
         }
         assert!(!anim.is_animating());
-        assert!((anim.current().width - p.expanded_width).abs() < 0.2);
-        assert!((anim.current().height - p.expanded_height).abs() < 0.2);
+        assert_eq!(anim.pull_y.value, 0.0);
+        assert_eq!(anim.tilt_x.value, 0.0);
+        assert_eq!(anim.press_recoil.value, 0.0);
+        assert_eq!(anim.pulse.value, 0.0);
     }
 }

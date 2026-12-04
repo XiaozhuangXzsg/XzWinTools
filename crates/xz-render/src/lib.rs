@@ -1,4 +1,8 @@
 #[cfg(windows)]
+mod backdrop;
+#[cfg(windows)]
+pub use backdrop::LuminanceTracker;
+#[cfg(windows)]
 mod dcomp;
 pub mod geometry;
 #[cfg(windows)]

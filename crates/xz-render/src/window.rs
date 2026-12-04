@@ -1,6 +1,7 @@
 use crate::{
+    backdrop::{exclude_from_capture, BackdropWorker, LuminanceTracker, ScreenRect},
     dcomp::Graphics,
-    geometry::{point_in_notch, Rect},
+    geometry::{horizontal_edges, point_in_tilted_notch, Rect},
     renderer::{self, Action, Frame, Hit},
     NotchCallbacks, RenderWakeup, SharedPlugins,
 };
@@ -44,13 +45,17 @@ use xz_bridges::{
 };
 use xz_core::{
     FrameBudget, FramePacer, MonitorStrategy, NotchAnimator, NotchGeometry, NotchState,
-    PersonalizationConfig, RuntimeSnapshot,
+    RuntimeSnapshot, SpringChannel, ThemeMode,
 };
 
+#[cfg(not(test))]
 const CLASS: PCWSTR = w!("XzIsland.Native.Notch");
+#[cfg(test)]
+const CLASS: PCWSTR = w!("XzIsland.Native.Notch.Test");
 const DISPLAY_CHECK: Duration = Duration::from_millis(300);
 const DORMANT_POLL: Duration = Duration::from_millis(60);
 const OPEN_POLL: Duration = Duration::from_millis(16);
+const GLOW_BREATH: Duration = Duration::from_millis(1200);
 
 #[derive(Clone, Copy)]
 enum Event {
@@ -62,7 +67,7 @@ enum Event {
 
 thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
-    static HIT_SHAPE: RefCell<Option<(Placement, Rect, NotchGeometry)>> = const { RefCell::new(None) };
+    static HIT_SHAPE: RefCell<Option<(Placement, Shape)>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -106,9 +111,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
         WM_NCHITTEST => {
             let (x, y) = coords();
             let inside = HIT_SHAPE.with_borrow(|shape| {
-                shape.as_ref().is_some_and(|(placement, rect, geom)| {
+                shape.as_ref().is_some_and(|(placement, shape)| {
                     let (x, y) = placement.local(POINT { x, y });
-                    point_in_notch(x, y, *rect, geom)
+                    shape.contains(x, y)
                 })
             });
             LRESULT(if inside {
@@ -153,6 +158,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
     }
 }
 
+struct Shape {
+    bounds: Rect,
+    geom: NotchGeometry,
+    tilt: f32,
+}
+
+impl Shape {
+    fn contains(&self, x: f32, y: f32) -> bool {
+        point_in_tilted_notch(x, y, self.bounds, &self.geom, self.tilt)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct Placement {
     monitor: HMONITOR,
@@ -162,6 +179,7 @@ struct Placement {
     height: i32,
     dpi: u32,
     refresh: u32,
+    max_notch_width: f32,
 }
 
 impl Placement {
@@ -221,9 +239,9 @@ impl Placement {
             let p = &s.config.personalization;
             let rect = info.monitorInfo.rcMonitor;
             let scale = dpi as f32 / 96.;
-            let width = (((p.expanded_width + 2. * p.ear_radius + 16.) * scale).ceil() as i32)
+            let width = (((p.island_width + 2. * p.ear_radius + 32.) * scale).ceil() as i32)
                 .clamp(1, (rect.right - rect.left).max(1));
-            let height = (((p.expanded_height + 8.) * scale).ceil() as i32)
+            let height = (((p.expanded_height * 1.05 + 8.) * scale).ceil() as i32)
                 .clamp(1, (rect.bottom - rect.top).max(1));
             Ok(Self {
                 monitor,
@@ -233,6 +251,7 @@ impl Placement {
                 height,
                 dpi: dpi.max(1),
                 refresh,
+                max_notch_width: (width as f32 / scale - 2. * (p.ear_radius.max(8.) + 5.)).max(1.),
             })
         }
     }
@@ -248,13 +267,29 @@ impl Placement {
         )
     }
 
-    fn shape(self, mut geometry: NotchGeometry) -> (Rect, NotchGeometry) {
-        let max_width = (self.width as f32 / self.scale() - 2. * geometry.ear_radius).max(1.);
-        let max_height = self.height as f32 / self.scale();
-        geometry.width = geometry.width.min(max_width);
-        geometry.height = geometry.height.min(max_height);
-        let x = (self.width as f32 / self.scale() - geometry.width) / 2.;
-        (Rect::xywh(x, 0., geometry.width, geometry.height), geometry)
+    fn screen_rect(self) -> ScreenRect {
+        ScreenRect {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    fn shape(self, animator: &NotchAnimator, motion: bool) -> Shape {
+        let mut geom = animator.current();
+        let tilt = if motion {
+            geom.height +=
+                animator.pull_y.value.clamp(0., 4.) - animator.press_recoil.value.clamp(-3., 3.);
+            2.5 * animator.tilt_x.value.clamp(-1., 1.)
+        } else {
+            0.
+        };
+        let host_w = self.width as f32 / self.scale();
+        geom.width = geom.width.min(self.max_notch_width);
+        geom.height = geom.height.clamp(1., self.height as f32 / self.scale());
+        let bounds = Rect::xywh((host_w - geom.width) / 2., 0., geom.width, geom.height);
+        Shape { bounds, geom, tilt }
     }
 }
 
@@ -331,40 +366,47 @@ impl Host {
         let _ = unsafe { ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
     }
 
-    fn region(&self, position: Placement, rect: Rect, geom: &NotchGeometry) {
-        // A native region preserves cross-process hit testing before the cursor poll.
+    fn region(&self, position: Placement, shape: &Shape) {
+        // Give the antialiased rim one pixel of native region padding.
         let scale = position.scale();
-        let height = ((rect.bottom * scale).floor() as i32 + 1).min(position.height);
-        let mut left_outline = Vec::with_capacity(height as usize * 2);
-        for row in 0..height {
-            let left =
-                (crate::geometry::left_edge(rect, geom, row as f32 / scale) * scale).ceil() as i32;
-            if left_outline
-                .last()
-                .is_none_or(|point: &POINT| point.x != left)
-            {
-                if let Some(point) = left_outline.last() {
-                    left_outline.push(POINT { x: point.x, y: row });
+        let height = ((shape.bounds.bottom * scale).ceil() as i32 + 1).min(position.height);
+        let edges = |row: i32| {
+            let (left, right) = horizontal_edges(
+                shape.bounds,
+                &shape.geom,
+                (row as f32 / scale).min(shape.bounds.bottom),
+                shape.tilt,
+            );
+            (
+                (left * scale).floor() as i32 - 1,
+                (right * scale).ceil() as i32 + 1,
+            )
+        };
+        let mut polygon = Vec::with_capacity(height as usize * 4);
+        for (rows, left_side) in [(0..height, true), (0..height, false)] {
+            let mut previous = None;
+            for i in rows {
+                let row = if left_side { i } else { height - 1 - i };
+                let (left, right) = edges(row);
+                let x = if left_side { left } else { right };
+                if previous != Some(x) {
+                    let y = if left_side { row } else { row + 1 };
+                    if let Some(x) = previous {
+                        polygon.push(POINT { x, y });
+                    }
+                    polygon.push(POINT { x, y });
+                    previous = Some(x);
                 }
-                left_outline.push(POINT { x: left, y: row });
+            }
+            if let Some(x) = previous {
+                polygon.push(POINT {
+                    x,
+                    y: if left_side { height } else { 0 },
+                });
             }
         }
-        if let Some(point) = left_outline.last() {
-            left_outline.push(POINT {
-                x: point.x,
-                y: height,
-            });
-        }
-        let count = left_outline.len();
-        for i in (0..count).rev() {
-            let point = left_outline[i];
-            left_outline.push(POINT {
-                x: position.width - point.x + 1,
-                y: point.y,
-            });
-        }
         unsafe {
-            let region = CreatePolygonRgn(&left_outline, WINDING);
+            let region = CreatePolygonRgn(&polygon, WINDING);
             if !region.is_invalid() && SetWindowRgn(self.hwnd, region, false) == 0 {
                 let _ = DeleteObject(region);
             }
@@ -640,16 +682,6 @@ fn pump() -> Option<Vec<Event>> {
     Some(EVENTS.with_borrow_mut(std::mem::take))
 }
 
-fn target(animator: &mut NotchAnimator, state: NotchState, p: &PersonalizationConfig) {
-    animator.set_target(state, p);
-    // Match the design's 8 / 14 / 18 dp defaults while retaining the config's radius.
-    if state == NotchState::HoverPeek {
-        animator.ear_radius.target = (p.ear_radius * 0.875).clamp(8., 24.);
-    } else if state == NotchState::ExpandedPanel {
-        animator.ear_radius.target = (p.ear_radius * 1.125).min(32.);
-    }
-}
-
 fn snapshot_for_render(s: &RuntimeSnapshot) -> RuntimeSnapshot {
     RuntimeSnapshot {
         config: s.config.clone(),
@@ -703,6 +735,11 @@ pub(crate) fn run(
     let create =
         |pos: Placement| Graphics::new(host.hwnd, pos.width as u32, pos.height as u32, pos.dpi);
     let mut graphics = Some(create(placement)?);
+    let can_capture = exclude_from_capture(host.hwnd);
+    let backdrop = BackdropWorker::new();
+    let mut luminance = LuminanceTracker::default();
+    let mut last_sample = None;
+    let mut last_region = None;
     let timer = Timer::new();
     start_system_worker(runtime.clone());
     start_clipboard_worker(runtime.clone());
@@ -722,6 +759,8 @@ pub(crate) fn run(
     let (mut frame_state, mut content_state) = (NotchState::Dormant, NotchState::Dormant);
     let mut hardware_hidden = true;
     let mut last_activity = (false, false);
+    let mut glow_since = None;
+    let mut waveform: [SpringChannel; 6] = std::array::from_fn(|_| SpringChannel::new(0.));
     let mut dirty = true;
     let mut next_frame = start;
 
@@ -760,7 +799,17 @@ pub(crate) fn run(
                         let cards = plugins
                             .lock()
                             .map_err(|_| Error::new(E_FAIL, "XzIsland plugin lock was poisoned"))?;
-                        interaction.event(event, placement, &mut s, &cards)
+                        let previous = (s.active_tab, s.hover_view, interaction.page);
+                        let effect = interaction.event(event, placement, &mut s, &cards);
+                        if s.config.personalization.enable_liquid_motion {
+                            if matches!(event, Event::Click(..)) {
+                                animator.trigger_press_recoil();
+                            }
+                            if previous != (s.active_tab, s.hover_view, interaction.page) {
+                                animator.trigger_pulse();
+                            }
+                        }
+                        effect
                     };
                     effect.run(&runtime, &callbacks);
                 }
@@ -789,10 +838,12 @@ pub(crate) fn run(
             }
         }
 
-        let (rect, geom) = placement.shape(animator.current());
         let (x, y) = placement.local(mouse);
-        let inside = point_in_notch(x, y, rect, &geom);
-        let (state, budget, hidden, paused, passthrough) = {
+        let inside = HIT_SHAPE.with_borrow(|hit| {
+            hit.as_ref()
+                .is_some_and(|(pos, shape)| *pos == placement && shape.contains(x, y))
+        });
+        let (state, mut budget, hidden, paused, passthrough, theme, downscale, motion, near_strip) = {
             let mut s = runtime_lock(&runtime)?;
             s.monitor_refresh_hz = placement.refresh;
             let hidden = !s.config.general.island_visible
@@ -802,7 +853,8 @@ pub(crate) fn run(
                 s.media.is_playing,
                 s.notifications.iter().any(|item| !item.read),
             );
-            if active != last_activity {
+            let activity_changed = active != last_activity;
+            if activity_changed {
                 last_activity = active;
                 dirty = true;
             }
@@ -815,7 +867,31 @@ pub(crate) fn run(
             } else {
                 interaction.update(&s, inside, now)
             };
-            target(&mut animator, s.state, &s.config.personalization);
+            let p = &s.config.personalization;
+            animator.set_target(s.state, p);
+            let center = placement.width as f32 / placement.scale() * 0.5;
+            let half_width = animator.current().width.min(placement.max_notch_width) * 0.5;
+            let distance_x = ((x - center).abs() - half_width).max(0.);
+            let proximity = (1. - y / 18.).clamp(0., 1.) * (1. - distance_x / 16.).clamp(0., 1.);
+            let near_strip =
+                !hidden && !paused && s.state == NotchState::Dormant && y >= 0. && proximity > 0.;
+            if p.enable_liquid_motion && near_strip {
+                animator.set_cursor_pull(4. * proximity, ((x - center) / half_width) * proximity);
+            } else {
+                animator.set_cursor_pull(0., 0.);
+            }
+            if p.enable_liquid_motion
+                && !hidden
+                && !paused
+                && s.state == NotchState::Dormant
+                && (active.0 || active.1)
+            {
+                if activity_changed || frame_state != s.state {
+                    glow_since = Some(now);
+                }
+            } else {
+                glow_since = None;
+            }
             let budget = FramePacer::compute_budget(
                 &s.config.performance,
                 s.state,
@@ -830,7 +906,67 @@ pub(crate) fn run(
                 || !inside
                     && s.config.display.click_through_when_dormant
                     && s.toggles.click_through;
-            (s.state, budget, hidden, paused, passthrough)
+            (
+                s.state,
+                budget,
+                hidden,
+                paused,
+                passthrough,
+                p.theme_mode,
+                p.blur_downscale,
+                p.enable_liquid_motion,
+                near_strip,
+            )
+        };
+
+        let blur_region = (can_capture
+            && theme != ThemeMode::PureBlack
+            && !hidden
+            && !paused
+            && (state != NotchState::Dormant || animator.is_animating()))
+        .then(|| placement.screen_rect());
+        backdrop.configure(blur_region, downscale, animator.is_animating());
+        if blur_region != last_region {
+            luminance.suspend();
+            last_sample = None;
+            last_region = blur_region;
+            dirty = true;
+        }
+        if theme != ThemeMode::Auto {
+            luminance.suspend();
+            last_sample = None;
+        } else if let Some(sample) = backdrop.frame.lock().unwrap().as_ref() {
+            if last_sample != Some(sample.seq) {
+                let previous = luminance.theme();
+                luminance.update(sample.luminance, now);
+                dirty |= previous != luminance.theme();
+                last_sample = Some(sample.seq);
+            }
+        } else if last_sample.take().is_some() {
+            luminance.suspend();
+        }
+        let theme = if theme == ThemeMode::Auto {
+            luminance.theme()
+        } else {
+            theme
+        };
+
+        let glow = if let Some(since) = glow_since {
+            let elapsed = now - since;
+            if elapsed >= GLOW_BREATH {
+                glow_since = None;
+                dirty = true;
+                0.65
+            } else {
+                if budget == FrameBudget::SleepUntilEvent {
+                    budget = FrameBudget::Interval(Duration::from_millis(33));
+                }
+                let phase =
+                    elapsed.as_secs_f32() / GLOW_BREATH.as_secs_f32() * std::f32::consts::TAU;
+                0.65 + 0.32 * (1. - phase.cos()) * 0.5
+            }
+        } else {
+            0.65
         };
 
         if state != frame_state {
@@ -861,17 +997,44 @@ pub(crate) fn run(
 
         let render = !hidden && !paused && (dirty || interval.is_some() && now >= next_frame);
         if render {
-            animator.step(now.duration_since(last_step).as_secs_f32().min(0.025));
-            let (bounds, geom) = placement.shape(animator.current());
+            let dt = now.duration_since(last_step).as_secs_f32();
+            animator.step(dt);
+            let shape = placement.shape(&animator, motion);
+            if content_state == NotchState::HoverPeek {
+                let phase = (now - start).as_secs_f32();
+                for (i, bar) in waveform.iter_mut().enumerate() {
+                    bar.target = if last_activity.0 {
+                        let i = i as f32;
+                        0.52 + 0.34 * (phase * (5. + i * 0.38) + i * 1.28).sin()
+                    } else {
+                        0.
+                    };
+                    bar.step_tuned(dt, 380., 0.80);
+                }
+            }
             if !animator.is_animating() && state == NotchState::Dormant {
                 content_state = state;
             }
             let frame = Frame {
                 state: content_state,
-                bounds,
+                bounds: shape.bounds,
                 opacity: animator.content_opacity.value,
                 dpi_scale: placement.scale(),
-                phase: start.elapsed().as_secs_f32() % 1000.,
+                theme,
+                tilt: shape.tilt,
+                reveal_y: if motion {
+                    animator.content_offset_y.value
+                } else {
+                    0.
+                },
+                pulse: if motion {
+                    animator.pulse.value.clamp(0., 1.)
+                } else {
+                    0.
+                },
+                glow,
+                waveform: std::array::from_fn(|i| waveform[i].value),
+                backdrop: None,
                 page: interaction.page,
             };
 
@@ -889,6 +1052,25 @@ pub(crate) fn run(
                 if let Some(artwork) = artwork {
                     g.update_artwork(&artwork);
                 }
+                let sample = {
+                    let capture = backdrop.frame.lock().unwrap();
+                    if let Some(sample) =
+                        capture.as_ref().filter(|f| Some(f.region()) == blur_region)
+                    {
+                        g.update_backdrop(sample)?;
+                        let region = sample.region();
+                        Some((
+                            sample.seq,
+                            ScreenRect {
+                                x: region.x - placement.x,
+                                y: region.y - placement.y,
+                                ..region
+                            },
+                        ))
+                    } else {
+                        None
+                    }
+                };
                 let cards = plugins
                     .lock()
                     .map_err(|_| Error::new(E_FAIL, "XzIsland plugin lock was poisoned"))?;
@@ -896,8 +1078,9 @@ pub(crate) fn run(
                     g,
                     &snapshot,
                     &cards,
-                    &geom,
+                    &shape.geom,
                     Frame {
+                        backdrop: sample,
                         page: frame.page.min(renderer::pages(&snapshot, &cards) - 1),
                         ..frame
                     },
@@ -922,19 +1105,21 @@ pub(crate) fn run(
                 }
                 Err(error) => return Err(error),
             };
+            let next_shape = shape;
             let changed_shape = HIT_SHAPE.with_borrow(|shape| {
-                shape.as_ref().is_none_or(|(pos, _, old)| {
+                shape.as_ref().is_none_or(|(pos, old)| {
                     *pos != placement
-                        || old.width != geom.width
-                        || old.height != geom.height
-                        || old.ear_radius != geom.ear_radius
-                        || old.bottom_radius != geom.bottom_radius
+                        || old.geom.width != next_shape.geom.width
+                        || old.geom.height != next_shape.geom.height
+                        || old.geom.ear_radius != next_shape.geom.ear_radius
+                        || old.geom.bottom_radius != next_shape.geom.bottom_radius
+                        || old.tilt != next_shape.tilt
                 })
             });
             if changed_shape {
-                host.region(placement, bounds, &geom);
+                host.region(placement, &next_shape);
             }
-            HIT_SHAPE.with_borrow_mut(|shape| *shape = Some((placement, bounds, geom)));
+            HIT_SHAPE.with_borrow_mut(|shape| *shape = Some((placement, next_shape)));
             if hardware_hidden {
                 host.show(true);
                 hardware_hidden = false;
@@ -953,7 +1138,7 @@ pub(crate) fn run(
             next_frame = now + interval.unwrap_or(DORMANT_POLL);
         }
 
-        let cadence = if state == NotchState::Dormant || hidden || paused {
+        let cadence = if !near_strip && (state == NotchState::Dormant || hidden || paused) {
             DORMANT_POLL
         } else {
             OPEN_POLL
@@ -1000,7 +1185,9 @@ mod tests {
         let mut config = xz_core::AppConfig::default();
         config.display.hide_in_fullscreen = false;
         config.performance.fullscreen_pause = false;
-        let runtime = Arc::new(Mutex::new(RuntimeSnapshot::with_config(config)));
+        let snapshot = RuntimeSnapshot::with_config(config);
+        synthetic_backdrop_presents(&snapshot).expect("synthetic backdrop present");
+        let runtime = Arc::new(Mutex::new(snapshot));
         runtime.lock().unwrap().toggles.hover_expand = false;
         let settings = Arc::new(AtomicBool::new(false));
         let renderer = {
@@ -1018,11 +1205,11 @@ mod tests {
                 )
             })
         };
-        let await_state = |ready: &dyn Fn() -> bool| -> Result<()> {
+        let await_state = |stage: &str, ready: &dyn Fn() -> bool| -> Result<()> {
             let deadline = Instant::now() + Duration::from_secs(4);
             while !ready() {
                 if renderer.is_finished() || Instant::now() >= deadline {
-                    return Err(Error::new(E_FAIL, "Timed out waiting for the notch"));
+                    return Err(Error::new(E_FAIL, format!("Timed out waiting for {stage}")));
                 }
                 thread::sleep(Duration::from_millis(20));
             }
@@ -1032,9 +1219,9 @@ mod tests {
         let find = || unsafe { FindWindowW(CLASS, PCWSTR::null()) };
         let visible = |hwnd| unsafe { IsWindowVisible(hwnd).as_bool() };
         let exercise = || -> Result<()> {
-            await_state(&|| find().is_ok_and(visible))?;
+            await_state("initial visibility", &|| find().is_ok_and(visible))?;
             let hwnd = find()?;
-            await_state(&|| {
+            await_state("initial dormancy", &|| {
                 runtime_lock(&runtime)
                     .is_ok_and(|s| s.perf.sleeping && s.perf.process_memory_mb > 0.)
             })?;
@@ -1071,15 +1258,15 @@ mod tests {
             };
             runtime_lock(&runtime)?.toggles.pinned = true;
             post_click(width / 2, 2)?;
-            await_state(&|| {
+            await_state("expanded panel", &|| {
                 runtime_lock(&runtime)
                     .is_ok_and(|s| s.state == NotchState::ExpandedPanel && s.perf.current_fps > 0.)
             })?;
             thread::sleep(Duration::from_millis(500));
-            post_click(width / 2 + (267. * scale) as i32, (25. * scale) as i32)?;
-            await_state(&|| settings.load(Ordering::Acquire))?;
+            post_click(width / 2 + (234. * scale) as i32, (22. * scale) as i32)?;
+            await_state("settings callback", &|| settings.load(Ordering::Acquire))?;
             post(RenderWakeup::ToggleVisibility)?;
-            await_state(&|| {
+            await_state("hidden dormancy", &|| {
                 !visible(hwnd)
                     && runtime_lock(&runtime)
                         .is_ok_and(|s| s.perf.sleeping && s.perf.current_fps == 0.)
@@ -1092,6 +1279,54 @@ mod tests {
         assert!(rendered.is_ok(), "renderer error: {rendered:?}");
         assert!(exercised.is_ok(), "smoke test error: {exercised:?}");
     }
+    fn synthetic_backdrop_presents(snapshot: &RuntimeSnapshot) -> Result<()> {
+        use crate::{
+            backdrop::BackdropFrame,
+            dcomp::{color, GlassStyle},
+        };
+
+        let _thread = ThreadContext::enter()?;
+        let pos = Placement::select(snapshot, cursor(), None, true)?;
+        let host = Host::create(pos)?;
+        let mut graphics = Graphics::new(host.hwnd, pos.width as u32, pos.height as u32, pos.dpi)?;
+        let shape = pos.shape(&NotchAnimator::new(&snapshot.config.personalization), false);
+        let fill = graphics.outline(shape.bounds, &shape.geom, 0.)?;
+        let rim = graphics.rim_outline(shape.bounds, &shape.geom, 0.)?;
+        let mut sample = BackdropFrame {
+            seq: 1,
+            width: 4,
+            height: 4,
+            screen_x: 0,
+            screen_y: 0,
+            screen_w: pos.width,
+            screen_h: pos.height,
+            bgra: [175, 128, 60, 255].repeat(16),
+            luminance: 0.45,
+        };
+        let style = GlassStyle {
+            tint: color(0x1C1C22, 0.78),
+            outline: color(0x101218, 0.28),
+            rim_top: color(0xFFFFFF, 0.24),
+            rim_bottom: color(0xFFFFFF, 0.05),
+        };
+        for channel in [60, 120] {
+            sample.bgra[2] = channel;
+            sample.seq += 1;
+            graphics.update_backdrop(&sample)?;
+            graphics.glass_layered(
+                &fill,
+                &rim,
+                &style,
+                shape.bounds.bottom,
+                pos.scale(),
+                Some((sample.seq, sample.region())),
+            )?;
+            graphics.present()?;
+        }
+        assert_eq!(graphics.present_count(), 2);
+        Ok(())
+    }
+
     fn process_cpu_time() -> Result<Duration> {
         use windows::Win32::{
             Foundation::FILETIME,

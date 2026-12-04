@@ -1,5 +1,6 @@
 use crate::{
-    dcomp::{color, Font, Graphics},
+    backdrop::ScreenRect,
+    dcomp::{color, Font, GlassStyle, Graphics},
     geometry::Rect,
 };
 use windows::{
@@ -41,13 +42,18 @@ pub(crate) struct Frame {
     pub bounds: Rect,
     pub opacity: f32,
     pub dpi_scale: f32,
-    pub phase: f32,
+    pub theme: ThemeMode,
+    pub tilt: f32,
+    pub reveal_y: f32,
+    pub pulse: f32,
+    pub glow: f32,
+    pub waveform: [f32; 6],
+    pub backdrop: Option<(u64, ScreenRect)>,
     pub page: usize,
 }
 
-#[derive(Clone, Copy)]
 struct Palette {
-    glass: D2D1_COLOR_F,
+    glass: GlassStyle,
     border: D2D1_COLOR_F,
     well: D2D1_COLOR_F,
     ink: D2D1_COLOR_F,
@@ -56,7 +62,7 @@ struct Palette {
 }
 
 impl Palette {
-    fn new(s: &RuntimeSnapshot) -> Self {
+    fn new(s: &RuntimeSnapshot, theme: ThemeMode) -> Self {
         let p = &s.config.personalization;
         let accent = p
             .accent_hex
@@ -64,20 +70,40 @@ impl Palette {
             .filter(|s| s.len() == 6)
             .and_then(|s| u32::from_str_radix(s, 16).ok())
             .unwrap_or(0x3B82F6);
-        if p.theme_mode == ThemeMode::Light {
+        if theme == ThemeMode::Light {
             Self {
-                glass: color(0xF4F7FC, p.glass_opacity),
+                glass: GlassStyle {
+                    tint: color(0xEEF0F5, (p.glass_opacity + 0.10).min(0.98)),
+                    outline: color(0x101218, 0.16),
+                    rim_top: color(0xFFFFFF, 0.78),
+                    rim_bottom: color(0xFFFFFF, 0.24),
+                },
                 border: color(0x0F172A, 0.12),
-                well: color(0xFFFFFF, 0.68),
-                ink: color(0x14171F, 1.),
+                well: color(0xFFFFFF, 0.62),
+                ink: color(0x101218, 1.),
                 secondary: color(0x4B5565, 1.),
                 accent: color(accent, 1.),
             }
         } else {
+            let (tint, opacity, rim_top, rim_bottom, well) = match theme {
+                ThemeMode::PureBlack => (0x000000, 1., 0.06, 0.02, color(0x161922, 0.72)),
+                ThemeMode::PureBlackGlass => {
+                    (0x000000, p.glass_opacity, 0.18, 0.04, color(0x161922, 0.72))
+                }
+                ThemeMode::Auto | ThemeMode::Dark => {
+                    (0x1C1C22, p.glass_opacity, 0.24, 0.05, color(0xFFFFFF, 0.10))
+                }
+                ThemeMode::Light => unreachable!(),
+            };
             Self {
-                glass: color(0x141720, p.glass_opacity),
+                glass: GlassStyle {
+                    tint: color(tint, opacity),
+                    outline: color(0x101218, 0.28),
+                    rim_top: color(0xFFFFFF, rim_top),
+                    rim_bottom: color(0xFFFFFF, rim_bottom),
+                },
                 border: color(0xFFFFFF, 0.14),
-                well: color(0x202533, 0.62),
+                well,
                 ink: color(0xF4F6FA, 1.),
                 secondary: color(0xA1A9B8, 1.),
                 accent: color(accent, 1.),
@@ -93,34 +119,68 @@ pub(crate) fn draw(
     geom: &NotchGeometry,
     frame: Frame,
 ) -> Result<Vec<Hit>> {
-    let p = Palette::new(s);
-    let path = graphics.outline(frame.bounds, geom)?;
-    let mask: ID2D1Geometry = path.cast()?;
+    let p = Palette::new(s, frame.theme);
     let rect = frame.bounds;
-    graphics.begin();
-    graphics.glass(&path, p.glass, p.border, 1. / frame.dpi_scale);
+    let path = graphics.outline(rect, geom, frame.tilt)?;
+    let rim = graphics.rim_outline(rect, geom, frame.tilt)?;
+    let mask: ID2D1Geometry = path.cast()?;
+    graphics.glass_layered(
+        &path,
+        &rim,
+        &p.glass,
+        rect.bottom,
+        frame.dpi_scale,
+        frame.backdrop,
+    )?;
     let mut hits = Vec::new();
     if frame.state == NotchState::Dormant {
         if s.media.is_playing || s.notifications.iter().any(|entry| !entry.read) {
-            let fill = if s.media.is_playing {
-                p.accent
+            let rgb = if s.media.is_playing {
+                0x3B82F6
             } else {
-                color(0x22C55E, 0.8)
+                0x22C55E
             };
             let x = (rect.left + rect.right) / 2.;
-            graphics.rounded(Rect::xywh(x - 14., 1.5, 28., 2.), 1., fill);
+            let y = rect.bottom * 0.5;
+            graphics.rounded(
+                Rect::xywh(x - 20., y - 2., 40., 4.),
+                2.,
+                color(rgb, 0.15 * frame.glow),
+            );
+            graphics.rounded(
+                Rect::xywh(x - 14., y - 0.75, 28., 1.5),
+                0.75,
+                color(rgb, frame.glow),
+            );
         }
     } else {
         let (canvas_w, canvas_h) = if frame.state == NotchState::HoverPeek {
-            (356., 38.)
+            (560., 42.)
         } else {
             (640., 308.)
         };
-        let scale = (geom.width / canvas_w)
-            .min(geom.height / canvas_h)
-            .min(1.55);
-        let origin = Rect::xywh((rect.left + rect.right - canvas_w * scale) / 2., 0., 0., 0.);
-        graphics.mask(&mask, frame.opacity.clamp(0., 1.));
+        let scale = (geom.width / canvas_w).min(geom.height / canvas_h).min(
+            if frame.state == NotchState::HoverPeek {
+                1.
+            } else {
+                1.55
+            },
+        ) * (1. + 0.012 * frame.pulse);
+        let center_y = if frame.state == NotchState::HoverPeek {
+            (geom.height - canvas_h * scale).max(0.) * 0.5
+        } else {
+            0.
+        };
+        let origin = Rect::xywh(
+            (rect.left + rect.right - canvas_w * scale) / 2.,
+            center_y + frame.reveal_y,
+            0.,
+            0.,
+        );
+        graphics.mask(
+            &mask,
+            (frame.opacity * (0.97 + 0.03 * frame.pulse)).clamp(0., 1.),
+        );
         graphics.transform(origin, scale);
         let mut canvas = Canvas {
             g: graphics,
@@ -128,7 +188,7 @@ pub(crate) fn draw(
             hits: &mut hits,
         };
         if frame.state == NotchState::HoverPeek {
-            canvas.peek(s, frame.phase);
+            canvas.peek(s, frame.waveform);
         } else {
             canvas.panel(s, plugins, frame.page);
         }
@@ -138,7 +198,7 @@ pub(crate) fn draw(
             let r = &mut hit.rect;
             *r = Rect::xywh(
                 origin.left + r.left * scale,
-                r.top * scale,
+                origin.top + r.top * scale,
                 (r.right - r.left) * scale,
                 (r.bottom - r.top) * scale,
             );
@@ -195,9 +255,9 @@ impl Canvas<'_> {
         self.hits.push(Hit { rect, action });
     }
 
-    fn peek(&self, s: &RuntimeSnapshot, phase: f32) {
+    fn peek(&self, s: &RuntimeSnapshot, waveform: [f32; 6]) {
         let unread = s.notifications.iter().filter(|item| !item.read).count();
-        let badge = Rect::xywh(13., 6., 24., 24.);
+        let badge = Rect::xywh(16., 7., 28., 28.);
         let (label, font, symbol) = match s.hover_view {
             HoverCycleView::Media => {
                 self.g.album(
@@ -244,16 +304,17 @@ impl Canvas<'_> {
             self.well(badge, 6.);
             self.text(symbol, badge, Font::Ui, true);
         }
-        self.text(&label, Rect::xywh(46., 1., 215., 34.), font, false);
-        for i in 0..4 {
-            let h = if s.media.is_playing {
-                4. + (phase * 6. + i as f32 * 1.25).sin().abs() * 11.
-            } else {
-                3.
-            };
+        self.text(
+            &one_line(&label),
+            Rect::xywh(55., 0., 391., 42.),
+            font,
+            false,
+        );
+        for (i, level) in waveform.into_iter().enumerate() {
+            let h = 3. + 13. * level.clamp(0., 1.);
             self.g.rounded(
-                Rect::xywh(273. + i as f32 * 5., 18. - h / 2., 2.5, h),
-                1.25,
+                Rect::xywh(456. + i as f32 * 6., 21. - h / 2., 3., h),
+                1.5,
                 self.p.accent,
             );
         }
@@ -266,7 +327,7 @@ impl Canvas<'_> {
         .enumerate()
         {
             self.g.rounded(
-                Rect::xywh(306. + i as f32 * 8., 16., 4., 4.),
+                Rect::xywh(508. + i as f32 * 11., 19., 4., 4.),
                 2.,
                 color(rgb, if on { 1. } else { 0.23 }),
             );

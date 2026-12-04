@@ -1,4 +1,7 @@
-use crate::geometry::{radii, Rect, KAPPA};
+use crate::{
+    backdrop::{BackdropFrame, ScreenRect},
+    geometry::{radii, Rect, KAPPA},
+};
 use windows::{
     core::{w, Error, Interface, Result},
     Foundation::Numerics::Matrix3x2,
@@ -34,6 +37,13 @@ pub(crate) enum Font {
     Clock,
 }
 
+pub(crate) struct GlassStyle {
+    pub tint: D2D1_COLOR_F,
+    pub outline: D2D1_COLOR_F,
+    pub rim_top: D2D1_COLOR_F,
+    pub rim_bottom: D2D1_COLOR_F,
+}
+
 pub(crate) struct Graphics {
     pub ctx: ID2D1DeviceContext,
     pub factory: ID2D1Factory,
@@ -43,6 +53,7 @@ pub(crate) struct Graphics {
     wic: Option<IWICImagingFactory>,
     artwork: Option<ID2D1Bitmap1>,
     artwork_bytes: Vec<u8>,
+    backdrop: Option<(u64, ID2D1Bitmap1)>,
     swap: IDXGISwapChain1,
     _target: IDCompositionTarget,
     _composition: IDCompositionDevice,
@@ -115,6 +126,7 @@ impl Graphics {
             )?;
             ctx.SetTarget(&bitmap);
             ctx.SetDpi(dpi as f32, dpi as f32);
+            ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             ctx.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let factory = ctx.GetFactory()?;
             let brush = ctx.CreateSolidColorBrush(&color(0xF4F6FA, 1.), None)?;
@@ -172,6 +184,7 @@ impl Graphics {
                 wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok(),
                 artwork: None,
                 artwork_bytes: Vec::new(),
+                backdrop: None,
             })
         }
     }
@@ -195,9 +208,34 @@ impl Graphics {
         unsafe { self.swap.GetLastPresentCount().unwrap_or_default() }
     }
 
-    pub fn outline(&self, rect: Rect, geom: &NotchGeometry) -> Result<ID2D1PathGeometry> {
+    pub fn outline(
+        &self,
+        rect: Rect,
+        geom: &NotchGeometry,
+        tilt: f32,
+    ) -> Result<ID2D1PathGeometry> {
+        self.notch_path(rect, geom, tilt, true)
+    }
+
+    pub fn rim_outline(
+        &self,
+        rect: Rect,
+        geom: &NotchGeometry,
+        tilt: f32,
+    ) -> Result<ID2D1PathGeometry> {
+        self.notch_path(rect, geom, tilt, false)
+    }
+
+    fn notch_path(
+        &self,
+        rect: Rect,
+        geom: &NotchGeometry,
+        tilt: f32,
+        filled: bool,
+    ) -> Result<ID2D1PathGeometry> {
         let (ear, eh, corner, ch) = radii(rect, geom);
         let (l, r, t, b) = (rect.left, rect.right, rect.top, rect.bottom);
+        let (left_ear, right_ear) = (ear - tilt, ear + tilt);
         unsafe {
             let path = self.factory.CreatePathGeometry()?;
             let sink = path.Open()?;
@@ -208,10 +246,15 @@ impl Graphics {
                     point3: c,
                 })
             };
-            sink.BeginFigure(point(l - ear, t), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLine(point(r + ear, t));
+            if filled {
+                sink.BeginFigure(point(l - left_ear, t - 1.5), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(point(r + right_ear, t - 1.5));
+                sink.AddLine(point(r + right_ear, t));
+            } else {
+                sink.BeginFigure(point(r + right_ear, t), D2D1_FIGURE_BEGIN_HOLLOW);
+            }
             cubic(
-                point(r + ear * (1. - KAPPA), t),
+                point(r + right_ear * (1. - KAPPA), t),
                 point(r, t + eh * (1. - KAPPA)),
                 point(r, t + eh),
             );
@@ -230,28 +273,132 @@ impl Graphics {
             sink.AddLine(point(l, t + eh));
             cubic(
                 point(l, t + eh * (1. - KAPPA)),
-                point(l - ear * (1. - KAPPA), t),
-                point(l - ear, t),
+                point(l - left_ear * (1. - KAPPA), t),
+                point(l - left_ear, t),
             );
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.EndFigure(if filled {
+                D2D1_FIGURE_END_CLOSED
+            } else {
+                D2D1_FIGURE_END_OPEN
+            });
             sink.Close()?;
             Ok(path)
         }
     }
 
-    pub fn glass(
-        &self,
-        path: &ID2D1PathGeometry,
-        fill: D2D1_COLOR_F,
-        border: D2D1_COLOR_F,
-        hairline: f32,
-    ) {
-        unsafe {
-            self.brush.SetColor(&fill);
-            self.ctx.FillGeometry(path, &self.brush, None);
-            self.brush.SetColor(&border);
-            self.ctx.DrawGeometry(path, &self.brush, hairline, None);
+    pub fn update_backdrop(&mut self, frame: &BackdropFrame) -> Result<()> {
+        if self
+            .backdrop
+            .as_ref()
+            .is_some_and(|(seq, _)| *seq == frame.seq)
+        {
+            return Ok(());
         }
+        let size = D2D_SIZE_U {
+            width: frame.width,
+            height: frame.height,
+        };
+        let data = frame.bgra.as_ptr().cast();
+        let pitch = frame.width * 4;
+        unsafe {
+            if let Some((seq, bitmap)) = &mut self.backdrop {
+                if bitmap.GetPixelSize() == size {
+                    bitmap.CopyFromMemory(None, data, pitch)?;
+                    *seq = frame.seq;
+                    return Ok(());
+                }
+            }
+            let bitmap = self.ctx.CreateBitmap(
+                size,
+                Some(data),
+                pitch,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: COLOR_FORMAT,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                    ..Default::default()
+                },
+            )?;
+            self.backdrop = Some((frame.seq, bitmap));
+        }
+        Ok(())
+    }
+
+    pub fn glass_layered(
+        &self,
+        fill_path: &ID2D1PathGeometry,
+        rim_path: &ID2D1PathGeometry,
+        style: &GlassStyle,
+        bottom: f32,
+        dpi_scale: f32,
+        backdrop: Option<(u64, ScreenRect)>,
+    ) -> Result<()> {
+        let background = backdrop.and_then(|(requested, region)| {
+            let (seq, bitmap) = self.backdrop.as_ref()?;
+            (*seq == requested).then_some((bitmap, region))
+        });
+        let geometric_mask: ID2D1Geometry = fill_path.cast()?;
+        unsafe {
+            let stops = ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.ctx,
+                &[
+                    D2D1_GRADIENT_STOP {
+                        position: 0.,
+                        color: style.rim_top,
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.,
+                        color: style.rim_bottom,
+                    },
+                ],
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let rim = self.ctx.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: point(0., 0.),
+                    endPoint: point(0., bottom),
+                },
+                None,
+                &stops,
+            )?;
+            self.begin();
+            let mut tint = style.tint;
+            if let Some((bitmap, region)) = background {
+                let dest = d2rect(Rect::xywh(
+                    region.x as f32 / dpi_scale,
+                    region.y as f32 / dpi_scale,
+                    region.width as f32 / dpi_scale,
+                    region.height as f32 / dpi_scale,
+                ));
+                self.mask(&geometric_mask, 1.);
+                self.ctx.DrawBitmap(
+                    bitmap,
+                    Some(&dest),
+                    1.,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+                self.brush.SetColor(&tint);
+                self.ctx
+                    .FillRectangle(&D2D_RECT_F { top: -1.5, ..dest }, &self.brush);
+                self.pop();
+            } else {
+                tint.a = 1.;
+                self.brush.SetColor(&tint);
+                self.ctx.FillGeometry(fill_path, &self.brush, None);
+            }
+            self.brush.SetColor(&style.outline);
+            self.ctx
+                .DrawGeometry(rim_path, &self.brush, 1. / dpi_scale, None);
+            self.ctx
+                .DrawGeometry(rim_path, &rim, 0.65 / dpi_scale, None);
+        }
+        Ok(())
     }
 
     pub fn mask(&self, path: &ID2D1Geometry, opacity: f32) {

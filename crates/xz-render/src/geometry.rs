@@ -26,37 +26,52 @@ impl Rect {
 pub(crate) const KAPPA: f32 = 0.552_284_8;
 
 pub(crate) fn radii(rect: Rect, geom: &NotchGeometry) -> (f32, f32, f32, f32) {
-    let ear = geom.ear_radius;
+    let ear = geom.ear_radius.max(0.);
     let corner = geom.bottom_radius.min((rect.right - rect.left) / 2.);
     // Compress the vertical radii when the two curves meet in the shallow dormant state.
-    let squash = ((rect.bottom - rect.top) / (ear + corner)).min(1.);
+    let squash = ((rect.bottom - rect.top).max(0.) / (ear + corner).max(f32::EPSILON)).min(1.);
     (ear, ear * squash, corner, corner * squash)
 }
 
 pub fn point_in_notch(px: f32, py: f32, rect: Rect, geom: &NotchGeometry) -> bool {
+    point_in_tilted_notch(px, py, rect, geom, 0.)
+}
+
+pub(crate) fn point_in_tilted_notch(
+    px: f32,
+    py: f32,
+    rect: Rect,
+    geom: &NotchGeometry,
+    tilt: f32,
+) -> bool {
     let (ear, _, _, _) = radii(rect, geom);
     if !(rect.top..=rect.bottom).contains(&py)
-        || !(rect.left - ear..=rect.right + ear).contains(&px)
+        || !(rect.left - ear + tilt..=rect.right + ear + tilt).contains(&px)
     {
         return false;
     }
 
-    let left = left_edge(rect, geom, py);
-    (left..=rect.left + rect.right - left).contains(&px)
+    let (left, right) = horizontal_edges(rect, geom, py, tilt);
+    (left..=right).contains(&px)
 }
 
-pub(crate) fn left_edge(rect: Rect, geom: &NotchGeometry, y: f32) -> f32 {
+pub(crate) fn horizontal_edges(rect: Rect, geom: &NotchGeometry, y: f32, tilt: f32) -> (f32, f32) {
     let (ear, ear_height, corner, corner_height) = radii(rect, geom);
     let y = y - rect.top;
     let height = rect.bottom - rect.top;
-    let inset = if y < ear_height {
-        -ear * (1. - quarter_at_height(y / ear_height))
+    if y < ear_height || y == 0. {
+        let t = if ear_height > 0. { y / ear_height } else { 0. };
+        let reach = 1. - quarter_at_height(t);
+        (
+            rect.left - (ear - tilt) * reach,
+            rect.right + (ear + tilt) * reach,
+        )
     } else if y > height - corner_height {
-        corner * (1. - quarter_at_height((height - y) / corner_height))
+        let inset = corner * (1. - quarter_at_height((height - y) / corner_height));
+        (rect.left + inset, rect.right - inset)
     } else {
-        0.
-    };
-    rect.left + inset
+        (rect.left, rect.right)
+    }
 }
 
 // x on the same quarter-ellipse cubic used by Direct2D, where y runs from 0 to 1.
@@ -114,6 +129,15 @@ mod tests {
         assert!(point_in_notch(50., 10., rect, &geom));
         assert!(!point_in_notch(100., -0.01, rect, &geom));
         assert!(!point_in_notch(100., 40.01, rect, &geom));
+    }
+
+    #[test]
+    fn tilt_changes_only_the_ears() {
+        let (rect, geom) = geometry(40.);
+        assert_eq!(horizontal_edges(rect, &geom, 0., 2.5), (42.5, 162.5));
+        assert_eq!(horizontal_edges(rect, &geom, 10., 2.5), (50., 150.));
+        assert!(point_in_tilted_notch(162., 0., rect, &geom, 2.5));
+        assert!(!point_in_tilted_notch(41., 0., rect, &geom, 2.5));
     }
 
     #[test]
