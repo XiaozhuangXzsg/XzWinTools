@@ -2,7 +2,7 @@ use crate::{
     backdrop::{exclude_from_capture, BackdropWorker, LuminanceTracker, ScreenRect},
     dcomp::Graphics,
     geometry::{horizontal_edges, point_in_tilted_notch, Rect},
-    renderer::{self, Action, Frame, Hit},
+    renderer::{self, Action, Frame, Hit, Slot},
     NotchCallbacks, RenderWakeup, SharedPlugins,
 };
 use std::{
@@ -31,7 +31,7 @@ use windows::{
                 GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
             },
-            Input::KeyboardAndMouse::GetAsyncKeyState,
+            Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture},
             WindowsAndMessaging::*,
         },
     },
@@ -63,6 +63,9 @@ enum Event {
     Display,
     Wheel(i16),
     Click(i32, i32),
+    Move(i32, i32),
+    Release(i32, i32),
+    Cancel,
 }
 
 thread_local! {
@@ -124,8 +127,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
         }
         WM_LBUTTONDOWN => {
             let (x, y) = coords();
+            unsafe { SetCapture(hwnd) };
             queue(Event::Click(x, y));
             LRESULT(0)
+        }
+        WM_MOUSEMOVE if unsafe { GetCapture() } == hwnd => {
+            let (x, y) = coords();
+            queue(Event::Move(x, y));
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = coords();
+            queue(Event::Release(x, y));
+            if unsafe { GetCapture() } == hwnd {
+                let _ = unsafe { ReleaseCapture() };
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            queue(Event::Cancel);
+            unsafe { DefWindowProcW(hwnd, message, wp, lp) }
         }
         WM_MOUSEWHEEL => {
             queue(Event::Wheel((wp.0 >> 16) as i16));
@@ -513,6 +534,47 @@ struct Interaction {
     page: usize,
     wheel: i32,
     hits: Vec<Hit>,
+    edit_layout: bool,
+    drag: Option<Slot>,
+    drop_target: Option<Slot>,
+    pressed: Option<usize>,
+    press: [SpringChannel; 7],
+}
+
+fn drop_slot(hits: &[Hit], source: Slot, x: f32, y: f32) -> Option<Slot> {
+    hits.iter().find_map(|hit| {
+        let Action::Slot(target) = hit.action else {
+            return None;
+        };
+        if target == source || !hit.rect.contains(x, y) {
+            return None;
+        }
+        let eligible = match (source, target) {
+            (Slot::Tile(_), Slot::Tile(_)) => true,
+            (Slot::Column(a), Slot::Column(b)) => {
+                let r = hit.rect;
+                let depth = if a < b { x - r.left } else { r.right - x };
+                depth > 0.35 * (r.right - r.left)
+            }
+            _ => false,
+        };
+        eligible.then_some(target)
+    })
+}
+
+fn control_index(action: &Action, tiles: &[xz_core::QuickTileKind; 4]) -> Option<usize> {
+    use xz_core::QuickTileKind;
+    let kind = match action {
+        Action::Media(MediaCommand::Previous) => return Some(0),
+        Action::Media(MediaCommand::TogglePlayPause) => return Some(1),
+        Action::Media(MediaCommand::Next) => return Some(2),
+        Action::ToggleHover => QuickTileKind::HoverExpand,
+        Action::ToggleClickThrough => QuickTileKind::ClickThrough,
+        Action::Mute => QuickTileKind::Mute,
+        Action::Focus => QuickTileKind::FocusMode,
+        _ => return None,
+    };
+    tiles.iter().position(|k| *k == kind).map(|i| i + 3)
 }
 
 impl Interaction {
@@ -521,6 +583,10 @@ impl Interaction {
         let left_down = unsafe { GetAsyncKeyState(1) } < 0;
         let outside_click = !inside && left_down && !self.left_down;
         self.left_down = left_down;
+        if self.edit_layout {
+            self.leave = None;
+            return NotchState::ExpandedPanel;
+        }
         if s.state == NotchState::Dormant {
             self.leave = None;
             if inside && s.toggles.hover_expand && !s.toggles.focus_mode {
@@ -555,6 +621,42 @@ impl Interaction {
         cards: &[xz_core::PluginCardSnapshot],
     ) -> Effect {
         match event {
+            Event::Cancel => {
+                self.drag = None;
+                self.drop_target = None;
+                self.pressed = None;
+            }
+            Event::Move(x, y) | Event::Release(x, y) => {
+                self.drop_target = self.drag.and_then(|source| {
+                    drop_slot(
+                        &self.hits,
+                        source,
+                        x as f32 / pos.scale(),
+                        y as f32 / pos.scale(),
+                    )
+                });
+                if matches!(event, Event::Release(..)) {
+                    self.pressed = None;
+                    if let (Some(source), Some(target)) =
+                        (self.drag.take(), self.drop_target.take())
+                    {
+                        let mut config = s.config.clone();
+                        let layout = &mut config.personalization.home_layout;
+                        match (source, target) {
+                            (Slot::Column(a), Slot::Column(b)) => layout.columns.swap(a, b),
+                            (Slot::Tile(a), Slot::Tile(b)) => layout.quick_tiles.swap(a, b),
+                            _ => return Effect::None,
+                        }
+                        match xz_core::save_config(&config) {
+                            Ok(()) => {
+                                s.config = config;
+                                environment::broadcast_reload_config();
+                            }
+                            Err(error) => eprintln!("XzIsland layout save failed: {error}"),
+                        }
+                    }
+                }
+            }
             Event::Wheel(delta) => {
                 self.wheel += i32::from(delta);
                 let steps = self.wheel / 120;
@@ -582,8 +684,16 @@ impl Interaction {
             Event::Click(x, y) => {
                 let (x, y) = (x as f32 / pos.scale(), y as f32 / pos.scale());
                 if let Some(hit) = self.hits.iter().find(|hit| hit.rect.contains(x, y)) {
+                    self.pressed = control_index(
+                        &hit.action,
+                        &s.config.personalization.home_layout.quick_tiles,
+                    );
+                    if let Some(i) = self.pressed {
+                        self.press[i].velocity = if i < 3 { -430. } else { -320. };
+                    }
                     match &hit.action {
                         Action::Tab(tab) => {
+                            self.edit_layout &= *tab == xz_core::NotchTab::Home;
                             s.active_tab = *tab;
                             self.page = 0;
                             self.hits.clear();
@@ -595,21 +705,20 @@ impl Interaction {
                                 .min(renderer::pages(s, cards) - 1);
                             self.hits.clear();
                         }
-                        Action::Plugin(id) => {
-                            s.active_tab = xz_core::NotchTab::Plugins;
-                            let mut page = 0;
+                        Action::Layout => {
+                            self.edit_layout = !self.edit_layout;
+                            s.active_tab = xz_core::NotchTab::Home;
                             self.page = 0;
-                            for card in cards.iter().filter(|card| {
-                                card.enabled && card.manifest.surfaces.expanded.enabled
-                            }) {
-                                if card.manifest.id == *id {
-                                    self.page = page;
-                                    break;
-                                }
-                                page += card.nodes.len().max(1).div_ceil(4);
-                            }
                             self.hits.clear();
                         }
+                        Action::Collapse => {
+                            self.edit_layout = false;
+                            self.hover = None;
+                            s.state = NotchState::Dormant;
+                            self.hits.clear();
+                        }
+                        Action::Slot(slot) if self.edit_layout => self.drag = Some(*slot),
+                        Action::Slot(_) => {}
                         Action::Pin => s.toggles.pinned = !s.toggles.pinned,
                         Action::Settings => return Effect::Settings,
                         Action::Media(cmd) => return Effect::Media(*cmd),
@@ -682,7 +791,32 @@ fn pump() -> Option<Vec<Event>> {
     Some(EVENTS.with_borrow_mut(std::mem::take))
 }
 
-fn snapshot_for_render(s: &RuntimeSnapshot) -> RuntimeSnapshot {
+fn snapshot_for_render(s: &RuntimeSnapshot, content: NotchState) -> RuntimeSnapshot {
+    use xz_core::{HoverCycleView, NotchTab};
+    let clipboard_count = match (content, s.active_tab, s.hover_view) {
+        (NotchState::ExpandedPanel, NotchTab::Clipboard, _) => s.clipboard.len(),
+        (NotchState::HoverPeek, _, HoverCycleView::Clipboard) => 1,
+        _ => 0,
+    };
+    let notifications = match (content, s.active_tab) {
+        (NotchState::ExpandedPanel, NotchTab::Notifications) => s.notifications.clone(),
+        (NotchState::ExpandedPanel, _) => Vec::new(),
+        _ => {
+            // Peek displays the latest title and a single unread indicator.
+            let mut visible = Vec::new();
+            if let Some(first) = s.notifications.first() {
+                visible.push(xz_core::NotificationEntry {
+                    title: first.title.clone(),
+                    read: s.notifications.iter().all(|n| n.read),
+                    id: String::new(),
+                    app_name: String::new(),
+                    body: String::new(),
+                    timestamp_ms: first.timestamp_ms,
+                });
+            }
+            visible
+        }
+    };
     RuntimeSnapshot {
         config: s.config.clone(),
         state: s.state,
@@ -696,17 +830,18 @@ fn snapshot_for_render(s: &RuntimeSnapshot) -> RuntimeSnapshot {
             is_playing: s.media.is_playing,
             title: s.media.title.clone(),
             artist: s.media.artist.clone(),
-            album: s.media.album.clone(),
-            source_app: s.media.source_app.clone(),
+            album: String::new(),
+            source_app: String::new(),
             duration_sec: s.media.duration_sec,
             position_sec: s.media.position_sec,
             thumbnail_bytes: Vec::new(),
         },
         system: s.system.clone(),
-        notifications: s.notifications.clone(),
+        notifications,
         clipboard: s
             .clipboard
             .iter()
+            .take(clipboard_count)
             .map(|entry| xz_core::ClipboardEntry {
                 id: entry.id.clone(),
                 text: entry.text.chars().take(300).collect(),
@@ -753,6 +888,11 @@ pub(crate) fn run(
         page: 0,
         wheel: 0,
         hits: Vec::new(),
+        edit_layout: false,
+        drag: None,
+        drop_target: None,
+        pressed: None,
+        press: std::array::from_fn(|_| SpringChannel::new(100.)),
     };
     let start = Instant::now();
     let (mut last_step, mut last_draw, mut next_display) = (start, None::<Instant>, start);
@@ -761,6 +901,9 @@ pub(crate) fn run(
     let mut last_activity = (false, false);
     let mut glow_since = None;
     let mut waveform: [SpringChannel; 6] = std::array::from_fn(|_| SpringChannel::new(0.));
+    let mut trim_pending = false;
+    let mut tab_slide = SpringChannel::new(0.);
+    let mut telemetry: [SpringChannel; 2] = std::array::from_fn(|_| SpringChannel::new(0.));
     let mut dirty = true;
     let mut next_frame = start;
 
@@ -771,9 +914,18 @@ pub(crate) fn run(
         let mut force_geometry = false;
         for event in events {
             match event {
+                Event::Wheel(_) if frame_state == NotchState::Dormant => continue,
+                Event::Move(..) if interaction.drag.is_none() => continue,
+                Event::Release(..) | Event::Cancel
+                    if interaction.drag.is_none() && interaction.pressed.is_none() =>
+                {
+                    continue
+                }
                 Event::Wake(RenderWakeup::Shutdown) => return Ok(()),
                 Event::Wake(RenderWakeup::ReloadConfig | RenderWakeup::ReloadPlugins) => {
                     if matches!(event, Event::Wake(RenderWakeup::ReloadConfig)) {
+                        interaction.drag = None;
+                        interaction.drop_target = None;
                         runtime_lock(&runtime)?.config = xz_core::load_config();
                         inspect_display = true;
                         force_geometry = true;
@@ -861,6 +1013,10 @@ pub(crate) fn run(
             s.state = if hidden {
                 s.toggles.pinned = false;
                 interaction.hover = None;
+                interaction.edit_layout = false;
+                interaction.drag = None;
+                interaction.drop_target = None;
+                interaction.pressed = None;
                 NotchState::Dormant
             } else if paused {
                 s.state
@@ -895,7 +1051,14 @@ pub(crate) fn run(
             let budget = FramePacer::compute_budget(
                 &s.config.performance,
                 s.state,
-                animator.is_animating(),
+                animator.is_animating()
+                    || (s.state == NotchState::ExpandedPanel
+                        && interaction
+                            .press
+                            .iter()
+                            .chain(&telemetry)
+                            .chain(std::iter::once(&tab_slide))
+                            .any(SpringChannel::is_moving)),
                 active.0,
                 placement.refresh,
                 s.fullscreen_active,
@@ -930,7 +1093,8 @@ pub(crate) fn run(
             luminance.suspend();
             last_sample = None;
             last_region = blur_region;
-            dirty = true;
+            // The settled Dormant frame already omitted the capture before entering sleep.
+            dirty |= blur_region.is_some() || content_state != NotchState::Dormant;
         }
         if theme != ThemeMode::Auto {
             luminance.suspend();
@@ -987,6 +1151,16 @@ pub(crate) fn run(
             FrameBudget::Interval(interval) => Some(interval),
         };
         let sleeping = hidden || paused || interval.is_none();
+        if state != NotchState::Dormant || animator.is_animating() {
+            trim_pending = true;
+        } else if sleeping && trim_pending {
+            backdrop.configure(None, downscale, false);
+            if let Some(g) = graphics.as_mut() {
+                g.release_backdrop();
+            }
+            environment::trim_working_set();
+            trim_pending = false;
+        }
         if sleeping {
             let mut s = runtime_lock(&runtime)?;
             s.perf.sleeping = true;
@@ -1000,7 +1174,7 @@ pub(crate) fn run(
             let dt = now.duration_since(last_step).as_secs_f32();
             animator.step(dt);
             let shape = placement.shape(&animator, motion);
-            if content_state == NotchState::HoverPeek {
+            if content_state != NotchState::Dormant {
                 let phase = (now - start).as_secs_f32();
                 for (i, bar) in waveform.iter_mut().enumerate() {
                     bar.target = if last_activity.0 {
@@ -1015,7 +1189,51 @@ pub(crate) fn run(
             if !animator.is_animating() && state == NotchState::Dormant {
                 content_state = state;
             }
+            let hovered = interaction
+                .hits
+                .iter()
+                .find(|h| h.rect.contains(x, y))
+                .map(|h| &h.action);
+            if content_state == NotchState::ExpandedPanel {
+                let s = runtime_lock(&runtime)?;
+                tab_slide.target = s.active_tab as u8 as f32 * 100.;
+                telemetry[0].target = s.system.cpu_percent;
+                telemetry[1].target = f32::from(s.system.volume_percent);
+                let hover_control = hovered.and_then(|h| {
+                    control_index(h, &s.config.personalization.home_layout.quick_tiles)
+                });
+                for (i, channel) in interaction.press.iter_mut().enumerate() {
+                    channel.target = if interaction.pressed == Some(i) {
+                        if i < 3 {
+                            92.
+                        } else {
+                            94.
+                        }
+                    } else if hover_control == Some(i) {
+                        102.
+                    } else {
+                        100.
+                    };
+                }
+                for ch in std::iter::once(&mut tab_slide)
+                    .chain(telemetry.iter_mut())
+                    .chain(interaction.press.iter_mut())
+                {
+                    if motion {
+                        ch.step_tuned(dt, 500., 0.83);
+                    } else {
+                        ch.value = ch.target;
+                        ch.velocity = 0.;
+                    }
+                }
+            }
             let frame = Frame {
+                edit_layout: interaction.edit_layout,
+                drop_target: interaction.drop_target,
+                handle_hover: matches!(hovered, Some(Action::Collapse)),
+                tab_slide: tab_slide.value / 100.,
+                telemetry: std::array::from_fn(|i| (telemetry[i].value / 100.).clamp(0., 1.)),
+                press: std::array::from_fn(|i| interaction.press[i].value / 100.),
                 state: content_state,
                 bounds: shape.bounds,
                 opacity: animator.content_opacity.value,
@@ -1047,16 +1265,16 @@ pub(crate) fn run(
                             && s.active_tab == xz_core::NotchTab::Home);
                     let artwork = (show_art && g.artwork_changed(&s.media.thumbnail_bytes))
                         .then(|| s.media.thumbnail_bytes.clone());
-                    (snapshot_for_render(&s), artwork)
+                    (snapshot_for_render(&s, frame.state), artwork)
                 };
                 if let Some(artwork) = artwork {
                     g.update_artwork(&artwork);
                 }
                 let sample = {
                     let capture = backdrop.frame.lock().unwrap();
-                    if let Some(sample) =
-                        capture.as_ref().filter(|f| Some(f.region()) == blur_region)
-                    {
+                    if let Some(sample) = capture.as_ref().filter(|f| {
+                        frame.state != NotchState::Dormant && Some(f.region()) == blur_region
+                    }) {
                         g.update_backdrop(sample)?;
                         let region = sample.region();
                         Some((
@@ -1180,6 +1398,35 @@ mod tests {
     };
 
     #[test]
+    fn drop_requires_directional_card_depth_and_matching_slot_kind() {
+        let hits = [
+            Hit {
+                action: Action::Slot(Slot::Tile(1)),
+                rect: Rect::xywh(125., 30., 40., 40.),
+            },
+            Hit {
+                action: Action::Slot(Slot::Column(1)),
+                rect: Rect::xywh(100., 20., 100., 100.),
+            },
+        ];
+        assert_eq!(drop_slot(&hits, Slot::Column(0), 135., 40.), None);
+        assert_eq!(
+            drop_slot(&hits, Slot::Column(0), 136., 40.),
+            Some(Slot::Column(1))
+        );
+        assert_eq!(drop_slot(&hits, Slot::Column(2), 165., 40.), None);
+        assert_eq!(
+            drop_slot(&hits, Slot::Column(2), 164., 40.),
+            Some(Slot::Column(1))
+        );
+        assert_eq!(
+            drop_slot(&hits, Slot::Tile(0), 135., 40.),
+            Some(Slot::Tile(1))
+        );
+        assert_eq!(drop_slot(&hits, Slot::Tile(0), 180., 40.), None);
+    }
+
+    #[test]
     #[ignore = "opens a topmost window and requires an interactive Windows desktop"]
     fn composition_window_presents_handles_clicks_and_returns_to_idle() {
         let mut config = xz_core::AppConfig::default();
@@ -1290,8 +1537,7 @@ mod tests {
         let host = Host::create(pos)?;
         let mut graphics = Graphics::new(host.hwnd, pos.width as u32, pos.height as u32, pos.dpi)?;
         let shape = pos.shape(&NotchAnimator::new(&snapshot.config.personalization), false);
-        let fill = graphics.outline(shape.bounds, &shape.geom, 0.)?;
-        let rim = graphics.rim_outline(shape.bounds, &shape.geom, 0.)?;
+        let (fill, rim) = graphics.shell_paths(shape.bounds, &shape.geom, 0.)?;
         let mut sample = BackdropFrame {
             seq: 1,
             width: 4,

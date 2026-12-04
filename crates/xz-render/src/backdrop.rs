@@ -129,8 +129,13 @@ fn capture_loop(control: &Control, output: &Mutex<Option<BackdropFrame>>) {
     let mut settings = control.settings.lock().unwrap();
     let mut last_start: Option<Instant> = None;
     let mut seq = 0;
+    let mut scratch = Vec::new();
+    let mut pixels = Vec::new();
     while !settings.shutdown {
         let Some(capture) = settings.capture else {
+            // Release the blur pass buffer while the desktop sampler sleeps.
+            scratch = Vec::new();
+            pixels = Vec::new();
             settings = control.wake.wait(settings).unwrap();
             continue;
         };
@@ -147,15 +152,23 @@ fn capture_loop(control: &Control, output: &Mutex<Option<BackdropFrame>>) {
         last_start = Some(now);
         drop(settings);
         seq += 1;
-        let frame = capture_frame(capture, seq);
+        let frame = capture_frame(capture, seq, &mut pixels, &mut scratch);
         settings = control.settings.lock().unwrap();
         if !settings.shutdown && settings.generation == generation {
-            *output.lock().unwrap() = frame;
+            let old = std::mem::replace(&mut *output.lock().unwrap(), frame);
+            if let Some(old) = old {
+                pixels = old.bgra;
+            }
         }
     }
 }
 
-fn capture_frame(capture: Capture, seq: u64) -> Option<BackdropFrame> {
+fn capture_frame(
+    capture: Capture,
+    seq: u64,
+    bgra: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> Option<BackdropFrame> {
     let ScreenRect {
         x,
         y,
@@ -167,13 +180,13 @@ fn capture_frame(capture: Capture, seq: u64) -> Option<BackdropFrame> {
     if width == 0 || height == 0 {
         return None;
     }
-    let mut bgra = grab_tiny(capture.region, width, height)?;
+    grab_tiny(capture.region, width, height, bgra)?;
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
-    let mut scratch = vec![0; bgra.len()];
-    box_blur(&bgra, &mut scratch, width as usize, height as usize);
-    box_blur(&scratch, &mut bgra, width as usize, height as usize);
+    scratch.resize(bgra.len(), 0);
+    box_blur(bgra, scratch, width as usize, height as usize);
+    box_blur(scratch, bgra, width as usize, height as usize);
     let luminance = bgra
         .as_chunks::<4>()
         .0
@@ -189,12 +202,12 @@ fn capture_frame(capture: Capture, seq: u64) -> Option<BackdropFrame> {
         screen_y: y,
         screen_w,
         screen_h,
-        bgra,
+        bgra: std::mem::take(bgra),
         luminance,
     })
 }
 
-fn grab_tiny(region: ScreenRect, width: u32, height: u32) -> Option<Vec<u8>> {
+fn grab_tiny(region: ScreenRect, width: u32, height: u32, pixels: &mut Vec<u8>) -> Option<()> {
     unsafe {
         let desktop = GetDC(None);
         if desktop.is_invalid() {
@@ -204,7 +217,7 @@ fn grab_tiny(region: ScreenRect, width: u32, height: u32) -> Option<Vec<u8>> {
         let pixels = if memory.is_invalid() {
             None
         } else {
-            let capture = read_dib(desktop, memory, region, width, height);
+            let capture = read_dib(desktop, memory, region, width, height, pixels);
             let _ = DeleteDC(memory);
             capture
         };
@@ -219,7 +232,8 @@ unsafe fn read_dib(
     region: ScreenRect,
     width: u32,
     height: u32,
-) -> Option<Vec<u8>> {
+    buffer: &mut Vec<u8>,
+) -> Option<()> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -263,8 +277,11 @@ unsafe fn read_dib(
             .as_bool()
             && GdiFlush().as_bool();
         let pixels = sampled.then(|| {
-            std::slice::from_raw_parts(bits.cast::<u8>(), width as usize * height as usize * 4)
-                .to_vec()
+            buffer.clear();
+            buffer.extend_from_slice(std::slice::from_raw_parts(
+                bits.cast::<u8>(),
+                width as usize * height as usize * 4,
+            ));
         });
         SelectObject(memory, old);
         pixels
@@ -355,6 +372,40 @@ impl LuminanceTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stopping_capture_discards_frame_and_invalidates_inflight_generation() {
+        let worker = BackdropWorker {
+            control: Arc::default(),
+            frame: Arc::default(),
+            thread: None,
+        };
+        let region = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 12,
+        };
+        worker.configure(Some(region), 12, false);
+        let generation = worker.control.settings.lock().unwrap().generation;
+        *worker.frame.lock().unwrap() = Some(BackdropFrame {
+            seq: 1,
+            width: 1,
+            height: 1,
+            screen_x: 0,
+            screen_y: 0,
+            screen_w: 12,
+            screen_h: 12,
+            bgra: vec![0; 4],
+            luminance: 0.,
+        });
+        worker.configure(None, 12, false);
+        assert!(worker.frame.lock().unwrap().is_none());
+        assert_ne!(
+            worker.control.settings.lock().unwrap().generation,
+            generation
+        );
+    }
 
     #[test]
     fn two_box_passes_soften_an_impulse_with_clamped_edges() {
