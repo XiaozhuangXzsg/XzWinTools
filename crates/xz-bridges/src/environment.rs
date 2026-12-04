@@ -24,6 +24,25 @@ pub fn set_autostart(_: bool) -> Result<(), String> {
 #[cfg(not(windows))]
 pub fn broadcast_reload_config() {}
 
+#[cfg(not(windows))]
+pub struct SingleInstanceGuard;
+
+#[cfg(not(windows))]
+pub fn acquire_single_instance(_: &str) -> Option<SingleInstanceGuard> {
+    Some(SingleInstanceGuard)
+}
+
+#[cfg(not(windows))]
+pub fn focus_window_by_title(_: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn apply_settings_window_backdrop(_: &str, _: bool) {}
+
+#[cfg(not(windows))]
+pub fn trim_working_set() {}
+
 #[cfg(any(windows, test))]
 fn refresh_rate(frequency: Option<u32>) -> u32 {
     frequency
@@ -45,9 +64,15 @@ mod native {
     use windows::{
         core::{w, PCWSTR},
         Win32::{
-            Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, RECT, WPARAM},
+            Foundation::{
+                CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+                HANDLE, HWND, LPARAM, RECT, WPARAM,
+            },
             Graphics::{
-                Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS},
+                Dwm::{
+                    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
+                    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                },
                 Gdi::{
                     EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW,
                     ENUM_CURRENT_SETTINGS, MONITORINFO, MONITOR_DEFAULTTONULL,
@@ -55,21 +80,94 @@ mod native {
             },
             System::{
                 Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+                ProcessStatus::K32EmptyWorkingSet,
                 Registry::{
                     RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
                     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ,
                 },
-                Threading::GetCurrentProcessId,
+                Threading::{GetCurrentProcess, GetCurrentProcessId},
             },
             UI::{
                 Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN},
                 WindowsAndMessaging::{
-                    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-                    PostMessageW, RegisterWindowMessageW, HWND_BROADCAST,
+                    FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect,
+                    GetWindowThreadProcessId, PostMessageW, RegisterWindowMessageW,
+                    SetForegroundWindow, ShowWindow, HWND_BROADCAST, SW_RESTORE,
                 },
             },
         },
     };
+
+    // windows 0.58 requires Win32_Security for its wrapper even with null attributes.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(
+            mutex_attributes: *const std::ffi::c_void,
+            initial_owner: BOOL,
+            name: PCWSTR,
+        ) -> HANDLE;
+    }
+
+    pub struct SingleInstanceGuard {
+        handle: HANDLE,
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseHandle(self.handle) };
+        }
+    }
+
+    pub fn acquire_single_instance(name: &str) -> Option<SingleInstanceGuard> {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), false.into(), PCWSTR(wide.as_ptr())) };
+        let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if handle.is_invalid() {
+            return None;
+        }
+        (!already_exists).then_some(SingleInstanceGuard { handle })
+    }
+
+    fn find_window_by_title(title: &str) -> Option<HWND> {
+        let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) }
+            .ok()
+            .filter(|hwnd| !hwnd.is_invalid())
+    }
+
+    pub fn focus_window_by_title(title: &str) -> bool {
+        let Some(hwnd) = find_window_by_title(title) else {
+            return false;
+        };
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    }
+
+    pub fn apply_settings_window_backdrop(title: &str, mica: bool) {
+        let Some(hwnd) = find_window_by_title(title) else {
+            return;
+        };
+        for (attribute, value) in [
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, 1i32),
+            (DWMWA_SYSTEMBACKDROP_TYPE, if mica { 2i32 } else { 1i32 }),
+        ] {
+            let _ = unsafe {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    attribute,
+                    (&raw const value).cast(),
+                    size_of::<i32>() as u32,
+                )
+            };
+        }
+    }
+
+    pub fn trim_working_set() {
+        let _ = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
+    }
 
     pub fn is_fullscreen_active() -> bool {
         unsafe {
@@ -207,6 +305,16 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_is_exclusive_until_guard_drops() {
+        let name = format!(r"Local\XzIsland.SingleInstance.Test.{}", std::process::id());
+        let guard = acquire_single_instance(&name).expect("first acquisition should succeed");
+        assert!(acquire_single_instance(&name).is_none());
+        drop(guard);
+        assert!(acquire_single_instance(&name).is_some());
+    }
 
     #[test]
     fn refresh_rate_handles_unavailable_and_extreme_modes() {

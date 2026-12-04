@@ -11,6 +11,73 @@ pub enum ThemeMode {
     Light,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SettingsUiTheme {
+    #[default]
+    ObsidianGlass,
+    FluentMica,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HomeModuleKind {
+    Media,
+    ClockTelemetry,
+    QuickTiles,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum QuickTileKind {
+    HoverExpand,
+    ClickThrough,
+    Mute,
+    FocusMode,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct HomeLayoutConfig {
+    pub columns: [HomeModuleKind; 3],
+    pub quick_tiles: [QuickTileKind; 4],
+}
+
+impl Default for HomeLayoutConfig {
+    fn default() -> Self {
+        Self {
+            columns: [
+                HomeModuleKind::Media,
+                HomeModuleKind::ClockTelemetry,
+                HomeModuleKind::QuickTiles,
+            ],
+            quick_tiles: [
+                QuickTileKind::HoverExpand,
+                QuickTileKind::ClickThrough,
+                QuickTileKind::Mute,
+                QuickTileKind::FocusMode,
+            ],
+        }
+    }
+}
+
+impl HomeLayoutConfig {
+    pub fn sanitize(&mut self) {
+        let defaults = Self::default();
+        fill_duplicate_slots(&mut self.columns, defaults.columns);
+        fill_duplicate_slots(&mut self.quick_tiles, defaults.quick_tiles);
+    }
+}
+
+fn fill_duplicate_slots<T: Copy + Eq, const N: usize>(slots: &mut [T; N], defaults: [T; N]) {
+    let original = *slots;
+    let duplicates = (0..N).filter(|&index| original[..index].contains(&original[index]));
+    let missing = defaults.into_iter().filter(|item| !original.contains(item));
+    for (index, item) in duplicates.zip(missing) {
+        slots[index] = item;
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MonitorStrategy {
@@ -70,6 +137,10 @@ pub struct PersonalizationConfig {
     pub accent_hex: String,
     pub enable_wheel_cycle: bool,
     pub peek_on_activity: bool,
+    #[serde(default)]
+    pub settings_ui_theme: SettingsUiTheme,
+    #[serde(default)]
+    pub home_layout: HomeLayoutConfig,
 }
 
 fn default_island_width() -> f32 {
@@ -93,7 +164,7 @@ impl Default for PersonalizationConfig {
             hover_width: default_island_width(),
             hover_height: 42.0,
             expanded_width: default_island_width(),
-            expanded_height: 308.0,
+            expanded_height: 276.0,
             ear_radius: 16.0,
             bottom_radius: 24.0,
             hover_delay_ms: 120,
@@ -103,6 +174,8 @@ impl Default for PersonalizationConfig {
             accent_hex: "#3B82F6".to_string(),
             enable_wheel_cycle: true,
             peek_on_activity: true,
+            settings_ui_theme: SettingsUiTheme::default(),
+            home_layout: HomeLayoutConfig::default(),
         }
     }
 }
@@ -182,6 +255,7 @@ impl AppConfig {
         p.hover_delay_ms = p.hover_delay_ms.min(500);
         p.collapse_delay_ms = p.collapse_delay_ms.clamp(120, 2000);
         p.glass_opacity = p.glass_opacity.clamp(0.35, 0.98);
+        p.home_layout.sanitize();
 
         if let FpsMode::Manual(fps) = self.performance.fps_mode {
             self.performance.fps_mode = FpsMode::Manual(fps.clamp(24, 240));
@@ -268,6 +342,71 @@ mod tests {
                 config
             );
         }
+    }
+
+    #[test]
+    fn settings_theme_and_home_layout_round_trip_as_kebab_case() {
+        use HomeModuleKind::*;
+        use QuickTileKind::*;
+
+        let columns = [QuickTiles, Media, ClockTelemetry];
+        let quick_tiles = [FocusMode, Mute, HoverExpand, ClickThrough];
+        for (theme, name) in [
+            (SettingsUiTheme::ObsidianGlass, "obsidian-glass"),
+            (SettingsUiTheme::FluentMica, "fluent-mica"),
+        ] {
+            let mut config = AppConfig::default();
+            config.personalization.settings_ui_theme = theme;
+            config.personalization.home_layout = HomeLayoutConfig {
+                columns,
+                quick_tiles,
+            };
+            let raw = toml::to_string(&config).unwrap();
+            assert!(raw.contains(&format!("settings_ui_theme = \"{name}\"")));
+            assert!(raw.contains("columns = [\"quick-tiles\", \"media\", \"clock-telemetry\"]"));
+            assert!(raw.contains(
+                "quick_tiles = [\"focus-mode\", \"mute\", \"hover-expand\", \"click-through\"]"
+            ));
+            assert_eq!(toml::from_str::<AppConfig>(&raw).unwrap(), config);
+        }
+    }
+
+    #[test]
+    fn sanitize_replaces_duplicate_slots_in_default_order() {
+        use HomeModuleKind::*;
+        use QuickTileKind::*;
+
+        let mut config = AppConfig::default();
+        config.personalization.home_layout = HomeLayoutConfig {
+            columns: [ClockTelemetry, ClockTelemetry, Media],
+            quick_tiles: [FocusMode, FocusMode, FocusMode, HoverExpand],
+        };
+        config.sanitize();
+        let expected = HomeLayoutConfig {
+            columns: [ClockTelemetry, QuickTiles, Media],
+            quick_tiles: [FocusMode, ClickThrough, Mute, HoverExpand],
+        };
+        assert_eq!(config.personalization.home_layout, expected);
+        config.personalization.home_layout.sanitize();
+        assert_eq!(config.personalization.home_layout, expected);
+    }
+
+    #[test]
+    fn legacy_personalization_defaults_to_the_new_theme_and_layout() {
+        use HomeModuleKind::*;
+        use QuickTileKind::*;
+
+        let config: AppConfig =
+            toml::from_str("[personalization]\ntheme_mode = \"light\"").unwrap();
+        let p = config.personalization;
+        assert_eq!(p.theme_mode, ThemeMode::Light);
+        assert_eq!(p.settings_ui_theme, SettingsUiTheme::ObsidianGlass);
+        assert_eq!(p.home_layout.columns, [Media, ClockTelemetry, QuickTiles]);
+        assert_eq!(
+            p.home_layout.quick_tiles,
+            [HoverExpand, ClickThrough, Mute, FocusMode]
+        );
+        assert_eq!(p.expanded_height, 276.0);
     }
 
     #[test]
