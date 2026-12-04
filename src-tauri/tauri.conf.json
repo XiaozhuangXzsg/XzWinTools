@@ -1,0 +1,35 @@
+{
+  "productName": "XzIsland",
+  "version": "0.1.0",
+  "identifier": "com.xzisland.desktop",
+  "build": {
+    "devUrl": "http://127.0.0.1:5173",
+    "frontendDist": "../apps/shell/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "island-main",
+        "title": "XzIsland",
+        "width": 520,
+        "height": 260,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "shadow": false,
+        "visible": false,
+        "focus": false,
+        "focusable": false
+      }
+    ]
+  },
+  "bundle": {
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ]
+  }
+}
