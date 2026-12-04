@@ -4,16 +4,17 @@ use std::sync::{
 };
 
 use tray_icon::{
-    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+    menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
 };
-use xz_core::{load_config, save_config, FpsMode};
+use xz_core::{load_config, save_config, FpsMode, ThemeMode};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TrayCommand {
     OpenSettings,
     ToggleIsland,
     ReloadPlugins,
+    SetTheme(ThemeMode),
     SetAutoFps,
     SetManualFps(u32),
     Exit,
@@ -35,6 +36,11 @@ pub struct TrayController {
     open_settings_id: tray_icon::menu::MenuId,
     toggle_island_id: tray_icon::menu::MenuId,
     reload_plugins_id: tray_icon::menu::MenuId,
+    theme_auto_id: tray_icon::menu::MenuId,
+    theme_pure_black_id: tray_icon::menu::MenuId,
+    theme_pure_black_glass_id: tray_icon::menu::MenuId,
+    theme_dark_id: tray_icon::menu::MenuId,
+    theme_light_id: tray_icon::menu::MenuId,
     fps_auto_id: tray_icon::menu::MenuId,
     fps_60_id: tray_icon::menu::MenuId,
     fps_120_id: tray_icon::menu::MenuId,
@@ -51,12 +57,34 @@ impl TrayController {
         let open_settings = MenuItem::new("打开 XzIsland 设置中心", true, None);
         let toggle_island = MenuItem::new("显示 / 隐藏灵动岛", true, None);
         let reload_plugins = MenuItem::new("热重载插件", true, None);
+
+        let theme_menu = Submenu::new("主题材质", true);
+        let theme_auto = MenuItem::new("自动适应 (亮度滞回)", true, None);
+        let theme_pure_black = MenuItem::new("纯黑物理刘海 (#000000)", true, None);
+        let theme_pure_black_glass = MenuItem::new("暗夜纯黑毛玻璃", true, None);
+        let theme_dark = MenuItem::new("深色毛玻璃 (Wisland Dark)", true, None);
+        let theme_light = MenuItem::new("浅色毛玻璃 (Wisland Light)", true, None);
+        theme_menu
+            .append_items(&[
+                &theme_auto,
+                &theme_pure_black,
+                &theme_pure_black_glass,
+                &theme_dark,
+                &theme_light,
+            ])
+            .map_err(|e| format!("Failed to build theme submenu: {e}"))?;
+
+        let fps_menu = Submenu::new("帧率调度", true);
+        let fps_auto = MenuItem::new("智能自适应 (0–240Hz)", true, None);
+        let fps_60 = MenuItem::new("手动锁定 60 FPS", true, None);
+        let fps_120 = MenuItem::new("手动锁定 120 FPS", true, None);
+        let fps_144 = MenuItem::new("手动锁定 144 FPS", true, None);
+        let fps_240 = MenuItem::new("手动锁定 240 FPS", true, None);
+        fps_menu
+            .append_items(&[&fps_auto, &fps_60, &fps_120, &fps_144, &fps_240])
+            .map_err(|e| format!("Failed to build fps submenu: {e}"))?;
+
         let sep1 = PredefinedMenuItem::separator();
-        let fps_auto = MenuItem::new("帧率：智能自适应 (0–240Hz)", true, None);
-        let fps_60 = MenuItem::new("帧率：手动锁定 60 FPS", true, None);
-        let fps_120 = MenuItem::new("帧率：手动锁定 120 FPS", true, None);
-        let fps_144 = MenuItem::new("帧率：手动锁定 144 FPS", true, None);
-        let fps_240 = MenuItem::new("帧率：手动锁定 240 FPS", true, None);
         let sep2 = PredefinedMenuItem::separator();
         let exit = MenuItem::new("退出 XzIsland", true, None);
 
@@ -65,11 +93,8 @@ impl TrayController {
             &toggle_island,
             &reload_plugins,
             &sep1,
-            &fps_auto,
-            &fps_60,
-            &fps_120,
-            &fps_144,
-            &fps_240,
+            &theme_menu,
+            &fps_menu,
             &sep2,
             &exit,
         ])
@@ -87,6 +112,11 @@ impl TrayController {
             open_settings_id: open_settings.id().clone(),
             toggle_island_id: toggle_island.id().clone(),
             reload_plugins_id: reload_plugins.id().clone(),
+            theme_auto_id: theme_auto.id().clone(),
+            theme_pure_black_id: theme_pure_black.id().clone(),
+            theme_pure_black_glass_id: theme_pure_black_glass.id().clone(),
+            theme_dark_id: theme_dark.id().clone(),
+            theme_light_id: theme_light.id().clone(),
             fps_auto_id: fps_auto.id().clone(),
             fps_60_id: fps_60.id().clone(),
             fps_120_id: fps_120.id().clone(),
@@ -117,6 +147,21 @@ impl TrayController {
             if id == self.reload_plugins_id {
                 return Some(TrayCommand::ReloadPlugins);
             }
+            if id == self.theme_auto_id {
+                return Some(TrayCommand::SetTheme(ThemeMode::Auto));
+            }
+            if id == self.theme_pure_black_id {
+                return Some(TrayCommand::SetTheme(ThemeMode::PureBlack));
+            }
+            if id == self.theme_pure_black_glass_id {
+                return Some(TrayCommand::SetTheme(ThemeMode::PureBlackGlass));
+            }
+            if id == self.theme_dark_id {
+                return Some(TrayCommand::SetTheme(ThemeMode::Dark));
+            }
+            if id == self.theme_light_id {
+                return Some(TrayCommand::SetTheme(ThemeMode::Light));
+            }
             if id == self.fps_auto_id {
                 return Some(TrayCommand::SetAutoFps);
             }
@@ -143,6 +188,14 @@ impl TrayController {
 pub fn apply_tray_fps_mode(mode: FpsMode) {
     let mut cfg = load_config();
     cfg.performance.fps_mode = mode;
+    if save_config(&cfg).is_ok() {
+        xz_bridges::environment::broadcast_reload_config();
+    }
+}
+
+pub fn apply_tray_theme_mode(mode: ThemeMode) {
+    let mut cfg = load_config();
+    cfg.personalization.theme_mode = mode;
     if save_config(&cfg).is_ok() {
         xz_bridges::environment::broadcast_reload_config();
     }

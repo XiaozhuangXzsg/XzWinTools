@@ -9,8 +9,8 @@ use xz_core::{load_config, RuntimeSnapshot};
 use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
 use xz_render::NotchCallbacks;
 use xz_settings::{
-    apply_tray_fps_mode, run_settings_window, spawn_tray_thread, toggle_island_visibility_config,
-    TrayCommand,
+    apply_tray_fps_mode, apply_tray_theme_mode, run_settings_window, spawn_tray_thread,
+    toggle_island_visibility_config, TrayCommand,
 };
 
 fn spawn_settings_subprocess() {
@@ -71,6 +71,7 @@ fn main() {
                 }
                 broadcast_reload_config();
             }
+            TrayCommand::SetTheme(mode) => apply_tray_theme_mode(mode),
             TrayCommand::SetAutoFps => apply_tray_fps_mode(xz_core::FpsMode::Auto),
             TrayCommand::SetManualFps(fps) => apply_tray_fps_mode(xz_core::FpsMode::Manual(fps)),
             TrayCommand::Exit => {

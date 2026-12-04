@@ -4,40 +4,37 @@
 
 ---
 
-## 当前里程碑状态：Phase N1–N2 纯 Rust v2 核心与界面已集成落地
+## 当前里程碑状态：v2.1 边缘顺滑、Wisland 毛玻璃、纯黑双主题与设置中心 UI 重塑已完成
 
-- 旧版 Tauri/Web 原型已安全归档至分支 `archive/tauri-prototype`（`2cee4f8`），主干已彻底移除 WebView2 / Node / HTML 依赖。
-- **6-Crate 纯 Rust Cargo Workspace** 已合入 `feat/ui` 并快进至本地 `main`：
-  - `crates/xz-core`：三态状态机、`NotchAnimator` 阻尼弹簧、`FramePacer`（`Auto` 自适应 / `Manual(30..=240 FPS)` / Dormant 0 FPS 休眠）、TOML 配置持久化、`UiNode` 声明式 AST 与路径/HTTPS 安全校验（8 项单测通过）。
-  - `crates/xz-bridges`（Codex 实现）：WinRT SMTC 媒体监测与控制、Windows Core Audio (`IAudioEndpointVolume`)、`sysinfo` CPU/内存/网络、工作集内存采样、`GetClipboardSequenceNumber` + `CF_UNICODETEXT` 剪贴板读写、安全 Package Identity 通知探测、全屏/电源/显示器刷新率/HKCU 自启及 `XzIsland.ReloadConfig` 广播（3 项单测通过）。
-  - `crates/xz-plugins`：TOML 卡片与 MCP 桥接扫描加载器、`UiNode` 安全过滤与内置 3 套 AI Agent Prompt Studio 模板（`TOML 卡片` / `MCP 工具接入` / `WASM 插件`）（2 项单测通过）。
-  - `crates/xz-render`（Codex 实现）：Win32 无焦点置顶分层窗口（`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP`）+ DirectComposition + Direct2D/DirectWrite（显式绑定 `Microsoft YaHei UI` 与 `Cascadia Mono`）+ 贴顶三阶贝塞尔内凹耳翼（`Dormant` / `HoverPeek` / `ExpandedPanel`）、精确曲线外点击穿透（动态 `WS_EX_TRANSPARENT`）及高分辨率等待定时器（2 项非忽略单测通过 + 1 项交互式窗口冒烟测试在 `feat/core` 显式运行通过）。
-  - `crates/xz-settings`（Antigravity 实现）：系统托盘常驻菜单与按需独立 `iced 0.13`（`wgpu`）6 标签页设置中心（含内置 AI Agent Prompt Studio 一键复制、`Microsoft YaHei UI` 中文字体防方框）。
-  - `crates/xz-app`（Antigravity 实现）：可执行入口 `xz-island.exe`，支持 `--settings`、`--check-config`、`--print-prompt <toml|mcp|wasm>` 与默认主守护循环（修复 `on_reload_plugins` 回调中的重复广播循环，并支持托盘 `RenderWakeup::Shutdown` 优雅退出）。
+- 旧版 Tauri/Web 原型保留于 `archive/tauri-prototype`（`2cee4f8`）。
+- **核心架构与视觉升级要点（v2.1）**：
+  1. **边缘顺滑修复（`crates/xz-render/src/{geometry.rs, dcomp.rs}`）**：填充路径顶边按 `wisland/ui/shape.py` 外延至 `y = -1.5` 彻底消除 `y = 0` 顶边横线接缝；新增开放下轮廓 `rim_outline()` 仅描可见边缘（1px 外暗线 + 垂直渐变内高光）。
+  2. **移植 `AsamiAkito/wisland` 真毛玻璃（`crates/xz-render/src/backdrop.rs`）**：初始化设置 `WDA_EXCLUDEFROMCAPTURE`（`0x11`），后台独立线程仅在活动且需要模糊时运行，通过 `GDI StretchBlt(HALFTONE, SRCCOPY)`（禁用 `CAPTUREBLT` 防闪烁）按 `blur_downscale`（`6..=20`）降采样 + 两遍 3×3 盒式模糊 + `LuminanceTracker` 3 秒亮度滞回。
+  3. **5 档主题支持（含绝对纯黑双主题）**：`Auto`、`PureBlack`（`#000000` 无模糊物理刘海，直接挂起采样线程零额外开销）、`PureBlackGlass`（`#000000` + 实时毛玻璃）、`Dark`、`Light`。
+  4. **三态严格同宽 + 纯纵向 240Hz 果冻动效（`crates/xz-core/src/{config.rs, state.rs}`）**：`Dormant` / `HoverPeek` / `ExpandedPanel` 统一共用 `island_width`（默认 `560.0`，`360..=760px`），切换零横向抖动仅做纵向弹性延展；240Hz 子步进错峰弹簧配合 `pull_y` / `tilt_x` 指针微牵引与 `press_recoil` 点击回弹，收敛后即回落 0 FPS 休眠。
+  5. **Stitch v2 主题自适应设置中心 + 托盘快切（`crates/xz-settings/src/{window.rs, tray.rs}`）**：新增 `NotchPreviewCanvas` 实时三态预览舞台、3 套随主题同步切换的控制台皮肤、5 档主题色板卡、统一宽度滑块及托盘 5 档主题右键快切；同时修复了原手动全量读取 19.7 MB `msyh.ttc` 阻塞 `iced`/`fontdb` 冷启动导致的慢显影问题。
 
 ---
 
 ## 已实测通过的验证记录（主工作区 `d:\Project\XzWinTools`）
 
 - `cargo --offline fmt --check`：退出码 `0`
-- `cargo clippy --offline --workspace --all-targets -- -D warnings`：退出码 `0`
-- `cargo test --offline --workspace`：15 passed, 0 failed（另 `xz-render` 的交互式桌面测试 `composition_window_presents_handles_clicks_and_returns_to_idle` 在 `#[ignore]` 模式下跳过，此前在 Codex 阶段实测通过）
-- `cargo build --offline --release -p xz-app`：退出码 `0`，产物 `target\release\xz-island.exe`（12,394,496 字节 / 11.82 MB）
-- 非交互式 Release 冒烟（`Start-Process -Wait -RedirectStandardOutput`）：
-  - `xz-island.exe --check-config`：退出码 `0`，输出 `XzIsland Native config OK | fps=Auto | plugins=0`
-  - `xz-island.exe --print-prompt mcp`：退出码 `0`，输出 44 行中文 MCP 桥接 Prompt 模板
+- `cargo clippy --offline --workspace --all-targets -- -D warnings`：退出码 `0`（0 警告）
+- `cargo test --offline --workspace`：**22/22** 非忽略测试通过（`xz-core` 12、`xz-bridges` 3、`xz-plugins` 2、`xz-render` 5）
+- 宿主桌面真实交互冒烟测试 `cargo test --offline -p xz-render --lib composition_window_presents_handles_clicks_and_returns_to_idle -- --ignored --nocapture`：在真实桌面会话下 **通过**（`StretchBlt` 无 `E_ACCESSDENIED` 报错，Dormant CPU 仅 `0.781%` 单逻辑核 / `0.024%` 全机 32 核）
+- `cargo build --offline --release -p xz-app`：退出码 `0`，产物 `target\release\xz-island.exe`（`12.09 MB`）
+- `cua-driver` 实机设置中心截图验收（`launch_app` + `get_window_state` `1080×750`）：验证中文渲染清晰无方框、顶部实时凹弧画布与 5 主题卡片布局完整。
 
 ---
 
-## 待实机交互验证项
+## 实机体验注意事项
 
-1. 真实 Windows 10/11 桌面的 **多显示器 DPI 热切换**、**跨进程 `WS_EX_TRANSPARENT` 凹弧外点击穿透** 与 **真实 SMTC 媒体播放器联调**。
-2. 贴顶三态动画手感、`HoverPeek` 悬停延时与 `ExpandedPanel` 在真实壁纸上的可视观感（当前桌面背景透视采用半透明合成与高光描边，未开启桌面背景实时高斯模糊）。
+1. 主灵动岛启用 `WDA_EXCLUDEFROMCAPTURE`（`0x11`）以避免背景模糊自嵌套鬼影，因此标准屏幕截图 API 会将其透明排除；真实玻璃穿透与 240Hz 果冻弹力手感请直接通过实体屏幕观察确认。
+2. 如桌面上已有旧版 v2.0 `xz-island.exe` 正在运行（共享同一 Win32 类名 `XzIsland.Native.Notch`），请先右键托盘退出旧进程再启动新版 `target\release\xz-island.exe`。
 
 ---
 
 ## 下一阶段规划（Phase N3）
 
-1. **DirectComposition 桌面背景真实模糊（Acrylic / HostBackdropBrush）**：在不破坏三阶贝塞尔内凹耳翼透明裁剪的前提下引入底层高斯模糊采样。
-2. **WASM 沙箱运行时接入（`wasmtime`）**：基于 `xz-core` / `xz-plugins` 预留 `wasm` 清单契约落实内存/权限受限插件执行环境。
-3. **多屏交互打磨与设置中心细节完善**：实机体验后微调弹簧阻尼、触控板/滚轮惯性与托盘菜单本地化细节。
+1. WASM 沙箱插件运行时（`wasmtime`）接入与热加载强化。
+2. 实机多屏高 DPI 热切换与 `Auto` 3 秒亮度滞回长时体感微调。
