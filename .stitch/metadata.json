@@ -14,7 +14,13 @@
       "title": "XzIsland Settings Center",
       "name": "projects/16362539813304980644/screens/20922f5e89f04eec9196615f914923a6",
       "localRef": "docs/design-refs/stitch-settings-center.png"
+    },
+    {
+      "id": "cc15594d176640e0b21c047c1d404375",
+      "title": "XzIsland Native - 个性化与外观 (v2.1)",
+      "name": "projects/16362539813304980644/screens/cc15594d176640e0b21c047c1d404375",
+      "localRef": "docs/design-refs/stitch-settings-v2.png"
     }
   ],
-  "status": "native-v2-generated"
+  "status": "native-v2.1-generated"
 }

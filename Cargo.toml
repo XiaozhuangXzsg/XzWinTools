@@ -22,7 +22,7 @@ sysinfo = "0.33"
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }
 tray-icon = "0.19"
-iced = { version = "0.13", features = ["wgpu"] }
+iced = { version = "0.13", features = ["wgpu", "canvas"] }
 windows = { version = "0.58", features = [
   "Foundation",
   "Media_Control",
