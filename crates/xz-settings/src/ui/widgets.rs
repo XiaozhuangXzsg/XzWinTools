@@ -7,8 +7,8 @@ use iced::{
     Rectangle, Shadow, Size, Theme,
 };
 use xz_core::{
-    HomeLayoutConfig, HomeModuleKind, NotchState, PeekBarConfig, PeekModuleKind, SettingsUiTheme,
-    ThemeMode,
+    HomeLayoutConfig, HomeModuleKind, IslandStyle, NotchState, PeekBarConfig, PeekModuleKind,
+    SettingsUiTheme, ThemeMode,
 };
 
 use super::theme::ThemeTokens;
@@ -34,7 +34,7 @@ pub fn card_box<'a, M: 'a>(
                 width: if highlighted {
                     1.25
                 } else if tokens.is_liquid {
-                    0.75
+                    0.9
                 } else {
                     0.0
                 },
@@ -213,73 +213,6 @@ pub fn primary_button<'a, M: Clone + 'a>(
         })
         .on_press(on_press)
         .into()
-}
-
-#[derive(Clone, Copy)]
-struct TransitionSeamQuad {
-    left: Color,
-    right: Color,
-}
-
-impl<M, Renderer> Widget<M, Theme, Renderer> for TransitionSeamQuad
-where
-    Renderer: renderer::Renderer,
-{
-    fn size(&self) -> Size<Length> {
-        Size::new(Length::Fixed(18.0), Length::Fill)
-    }
-
-    fn layout(
-        &self,
-        _tree: &mut Tree,
-        _renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        layout::Node::new(limits.resolve(Length::Fixed(18.0), Length::Fill, Size::ZERO))
-    }
-
-    fn draw(
-        &self,
-        _tree: &Tree,
-        renderer: &mut Renderer,
-        _theme: &Theme,
-        _style: &renderer::Style,
-        layout: Layout<'_>,
-        _cursor: mouse::Cursor,
-        _viewport: &Rectangle,
-    ) {
-        let bounds = layout.bounds();
-        const STRIPS: usize = 6;
-        let strip_w = bounds.width / STRIPS as f32;
-        for i in 0..STRIPS {
-            let t = (i as f32 + 0.5) / STRIPS as f32;
-            let smooth = t * t * (3.0 - 2.0 * t);
-            let col = Color {
-                r: self.left.r + (self.right.r - self.left.r) * smooth,
-                g: self.left.g + (self.right.g - self.left.g) * smooth,
-                b: self.left.b + (self.right.b - self.left.b) * smooth,
-                a: self.left.a + (self.right.a - self.left.a) * smooth,
-            };
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: Rectangle::new(
-                        Point::new(bounds.x + i as f32 * strip_w, bounds.y),
-                        Size::new(strip_w + 0.5, bounds.height),
-                    ),
-                    border: Border::default(),
-                    shadow: Shadow::default(),
-                },
-                Background::Color(col),
-            );
-        }
-    }
-}
-
-pub fn sidebar_canvas_blend<'a, M: 'a>(tokens: ThemeTokens) -> Element<'a, M> {
-    Element::new(TransitionSeamQuad {
-        left: tokens.sidebar_bg,
-        right: tokens.canvas_bg,
-    })
 }
 
 pub fn thin_slider_row<'a, M: Clone + 'a>(
@@ -767,6 +700,7 @@ pub fn sidebar_pill_backdrop<'a, M: 'a>(
 struct PreviewStageQuad {
     ui_theme: SettingsUiTheme,
     tokens: ThemeTokens,
+    island_style: IslandStyle,
     notch_theme: ThemeMode,
     preview_state: NotchState,
     anim_height: f32,
@@ -902,10 +836,34 @@ where
             let nh = (self.anim_height * scale).max(5.0);
             let ear = (self.anim_ear * scale).max(4.0);
             let corner = (self.anim_bottom * scale).min(nw / 2.0);
+            let is_capsule = self.island_style == IslandStyle::Capsule;
+            let top_corner = if is_capsule {
+                corner.min(nh / 2.0)
+            } else {
+                0.0
+            };
+            let shell_radius = border::Radius {
+                top_left: top_corner,
+                top_right: top_corner,
+                bottom_left: if is_capsule && nh < 48.0 {
+                    corner.min(nh / 2.0)
+                } else {
+                    corner
+                },
+                bottom_right: if is_capsule && nh < 48.0 {
+                    corner.min(nh / 2.0)
+                } else {
+                    corner
+                },
+            };
             let cx = b.x + w / 2.0;
             let l = cx - nw / 2.0;
             let r = cx + nw / 2.0;
-            let top = b.y;
+            let top = if is_capsule {
+                b.y + (10.0 * scale).clamp(4.0, 9.0)
+            } else {
+                b.y
+            };
 
             let is_liquid = self.notch_theme == ThemeMode::LiquidGlass;
             if self.notch_theme != ThemeMode::PureBlack {
@@ -916,12 +874,7 @@ where
                     top,
                     nw,
                     nh,
-                    border::Radius {
-                        top_left: 0.0,
-                        top_right: 0.0,
-                        bottom_left: corner,
-                        bottom_right: corner,
-                    },
+                    shell_radius,
                     Background::Color(if is_liquid {
                         Color::from_rgba8(56, 189, 248, frost_alpha * 1.15)
                     } else {
@@ -970,8 +923,16 @@ where
                     nw + expand * 2.0,
                     nh + expand * 2.0,
                     border::Radius {
-                        top_left: 0.0,
-                        top_right: 0.0,
+                        top_left: if is_capsule {
+                            top_corner + expand * 0.85
+                        } else {
+                            0.0
+                        },
+                        top_right: if is_capsule {
+                            top_corner + expand * 0.85
+                        } else {
+                            0.0
+                        },
                         bottom_left: corner + expand * 0.85,
                         bottom_right: corner + expand * 0.85,
                     },
@@ -981,39 +942,36 @@ where
                     Shadow::default(),
                 );
             }
-            let ear_w = (ear * 0.7).clamp(2.0, 14.0);
-            qrect(
-                renderer,
-                l - ear_w,
-                top,
-                nw + ear_w * 2.0,
-                (nh * 0.22).clamp(2.0, 8.0),
-                border::Radius {
-                    top_left: 0.0,
-                    top_right: 0.0,
-                    bottom_left: 4.0,
-                    bottom_right: 4.0,
-                },
-                Background::Color(Color {
-                    a: (fill_color.a * 0.72).clamp(0.15, 0.9),
-                    ..fill_color
-                }),
-                Color::TRANSPARENT,
-                0.0,
-                Shadow::default(),
-            );
+            if !is_capsule {
+                let ear_w = (ear * 0.7).clamp(2.0, 14.0);
+                qrect(
+                    renderer,
+                    l - ear_w,
+                    top,
+                    nw + ear_w * 2.0,
+                    (nh * 0.22).clamp(2.0, 8.0),
+                    border::Radius {
+                        top_left: 0.0,
+                        top_right: 0.0,
+                        bottom_left: 4.0,
+                        bottom_right: 4.0,
+                    },
+                    Background::Color(Color {
+                        a: (fill_color.a * 0.72).clamp(0.15, 0.9),
+                        ..fill_color
+                    }),
+                    Color::TRANSPARENT,
+                    0.0,
+                    Shadow::default(),
+                );
+            }
             qrect(
                 renderer,
                 l,
                 top,
                 nw,
                 nh,
-                border::Radius {
-                    top_left: 0.0,
-                    top_right: 0.0,
-                    bottom_left: corner,
-                    bottom_right: corner,
-                },
+                shell_radius,
                 Background::Color(fill_color),
                 rim_color,
                 1.1,
@@ -1028,8 +986,16 @@ where
                     nw - 4.0,
                     nh - 4.0,
                     border::Radius {
-                        top_left: 0.0,
-                        top_right: 0.0,
+                        top_left: if is_capsule {
+                            (top_corner - 2.0).max(0.0)
+                        } else {
+                            0.0
+                        },
+                        top_right: if is_capsule {
+                            (top_corner - 2.0).max(0.0)
+                        } else {
+                            0.0
+                        },
                         bottom_left: (corner - 2.0).max(0.0),
                         bottom_right: (corner - 2.0).max(0.0),
                     },
@@ -1498,42 +1464,41 @@ where
                             }
                         }
                         HomeModuleKind::QuickTiles => {
-                            let tw = (col_w - 18.0) / 2.0;
-                            let th = (body_h - 18.0) / 2.0;
-                            let tcols = [
-                                Color::from_rgb8(79, 139, 255),
-                                Color::from_rgb8(45, 212, 191),
-                                Color::from_rgb8(251, 113, 133),
-                                Color::from_rgb8(251, 191, 36),
-                            ];
-                            for (ti, tc) in tcols.into_iter().enumerate() {
-                                let tx = x + 6.0 + (ti % 2) as f32 * (tw + 6.0);
-                                let ty = body_y + 6.0 + (ti / 2) as f32 * (th + 6.0);
-                                let tile_bg = if ti == 0 {
-                                    Color { a: 0.30, ..tc }
+                            let tw = (col_w - 14.0) / 2.0;
+                            let th = (body_h - 14.0) / 2.0;
+                            for ti in 0..4 {
+                                let tx = x + 6.0 + (ti % 2) as f32 * (tw + 4.0);
+                                let ty = body_y + 5.0 + (ti / 2) as f32 * (th + 4.0);
+                                let cx_tile = tx + tw * 0.5;
+                                let glyph_y = ty + (th * 0.24).max(2.0);
+                                let stroke_c = if ti == 0 {
+                                    ink
                                 } else {
-                                    Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                                    Color { a: 0.62, ..ink }
                                 };
                                 qrect(
                                     renderer,
-                                    tx,
-                                    ty,
-                                    tw,
-                                    th,
-                                    border::radius(6),
-                                    Background::Color(tile_bg),
-                                    Color::TRANSPARENT,
-                                    0.0,
+                                    cx_tile - 5.5,
+                                    glyph_y,
+                                    11.0,
+                                    11.0,
+                                    border::radius(3.5),
+                                    Background::Color(Color::TRANSPARENT),
+                                    stroke_c,
+                                    1.2,
                                     Shadow::default(),
                                 );
                                 qrect(
                                     renderer,
-                                    tx + tw * 0.5 - 4.0,
-                                    ty + th * 0.5 - 4.0,
-                                    8.0,
-                                    8.0,
-                                    border::radius(999),
-                                    Background::Color(tc),
+                                    cx_tile - 8.5,
+                                    glyph_y + 13.5,
+                                    17.0,
+                                    2.2,
+                                    border::radius(1.1),
+                                    Background::Color(Color {
+                                        a: 0.55,
+                                        ..stroke_c
+                                    }),
                                     Color::TRANSPARENT,
                                     0.0,
                                     Shadow::default(),
@@ -1741,6 +1706,7 @@ pub fn window_caption_button<'a, M: Clone + 'a>(
 pub fn preview_stage_view<'a, M: 'a>(
     ui_theme: SettingsUiTheme,
     tokens: ThemeTokens,
+    island_style: IslandStyle,
     notch_theme: ThemeMode,
     preview_state: NotchState,
     anim_height: f32,
@@ -1755,6 +1721,7 @@ pub fn preview_stage_view<'a, M: 'a>(
     Element::new(PreviewStageQuad {
         ui_theme,
         tokens,
+        island_style,
         notch_theme,
         preview_state,
         anim_height,

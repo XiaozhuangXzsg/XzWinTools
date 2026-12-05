@@ -18,9 +18,9 @@ use xz_bridges::{
 };
 use xz_core::{
     config_path, load_config, plugins_dir, save_config, AppConfig, FpsMode, GpuPreference,
-    HomeLayoutConfig, HomeModuleKind, LiquidGlassTone, MonitorStrategy, NotchState, PeekBarConfig,
-    PeekModuleKind, PluginCardSnapshot, QuickTileKind, SettingsRendererMode, SettingsUiTheme,
-    ThemeMode, MANUAL_FPS_PRESETS,
+    HomeLayoutConfig, HomeModuleKind, IslandStyle, LiquidGlassTone, MediaVisualEffect,
+    MonitorStrategy, NotchState, PeekBarConfig, PeekModuleKind, PluginCardSnapshot, QuickTileKind,
+    SettingsRendererMode, SettingsUiTheme, ThemeMode, MANUAL_FPS_PRESETS,
 };
 use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
 
@@ -30,8 +30,8 @@ use crate::ui::{
     theme::ThemeTokens,
     widgets::{
         card_box, compact_icon_button, grouped_well, heading, peek_kind_color, preview_stage_view,
-        primary_button, secondary_button, segmented_control, sidebar_canvas_blend,
-        sidebar_pill_backdrop, thin_slider_row, toggle_row, window_caption_button, CaptionIconKind,
+        primary_button, secondary_button, segmented_control, sidebar_pill_backdrop,
+        thin_slider_row, toggle_row, window_caption_button, CaptionIconKind,
     },
 };
 
@@ -126,6 +126,9 @@ pub enum Message {
     GlassOpacityChanged(f32),
     BlurDownscaleChanged(u32),
     SetThemeMode(ThemeMode),
+    SetIslandStyle(IslandStyle),
+    SetMediaVisualEffect(MediaVisualEffect),
+    MediaBeatIntensityChanged(f32),
     ToggleLiquidMotion(bool),
     ToggleWheelCycle(bool),
     TogglePeekOnActivity(bool),
@@ -181,6 +184,8 @@ struct SettingsApp {
     transparent_backdrop: bool,
     from_tokens: ThemeTokens,
     liquid_tone_seg: SpringValue,
+    island_style_seg: SpringValue,
+    media_fx_seg: SpringValue,
     fps_seg_pos: crate::ui::motion::SpringValue,
     preview_seg_pos: crate::ui::motion::SpringValue,
     font_seg_pos: crate::ui::motion::SpringValue,
@@ -213,6 +218,8 @@ impl SettingsApp {
         let p = &config.personalization;
         let style_index = settings_style_index(p.settings_ui_theme);
         let tone_index = liquid_tone_index(p.settings_liquid_tone);
+        let island_style_index = island_style_index(p.island_style);
+        let media_fx_index = media_fx_index(p.media_visual_effect);
         let from_tokens = ThemeTokens::for_theme(p.settings_ui_theme);
         let preview_dims = preview_target(NotchState::HoverPeek, p);
         let fps_idx = fps_preset_index(config.performance.fps_mode) as f32;
@@ -252,6 +259,8 @@ impl SettingsApp {
             transparent_backdrop,
             from_tokens,
             liquid_tone_seg: SpringValue::settled(tone_index),
+            island_style_seg: SpringValue::settled(island_style_index),
+            media_fx_seg: SpringValue::settled(media_fx_index),
             fps_seg_pos: crate::ui::motion::SpringValue::settled(fps_idx),
             preview_seg_pos: crate::ui::motion::SpringValue::settled(1.0),
             font_seg_pos: crate::ui::motion::SpringValue::settled(font_idx),
@@ -390,7 +399,9 @@ impl SettingsApp {
             || self.preview_seg_pos.is_moving()
             || self.font_seg_pos.is_moving()
             || self.renderer_seg_pos.is_moving()
-            || self.liquid_tone_seg.is_moving();
+            || self.liquid_tone_seg.is_moving()
+            || self.island_style_seg.is_moving()
+            || self.media_fx_seg.is_moving();
         if animating {
             iced::window::frames().map(Message::Tick)
         } else {
@@ -446,6 +457,8 @@ impl SettingsApp {
                     .map_or(1.0 / 120.0, |prev| now.duration_since(prev).as_secs_f32());
                 self.motion.step(now);
                 self.liquid_tone_seg.step(dt, LIQUID_PILL);
+                self.island_style_seg.step(dt, LIQUID_PILL);
+                self.media_fx_seg.step(dt, LIQUID_PILL);
                 self.fps_seg_pos.step(dt, crate::ui::motion::LIQUID_PILL);
                 self.preview_seg_pos
                     .step(dt, crate::ui::motion::LIQUID_PILL);
@@ -581,6 +594,20 @@ impl SettingsApp {
                 self.config.personalization.theme_mode = mode;
                 self.persist_and_broadcast();
             }
+            Message::SetIslandStyle(style) => {
+                self.config.personalization.island_style = style;
+                self.island_style_seg.set_target(island_style_index(style));
+                self.persist_and_broadcast();
+            }
+            Message::SetMediaVisualEffect(effect) => {
+                self.config.personalization.media_visual_effect = effect;
+                self.media_fx_seg.set_target(media_fx_index(effect));
+                self.persist_and_broadcast();
+            }
+            Message::MediaBeatIntensityChanged(v) => {
+                self.config.personalization.media_beat_intensity = (v * 100.0).round() / 100.0;
+                self.persist_and_broadcast();
+            }
             Message::ToggleLiquidMotion(v) => {
                 self.config.personalization.enable_liquid_motion = v;
                 self.persist_and_broadcast();
@@ -664,6 +691,9 @@ impl SettingsApp {
                     ..Default::default()
                 };
                 self.font_seg_pos.set_target(1.0);
+                self.island_style_seg.set_target(0.0);
+                self.media_fx_seg.set_target(0.0);
+                self.persist_and_broadcast();
                 self.persist_and_broadcast();
                 self.status_banner = Some(("已恢复推荐 560 px 三态参数".into(), true));
             }
@@ -792,54 +822,7 @@ impl SettingsApp {
         Task::none()
     }
 
-    fn view_titlebar(&self, tokens: ThemeTokens) -> Element<'_, Message> {
-        let brand = mouse_area(
-            container(
-                row![
-                    container(vertical_space().height(0))
-                        .width(Length::Fixed(18.0))
-                        .height(Length::Fixed(6.0))
-                        .style(move |_| container::Style {
-                            background: Some(Background::Color(tokens.accent)),
-                            border: Border {
-                                radius: border::radius(999),
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        }),
-                    text("XzIsland Native")
-                        .size(13.5)
-                        .color(tokens.text_primary),
-                    container(
-                        text("v2.6")
-                            .size(10.0)
-                            .line_height(text::LineHeight::Relative(1.0))
-                            .color(tokens.accent_bright),
-                    )
-                    .padding([2, 6])
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(tokens.nav_active_bg)),
-                        border: Border {
-                            radius: border::radius(999),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fixed(202.0))
-            .height(Length::Fill)
-            .padding([0, 18])
-            .align_y(Vertical::Center)
-            .style(move |_| container::Style {
-                background: Some(Background::Color(tokens.sidebar_bg)),
-                ..Default::default()
-            }),
-        )
-        .on_press(Message::TitlebarPress);
-
+    fn view_panel_topbar(&self, tokens: ThemeTokens) -> Element<'_, Message> {
         let drag_strip = mouse_area(
             container(
                 row![
@@ -875,54 +858,72 @@ impl SettingsApp {
         ]
         .spacing(2)
         .padding(Padding {
-            top: 2.0,
-            right: 6.0,
-            bottom: 2.0,
+            top: 4.0,
+            right: 8.0,
+            bottom: 0.0,
             left: 0.0,
         })
         .align_y(Alignment::Center);
 
-        container(
-            row![
-                brand,
-                sidebar_canvas_blend(tokens),
-                container(row![drag_strip, controls].align_y(Alignment::Center))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(tokens.canvas_bg)),
-                        ..Default::default()
-                    }),
-            ]
-            .height(Length::Fill)
-            .width(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(38.0))
-        .into()
+        container(row![drag_strip, controls].align_y(Alignment::Center))
+            .width(Length::Fill)
+            .height(Length::Fixed(40.0))
+            .into()
     }
 
     fn view(&self) -> Element<'_, Message> {
         let tokens = self.tokens();
-        let titlebar = self.view_titlebar(tokens);
         let sidebar = self.view_sidebar(tokens);
+        let topbar = self.view_panel_topbar(tokens);
         let content = self.view_content(tokens);
 
-        container(
-            column![
-                titlebar,
-                row![sidebar, sidebar_canvas_blend(tokens), content]
-                    .spacing(0)
-                    .height(Length::Fill)
-                    .width(Length::Fill),
-            ]
-            .spacing(0)
-            .width(Length::Fill)
-            .height(Length::Fill),
+        let floating_panel = container(
+            column![topbar, content]
+                .spacing(0)
+                .width(Length::Fill)
+                .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
+            background: Some(Background::Color(tokens.canvas_bg)),
+            border: Border {
+                color: if tokens.is_liquid {
+                    tokens.glass_top_rim
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if tokens.is_liquid { 0.85 } else { 0.0 },
+                radius: border::radius(18.0),
+            },
+            shadow: iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, if tokens.is_light { 0.07 } else { 0.24 }),
+                offset: iced::Vector::new(0.0, 6.0),
+                blur_radius: 22.0,
+            },
+            ..Default::default()
+        });
+
+        let workspace_frame = container(floating_panel)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(Padding {
+                top: 8.0,
+                right: 10.0,
+                bottom: 10.0,
+                left: 0.0,
+            });
+
+        container(
+            row![sidebar, workspace_frame]
+                .spacing(0)
+                .height(Length::Fill)
+                .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(tokens.shell_bg)),
             text_color: Some(tokens.text_primary),
             ..Default::default()
         })
@@ -930,9 +931,48 @@ impl SettingsApp {
     }
 
     fn view_sidebar(&self, tokens: ThemeTokens) -> Element<'_, Message> {
-        let header = text("v2.6 · Pure Rust & DirectComposition")
-            .size(11)
-            .color(tokens.text_muted);
+        let brand = mouse_area(
+            column![
+                row![
+                    container(vertical_space().height(0))
+                        .width(Length::Fixed(18.0))
+                        .height(Length::Fixed(6.0))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(tokens.accent)),
+                            border: Border {
+                                radius: border::radius(999),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                    text("XzIsland Native")
+                        .size(14.0)
+                        .color(tokens.text_primary),
+                    container(
+                        text("v2.7")
+                            .size(10.0)
+                            .line_height(text::LineHeight::Relative(1.0))
+                            .color(tokens.accent_bright),
+                    )
+                    .padding([2, 6])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(tokens.nav_active_bg)),
+                        border: Border {
+                            radius: border::radius(999),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("Pure Rust · DirectComposition")
+                    .size(11)
+                    .color(tokens.text_muted),
+            ]
+            .spacing(5),
+        )
+        .on_press(Message::TitlebarPress);
 
         let row_h = 38.0;
         let row_gap = 6.0;
@@ -1062,15 +1102,20 @@ impl SettingsApp {
 
         container(
             column![
-                header,
-                vertical_space().height(20),
+                brand,
+                vertical_space().height(18),
                 nav_stack,
                 vertical_space(),
                 footer
             ]
-            .width(Length::Fixed(202.0))
+            .width(Length::Fixed(214.0))
             .height(Length::Fill)
-            .padding(18),
+            .padding(Padding {
+                top: 18.0,
+                right: 16.0,
+                bottom: 18.0,
+                left: 18.0,
+            }),
         )
         .style(move |_| container::Style {
             background: Some(Background::Color(tokens.sidebar_bg)),
@@ -1114,42 +1159,48 @@ impl SettingsApp {
             SettingsTab::About => self.view_about(tokens),
         };
 
-        let top_settle = 24.0 + (1.0 - self.motion.page_enter.value.clamp(0.0, 1.0)) * 10.0;
+        let top_settle = 10.0 + (1.0 - self.motion.page_enter.value.clamp(0.0, 1.0)) * 10.0;
 
         scrollable(
             column![banner, body]
                 .spacing(16)
                 .padding(Padding {
                     top: top_settle,
-                    right: 28.0,
+                    right: 26.0,
                     bottom: 24.0,
-                    left: 14.0,
+                    left: 24.0,
                 })
                 .width(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(5.0)
+                .scroller_width(5.0)
+                .margin(3.0),
+        ))
         .style(move |theme, status| {
             let mut style = scrollable::default(theme, status);
-            style.container.background = Some(Background::Color(tokens.canvas_bg));
-            if tokens.is_liquid {
-                let hovered = matches!(
-                    status,
-                    scrollable::Status::Hovered {
-                        is_vertical_scrollbar_hovered: true,
-                        ..
-                    } | scrollable::Status::Dragged {
-                        is_vertical_scrollbar_dragged: true,
-                        ..
-                    }
-                );
-                style.vertical_rail.background = Some(Background::Color(tokens.nested_bg));
-                style.vertical_rail.scroller.color = if hovered {
-                    tokens.accent
-                } else {
-                    tokens.text_muted
-                };
-            }
+            style.container.background = None;
+            style.vertical_rail.background = None;
+            style.vertical_rail.border = Border::default();
+            style.vertical_rail.scroller.border = Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: border::radius(999),
+            };
+            style.vertical_rail.scroller.color = match status {
+                scrollable::Status::Dragged {
+                    is_vertical_scrollbar_dragged: true,
+                    ..
+                } => tokens.scrollbar_thumb_drag,
+                scrollable::Status::Hovered {
+                    is_vertical_scrollbar_hovered: true,
+                    ..
+                } => tokens.scrollbar_thumb_hover,
+                _ => tokens.scrollbar_thumb,
+            };
             style
         })
         .into()
@@ -1275,11 +1326,16 @@ impl SettingsApp {
             NotchState::ExpandedPanel => p.expanded_height,
         };
 
+        let style_label = match p.island_style {
+            IslandStyle::Notch => "贴顶刘海 · 等宽纯纵向弹出",
+            IslandStyle::Capsule => "悬浮胶囊 · 自由可配 · 拖顶即归位",
+        };
         let preview_card = container(
             column![
                 preview_stage_view(
                     p.settings_ui_theme,
                     tokens,
+                    p.island_style,
                     p.theme_mode,
                     self.preview_state,
                     self.motion.preview_height.value,
@@ -1318,7 +1374,7 @@ impl SettingsApp {
                         .width(Length::Fixed(276.0)),
                         horizontal_space(),
                         text(format!(
-                            "{:.0} × {:.0} px · 等宽纯纵向弹出",
+                            "{:.0} × {:.0} px · {style_label}",
                             p.island_width, preview_height
                         ))
                         .size(11.5)
@@ -1655,10 +1711,72 @@ impl SettingsApp {
             heading(
                 tokens,
                 "个性化与外观",
-                "实时调节灵动岛材质、三态等宽几何与 240Hz 纵向果冻动效"
+                "v2.7 极简单色交互、双形态拖拽切换、MediaDeck 媒体中枢与光学玻璃材质"
             ),
             style_controls,
             preview_card,
+            card_box(
+                tokens,
+                false,
+                column![
+                    row![
+                        column![
+                            text("灵动岛形态与 MediaDeck 媒体中枢视觉")
+                                .size(14)
+                                .color(tokens.text_primary),
+                            text("桌面顶边长按向下拖拽 >=38dp 可撕离为悬浮胶囊；胶囊拖回顶边 <=14dp 自动吸附还原")
+                                .size(11.5)
+                                .color(tokens.text_muted),
+                        ]
+                        .spacing(2),
+                        horizontal_space(),
+                    ],
+                    row![
+                        text("默认显示形态").size(12.5).color(tokens.text_secondary),
+                        container(segmented_control(
+                            tokens,
+                            vec![
+                                ("贴顶刘海", p.island_style == IslandStyle::Notch, Message::SetIslandStyle(IslandStyle::Notch)),
+                                ("悬浮胶囊", p.island_style == IslandStyle::Capsule, Message::SetIslandStyle(IslandStyle::Capsule)),
+                            ],
+                            self.island_style_seg.value,
+                            self.island_style_seg.velocity,
+                        ))
+                        .width(Length::Fixed(210.0)),
+                        horizontal_space(),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    row![
+                        text("媒体中枢视觉特效").size(12.5).color(tokens.text_secondary),
+                        container(segmented_control(
+                            tokens,
+                            vec![
+                                ("专辑轮廓光", p.media_visual_effect == MediaVisualEffect::AlbumContour, Message::SetMediaVisualEffect(MediaVisualEffect::AlbumContour)),
+                                ("极光波浪", p.media_visual_effect == MediaVisualEffect::AuroraWave, Message::SetMediaVisualEffect(MediaVisualEffect::AuroraWave)),
+                                ("极简纯净", p.media_visual_effect == MediaVisualEffect::Minimal, Message::SetMediaVisualEffect(MediaVisualEffect::Minimal)),
+                            ],
+                            self.media_fx_seg.value,
+                            self.media_fx_seg.velocity,
+                        ))
+                        .width(Length::Fixed(316.0)),
+                        horizontal_space(),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    thin_slider_row(
+                        tokens,
+                        "WASAPI 音频律动响应强度",
+                        format!("{:.0}%", p.media_beat_intensity * 100.0),
+                        0.0..=3.0,
+                        p.media_beat_intensity,
+                        0.05,
+                        Message::MediaBeatIntensityChanged,
+                    ),
+                ]
+                .spacing(12)
+                .into(),
+            ),
             card_box(
                 tokens,
                 false,
@@ -1896,7 +2014,7 @@ impl SettingsApp {
                         .spacing(8),
                     ]
                     .align_y(Alignment::Center),
-                    text("第一层悬停胶囊微模块（11 类可自定义组合）")
+                    text("第一层悬停胶囊 & 悬浮胶囊微模块（11 类自由开关换序，同步胶囊态）")
                         .size(12.5)
                         .color(tokens.text_secondary),
                     peek_rows,
@@ -2626,6 +2744,21 @@ fn liquid_tone_index(tone: LiquidGlassTone) -> f32 {
     match tone {
         LiquidGlassTone::Dark => 0.0,
         LiquidGlassTone::Light => 1.0,
+    }
+}
+
+fn island_style_index(style: IslandStyle) -> f32 {
+    match style {
+        IslandStyle::Notch => 0.0,
+        IslandStyle::Capsule => 1.0,
+    }
+}
+
+fn media_fx_index(effect: MediaVisualEffect) -> f32 {
+    match effect {
+        MediaVisualEffect::AlbumContour => 0.0,
+        MediaVisualEffect::AuroraWave => 1.0,
+        MediaVisualEffect::Minimal => 2.0,
     }
 }
 

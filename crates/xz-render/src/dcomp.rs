@@ -68,8 +68,6 @@ pub(crate) struct Graphics {
     shell: Option<ShellPaths>,
     round_stroke: ID2D1StrokeStyle,
     dash_stroke: ID2D1StrokeStyle,
-    progress: ID2D1LinearGradientBrush,
-    tile: ID2D1LinearGradientBrush,
     album_mask: std::cell::RefCell<Option<([f32; 5], ID2D1Geometry)>>,
     rim: Option<(D2D1_COLOR_F, D2D1_COLOR_F, ID2D1LinearGradientBrush)>,
     bevel: Option<(D2D1_COLOR_F, D2D1_COLOR_F, ID2D1LinearGradientBrush)>,
@@ -245,8 +243,6 @@ impl Graphics {
             };
             let round_stroke = stroke(D2D1_DASH_STYLE_SOLID)?;
             let dash_stroke = stroke(D2D1_DASH_STYLE_DASH)?;
-            let progress = linear(&ctx, color(0x3B82F6, 1.), color(0x60CDFF, 1.))?;
-            let tile = linear(&ctx, color(0x2563EB, 1.), color(0x3B82F6, 1.))?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let baseline = write.CreateRenderingParams()?;
             let params = write.CreateCustomRenderingParams(
@@ -268,8 +264,6 @@ impl Graphics {
                 shell: None,
                 round_stroke,
                 dash_stroke,
-                progress,
-                tile,
                 album_mask: Default::default(),
                 rim: None,
                 bevel: None,
@@ -798,6 +792,76 @@ impl Graphics {
         }
     }
 
+    pub fn media_contour_glow(&self, bounds: Rect, rgb: u32, peak: f32, beat: f32, light: bool) {
+        let strength = (0.11 + 0.16 * peak.clamp(0., 1.) * beat.clamp(0., 3.)).min(0.40);
+        let top = color(rgb, 0.);
+        let bot = color(rgb, if light { strength * 0.60 } else { strength });
+        if let Ok(brush) = linear(&self.ctx, top, bot) {
+            let glow_top = bounds.bottom - (bounds.bottom - bounds.top) * 0.62;
+            unsafe {
+                brush.SetStartPoint(point(0., glow_top));
+                brush.SetEndPoint(point(0., bounds.bottom));
+                self.ctx.FillRoundedRectangle(&rounded(bounds, 16.), &brush);
+            }
+        }
+    }
+
+    pub fn media_aurora_wave(
+        &self,
+        bounds: Rect,
+        phase: f32,
+        peak: f32,
+        beat: f32,
+        rgb: u32,
+        light: bool,
+    ) {
+        let amp = (3.5 + 11. * peak.clamp(0., 1.) * beat.clamp(0., 3.)).clamp(3.0, 20.0);
+        let width = bounds.right - bounds.left;
+        if width < 20. {
+            return;
+        }
+        let base_alpha = if light { 0.24 } else { 0.30 };
+        for (band, (freq, speed, lift, alpha_mul)) in [
+            (0.017_f32, 1.0_f32, 14.0_f32, 1.0_f32),
+            (0.024, 1.45, 22.0, 0.72),
+            (0.012, 0.72, 30.0, 0.48),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Ok(path) = (unsafe { self.factory.CreatePathGeometry() }) else {
+                continue;
+            };
+            let Ok(sink) = (unsafe { path.Open() }) else {
+                continue;
+            };
+            let steps = 28usize;
+            let base_y = bounds.bottom - lift;
+            let wave_y = |i: usize| {
+                let t = i as f32 / steps as f32;
+                let x = bounds.left + 8. + (width - 16.) * t;
+                let env = (t * std::f32::consts::PI).sin();
+                let y = base_y - amp * env * (x * freq + phase * speed + band as f32 * 1.4).sin();
+                point(x, y)
+            };
+            unsafe {
+                sink.BeginFigure(wave_y(0), D2D1_FIGURE_BEGIN_FILLED);
+                for i in 1..=steps {
+                    sink.AddLine(wave_y(i));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+                self.brush.SetColor(&color(rgb, base_alpha * alpha_mul));
+                self.ctx
+                    .DrawGeometry(&path, &self.brush, 2.0, Some(&self.round_stroke));
+            }
+        }
+    }
+
+    pub fn active_media_rgb(&self) -> u32 {
+        self.album_accent.unwrap_or(0x60A5FA)
+    }
+
     pub fn line(&self, from: (f32, f32), to: (f32, f32), width: f32, fill: D2D1_COLOR_F) {
         unsafe {
             self.brush.SetColor(&fill);
@@ -871,18 +935,6 @@ impl Graphics {
                     &self.round_stroke
                 },
             );
-        }
-    }
-    pub fn gradient(&self, rect: Rect, radius: f32, tile: bool) {
-        let brush = if tile { &self.tile } else { &self.progress };
-        unsafe {
-            brush.SetStartPoint(point(rect.left, rect.top));
-            brush.SetEndPoint(if tile {
-                point(rect.left, rect.bottom)
-            } else {
-                point(rect.right, rect.top)
-            });
-            self.ctx.FillRoundedRectangle(&rounded(rect, radius), brush);
         }
     }
     pub fn ring(

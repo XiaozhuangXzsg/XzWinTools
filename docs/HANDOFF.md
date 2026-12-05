@@ -4,6 +4,24 @@
 
 ---
 
+## 当前里程碑状态：v2.7 极简单色主页、双形态悬浮胶囊、MediaDeck 声枢、原生 Acrylic 托盘与无条纹浮动设置中心已交付
+
+- **v2.7 Batch 2B & Batch 3（`feat/ui`，由 Gemini 4 Neon 亲自操刀完成 UI 重塑与实机验收）**：
+  1. **灵动岛极简单色主页 & MediaDeck（「声枢」）无缝媒体中枢（`crates/xz-render/src/{panel_icons.rs, dcomp.rs, renderer.rs, window.rs}`）**：
+     - **极简无边框单色首页**：彻底去除右侧 `2×2` 旧版大椭圆彩色实体底座，重构为极简细线条矢量图标（`1.55px` 圆角描边）+ 图标下方小字短标签（悬停/激活仅微弱单色提亮），精简 `clock` 呼吸节奏并改用纯单色播放进度条与多音源圆点提示。
+     - **MediaDeck 双层媒体中枢**：全幅媒体页无缝整合多音源会话 `< 1/N >` 实时切换（`CycleSession`）、封面点击直达播放源激活、分会话睡眠定时按钮（15/30/45/60m 循环 `CycleSleepTimer`）、CoreAudio 默认输出设备切换抽屉（`ToggleAudioOutputs` / `SetAudioOutput`，支持扬声器/耳机/蓝牙图标区分），以及 `dcomp.rs` 新增的专辑取色 `media_contour_glow` 与音频峰值驱动 `media_aurora_wave`。
+  2. **设置中心无条纹浮动双层架构 & iOS 27 液态玻璃重设（`crates/xz-settings/src/ui/{theme.rs, widgets.rs}`, `crates/xz-settings/src/window.rs`, `docs/DESIGN.md` 第 10 节）**：
+     - **彻底消除竖向条纹**：删除分段绘制的 `TransitionSeamQuad` 与 `sidebar_canvas_blend`，改为左侧 `214px` 半透明 Acrylic 磨砂导航侧栏 + 右侧 `18px` 大圆角浮动主工作区，彻底消除分割缝与竖向色带。
+     - **iOS 27 液态玻璃重设与高对比度打磨**：大幅优化深邃液态与澄澈浅色双色板（调高外框/主面板光学穿透对比并保证深色背景上方浅色冰晶白磨砂与字色的高可辨识度），支持顶部高亮折射边与内散焦描边。
+     - **现代 `5px` 胶囊悬浮滚动条 & v2.7 控件/双形态预览**：`view_content` 启用无轨道边框的 `5px` 细长圆角胶囊滚动条；新增默认显示形态（`贴顶刘海 | 悬浮胶囊`）、媒体视觉特效（`专辑轮廓光 | 极光波浪 | 极简纯净`）与 `WASAPI` 律动强度（`0%–300%`）控件，并将 `PreviewStageQuad` 同步升级为双形态与极简 `2×2` 线性预览。
+
+- **v2.7 全仓实测验证记录（最终代码态，`d:\Project\XzWinTools`）**：
+  - `cargo --offline fmt --check` 与 `cargo clippy --offline --workspace --all-targets -- -D warnings`：退出码 `0`（0 警告）
+  - `cargo test --offline --workspace`：**71 passed, 0 failed, 1 ignored**（`xz-bridges` 16、`xz-core` 26、`xz-plugins` 2、`xz-render` 24 + 1 ignored、`xz-settings` 3、`xz-app` 0）
+  - 宿主机 `xz-render` DirectComposition 实机呈现回归：`composition_window_presents_handles_clicks_and_returns_to_idle` 通过（`Notch dormant: 0.781% / 0.024%`、`Capsule dormant: 0.000%` 逻辑核）
+  - Release 单文件与 CLI 冒烟：`target\release\xz-island.exe` 体积 **`12,329,472 bytes` (`11.76 MB`)**，`--check-config`（`XzIsland Native config OK | fps=Auto | plugins=0`）与 `--print-prompt mcp` 退出码均为 `0`
+  - 真机截图与内存（`cua-driver` · `wgpu GPU`）：实机检验 [verify-desktop-v27-liquid-dark-real.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-desktop-v27-liquid-dark-real.png)、[verify-desktop-v27-liquid-light-v2.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-desktop-v27-liquid-light-v2.png)、[verify-settings-v27-capsule-expanded.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v27-capsule-expanded.png)、[verify-settings-v27-pureblack.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v27-pureblack.png) 与 [verify-settings-v27-obsidian.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v27-obsidian.png)；`WorkingSet64` 实测 **`19.81–37.5 MB`**（`< 100 MB` 预算）。
+
 ## v2.7 Batch 2A（feat/core）
 
 - 主岛在贴顶刘海与悬浮胶囊间共用 Direct2D 壳体和命中曲线。胶囊待机以 10 dp 顶部间隙显示配置中的 peek bar 模块。向下拉动刘海并在 38 dp 及以上松开即可切换为胶囊。胶囊向上拖动时可在 28 dp 或进入距屏幕顶边 14 dp 的磁吸区时贴回，已识别的向上拖动也可松手确认。切换即时生效，保存至 TOML 并广播配置重载。保留 360 ms 长按换序。

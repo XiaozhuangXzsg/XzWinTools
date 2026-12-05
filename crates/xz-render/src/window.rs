@@ -778,6 +778,7 @@ impl MorphDrag {
 
 struct Interaction {
     pub lyrics_mode: bool,
+    pub audio_pane: bool,
     tab_slide: SpringChannel,
     lyrics_blend: SpringChannel,
     tab_scrub: Option<TabScrub>,
@@ -953,6 +954,7 @@ impl Interaction {
     fn new() -> Self {
         Self {
             lyrics_mode: false,
+            audio_pane: false,
             tab_slide: SpringChannel::new(0.),
             lyrics_blend: SpringChannel::new(0.),
             tab_scrub: None,
@@ -1261,8 +1263,36 @@ impl Interaction {
                         }
                         Action::ToggleLyrics => {
                             self.lyrics_mode = !self.lyrics_mode;
+                            if !self.lyrics_mode {
+                                self.audio_pane = false;
+                            }
                             self.lyrics_blend.target = if self.lyrics_mode { 100. } else { 0. };
                             self.hits.clear();
+                        }
+                        Action::ToggleAudioOutputs => {
+                            self.audio_pane = !self.audio_pane;
+                            self.hits.clear();
+                        }
+                        Action::SetAudioOutput(id) => {
+                            return Effect::SetOutputDevice(id.clone());
+                        }
+                        Action::CycleSleepTimer => {
+                            let next = match s.sleep_timer_remaining_sec {
+                                None | Some(0) => Some(15 * 60),
+                                Some(sec) if sec > 30 * 60 => None,
+                                Some(sec) if sec > 15 * 60 => Some(60 * 60),
+                                Some(_) => Some(30 * 60),
+                            };
+                            return Effect::Media(MediaCommand::SetSleepTimer(next));
+                        }
+                        Action::CycleSession(delta) => {
+                            return Effect::Media(MediaCommand::CycleSession(*delta));
+                        }
+                        Action::SelectSession(idx) => {
+                            return Effect::Media(MediaCommand::SelectSession(*idx));
+                        }
+                        Action::ActivateMediaSource => {
+                            return Effect::Media(MediaCommand::ActivateSourceApp);
                         }
                         Action::Page(delta) => {
                             self.page = self
@@ -1317,6 +1347,7 @@ enum Effect {
     Settings,
     Media(MediaCommand),
     Mute,
+    SetOutputDevice(String),
     Copy(String),
 }
 
@@ -1330,6 +1361,9 @@ impl Effect {
             Self::Settings => (callbacks.on_open_settings)(),
             Self::Media(cmd) => (callbacks.on_media_cmd)(cmd),
             Self::Mute => apply_audio_command(runtime, AudioCommand::ToggleMute),
+            Self::SetOutputDevice(id) => {
+                apply_audio_command(runtime, AudioCommand::SetOutputDevice(id))
+            }
             Self::Copy(text) => {
                 if let Err(error) = write_clipboard_text(&text) {
                     eprintln!("XzIsland could not copy clipboard history: {error}");
@@ -2062,6 +2096,8 @@ pub(crate) fn run(
                 tab_slide: interaction.tab_slide.value / 100.,
                 lyrics_mode: interaction.lyrics_mode,
                 lyrics_blend: (interaction.lyrics_blend.value / 100.).clamp(0., 1.),
+                audio_pane: interaction.audio_pane,
+                aurora_phase: (now - start).as_secs_f32() * 1.45,
                 press: std::array::from_fn(|i| interaction.press[i].value / 100.),
                 state: content_state,
                 bounds: shape.bounds,
@@ -2448,11 +2484,11 @@ mod tests {
             action: Action::Slot(Slot::Column(0)),
         });
         assert!(matches!(
-            click(&mut ui, 100, 212),
+            click(&mut ui, 100, 204),
             Effect::Media(MediaCommand::TogglePlayPause)
         ));
         assert!(matches!(
-            click(&mut ui, 100, 157),
+            click(&mut ui, 100, 152),
             Effect::Media(MediaCommand::Seek(position)) if (position - 60.).abs() < 0.01
         ));
         assert!(!ui.lyrics_mode);
@@ -2461,10 +2497,18 @@ mod tests {
 
         let expanded = renderer::MediaControls::new(Rect::xywh(14., 52., 260., 192.), true);
         expanded.push_hits(&mut ui.hits, true);
-        assert!(matches!(click(&mut ui, 242, 212), Effect::Mute));
+        assert!(matches!(click(&mut ui, 244, 204), Effect::Mute));
         assert!(ui.lyrics_mode);
+        assert!(matches!(
+            click(&mut ui, 76, 204),
+            Effect::Media(MediaCommand::SetSleepTimer(Some(900)))
+        ));
+        assert!(matches!(click(&mut ui, 210, 204), Effect::None));
+        assert!(ui.audio_pane);
+        expanded.push_hits(&mut ui.hits, true);
         assert!(matches!(click(&mut ui, 54, 85), Effect::None));
         assert!(!ui.lyrics_mode);
+        assert!(!ui.audio_pane);
     }
 
     #[test]

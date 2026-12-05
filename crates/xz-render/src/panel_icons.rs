@@ -23,10 +23,15 @@ pub(crate) enum Icon {
     Loop,
     Volume,
     LogOut,
+    SleepTimer,
+    Headphones,
+    Bluetooth,
+    ChevronLeft,
+    ChevronRight,
 }
 
 pub(super) struct PanelIcons {
-    symbols: [ID2D1PathGeometry; 20],
+    symbols: [ID2D1PathGeometry; 25],
     expand: ID2D1PathGeometry,
     pointer: ID2D1PathGeometry,
     mute: ID2D1PathGeometry,
@@ -319,15 +324,37 @@ impl PanelIcons {
                     &[(-2., 0.), (8., 0.)],
                     &[(4., -4.), (8., 0.), (4., 4.)],
                 ])?,
+                // SleepTimer: clean clock ring + 12/3 o'clock hands.
+                path(&|sink| {
+                    rounded(sink, -7., -7., 14., 14., 7.);
+                    line(sink, &[(0., -4.2), (0., 0.), (3.2, 1.5)], false);
+                })?,
+                // Headphones: arc + clean symmetric earcups.
+                path(&|sink| unsafe {
+                    sink.BeginFigure(point(-7., 1.), D2D1_FIGURE_BEGIN_FILLED);
+                    curve(sink, (-7., -8.5), (7., -8.5), (7., 1.));
+                    finish(sink, false);
+                    rounded(sink, -7.5, 0., 3.5, 6.5, 1.6);
+                    rounded(sink, 4., 0., 3.5, 6.5, 1.6);
+                })?,
+                // Bluetooth: crisp classic rune.
+                outline(&[&[
+                    (-3.5, -4.),
+                    (3.5, 3.),
+                    (0., 7.),
+                    (0., -7.),
+                    (3.5, -3.),
+                    (-3.5, 4.),
+                ]])?,
+                outline(&[&[(2.5, -4.5), (-2.5, 0.), (2.5, 4.5)]])?,
+                outline(&[&[(-2.5, -4.5), (2.5, 0.), (-2.5, 4.5)]])?,
             ],
-            expand: path(&|sink| {
-                for (x, y) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
-                    line(
-                        sink,
-                        &[(3. * x, 8. * y), (8. * x, 8. * y), (8. * x, 3. * y)],
-                        false,
-                    );
-                }
+            // Minimalist perception dome arc + center pupil dot (matches Image 3 hover icon).
+            expand: path(&|sink| unsafe {
+                sink.BeginFigure(point(-7.5, 3.5), D2D1_FIGURE_BEGIN_FILLED);
+                curve(sink, (-3.5, -4.5), (3.5, -4.5), (7.5, 3.5));
+                finish(sink, false);
+                rounded(sink, -1.5, 0.8, 3.0, 3.0, 1.5);
             })?,
             pointer: path(&|sink| {
                 line(
