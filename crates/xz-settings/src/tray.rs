@@ -37,6 +37,7 @@ pub struct TrayController {
     toggle_island_id: tray_icon::menu::MenuId,
     reload_plugins_id: tray_icon::menu::MenuId,
     theme_auto_id: tray_icon::menu::MenuId,
+    theme_liquid_glass_id: tray_icon::menu::MenuId,
     theme_pure_black_id: tray_icon::menu::MenuId,
     theme_pure_black_glass_id: tray_icon::menu::MenuId,
     theme_dark_id: tray_icon::menu::MenuId,
@@ -63,10 +64,12 @@ impl TrayController {
         let theme_pure_black = MenuItem::new("纯黑物理刘海 (#000000)", true, None);
         let theme_pure_black_glass = MenuItem::new("暗夜纯黑毛玻璃", true, None);
         let theme_dark = MenuItem::new("深色毛玻璃 (Wisland Dark)", true, None);
+        let theme_liquid_glass = MenuItem::new("iOS 27 液态玻璃 (智能透光)", true, None);
         let theme_light = MenuItem::new("浅色毛玻璃 (Wisland Light)", true, None);
         theme_menu
             .append_items(&[
                 &theme_auto,
+                &theme_liquid_glass,
                 &theme_pure_black,
                 &theme_pure_black_glass,
                 &theme_dark,
@@ -113,6 +116,7 @@ impl TrayController {
             toggle_island_id: toggle_island.id().clone(),
             reload_plugins_id: reload_plugins.id().clone(),
             theme_auto_id: theme_auto.id().clone(),
+            theme_liquid_glass_id: theme_liquid_glass.id().clone(),
             theme_pure_black_id: theme_pure_black.id().clone(),
             theme_pure_black_glass_id: theme_pure_black_glass.id().clone(),
             theme_dark_id: theme_dark.id().clone(),
@@ -146,6 +150,9 @@ impl TrayController {
             }
             if id == self.reload_plugins_id {
                 return Some(TrayCommand::ReloadPlugins);
+            }
+            if id == self.theme_liquid_glass_id {
+                return Some(TrayCommand::SetTheme(ThemeMode::LiquidGlass));
             }
             if id == self.theme_auto_id {
                 return Some(TrayCommand::SetTheme(ThemeMode::Auto));

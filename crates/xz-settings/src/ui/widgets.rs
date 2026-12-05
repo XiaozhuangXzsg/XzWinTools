@@ -29,10 +29,12 @@ pub fn card_box<'a, M: 'a>(
             border: Border {
                 color: if highlighted {
                     tokens.active_border
+                } else if tokens.is_liquid {
+                    tokens.glass_top_rim
                 } else {
                     tokens.border_subtle
                 },
-                width: 1.0,
+                width: if tokens.is_liquid { 1.25 } else { 1.0 },
                 radius: border::radius(tokens.card_radius),
             },
             shadow: Shadow::default(),
@@ -461,9 +463,10 @@ where
         let x = bounds.x + (pad + self.pos * slot_w - stretch * 0.5).clamp(pad, w - pad - slot_w);
         let pill_w = (slot_w + stretch).min((w - pad * 2.0).max(4.0));
         let pill_h = (h - pad * 2.0).max(4.0);
+        let pill_bounds = Rectangle::new(Point::new(x, bounds.y + pad), Size::new(pill_w, pill_h));
         renderer.fill_quad(
             renderer::Quad {
-                bounds: Rectangle::new(Point::new(x, bounds.y + pad), Size::new(pill_w, pill_h)),
+                bounds: pill_bounds,
                 border: Border {
                     color: self.tokens.active_border,
                     width: 1.0,
@@ -473,7 +476,28 @@ where
             },
             Background::Color(self.tokens.nav_active_bg),
         );
+        if self.tokens.is_liquid {
+            draw_pill_glint(renderer, pill_bounds, self.tokens.glass_top_rim);
+        }
     }
+}
+
+fn draw_pill_glint(renderer: &mut impl renderer::Renderer, bounds: Rectangle, color: Color) {
+    let inset = (bounds.width * 0.12).min(8.0);
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: Rectangle::new(
+                Point::new(bounds.x + inset, bounds.y + 1.5),
+                Size::new(bounds.width - 2.0 * inset, 1.0),
+            ),
+            border: Border {
+                radius: border::radius(0.5),
+                ..Default::default()
+            },
+            shadow: Shadow::default(),
+        },
+        Background::Color(color),
+    );
 }
 
 pub fn segmented_control<'a, M: Clone + 'a>(
@@ -578,19 +602,24 @@ where
         let y = bounds.y + self.index_pos * stride;
         let stretch = (self.index_vel.abs() * 0.5).min(6.0);
 
+        let pill_bounds = Rectangle::new(
+            Point::new(bounds.x, y),
+            Size::new(bounds.width, self.row_height),
+        );
         renderer.fill_quad(
             renderer::Quad {
-                bounds: Rectangle::new(
-                    Point::new(bounds.x, y),
-                    Size::new(bounds.width, self.row_height),
-                ),
+                bounds: pill_bounds,
                 border: Border {
-                    color: if self.tokens.kind == SettingsUiTheme::ObsidianGlass {
+                    color: if self.tokens.is_liquid {
+                        self.tokens.glass_bottom_rim
+                    } else if self.tokens.kind == SettingsUiTheme::ObsidianGlass {
                         self.tokens.active_border
                     } else {
                         Color::TRANSPARENT
                     },
-                    width: if self.tokens.kind == SettingsUiTheme::ObsidianGlass {
+                    width: if self.tokens.is_liquid
+                        || self.tokens.kind == SettingsUiTheme::ObsidianGlass
+                    {
                         1.0
                     } else {
                         0.0
@@ -601,6 +630,10 @@ where
             },
             Background::Color(self.tokens.nav_active_bg),
         );
+
+        if self.tokens.is_liquid {
+            draw_pill_glint(renderer, pill_bounds, self.tokens.glass_top_rim);
+        }
 
         if self.tokens.kind == SettingsUiTheme::FluentMica {
             let bar_h = 16.0 + stretch;
@@ -783,6 +816,7 @@ where
             let r = cx + nw / 2.0;
             let top = b.y;
 
+            let is_liquid = self.notch_theme == ThemeMode::LiquidGlass;
             if self.notch_theme != ThemeMode::PureBlack {
                 let frost_alpha = (0.18 * (self.blur_downscale as f32 / 12.0)).clamp(0.08, 0.28);
                 qrect(
@@ -797,7 +831,11 @@ where
                         bottom_left: corner,
                         bottom_right: corner,
                     },
-                    Background::Color(Color::from_rgba(0.32, 0.56, 0.94, frost_alpha)),
+                    Background::Color(if is_liquid {
+                        Color::from_rgba8(56, 189, 248, frost_alpha * 1.15)
+                    } else {
+                        Color::from_rgba(0.32, 0.56, 0.94, frost_alpha)
+                    }),
                     Color::TRANSPARENT,
                     0.0,
                     Shadow::default(),
@@ -807,7 +845,8 @@ where
             let fill_color = match self.notch_theme {
                 ThemeMode::PureBlack => Color::BLACK,
                 ThemeMode::PureBlackGlass => Color::from_rgba(0.0, 0.0, 0.0, self.glass_opacity),
-                ThemeMode::Dark | ThemeMode::Auto | ThemeMode::LiquidGlass => Color {
+                ThemeMode::LiquidGlass => Color::from_rgba8(22, 34, 58, self.glass_opacity * 0.62),
+                ThemeMode::Dark | ThemeMode::Auto => Color {
                     r: 11.0 / 255.0,
                     g: 14.0 / 255.0,
                     b: 21.0 / 255.0,
@@ -821,6 +860,7 @@ where
                 },
             };
             let rim_color = match self.notch_theme {
+                ThemeMode::LiquidGlass => Color::from_rgba(1.0, 1.0, 1.0, 0.72),
                 ThemeMode::PureBlack => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
                 ThemeMode::Light => Color::from_rgba(0.06, 0.09, 0.16, 0.18),
                 _ => Color::from_rgba(1.0, 1.0, 1.0, 0.18),
@@ -864,16 +904,40 @@ where
                 Shadow::default(),
             );
 
-            let accent = self.tokens.accent_bright;
+            if is_liquid {
+                qrect(
+                    renderer,
+                    l + 2.0,
+                    top + 2.0,
+                    nw - 4.0,
+                    nh - 4.0,
+                    border::Radius {
+                        top_left: 0.0,
+                        top_right: 0.0,
+                        bottom_left: (corner - 2.0).max(0.0),
+                        bottom_right: (corner - 2.0).max(0.0),
+                    },
+                    Background::Color(Color::TRANSPARENT),
+                    Color::from_rgba8(186, 230, 253, 0.35),
+                    1.0,
+                    Shadow::default(),
+                );
+            }
+
+            let accent = if is_liquid {
+                Color::from_rgb8(125, 211, 252)
+            } else {
+                self.tokens.accent_bright
+            };
             let ink = if self.notch_theme == ThemeMode::Light {
                 Color::from_rgb8(16, 18, 24)
             } else {
                 Color::from_rgb8(244, 246, 250)
             };
-            let card = if self.notch_theme == ThemeMode::Light {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.60)
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.065)
+            let card = match self.notch_theme {
+                ThemeMode::Light => Color::from_rgba(1.0, 1.0, 1.0, 0.60),
+                ThemeMode::LiquidGlass => Color::from_rgba(1.0, 1.0, 1.0, 0.20),
+                _ => Color::from_rgba(1.0, 1.0, 1.0, 0.065),
             };
 
             if nh < 14.0 {
@@ -1092,8 +1156,13 @@ where
                             pill_w,
                             13.0,
                             border::radius(999),
-                            Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.16)),
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.24),
+                            Background::Color(Color::from_rgba(
+                                1.0,
+                                1.0,
+                                1.0,
+                                if is_liquid { 0.27 } else { 0.16 },
+                            )),
+                            Color::from_rgba(1.0, 1.0, 1.0, if is_liquid { 0.58 } else { 0.24 }),
                             0.8,
                             Shadow::default(),
                         );
@@ -1183,7 +1252,7 @@ where
                         body_h,
                         border::radius(8),
                         Background::Color(card),
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                        Color::from_rgba(1.0, 1.0, 1.0, if is_liquid { 0.32 } else { 0.08 }),
                         0.8,
                         Shadow::default(),
                     );

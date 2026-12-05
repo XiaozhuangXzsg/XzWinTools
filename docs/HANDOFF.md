@@ -4,7 +4,25 @@
 
 ---
 
-## v2.5 Step 1：灵动岛 Liquid Glass 核心
+## 当前里程碑状态：v2.5 双端独立 iOS 27 液态玻璃主题已完成（灵动岛光学管线 + 设置中心 Win11 Acrylic）
+
+- **核心升级与交付清单（v2.5）**：
+  1. **灵动岛 iOS 27 液态玻璃光学管线（`xz-core`, `xz-render/{backdrop, dcomp, renderer, window}.rs`）**：
+     - `ThemeMode::LiquidGlass`（`liquid-glass`）：复用 3 秒亮度滞回在深色/浅色液态玻璃极性间自适应切换；采样阶段启用 `boost_vibrancy`（+25% 整数饱和度增强），Direct2D 叠加 `1.045×` 外缘透镜微折射、双层镜面高光倒角与 `.interactive()` 指针追光 `ID2D1RadialGradientBrush` 折射（待机 Dormant 仍保持 **0.000%** 休眠）；内部胶囊与磁贴启用 `liquid_capsule()` 立体玻璃叠玻璃绘制，双极性 WCAG 对比度均 ≥ 4.5:1。
+     - 开放 `glass_refraction`（默认 `75%`）与 `glass_specular_glint`（默认开启），并在系统托盘右键菜单同步加入快切项。
+  2. **设置中心独立 iOS 27 液态玻璃皮肤（`xz-bridges`, `crates/xz-settings/{theme, widgets, window}.rs`）**：
+     - `SettingsUiTheme::LiquidGlass` 独立内置 **`LiquidGlassTone::{Dark, Light}`**（深邃液态 / 澄澈浅色）与设置窗通透度（`45%–92%`，默认 `68%`），与灵动岛主题完全解耦；`wgpu` 模式启用透明画布 + Win11 DWM Acrylic（`DWMWA_SYSTEMBACKDROP_TYPE = 3` + `Margins(-1)`），`tiny-skia` 模式回退高反差内景玻璃底板（详见 [DESIGN.md](file:///d:/Project/XzWinTools/docs/DESIGN.md) 第 8 节）。
+
+- **v2.5 实测验证记录（`d:\Project\XzWinTools`）**：
+  - `cargo --offline fmt --check` 与 `cargo clippy --offline --workspace --all-targets -- -D warnings`：退出码 `0`（零警告）
+  - `cargo test --offline --workspace`：**49/49** 非忽略单元测试通过（`xz-bridges` 9、`xz-core` 20、`xz-plugins` 2、`xz-render` 14 + 1 ignored、`xz-settings` 2、`xz-app` 0）
+  - 宿主机 `xz-render` DirectComposition 实机呈现回归：`composition_window_presents_handles_clicks_and_returns_to_idle` 通过（Dormant **0.000%** 单核 / **0.000%** 32 核）
+  - Release 单文件与 CLI 冒烟：`target\release\xz-island.exe` 体积 **`12,229,120 bytes` (`11.66 MB`)**，`--check-config` 与 `--print-prompt mcp` 均退出码 `0`
+  - 真机截图与内存（`cua-driver`）：实机验收 `iOS 27 液态玻璃 · 深邃液态` 与 `澄澈浅色` 两套界面，`wgpu` + Acrylic 下 `WorkingSet64` 实测 **`18.10–24.17 MB`**（`< 100 MB` 预算）。
+
+---
+
+## 历史记录（v2.4 归档）：无边框无缝设置、双显卡切换、字体清晰度、动态胶囊展开页与浏览器防误触
 
 - `xz-core` 新增 `liquid-glass` 岛体和设置主题配置、`LiquidGlassTone`、折射、指针反光和设置玻璃不透明度字段。旧配置缺少字段时自动使用默认值。
 - `xz-bridges` 提供 `apply_settings_window_backdrop_kind`，支持深浅色 Acrylic 及原有 Obsidian、Mica。
@@ -155,3 +173,6 @@
 
 1. WASM 沙箱插件运行时（`wasmtime`）接入与热加载强化。
 2. 实机多屏高 DPI 热切换与 `Auto` 3 秒亮度滞回长时体感微调。
+
+
+- 2.4 状态：已归档于上文；v2.5 已上线双端独立 iOS 27 液态玻璃主题。

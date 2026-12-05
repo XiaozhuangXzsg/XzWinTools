@@ -12,21 +12,21 @@ use iced::{
 use xz_bridges::{
     clipboard::write_clipboard_text,
     environment::{
-        apply_settings_window_backdrop, broadcast_reload_config, enumerate_gpu_adapters,
-        get_autostart, set_autostart, trim_working_set, GpuAdapterInfo,
+        apply_settings_window_backdrop_kind, broadcast_reload_config, enumerate_gpu_adapters,
+        get_autostart, set_autostart, trim_working_set, GpuAdapterInfo, SettingsBackdropKind,
     },
 };
 use xz_core::{
     config_path, load_config, plugins_dir, save_config, AppConfig, FpsMode, GpuPreference,
-    HomeLayoutConfig, HomeModuleKind, MonitorStrategy, NotchState, PeekBarConfig, PeekModuleKind,
-    PluginCardSnapshot, QuickTileKind, SettingsRendererMode, SettingsUiTheme, ThemeMode,
-    MANUAL_FPS_PRESETS,
+    HomeLayoutConfig, HomeModuleKind, LiquidGlassTone, MonitorStrategy, NotchState, PeekBarConfig,
+    PeekModuleKind, PluginCardSnapshot, QuickTileKind, SettingsRendererMode, SettingsUiTheme,
+    ThemeMode, MANUAL_FPS_PRESETS,
 };
 use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
 
 use crate::ui::{
     icons::NavIcon,
-    motion::MotionController,
+    motion::{MotionController, SpringValue, LIQUID_PILL},
     theme::ThemeTokens,
     widgets::{
         card_box, compact_icon_button, divider_line, heading, peek_kind_color, preview_stage_view,
@@ -102,6 +102,10 @@ pub enum Message {
     WindowMaximized(bool),
     SelectTab(SettingsTab),
     SetUiTheme(SettingsUiTheme),
+    SetSettingsLiquidTone(LiquidGlassTone),
+    SettingsGlassOpacityChanged(f32),
+    GlassRefractionChanged(f32),
+    ToggleGlassSpecularGlint(bool),
     SetPreviewState(NotchState),
     TogglePress(&'static str, bool),
     CardPress(&'static str, bool),
@@ -173,6 +177,9 @@ struct SettingsApp {
     memory_mb: f32,
     motion: MotionController,
     backdrop_synced: bool,
+    transparent_backdrop: bool,
+    from_tokens: ThemeTokens,
+    liquid_tone_seg: SpringValue,
     fps_seg_pos: crate::ui::motion::SpringValue,
     preview_seg_pos: crate::ui::motion::SpringValue,
     font_seg_pos: crate::ui::motion::SpringValue,
@@ -180,8 +187,7 @@ struct SettingsApp {
 }
 
 impl SettingsApp {
-    fn boot() -> (Self, Task<Message>) {
-        let config = load_config();
+    fn boot(config: AppConfig, transparent_backdrop: bool) -> (Self, Task<Message>) {
         let plugins = load_external_plugins(&config.plugins);
         let gpu_adapters = enumerate_gpu_adapters();
         let gpu_adapter_labels = gpu_adapters
@@ -204,10 +210,9 @@ impl SettingsApp {
             .collect();
         let autostart = get_autostart();
         let p = &config.personalization;
-        let initial_blend = match p.settings_ui_theme {
-            SettingsUiTheme::ObsidianGlass | SettingsUiTheme::LiquidGlass => 0.0,
-            SettingsUiTheme::FluentMica => 1.0,
-        };
+        let style_index = settings_style_index(p.settings_ui_theme);
+        let tone_index = liquid_tone_index(p.settings_liquid_tone);
+        let from_tokens = ThemeTokens::for_theme(p.settings_ui_theme);
         let preview_dims = preview_target(NotchState::HoverPeek, p);
         let fps_idx = fps_preset_index(config.performance.fps_mode) as f32;
         let font_idx = font_scale_index(p.font_scale) as f32;
@@ -221,7 +226,8 @@ impl SettingsApp {
             } else {
                 "wgpu GPU 加速"
             };
-        let mut motion = MotionController::new(initial_blend, preview_dims);
+        let mut motion = MotionController::new(style_index, preview_dims);
+        motion.theme_blend = SpringValue::settled(1.0);
         motion.trigger_page_enter();
         trim_working_set();
         let initial_mem = xz_bridges::system::current_process_memory_mb();
@@ -242,6 +248,9 @@ impl SettingsApp {
             memory_mb: initial_mem,
             motion,
             backdrop_synced: false,
+            transparent_backdrop,
+            from_tokens,
+            liquid_tone_seg: SpringValue::settled(tone_index),
             fps_seg_pos: crate::ui::motion::SpringValue::settled(fps_idx),
             preview_seg_pos: crate::ui::motion::SpringValue::settled(1.0),
             font_seg_pos: crate::ui::motion::SpringValue::settled(font_idx),
@@ -259,6 +268,8 @@ impl SettingsApp {
         self.motion.sync_toggle("autostart", self.autostart);
         self.motion.sync_toggle("island_visible", g.island_visible);
         self.motion.sync_toggle("bold_text", p.bold_text);
+        self.motion
+            .sync_toggle("glass_glint", p.glass_specular_glint);
         self.motion
             .sync_toggle("liquid_motion", p.enable_liquid_motion);
         self.motion.sync_toggle("wheel_cycle", p.enable_wheel_cycle);
@@ -282,6 +293,7 @@ impl SettingsApp {
             "island_visible",
             "bold_text",
             "liquid_motion",
+            "glass_glint",
             "wheel_cycle",
             "peek_activity",
             "zero_fps_sleep",
@@ -296,10 +308,50 @@ impl SettingsApp {
         }
     }
 
+    fn target_tokens(&self) -> ThemeTokens {
+        let p = &self.config.personalization;
+        ThemeTokens::for_settings(
+            p.settings_ui_theme,
+            p.settings_liquid_tone,
+            p.settings_glass_opacity,
+            self.transparent_backdrop,
+        )
+    }
+
     fn tokens(&self) -> ThemeTokens {
-        let a = ThemeTokens::for_theme(SettingsUiTheme::ObsidianGlass);
-        let b = ThemeTokens::for_theme(SettingsUiTheme::FluentMica);
-        ThemeTokens::lerp(a, b, self.motion.theme_blend.value)
+        ThemeTokens::lerp(
+            self.from_tokens,
+            self.target_tokens(),
+            self.motion.theme_blend.value,
+        )
+    }
+
+    fn transition_settings_palette(&mut self, from: ThemeTokens) {
+        self.from_tokens = from;
+        self.motion.theme_blend = SpringValue::settled(0.0);
+        self.motion.theme_blend.set_target(1.0);
+        self.apply_backdrop();
+    }
+
+    fn apply_backdrop(&self) {
+        let p = &self.config.personalization;
+        let kind = match (
+            p.settings_ui_theme,
+            p.settings_liquid_tone,
+            self.transparent_backdrop,
+        ) {
+            (SettingsUiTheme::ObsidianGlass, _, _) | (SettingsUiTheme::LiquidGlass, _, false) => {
+                SettingsBackdropKind::Obsidian
+            }
+            (SettingsUiTheme::FluentMica, _, _) => SettingsBackdropKind::Mica,
+            (SettingsUiTheme::LiquidGlass, LiquidGlassTone::Dark, true) => {
+                SettingsBackdropKind::LiquidGlassDark
+            }
+            (SettingsUiTheme::LiquidGlass, LiquidGlassTone::Light, true) => {
+                SettingsBackdropKind::LiquidGlassLight
+            }
+        };
+        apply_settings_window_backdrop_kind(SETTINGS_TITLE, kind);
     }
 
     fn refresh_preview_targets(&mut self) {
@@ -326,7 +378,8 @@ impl SettingsApp {
             || self.fps_seg_pos.is_moving()
             || self.preview_seg_pos.is_moving()
             || self.font_seg_pos.is_moving()
-            || self.renderer_seg_pos.is_moving();
+            || self.renderer_seg_pos.is_moving()
+            || self.liquid_tone_seg.is_moving();
         if animating {
             iced::window::frames().map(Message::Tick)
         } else {
@@ -337,10 +390,7 @@ impl SettingsApp {
     fn update(&mut self, msg: Message) -> Task<Message> {
         if !self.backdrop_synced {
             self.backdrop_synced = true;
-            apply_settings_window_backdrop(
-                SETTINGS_TITLE,
-                self.config.personalization.settings_ui_theme == SettingsUiTheme::FluentMica,
-            );
+            self.apply_backdrop();
         }
 
         match msg {
@@ -384,6 +434,7 @@ impl SettingsApp {
                     .last_tick
                     .map_or(1.0 / 120.0, |prev| now.duration_since(prev).as_secs_f32());
                 self.motion.step(now);
+                self.liquid_tone_seg.step(dt, LIQUID_PILL);
                 self.fps_seg_pos.step(dt, crate::ui::motion::LIQUID_PILL);
                 self.preview_seg_pos
                     .step(dt, crate::ui::motion::LIQUID_PILL);
@@ -407,17 +458,32 @@ impl SettingsApp {
                 self.memory_mb = xz_bridges::system::current_process_memory_mb();
             }
             Message::SetUiTheme(theme) => {
+                let from = self.tokens();
                 self.config.personalization.settings_ui_theme = theme;
-                let blend = match theme {
-                    SettingsUiTheme::ObsidianGlass | SettingsUiTheme::LiquidGlass => 0.0,
-                    SettingsUiTheme::FluentMica => 1.0,
-                };
-                self.motion.theme_blend.set_target(blend);
-                self.motion.style_seg.set_target(blend);
-                apply_settings_window_backdrop(
-                    SETTINGS_TITLE,
-                    theme == SettingsUiTheme::FluentMica,
-                );
+                self.motion
+                    .style_seg
+                    .set_target(settings_style_index(theme));
+                self.transition_settings_palette(from);
+                self.persist_and_broadcast();
+            }
+            Message::SetSettingsLiquidTone(tone) => {
+                let from = self.tokens();
+                self.config.personalization.settings_liquid_tone = tone;
+                self.liquid_tone_seg.set_target(liquid_tone_index(tone));
+                self.transition_settings_palette(from);
+                self.persist_and_broadcast();
+            }
+            Message::SettingsGlassOpacityChanged(v) => {
+                self.config.personalization.settings_glass_opacity = v;
+                self.motion.theme_blend = SpringValue::settled(1.0);
+                self.persist_and_broadcast();
+            }
+            Message::GlassRefractionChanged(v) => {
+                self.config.personalization.glass_refraction = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleGlassSpecularGlint(v) => {
+                self.config.personalization.glass_specular_glint = v;
                 self.persist_and_broadcast();
             }
             Message::SetPreviewState(state) => {
@@ -574,9 +640,11 @@ impl SettingsApp {
                 self.status_banner = Some(("悬浮窗主页三栏与快捷磁贴排布已恢复默认".into(), true));
             }
             Message::ResetPersonalization => {
-                let ui_theme = self.config.personalization.settings_ui_theme;
+                let p = &self.config.personalization;
                 self.config.personalization = xz_core::PersonalizationConfig {
-                    settings_ui_theme: ui_theme,
+                    settings_ui_theme: p.settings_ui_theme,
+                    settings_liquid_tone: p.settings_liquid_tone,
+                    settings_glass_opacity: p.settings_glass_opacity,
                     ..Default::default()
                 };
                 self.font_seg_pos.set_target(1.0);
@@ -727,7 +795,7 @@ impl SettingsApp {
                         .size(13.5)
                         .color(tokens.text_primary),
                     container(
-                        text("v2.4")
+                        text("v2.5")
                             .size(10.0)
                             .line_height(text::LineHeight::Relative(1.0))
                             .color(tokens.accent_bright),
@@ -843,7 +911,6 @@ impl SettingsApp {
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(Background::Color(tokens.canvas_bg)),
             text_color: Some(tokens.text_primary),
             ..Default::default()
         })
@@ -851,7 +918,7 @@ impl SettingsApp {
     }
 
     fn view_sidebar(&self, tokens: ThemeTokens) -> Element<'_, Message> {
-        let header = text("v2.4 · Pure Rust & DirectComposition")
+        let header = text("v2.5 · Pure Rust & DirectComposition")
             .size(11)
             .color(tokens.text_muted);
 
@@ -1053,6 +1120,29 @@ impl SettingsApp {
         )
         .width(Length::Fill)
         .height(Length::Fill)
+        .style(move |theme, status| {
+            let mut style = scrollable::default(theme, status);
+            style.container.background = Some(Background::Color(tokens.canvas_bg));
+            if tokens.is_liquid {
+                let hovered = matches!(
+                    status,
+                    scrollable::Status::Hovered {
+                        is_vertical_scrollbar_hovered: true,
+                        ..
+                    } | scrollable::Status::Dragged {
+                        is_vertical_scrollbar_dragged: true,
+                        ..
+                    }
+                );
+                style.vertical_rail.background = Some(Background::Color(tokens.nested_bg));
+                style.vertical_rail.scroller.color = if hovered {
+                    tokens.accent
+                } else {
+                    tokens.text_muted
+                };
+            }
+            style
+        })
         .into()
     }
 
@@ -1235,7 +1325,16 @@ impl SettingsApp {
         });
 
         let style_switcher = row![
-            text("设置界面风格").size(12.5).color(tokens.text_secondary),
+            text("设置界面风格（独立设置）")
+                .size(12.5)
+                .color(tokens.text_secondary),
+            horizontal_space(),
+            secondary_button(tokens, "恢复默认", false, Message::ResetPersonalization),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        let style_controls = column![
+            style_switcher,
             container(segmented_control(
                 tokens,
                 vec![
@@ -1249,18 +1348,59 @@ impl SettingsApp {
                         p.settings_ui_theme == SettingsUiTheme::FluentMica,
                         Message::SetUiTheme(SettingsUiTheme::FluentMica),
                     ),
+                    (
+                        "iOS 27 液态玻璃",
+                        p.settings_ui_theme == SettingsUiTheme::LiquidGlass,
+                        Message::SetUiTheme(SettingsUiTheme::LiquidGlass),
+                    ),
                 ],
                 self.motion.style_seg.value,
                 self.motion.style_seg.velocity,
             ))
-            .width(Length::Fixed(246.0)),
-            horizontal_space(),
-            secondary_button(tokens, "恢复默认", false, Message::ResetPersonalization),
+            .width(Length::Fixed(348.0)),
         ]
-        .spacing(12)
-        .align_y(Alignment::Center);
+        .spacing(8)
+        .push_maybe((p.settings_ui_theme == SettingsUiTheme::LiquidGlass).then(|| {
+            card_box(
+                tokens,
+                false,
+                column![
+                    row![
+                        text("设置极性色调").size(12.5).color(tokens.text_secondary),
+                        container(segmented_control(
+                            tokens,
+                            vec![
+                                ("深邃液态", p.settings_liquid_tone == LiquidGlassTone::Dark, Message::SetSettingsLiquidTone(LiquidGlassTone::Dark)),
+                                ("澄澈浅色", p.settings_liquid_tone == LiquidGlassTone::Light, Message::SetSettingsLiquidTone(LiquidGlassTone::Light)),
+                            ],
+                            self.liquid_tone_seg.value,
+                            self.liquid_tone_seg.velocity,
+                        ))
+                        .width(Length::Fixed(192.0)),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    thin_slider_row(
+                        tokens,
+                        "设置窗口通透度",
+                        format!("{:.0}%", p.settings_glass_opacity * 100.0),
+                        0.45..=0.92,
+                        p.settings_glass_opacity,
+                        0.01,
+                        Message::SettingsGlassOpacityChanged,
+                    ),
+                ]
+                .spacing(8)
+                .push_maybe((!self.transparent_backdrop).then(|| {
+                    text("当前为轻量软件模式，自动采用内景液态玻璃底板；切换 GPU 加速可享 Win11 桌面穿透")
+                        .size(11)
+                        .color(tokens.text_secondary)
+                }))
+                .into(),
+            )
+        }));
 
-        let theme_cards = row![
+        let first_theme_row = row![
             self.swatch_card(
                 tokens,
                 "sw_auto",
@@ -1272,6 +1412,15 @@ impl SettingsApp {
             ),
             self.swatch_card(
                 tokens,
+                "sw_liquid",
+                "iOS 27 液态玻璃",
+                "光学折射 + 追光",
+                Color::from_rgb8(56, 189, 248),
+                p.theme_mode == ThemeMode::LiquidGlass,
+                Message::SetThemeMode(ThemeMode::LiquidGlass),
+            ),
+            self.swatch_card(
+                tokens,
                 "sw_pb",
                 "纯黑物理刘海",
                 "#000000 无模糊",
@@ -1279,6 +1428,11 @@ impl SettingsApp {
                 p.theme_mode == ThemeMode::PureBlack,
                 Message::SetThemeMode(ThemeMode::PureBlack),
             ),
+        ]
+        .spacing(10)
+        .width(Length::Fill);
+
+        let second_theme_row = row![
             self.swatch_card(
                 tokens,
                 "sw_pbg",
@@ -1471,14 +1625,15 @@ impl SettingsApp {
                 "个性化与外观",
                 "实时调节灵动岛材质、三态等宽几何与 240Hz 纵向果冻动效"
             ),
-            style_switcher,
+            style_controls,
             preview_card,
             card_box(
                 tokens,
                 false,
                 column![
-                    text("主题与毛玻璃材质").size(14).color(tokens.text_primary),
-                    theme_cards,
+                    text("灵动岛主题与毛玻璃材质（独立设置）").size(14).color(tokens.text_primary),
+                    first_theme_row,
+                    second_theme_row,
                     row![
                         thin_slider_row(
                             tokens,
@@ -1500,6 +1655,23 @@ impl SettingsApp {
                         ),
                     ]
                     .spacing(18),
+                    thin_slider_row(
+                        tokens,
+                        "液态玻璃折射与镜面高光强度",
+                        format!("{:.0}%", p.glass_refraction * 100.0),
+                        0.0..=1.0,
+                        p.glass_refraction,
+                        0.01,
+                        Message::GlassRefractionChanged,
+                    ),
+                    self.toggle_item(
+                        tokens,
+                        "glass_glint",
+                        "启用鼠标指针追光折射 (.interactive())",
+                        "悬停或展开交互时高亮随指针柔和折射，静止待机仍维持 0 FPS 休眠",
+                        p.glass_specular_glint,
+                        Message::ToggleGlassSpecularGlint,
+                    ),
                 ]
                 .spacing(12)
                 .into(),
@@ -2364,7 +2536,7 @@ fn theme_mode_label(mode: ThemeMode) -> &'static str {
         ThemeMode::PureBlackGlass => "岛体：暗夜纯黑毛玻璃",
         ThemeMode::Dark => "岛体：深色毛玻璃",
         ThemeMode::Light => "岛体：浅色毛玻璃",
-        ThemeMode::LiquidGlass => "岛体：液态玻璃",
+        ThemeMode::LiquidGlass => "岛体：iOS 27 液态玻璃",
     }
 }
 
@@ -2372,6 +2544,21 @@ fn load_window_icon() -> Option<iced::window::Icon> {
     let rgba = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
     let (w, h) = rgba.dimensions();
     iced::window::icon::from_rgba(rgba.into_raw(), w, h).ok()
+}
+
+fn settings_style_index(theme: SettingsUiTheme) -> f32 {
+    match theme {
+        SettingsUiTheme::ObsidianGlass => 0.0,
+        SettingsUiTheme::FluentMica => 1.0,
+        SettingsUiTheme::LiquidGlass => 2.0,
+    }
+}
+
+fn liquid_tone_index(tone: LiquidGlassTone) -> f32 {
+    match tone {
+        LiquidGlassTone::Dark => 0.0,
+        LiquidGlassTone::Light => 1.0,
+    }
 }
 
 pub fn run_settings_window() -> Result<(), String> {
@@ -2400,17 +2587,33 @@ pub fn run_settings_window() -> Result<(), String> {
         }
     }
 
+    let transparent_backdrop = config.performance.settings_renderer
+        == SettingsRendererMode::AutoGpu
+        && std::env::var("ICED_BACKEND").ok().as_deref() != Some("tiny-skia");
+
     iced::application(SETTINGS_TITLE, SettingsApp::update, SettingsApp::view)
         .theme(|_| ThemeTokens::iced_theme())
+        .style(|app: &SettingsApp, _| {
+            let tokens = app.tokens();
+            iced::application::Appearance {
+                background_color: if app.transparent_backdrop {
+                    Color::TRANSPARENT
+                } else {
+                    tokens.canvas_bg
+                },
+                text_color: tokens.text_primary,
+            }
+        })
         .subscription(SettingsApp::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1080.0, 720.0),
             min_size: Some(iced::Size::new(860.0, 600.0)),
             decorations: false,
+            transparent: transparent_backdrop,
             icon: load_window_icon(),
             ..Default::default()
         })
         .default_font(Font::with_name("Microsoft YaHei UI"))
-        .run_with(SettingsApp::boot)
+        .run_with(move || SettingsApp::boot(config, transparent_backdrop))
         .map_err(|e| format!("Iced settings window failed: {e}"))
 }

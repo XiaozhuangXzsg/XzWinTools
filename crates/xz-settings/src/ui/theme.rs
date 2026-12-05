@@ -1,9 +1,13 @@
 use iced::{Color, Theme};
-use xz_core::SettingsUiTheme;
+use xz_core::{LiquidGlassTone, SettingsUiTheme};
 
 #[derive(Clone, Copy, Debug)]
 pub struct ThemeTokens {
     pub kind: SettingsUiTheme,
+    pub is_liquid: bool,
+    pub is_light: bool,
+    pub glass_top_rim: Color,
+    pub glass_bottom_rim: Color,
     pub sidebar_bg: Color,
     pub canvas_bg: Color,
     pub canvas_bottom_bg: Color,
@@ -40,9 +44,22 @@ pub struct ThemeTokens {
 
 impl ThemeTokens {
     pub fn for_theme(kind: SettingsUiTheme) -> Self {
+        Self::for_settings(kind, LiquidGlassTone::Dark, 0.68, false)
+    }
+
+    pub fn for_settings(
+        kind: SettingsUiTheme,
+        liquid_tone: LiquidGlassTone,
+        glass_opacity: f32,
+        transparent_backdrop: bool,
+    ) -> Self {
         match kind {
-            SettingsUiTheme::ObsidianGlass | SettingsUiTheme::LiquidGlass => Self {
+            SettingsUiTheme::ObsidianGlass => Self {
                 kind,
+                is_liquid: false,
+                is_light: false,
+                glass_top_rim: Color::from_rgba8(255, 255, 255, 0.07),
+                glass_bottom_rim: Color::from_rgba8(255, 255, 255, 0.05),
                 sidebar_bg: Color::from_rgb8(9, 11, 16), // #090B10
                 canvas_bg: Color::from_rgb8(12, 15, 22), // #0C0F16
                 canvas_bottom_bg: Color::from_rgb8(10, 13, 20),
@@ -78,6 +95,10 @@ impl ThemeTokens {
             },
             SettingsUiTheme::FluentMica => Self {
                 kind,
+                is_liquid: false,
+                is_light: false,
+                glass_top_rim: Color::from_rgba8(255, 255, 255, 0.075),
+                glass_bottom_rim: Color::from_rgba8(255, 255, 255, 0.05),
                 sidebar_bg: Color::from_rgb8(26, 29, 36),
                 canvas_bg: Color::from_rgb8(28, 31, 38), // #1C1F26
                 canvas_bottom_bg: Color::from_rgb8(24, 28, 36),
@@ -111,6 +132,106 @@ impl ThemeTokens {
                 slider_knob_outer: Color::from_rgb8(50, 54, 63), // #32363F
                 slider_knob_inner: Color::from_rgb8(96, 205, 255),
             },
+            SettingsUiTheme::LiquidGlass if liquid_tone == LiquidGlassTone::Dark => {
+                let canvas_bg = if transparent_backdrop {
+                    Color::from_rgba8(11, 16, 28, (glass_opacity * 0.62).clamp(0.28, 0.68))
+                } else {
+                    Color::from_rgb8(12, 19, 34)
+                };
+                Self {
+                    kind,
+                    is_liquid: true,
+                    is_light: false,
+                    sidebar_bg: if transparent_backdrop {
+                        Color::from_rgba8(14, 20, 34, (glass_opacity * 0.68).clamp(0.32, 0.72))
+                    } else {
+                        Color::from_rgb8(16, 23, 40)
+                    },
+                    canvas_bg,
+                    canvas_bottom_bg: canvas_bg,
+                    card_bg: Color::from_rgba8(255, 255, 255, 0.095),
+                    card_hover_bg: Color::from_rgba8(255, 255, 255, 0.14),
+                    nested_bg: Color::from_rgba8(255, 255, 255, 0.055),
+                    control_bg: Color::from_rgba8(255, 255, 255, 0.10),
+                    control_hover_bg: Color::from_rgba8(255, 255, 255, 0.17),
+                    card_radius: 16.0,
+                    control_radius: 11.0,
+                    border_subtle: Color::from_rgba8(255, 255, 255, 0.22),
+                    border_divider: Color::from_rgba8(255, 255, 255, 0.11),
+                    glass_top_rim: Color::from_rgba8(255, 255, 255, 0.44),
+                    glass_bottom_rim: Color::from_rgba8(255, 255, 255, 0.12),
+                    active_border: Color::from_rgba(0.49, 0.83, 0.99, 0.78),
+                    active_glow: Color::from_rgba8(56, 189, 248, 0.26),
+                    nav_active_bg: Color::from_rgba(0.38, 0.75, 0.98, 0.22),
+                    nav_indicator: Color::from_rgb8(125, 211, 252),
+                    accent: Color::from_rgb8(56, 189, 248),
+                    accent_bright: Color::from_rgb8(125, 211, 252),
+                    primary_btn_bg: Color::from_rgb8(14, 165, 233),
+                    primary_btn_fg: Color::from_rgb8(248, 250, 252),
+                    text_primary: Color::from_rgb8(248, 250, 252),
+                    text_secondary: Color::from_rgb8(203, 213, 225),
+                    text_muted: Color::from_rgb8(148, 163, 184),
+                    success: Color::from_rgb8(34, 197, 94),
+                    danger: Color::from_rgb8(239, 68, 68),
+                    toggle_off_bg: Color::from_rgba8(255, 255, 255, 0.14),
+                    toggle_off_border: Color::from_rgba8(255, 255, 255, 0.34),
+                    toggle_off_knob: Color::from_rgb8(168, 178, 196),
+                    toggle_on_knob: Color::WHITE,
+                    slider_rail: Color::from_rgba8(255, 255, 255, 0.20),
+                    slider_knob_outer: Color::WHITE,
+                    slider_knob_inner: Color::WHITE,
+                }
+            }
+            SettingsUiTheme::LiquidGlass => {
+                let canvas_bg = if transparent_backdrop {
+                    Color::from_rgba8(232, 240, 252, (glass_opacity * 0.66).clamp(0.36, 0.76))
+                } else {
+                    Color::from_rgb8(223, 233, 247)
+                };
+                Self {
+                    kind,
+                    is_liquid: true,
+                    is_light: true,
+                    sidebar_bg: if transparent_backdrop {
+                        Color::from_rgba8(242, 247, 255, (glass_opacity * 0.72).clamp(0.42, 0.82))
+                    } else {
+                        Color::from_rgb8(232, 239, 250)
+                    },
+                    canvas_bg,
+                    canvas_bottom_bg: canvas_bg,
+                    card_bg: Color::from_rgba8(255, 255, 255, 0.56),
+                    card_hover_bg: Color::from_rgba8(255, 255, 255, 0.72),
+                    nested_bg: Color::from_rgba8(255, 255, 255, 0.42),
+                    control_bg: Color::from_rgba8(255, 255, 255, 0.58),
+                    control_hover_bg: Color::from_rgba8(255, 255, 255, 0.82),
+                    card_radius: 16.0,
+                    control_radius: 11.0,
+                    border_subtle: Color::from_rgba8(255, 255, 255, 0.86),
+                    border_divider: Color::from_rgba(0.06, 0.09, 0.16, 0.10),
+                    glass_top_rim: Color::from_rgba8(255, 255, 255, 0.96),
+                    glass_bottom_rim: Color::from_rgba(0.45, 0.62, 0.85, 0.28),
+                    active_border: Color::from_rgba(0.02, 0.52, 0.78, 0.78),
+                    active_glow: Color::from_rgba8(2, 132, 199, 0.18),
+                    nav_active_bg: Color::from_rgba(0.05, 0.65, 0.91, 0.16),
+                    nav_indicator: Color::from_rgb8(2, 132, 199),
+                    accent: Color::from_rgb8(2, 132, 199),
+                    accent_bright: Color::from_rgb8(3, 105, 161),
+                    primary_btn_bg: Color::from_rgb8(2, 132, 199),
+                    primary_btn_fg: Color::WHITE,
+                    text_primary: Color::from_rgb8(15, 23, 42),
+                    text_secondary: Color::from_rgb8(51, 65, 85),
+                    text_muted: Color::from_rgb8(100, 116, 139),
+                    success: Color::from_rgb8(5, 150, 105),
+                    danger: Color::from_rgb8(220, 38, 38),
+                    toggle_off_bg: Color::from_rgba8(15, 23, 42, 0.12),
+                    toggle_off_border: Color::from_rgba8(15, 23, 42, 0.28),
+                    toggle_off_knob: Color::from_rgb8(248, 250, 252),
+                    toggle_on_knob: Color::WHITE,
+                    slider_rail: Color::from_rgba8(15, 23, 42, 0.16),
+                    slider_knob_outer: Color::WHITE,
+                    slider_knob_inner: Color::from_rgb8(2, 132, 199),
+                }
+            }
         }
     }
 
@@ -131,6 +252,10 @@ impl ThemeTokens {
         let mix_f = |fa: f32, fb: f32| fa + (fb - fa) * t;
         Self {
             kind: if t >= 0.5 { b.kind } else { a.kind },
+            is_liquid: if t >= 0.5 { b.is_liquid } else { a.is_liquid },
+            is_light: if t >= 0.5 { b.is_light } else { a.is_light },
+            glass_top_rim: mix(a.glass_top_rim, b.glass_top_rim),
+            glass_bottom_rim: mix(a.glass_bottom_rim, b.glass_bottom_rim),
             sidebar_bg: mix(a.sidebar_bg, b.sidebar_bg),
             canvas_bg: mix(a.canvas_bg, b.canvas_bg),
             canvas_bottom_bg: mix(a.canvas_bottom_bg, b.canvas_bottom_bg),
@@ -168,5 +293,34 @@ impl ThemeTokens {
 
     pub fn iced_theme() -> Theme {
         Theme::Dark
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn liquid_settings_blend_tones_and_keep_software_surfaces_opaque() {
+        let kind = SettingsUiTheme::LiquidGlass;
+        let dark = ThemeTokens::for_settings(kind, LiquidGlassTone::Dark, 0.45, true);
+        let light = ThemeTokens::for_settings(kind, LiquidGlassTone::Light, 0.92, true);
+        assert_eq!(dark.sidebar_bg.a, 0.32);
+        assert_eq!(dark.canvas_bg.a, 0.28);
+        assert!((light.canvas_bg.a - 0.6072).abs() < 0.0001);
+
+        let midpoint = ThemeTokens::lerp(dark, light, 0.5);
+        assert!(midpoint.is_liquid && midpoint.is_light);
+        assert!(!ThemeTokens::lerp(dark, light, 0.49).is_light);
+        assert!((midpoint.glass_top_rim.a - 0.70).abs() < 0.0001);
+        assert!((midpoint.glass_bottom_rim.a - 0.20).abs() < 0.0001);
+
+        let fallback = ThemeTokens::for_settings(kind, LiquidGlassTone::Light, 0.45, false);
+        assert_eq!(fallback.sidebar_bg, Color::from_rgb8(232, 239, 250));
+        assert_eq!(fallback.canvas_bg, Color::from_rgb8(223, 233, 247));
+        assert_eq!(
+            ThemeTokens::for_theme(kind).canvas_bg,
+            Color::from_rgb8(12, 19, 34)
+        );
     }
 }

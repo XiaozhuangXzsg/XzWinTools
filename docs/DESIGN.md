@@ -125,3 +125,10 @@
 
 ### 7.4 浏览器换标签页智能防误触
 - 结合 `hover_trigger_width_ratio`（默认 `45%` 核心窄热区）、`max_trigger_speed_px_s`（默认 `420 px/s` 横扫速度滤波）、左键拖拽屏蔽，以及前台最大化浏览器检测（触发时要求 `y <= 2.5px` 且居中驻留 ≥ `browser_dwell_ms` 默认 `360ms`）；单击待机微刘海仍可零延迟直接展开面板。
+
+
+## 8. v2.5 iOS 27 Liquid Glass 双表面架构
+
+- **灵动岛**通过 `theme_mode = "liquid-glass"` 或托盘「主题材质」菜单选择该材质。采样背景先做 vibrancy，边缘折射层采用 1.045× 放大，再叠加外缘镜面亮边与内侧焦散亮边。悬停与展开时，`.interactive()` 对应的径向镜面高光随指针移动，可由 `glass_specular_glint` 关闭。`glass_refraction` 以 0–100% 调节折射和高光强度。静止待机仍沿用 0 FPS 休眠。
+- **设置中心**通过 `settings_ui_theme = "liquid-glass"` 独立启用。Windows 11 GPU 模式用透明 Iced 窗口与 DWM Acrylic（`DWMWA_SYSTEMBACKDROP_TYPE = 3`），侧栏和内容区分别覆盖一层带色玻璃。原生云母和液态暗夜玻璃的底色保持不透明。tiny-skia 采用独立的不透明玻璃底板，深色为 `#101728 / #0C1322`，浅色为 `#E8EFFA / #DFE9F7`。
+- **双极性色板**由 `settings_liquid_tone` 选择「深邃液态」或「澄澈浅色」，`settings_glass_opacity` 在 45–92% 内调节侧栏与内容区的底色透明度。两套色板各自定义文字、控件与卡片颜色，以及上下镜面亮边。主题和色调通过弹簧插值过渡，通透度随滑块即时更新。
