@@ -327,6 +327,32 @@ impl NotchAnimator {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaSessionSummary {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub source_app: String,
+    pub is_playing: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioDeviceKind {
+    #[default]
+    Speaker,
+    Headphones,
+    Bluetooth,
+    Display,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AudioOutputDevice {
+    pub id: String,
+    pub name: String,
+    pub kind: AudioDeviceKind,
+    pub is_default: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct RuntimeSnapshot {
     pub config: AppConfig,
@@ -338,6 +364,11 @@ pub struct RuntimeSnapshot {
     pub on_battery: bool,
     pub monitor_refresh_hz: u32,
     pub media: MediaSnapshot,
+    pub media_sessions: Vec<MediaSessionSummary>,
+    pub active_media_session: usize,
+    pub audio_outputs: Vec<AudioOutputDevice>,
+    pub audio_peak: f32,
+    pub sleep_timer_remaining_sec: Option<u32>,
     pub lyrics: LyricsSnapshot,
     pub system: SystemSnapshot,
     pub notifications: Vec<NotificationEntry>,
@@ -363,6 +394,11 @@ impl RuntimeSnapshot {
             on_battery: false,
             monitor_refresh_hz: 120,
             media: MediaSnapshot::default(),
+            media_sessions: Vec::new(),
+            active_media_session: 0,
+            audio_outputs: Vec::new(),
+            audio_peak: 0.0,
+            sleep_timer_remaining_sec: None,
             lyrics: LyricsSnapshot::default(),
             system: SystemSnapshot {
                 cpu_percent: 0.0,

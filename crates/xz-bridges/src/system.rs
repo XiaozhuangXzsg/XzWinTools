@@ -7,12 +7,17 @@ use std::{
 use sysinfo::{Networks, System};
 
 #[cfg(windows)]
-use xz_core::{NotchState, SystemSnapshot};
+use crate::audio_devices::{enumerate_audio_outputs, set_default_audio_device, RenderMeter};
+#[cfg(windows)]
+use xz_core::{NotchState, RuntimeSnapshot, SystemSnapshot};
 
 #[cfg(windows)]
 mod pdh;
 
 const BYTES_PER_GIB: f32 = 1_073_741_824.0;
+
+#[cfg(windows)]
+static AUDIO_OUTPUTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn start_system_worker(runtime: SharedRuntime) {
     let runtime = Arc::downgrade(&runtime);
@@ -23,7 +28,14 @@ pub fn start_system_worker(runtime: SharedRuntime) {
         let mut last = Instant::now();
         #[cfg(windows)]
         let mut pdh = None;
+        #[cfg(windows)]
+        let mut output_sample = OutputSample::default();
         loop {
+            #[cfg(windows)]
+            if !output_sample.wait_until(&runtime, last + Duration::from_secs(1)) {
+                break;
+            }
+            #[cfg(not(windows))]
             thread::sleep(Duration::from_secs(1));
             let Some(runtime) = runtime.upgrade() else {
                 break;
@@ -105,6 +117,107 @@ pub fn start_system_worker(runtime: SharedRuntime) {
             }
         }
     });
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct OutputSample {
+    last_refresh: Option<Instant>,
+    meter: Option<Option<RenderMeter>>,
+    meter_device: Option<String>,
+}
+
+#[cfg(windows)]
+impl OutputSample {
+    fn wait_until(
+        &mut self,
+        runtime: &std::sync::Weak<std::sync::Mutex<RuntimeSnapshot>>,
+        tick: Instant,
+    ) -> bool {
+        while Instant::now() < tick {
+            let Some(shared) = runtime.upgrade() else {
+                return false;
+            };
+            let Ok(snapshot) = shared.lock() else {
+                return false;
+            };
+            let awake = snapshot.state != NotchState::Dormant;
+            let playing = awake && snapshot.media.is_playing;
+            let default_id = snapshot
+                .audio_outputs
+                .iter()
+                .find(|device| device.is_default)
+                .map(|device| device.id.as_str());
+            let device_changed = playing && self.meter_device.as_deref() != default_id;
+            if device_changed {
+                self.meter_device = default_id.map(str::to_owned);
+            }
+            drop(snapshot);
+
+            let refresh_due = awake
+                && self
+                    .last_refresh
+                    .is_none_or(|last| last.elapsed() >= Duration::from_secs(2));
+            if !awake {
+                self.last_refresh = None;
+            } else if refresh_due {
+                self.last_refresh = Some(Instant::now());
+                if let Ok(_update) = AUDIO_OUTPUTS.lock() {
+                    refresh_audio_outputs(&shared, true);
+                }
+            }
+
+            if playing {
+                // Retry activation at the slow refresh cadence if the endpoint is unavailable.
+                if device_changed
+                    || self.meter.is_none()
+                    || (refresh_due && matches!(self.meter, Some(None)))
+                {
+                    self.meter = Some(RenderMeter::open().ok());
+                }
+            } else {
+                self.meter = None;
+                self.meter_device = None;
+            }
+            let peak = self
+                .meter
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(RenderMeter::sample);
+            if peak.as_ref().is_some_and(Result::is_err) {
+                self.meter = Some(None);
+            }
+            if let Ok(mut snapshot) = shared.lock() {
+                snapshot.audio_peak =
+                    if snapshot.state != NotchState::Dormant && snapshot.media.is_playing {
+                        peak.and_then(Result::ok).unwrap_or_default()
+                    } else {
+                        0.0
+                    };
+            }
+            drop(shared);
+
+            let remaining = tick.saturating_duration_since(Instant::now());
+            let delay = if playing && matches!(self.meter, Some(Some(_))) {
+                remaining.min(Duration::from_millis(60))
+            } else {
+                remaining
+            };
+            thread::sleep(delay);
+        }
+        true
+    }
+}
+
+#[cfg(windows)]
+fn refresh_audio_outputs(runtime: &SharedRuntime, awake_only: bool) {
+    if let Ok(outputs) = enumerate_audio_outputs() {
+        if let Ok(mut snapshot) = runtime.lock() {
+            if !awake_only || snapshot.state != NotchState::Dormant {
+                snapshot.audio_outputs = outputs;
+            }
+        }
+    }
 }
 
 pub fn format_rate_bps(bps: f32) -> String {
@@ -213,11 +326,23 @@ fn microphone() -> windows::core::Result<(bool, bool)> {
 
 pub fn apply_audio_command(runtime: &SharedRuntime, cmd: AudioCommand) {
     #[cfg(windows)]
-    if let Ok(mut snapshot) = runtime.lock() {
-        if let Ok((volume, muted)) = audio(Some(cmd)) {
-            snapshot.system.volume_percent = volume;
-            snapshot.system.muted = muted;
-            snapshot.toggles.muted = muted;
+    {
+        let _update = if let AudioCommand::SetOutputDevice(id) = &cmd {
+            let Ok(update) = AUDIO_OUTPUTS.lock() else {
+                return;
+            };
+            set_default_audio_device(id);
+            refresh_audio_outputs(runtime, false);
+            Some(update)
+        } else {
+            None
+        };
+        if let Ok(mut snapshot) = runtime.lock() {
+            if let Ok((volume, muted)) = audio(Some(cmd)) {
+                snapshot.system.volume_percent = volume;
+                snapshot.system.muted = muted;
+                snapshot.toggles.muted = muted;
+            }
         }
     }
     #[cfg(not(windows))]
@@ -246,7 +371,7 @@ fn audio(cmd: Option<AudioCommand>) -> windows::core::Result<(u8, bool)> {
             Some(AudioCommand::ToggleMute) => {
                 endpoint.SetMute(!endpoint.GetMute()?.as_bool(), std::ptr::null())?
             }
-            None => {}
+            Some(AudioCommand::SetOutputDevice(_)) | None => {}
         }
         let volume = (endpoint.GetMasterVolumeLevelScalar()?.clamp(0., 1.) * 100.).round() as u8;
         Ok((volume, endpoint.GetMute()?.as_bool()))

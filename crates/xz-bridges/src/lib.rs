@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use xz_core::RuntimeSnapshot;
 
+pub mod audio_devices;
 pub mod clipboard;
 pub mod environment;
 pub mod lyrics;
@@ -16,12 +17,17 @@ pub enum MediaCommand {
     Next,
     Previous,
     Seek(f64),
+    SelectSession(usize),
+    CycleSession(isize),
+    SetSleepTimer(Option<u32>),
+    ActivateSourceApp,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum AudioCommand {
     SetVolume(u8),
     ToggleMute,
+    SetOutputDevice(String),
 }
 
 #[cfg(windows)]

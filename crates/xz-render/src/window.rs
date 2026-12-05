@@ -40,7 +40,7 @@ use xz_bridges::{
     clipboard::{start_clipboard_worker, write_clipboard_text},
     environment,
     notifications::probe_notifications,
-    system::{apply_audio_command, start_system_worker},
+    system::apply_audio_command,
     AudioCommand, MediaCommand, SharedRuntime,
 };
 use xz_core::{
@@ -1296,6 +1296,11 @@ fn snapshot_for_render(
             position_sec: s.media.position_sec,
             thumbnail_bytes: Vec::new(),
         },
+        media_sessions: s.media_sessions.clone(),
+        active_media_session: s.active_media_session,
+        audio_outputs: s.audio_outputs.clone(),
+        audio_peak: s.audio_peak,
+        sleep_timer_remaining_sec: s.sleep_timer_remaining_sec,
         lyrics: if show_lyrics {
             let active = xz_bridges::lyrics::active_lyric_index(
                 &s.lyrics.lines,
@@ -1367,7 +1372,6 @@ pub(crate) fn run(
     let mut last_glint: Option<(f32, f32)> = None;
     let mut last_region = None;
     let timer = Timer::new();
-    start_system_worker(runtime.clone());
     start_clipboard_worker(runtime.clone());
     probe_notifications(runtime.clone());
 

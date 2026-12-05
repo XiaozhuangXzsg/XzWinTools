@@ -246,6 +246,12 @@ impl Default for GeneralConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct PersonalizationConfig {
+    #[serde(default = "IslandStyle::default")]
+    pub island_style: IslandStyle,
+    #[serde(default = "MediaVisualEffect::default")]
+    pub media_visual_effect: MediaVisualEffect,
+    #[serde(default = "default_media_beat_intensity")]
+    pub media_beat_intensity: f32,
     #[serde(default = "default_font_scale")]
     pub font_scale: f32,
     #[serde(default = "default_true")]
@@ -289,6 +295,27 @@ pub struct PersonalizationConfig {
     pub peek_bar: PeekBarConfig,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IslandStyle {
+    #[default]
+    Notch,
+    Capsule,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MediaVisualEffect {
+    #[default]
+    AlbumContour,
+    AuroraWave,
+    Minimal,
+}
+
+fn default_media_beat_intensity() -> f32 {
+    1.0
+}
+
 fn default_glass_refraction() -> f32 {
     0.75
 }
@@ -317,6 +344,9 @@ impl Default for PersonalizationConfig {
     fn default() -> Self {
         Self {
             font_scale: default_font_scale(),
+            island_style: IslandStyle::default(),
+            media_visual_effect: MediaVisualEffect::default(),
+            media_beat_intensity: default_media_beat_intensity(),
             bold_text: default_true(),
             island_width: default_island_width(),
             blur_downscale: default_blur_downscale(),
@@ -460,6 +490,11 @@ pub struct AppConfig {
 impl AppConfig {
     pub fn sanitize(&mut self) {
         let p = &mut self.personalization;
+        p.media_beat_intensity = if p.media_beat_intensity.is_finite() {
+            p.media_beat_intensity.clamp(0.0, 3.0)
+        } else {
+            default_media_beat_intensity()
+        };
         p.font_scale = clamp_or_default(p.font_scale, 0.90, 1.25, default_font_scale());
         let display = &mut self.display;
         display.hover_trigger_width_ratio = clamp_or_default(
@@ -550,6 +585,56 @@ fn v24_preferences_round_trip_through_toml() {
         config.display.max_trigger_speed_px_s = 730.0;
         let encoded = toml::to_string(&config).unwrap();
         assert_eq!(toml::from_str::<AppConfig>(&encoded).unwrap(), config);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn v27_media_preferences_migrate_and_round_trip() {
+    let mut config: AppConfig = toml::from_str("[personalization]\n").unwrap();
+    let defaults = &config.personalization;
+    assert_eq!(defaults.island_style, IslandStyle::Notch);
+    assert_eq!(
+        defaults.media_visual_effect,
+        MediaVisualEffect::AlbumContour
+    );
+    assert_eq!(defaults.media_beat_intensity, 1.0);
+
+    for (style, style_name) in [
+        (IslandStyle::Notch, "notch"),
+        (IslandStyle::Capsule, "capsule"),
+    ] {
+        for (effect, effect_name) in [
+            (MediaVisualEffect::AlbumContour, "album-contour"),
+            (MediaVisualEffect::AuroraWave, "aurora-wave"),
+            (MediaVisualEffect::Minimal, "minimal"),
+        ] {
+            config.personalization.island_style = style;
+            config.personalization.media_visual_effect = effect;
+            config.personalization.media_beat_intensity = 2.25;
+            let encoded = toml::to_string(&config).unwrap();
+            assert!(encoded.contains(&format!("island_style = \"{style_name}\"")));
+            assert!(encoded.contains(&format!("media_visual_effect = \"{effect_name}\"")));
+            assert_eq!(toml::from_str::<AppConfig>(&encoded).unwrap(), config);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn v27_media_intensity_sanitizes_out_of_range_and_non_finite_values() {
+    let mut config = AppConfig::default();
+    for (raw, expected) in [
+        (-0.5, 0.0),
+        (1.5, 1.5),
+        (3.5, 3.0),
+        (f32::NAN, 1.0),
+        (f32::INFINITY, 1.0),
+        (f32::NEG_INFINITY, 1.0),
+    ] {
+        config.personalization.media_beat_intensity = raw;
+        config.sanitize();
+        assert_eq!(config.personalization.media_beat_intensity, expected);
     }
 }
 
