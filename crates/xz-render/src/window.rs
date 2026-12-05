@@ -44,8 +44,8 @@ use xz_bridges::{
     AudioCommand, MediaCommand, SharedRuntime,
 };
 use xz_core::{
-    FrameBudget, FramePacer, MonitorStrategy, NotchAnimator, NotchGeometry, NotchState,
-    RuntimeSnapshot, SpringChannel, ThemeMode,
+    AppConfig, DisplayConfig, FrameBudget, FramePacer, MonitorStrategy, NotchAnimator,
+    NotchGeometry, NotchState, RuntimeSnapshot, SpringChannel, ThemeMode,
 };
 
 #[cfg(not(test))]
@@ -627,8 +627,80 @@ impl SlotMotion {
     }
 }
 
+#[derive(Default)]
+struct HoverGuard {
+    since: Option<Instant>,
+    last_sample: Option<(POINT, Instant)>,
+    speed: f32,
+    browser_checked: Option<Instant>,
+    browser_maximized: bool,
+}
+
+impl HoverGuard {
+    fn sample(&mut self, point: POINT, y: f32, now: Instant, enabled: bool) {
+        if let Some((last, at)) = self.last_sample {
+            let elapsed = now.saturating_duration_since(at).as_secs_f32();
+            if elapsed >= 0.008 {
+                let speed = ((point.x - last.x) as f32).hypot((point.y - last.y) as f32) / elapsed;
+                self.speed += (speed - self.speed) * (1. - (-elapsed / 0.04).exp());
+                self.last_sample = Some((point, now));
+            }
+        } else {
+            self.last_sample = Some((point, now));
+        }
+        if enabled
+            && (0.0..=48.0).contains(&y)
+            && self
+                .browser_checked
+                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(150))
+        {
+            self.browser_checked = Some(now);
+            let maximized = environment::is_foreground_maximized_browser();
+            if self.browser_maximized != maximized {
+                self.since = None;
+                self.browser_maximized = maximized;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct HoverSample {
+    left_down: bool,
+    center_offset: f32,
+    notch_half_width: f32,
+    y: f32,
+    speed: f32,
+    browser_maximized: bool,
+}
+
+impl HoverSample {
+    fn required_dwell(&self, display: &DisplayConfig, hover_delay_ms: u32) -> Option<Duration> {
+        if self.left_down
+            || self.center_offset.abs()
+                > self.notch_half_width * display.hover_trigger_width_ratio.clamp(0.25, 1.0)
+            || self.speed > display.max_trigger_speed_px_s
+        {
+            return None;
+        }
+        let delay = if display.browser_smart_guard && self.browser_maximized {
+            if self.y > 2.5 {
+                return None;
+            }
+            display.browser_dwell_ms
+        } else {
+            hover_delay_ms
+        };
+        Some(Duration::from_millis(u64::from(delay)))
+    }
+}
+
+fn should_trigger_hover(required: Option<Duration>, dwell: Duration) -> bool {
+    required.is_some_and(|delay| dwell >= delay)
+}
+
 struct Interaction {
-    hover: Option<Instant>,
+    hover: HoverGuard,
     leave: Option<Instant>,
     left_down: bool,
     page: usize,
@@ -746,6 +818,23 @@ fn control_index(action: &Action, tiles: &[xz_core::QuickTileKind; 4]) -> Option
 }
 
 impl Interaction {
+    fn new() -> Self {
+        Self {
+            hover: HoverGuard::default(),
+            leave: None,
+            left_down: false,
+            page: 0,
+            wheel: 0,
+            hits: Vec::new(),
+            tracker: None,
+            slots: std::array::from_fn(|_| SlotMotion::new()),
+            original_order: None,
+            drop_target: None,
+            hovered_tip: None,
+            press: std::array::from_fn(|_| SpringChannel::new(100.)),
+        }
+    }
+
     fn animate_slots(&mut self, now: Instant, dt: f32) {
         for slot in &mut self.slots {
             slot.x.target = 0.;
@@ -833,9 +922,16 @@ impl Interaction {
         }
     }
 
-    fn update(&mut self, s: &RuntimeSnapshot, inside: bool, now: Instant) -> NotchState {
+    fn update(
+        &mut self,
+        s: &RuntimeSnapshot,
+        inside: bool,
+        mut sample: HoverSample,
+        now: Instant,
+    ) -> NotchState {
         let p = &s.config.personalization;
         let left_down = unsafe { GetAsyncKeyState(1) } < 0;
+        sample.left_down = left_down;
         let outside_click = !inside && left_down && !self.left_down;
         self.left_down = left_down;
         if self.tracker.is_some() {
@@ -844,14 +940,16 @@ impl Interaction {
         }
         if s.state == NotchState::Dormant {
             self.leave = None;
-            if inside && s.toggles.hover_expand && !s.toggles.focus_mode {
-                let since = self.hover.get_or_insert(now);
-                if now.duration_since(*since) >= Duration::from_millis(u64::from(p.hover_delay_ms))
-                {
-                    return NotchState::HoverPeek;
-                }
-            } else {
-                self.hover = None;
+            let required = (inside && s.toggles.hover_expand && !s.toggles.focus_mode)
+                .then(|| sample.required_dwell(&s.config.display, p.hover_delay_ms))
+                .flatten();
+            if required.is_none() {
+                self.hover.since = None;
+            } else if should_trigger_hover(
+                required,
+                now.saturating_duration_since(*self.hover.since.get_or_insert(now)),
+            ) {
+                return NotchState::HoverPeek;
             }
         } else if !s.toggles.pinned && !inside {
             let since = self.leave.get_or_insert(now);
@@ -859,7 +957,7 @@ impl Interaction {
                 || now.duration_since(*since)
                     >= Duration::from_millis(u64::from(p.collapse_delay_ms))
             {
-                self.hover = None;
+                self.hover.since = None;
                 return NotchState::Dormant;
             }
         } else {
@@ -935,6 +1033,7 @@ impl Interaction {
             }
             Event::Click(..) if s.state != NotchState::ExpandedPanel => {
                 s.state = NotchState::ExpandedPanel;
+                self.hover.since = None;
                 self.page = 0;
                 self.hits.clear();
             }
@@ -965,12 +1064,17 @@ impl Interaction {
                             self.hits.clear();
                         }
                         Action::Collapse => {
-                            self.hover = None;
+                            self.hover.since = None;
                             s.state = NotchState::Dormant;
                             self.hits.clear();
                         }
                         Action::Slot(_) => {}
                         Action::Pin => s.toggles.pinned = !s.toggles.pinned,
+                        Action::MarkAllRead => {
+                            for notification in &mut s.notifications {
+                                notification.read = true;
+                            }
+                        }
                         Action::Settings => return Effect::Settings,
                         Action::Media(cmd) => return Effect::Media(*cmd),
                         Action::Seek => {
@@ -1104,9 +1208,25 @@ pub(crate) fn run(
     let _thread = ThreadContext::enter()?;
     let mut placement = Placement::select(&*runtime_lock(&runtime)?, cursor(), None, true)?;
     let host = Host::create(placement)?;
-    let create =
-        |pos: Placement| Graphics::new(host.hwnd, pos.width as u32, pos.height as u32, pos.dpi);
-    let mut graphics = Some(create(placement)?);
+    let create = |pos: Placement, config: &AppConfig| {
+        let p = &config.personalization;
+        Graphics::new(
+            host.hwnd,
+            pos.width as u32,
+            pos.height as u32,
+            pos.dpi,
+            config.performance.gpu_preference,
+            p.font_scale,
+            p.bold_text,
+        )
+    };
+    let (mut graphics, mut active_gpu_pref) = {
+        let s = runtime_lock(&runtime)?;
+        (
+            Some(create(placement, &s.config)?),
+            s.config.performance.gpu_preference,
+        )
+    };
     let can_capture = exclude_from_capture(host.hwnd);
     let backdrop = BackdropWorker::new();
     let mut luminance = LuminanceTracker::default();
@@ -1118,20 +1238,7 @@ pub(crate) fn run(
     probe_notifications(runtime.clone());
 
     let mut animator = NotchAnimator::new(&runtime_lock(&runtime)?.config.personalization);
-    let mut interaction = Interaction {
-        hover: None,
-        leave: None,
-        left_down: false,
-        page: 0,
-        wheel: 0,
-        hits: Vec::new(),
-        tracker: None,
-        slots: std::array::from_fn(|_| SlotMotion::new()),
-        original_order: None,
-        drop_target: None,
-        hovered_tip: None,
-        press: std::array::from_fn(|_| SpringChannel::new(100.)),
-    };
+    let mut interaction = Interaction::new();
     let start = Instant::now();
     let (mut last_step, mut last_draw, mut next_display) = (start, None::<Instant>, start);
     let (mut frame_state, mut content_state) = (NotchState::Dormant, NotchState::Dormant);
@@ -1147,6 +1254,7 @@ pub(crate) fn run(
     while let Some(events) = pump() {
         let now = Instant::now();
         let mouse = cursor();
+        let mut reload_graphics_config = false;
         let mut inspect_display = now >= next_display;
         let mut force_geometry = false;
         for event in events {
@@ -1160,6 +1268,8 @@ pub(crate) fn run(
                         let mut s = runtime_lock(&runtime)?;
                         interaction.finish_press(&mut s);
                         s.config = xz_core::load_config();
+                        interaction.hover.since = None;
+                        reload_graphics_config = true;
                         drop(s);
                         inspect_display = true;
                         force_geometry = true;
@@ -1215,18 +1325,26 @@ pub(crate) fn run(
                     Placement::select(&s, mouse, Some(placement), force_geometry)?
                 }
             };
+            let resized = (next.width, next.height, next.dpi)
+                != (placement.width, placement.height, placement.dpi);
             if next != placement {
                 interaction.finish_press(&mut *runtime_lock(&runtime)?);
                 interaction.hits.clear();
-                let recreate = (next.width, next.height, next.dpi)
-                    != (placement.width, placement.height, placement.dpi);
                 host.move_to(next)?;
                 placement = next;
-                if recreate {
-                    drop(graphics.take());
-                    graphics = Some(create(placement)?);
-                }
+                interaction.hover.since = None;
                 dirty = true;
+            }
+            if resized || reload_graphics_config {
+                let config = runtime_lock(&runtime)?.config.clone();
+                if resized || active_gpu_pref != config.performance.gpu_preference {
+                    drop(graphics.take());
+                    graphics = Some(create(placement, &config)?);
+                    active_gpu_pref = config.performance.gpu_preference;
+                } else if let Some(graphics) = &mut graphics {
+                    let p = &config.personalization;
+                    graphics.rebuild_fonts(p.font_scale, p.bold_text)?;
+                }
             }
         }
 
@@ -1265,6 +1383,14 @@ pub(crate) fn run(
             let hidden = !s.config.general.island_visible
                 || s.config.display.hide_in_fullscreen && s.fullscreen_active;
             let paused = s.config.performance.fullscreen_pause && s.fullscreen_active;
+            let center = placement.width as f32 / placement.scale() * 0.5;
+            let half_width = animator.current().width.min(placement.max_notch_width) * 0.5;
+            interaction.hover.sample(
+                mouse,
+                y,
+                now,
+                s.config.display.browser_smart_guard && !hidden && !paused,
+            );
             let active = (
                 s.media.is_playing,
                 s.notifications.iter().any(|item| !item.read),
@@ -1276,14 +1402,23 @@ pub(crate) fn run(
             }
             s.state = if hidden {
                 s.toggles.pinned = false;
-                interaction.hover = None;
+                interaction.hover.since = None;
                 interaction.finish_press(&mut s);
                 interaction.hits.clear();
                 NotchState::Dormant
             } else if paused {
+                interaction.hover.since = None;
                 s.state
             } else {
-                interaction.update(&s, inside, now)
+                let sample = HoverSample {
+                    left_down: false,
+                    center_offset: x - center,
+                    notch_half_width: half_width,
+                    y,
+                    speed: interaction.hover.speed,
+                    browser_maximized: interaction.hover.browser_maximized,
+                };
+                interaction.update(&s, inside, sample, now)
             };
             if paused {
                 interaction.finish_press(&mut s);
@@ -1309,8 +1444,6 @@ pub(crate) fn run(
             }
             let p = &s.config.personalization;
             animator.set_target(s.state, p);
-            let center = placement.width as f32 / placement.scale() * 0.5;
-            let half_width = animator.current().width.min(placement.max_notch_width) * 0.5;
             let distance_x = ((x - center).abs() - half_width).max(0.);
             let proximity = (1. - y / 18.).clamp(0., 1.) * (1. - distance_x / 16.).clamp(0., 1.);
             let near_strip =
@@ -1611,9 +1744,11 @@ pub(crate) fn run(
                 }
                 Err(error) if should_recreate(error.code()) => {
                     drop(graphics.take());
-                    let mut fresh = create(placement)?;
+                    let config = runtime_lock(&runtime)?.config.clone();
+                    let mut fresh = create(placement, &config)?;
                     let hits = draw(&mut fresh)?;
                     graphics = Some(fresh);
+                    active_gpu_pref = config.performance.gpu_preference;
                     hits
                 }
                 Err(error) => return Err(error),
@@ -1691,6 +1826,93 @@ mod tests {
         },
         thread,
     };
+
+    #[test]
+    fn hover_guard_requires_centered_slow_dwell_and_no_drag() {
+        let display = DisplayConfig::default();
+        let baseline = HoverSample {
+            left_down: false,
+            center_offset: 0.,
+            notch_half_width: 50.,
+            y: 1.,
+            speed: 30.,
+            browser_maximized: true,
+        };
+        let triggers = |sample: HoverSample, elapsed| {
+            should_trigger_hover(
+                sample.required_dwell(&display, 120),
+                Duration::from_millis(elapsed),
+            )
+        };
+        assert!(!triggers(
+            HoverSample {
+                speed: 600.,
+                ..baseline
+            },
+            500
+        ));
+        assert!(!triggers(
+            HoverSample {
+                left_down: true,
+                ..baseline
+            },
+            500
+        ));
+        assert!(!triggers(
+            HoverSample {
+                center_offset: 23.,
+                ..baseline
+            },
+            500
+        ));
+        assert!(!triggers(HoverSample { y: 12., ..baseline }, 500));
+        assert!(!triggers(baseline, 359));
+        assert!(triggers(baseline, 360));
+        assert!(triggers(
+            HoverSample {
+                y: 12.,
+                browser_maximized: false,
+                ..baseline
+            },
+            120
+        ));
+    }
+
+    #[test]
+    fn mark_all_read_click_updates_every_notification() {
+        let mut snapshot = RuntimeSnapshot::with_config(AppConfig::default());
+        snapshot.state = NotchState::ExpandedPanel;
+        snapshot.notifications = [false, true, false]
+            .into_iter()
+            .enumerate()
+            .map(|(index, read)| xz_core::NotificationEntry {
+                id: index.to_string(),
+                app_name: "Mail".into(),
+                title: String::new(),
+                body: String::new(),
+                timestamp_ms: 0,
+                read,
+            })
+            .collect();
+        let placement = Placement {
+            monitor: HMONITOR::default(),
+            x: 0,
+            y: 0,
+            width: 520,
+            height: 276,
+            dpi: 96,
+            refresh: 60,
+            max_notch_width: 480.,
+        };
+        let mut interaction = Interaction::new();
+        interaction.hits.push(Hit {
+            rect: Rect::xywh(300., 123., 102., 24.),
+            action: Action::MarkAllRead,
+        });
+        interaction.event(Event::Click(350, 135), placement, &mut snapshot, &[]);
+        assert_eq!(snapshot.notifications.len(), 3);
+        assert!(snapshot.notifications.iter().all(|entry| entry.read));
+    }
 
     #[test]
     fn press_clicks_before_deadline_and_lifts_when_held() {
@@ -1927,7 +2149,15 @@ mod tests {
         let _thread = ThreadContext::enter()?;
         let pos = Placement::select(snapshot, cursor(), None, true)?;
         let host = Host::create(pos)?;
-        let mut graphics = Graphics::new(host.hwnd, pos.width as u32, pos.height as u32, pos.dpi)?;
+        let mut graphics = Graphics::new(
+            host.hwnd,
+            pos.width as u32,
+            pos.height as u32,
+            pos.dpi,
+            Default::default(),
+            1.0,
+            true,
+        )?;
         let shape = pos.shape(&NotchAnimator::new(&snapshot.config.personalization), false);
         let (fill, rim) = graphics.shell_paths(shape.bounds, &shape.geom, 0.)?;
         let mut sample = BackdropFrame {

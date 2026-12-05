@@ -13,7 +13,7 @@ use windows::{
         Foundation::{BOOL, E_FAIL, HMODULE, HWND},
         Graphics::{
             Direct2D::{Common::*, *},
-            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
+            Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP},
             Direct3D11::{
                 D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 D3D11_SDK_VERSION,
@@ -28,7 +28,7 @@ use windows::{
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
     },
 };
-use xz_core::NotchGeometry;
+use xz_core::{GpuPreference, NotchGeometry};
 
 const COLOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -50,6 +50,7 @@ pub(crate) struct GlassStyle {
 }
 
 pub(crate) struct Graphics {
+    pub active_gpu_name: String,
     pub ctx: ID2D1DeviceContext,
     pub factory: ID2D1Factory,
     brush: ID2D1SolidColorBrush,
@@ -64,6 +65,9 @@ pub(crate) struct Graphics {
     album_accent: Option<u32>,
     ambient: Option<ID2D1RadialGradientBrush>,
     formats: [IDWriteTextFormat; 6],
+    write: IDWriteFactory,
+    font_scale: f32,
+    bold_text: bool,
     wic: Option<IWICImagingFactory>,
     artwork: Option<ID2D1Bitmap1>,
     artwork_bytes: Vec<u8>,
@@ -79,13 +83,53 @@ struct ShellPaths {
     rim: ID2D1PathGeometry,
 }
 
+fn preferred_adapter(preference: GpuPreference) -> Option<IDXGIAdapter> {
+    unsafe {
+        let adapter = match preference {
+            GpuPreference::Auto => return None,
+            GpuPreference::LowPower | GpuPreference::HighPerformance => {
+                let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
+                let hint = if preference == GpuPreference::LowPower {
+                    DXGI_GPU_PREFERENCE_MINIMUM_POWER
+                } else {
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
+                };
+                factory
+                    .EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, hint)
+                    .ok()?
+            }
+            GpuPreference::AdapterLuid(target) => {
+                let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+                (0..)
+                    .map_while(|index| factory.EnumAdapters1(index).ok())
+                    .find(|adapter| {
+                        adapter.GetDesc1().is_ok_and(|desc| {
+                            let luid = (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
+                                | u64::from(desc.AdapterLuid.LowPart);
+                            luid == target && desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0
+                        })
+                    })?
+            }
+        };
+        adapter.cast().ok()
+    }
+}
+
 impl Graphics {
-    pub fn new(hwnd: HWND, width: u32, height: u32, dpi: u32) -> Result<Self> {
+    pub fn new(
+        hwnd: HWND,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        gpu_pref: GpuPreference,
+        font_scale: f32,
+        bold_text: bool,
+    ) -> Result<Self> {
         unsafe {
-            let mut device: Option<ID3D11Device> = None;
-            let mut create = |driver| {
+            let create = |adapter: Option<&IDXGIAdapter>, driver| {
+                let mut device: Option<ID3D11Device> = None;
                 D3D11CreateDevice(
-                    None,
+                    adapter,
                     driver,
                     HMODULE::default(),
                     D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -94,33 +138,52 @@ impl Graphics {
                     Some(&mut device),
                     None,
                     None,
-                )
+                )?;
+                device.ok_or_else(|| Error::from_hresult(E_FAIL))
             };
-            create(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create(D3D_DRIVER_TYPE_WARP))?;
-            let device = device.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            let device = preferred_adapter(gpu_pref)
+                .and_then(|adapter| create(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN).ok())
+                .map_or_else(
+                    || {
+                        create(None, D3D_DRIVER_TYPE_HARDWARE)
+                            .or_else(|_| create(None, D3D_DRIVER_TYPE_WARP))
+                    },
+                    Ok,
+                )?;
             let dxgi: IDXGIDevice = device.cast()?;
             let adapter = dxgi.GetAdapter()?;
+            let desc = adapter.GetDesc()?;
+            let active_gpu_name = String::from_utf16_lossy(
+                desc.Description
+                    .split(|&unit| unit == 0)
+                    .next()
+                    .unwrap_or_default(),
+            )
+            .trim()
+            .to_owned();
             let factory: IDXGIFactory2 = adapter.GetParent()?;
-            let swap = factory.CreateSwapChainForComposition(
-                &device,
-                &DXGI_SWAP_CHAIN_DESC1 {
-                    Width: width,
-                    Height: height,
-                    Format: COLOR_FORMAT,
-                    Stereo: false.into(),
-                    SampleDesc: DXGI_SAMPLE_DESC {
-                        Count: 1,
-                        Quality: 0,
-                    },
-                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
-                    Scaling: DXGI_SCALING_STRETCH,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                    Flags: 0,
+            let mut swap_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: width,
+                Height: height,
+                Format: COLOR_FORMAT,
+                Stereo: false.into(),
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
                 },
-                None,
-            )?;
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                Scaling: DXGI_SCALING_STRETCH,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                Flags: 0,
+            };
+            let swap = factory
+                .CreateSwapChainForComposition(&device, &swap_desc, None)
+                .or_else(|_| {
+                    swap_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                    factory.CreateSwapChainForComposition(&device, &swap_desc, None)
+                })?;
             let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
             let target = composition.CreateTargetForHwnd(hwnd, true)?;
             let visual = composition.CreateVisual()?;
@@ -129,7 +192,9 @@ impl Graphics {
             composition.Commit()?;
 
             let d2d = D2D1CreateDevice(&dxgi, None)?;
-            let ctx = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            let ctx = d2d.CreateDeviceContext(
+                D2D1_DEVICE_CONTEXT_OPTIONS_ENABLE_MULTITHREADED_OPTIMIZATIONS,
+            )?;
             let surface: IDXGISurface = swap.GetBuffer(0)?;
             let bitmap = ctx.CreateBitmapFromDxgiSurface(
                 &surface,
@@ -170,6 +235,64 @@ impl Graphics {
             let progress = linear(&ctx, color(0x3B82F6, 1.), color(0x60CDFF, 1.))?;
             let tile = linear(&ctx, color(0x2563EB, 1.), color(0x3B82F6, 1.))?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            let baseline = write.CreateRenderingParams()?;
+            let params = write.CreateCustomRenderingParams(
+                baseline.GetGamma(),
+                0.85,
+                baseline.GetClearTypeLevel(),
+                baseline.GetPixelGeometry(),
+                DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+            )?;
+            ctx.SetTextRenderingParams(Some(&params));
+            let font_scale = font_scale.clamp(0.90, 1.25);
+            let formats = Self::build_formats(&write, font_scale, bold_text)?;
+            Ok(Self {
+                active_gpu_name,
+                ctx,
+                factory,
+                brush,
+                icons,
+                shell: None,
+                round_stroke,
+                dash_stroke,
+                progress,
+                tile,
+                album_mask: Default::default(),
+                rim: None,
+                album_accent: None,
+                ambient: None,
+                formats,
+                write,
+                font_scale,
+                bold_text,
+                swap,
+                _target: target,
+                _composition: composition,
+                wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok(),
+                artwork: None,
+                artwork_bytes: Vec::new(),
+                backdrop: None,
+            })
+        }
+    }
+
+    pub fn rebuild_fonts(&mut self, font_scale: f32, bold_text: bool) -> Result<()> {
+        let font_scale = font_scale.clamp(0.90, 1.25);
+        if (self.font_scale - font_scale).abs() <= f32::EPSILON && self.bold_text == bold_text {
+            return Ok(());
+        }
+        self.formats = Self::build_formats(&self.write, font_scale, bold_text)?;
+        self.font_scale = font_scale;
+        self.bold_text = bold_text;
+        Ok(())
+    }
+
+    fn build_formats(
+        write: &IDWriteFactory,
+        scale: f32,
+        bold_text: bool,
+    ) -> Result<[IDWriteTextFormat; 6]> {
+        unsafe {
             let mut collection: Option<IDWriteFontCollection> = None;
             write.GetSystemFontCollection(&mut collection, false)?;
             let mut has_cascadia = BOOL(0);
@@ -189,7 +312,7 @@ impl Graphics {
                     weight,
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
-                    size,
+                    size * scale,
                     w!("zh-CN"),
                 )?;
                 format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -204,37 +327,24 @@ impl Graphics {
                 )?;
                 Ok(format)
             };
-            let formats = [
-                format(ui, 10., DWRITE_FONT_WEIGHT_NORMAL)?,
-                format(ui, 12., DWRITE_FONT_WEIGHT_NORMAL)?,
-                format(ui, 15., DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-                format(mono, 11., DWRITE_FONT_WEIGHT_NORMAL)?,
-                format(mono, 38., DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-                format(mono, 9., DWRITE_FONT_WEIGHT_NORMAL)?,
-            ];
-            Ok(Self {
-                ctx,
-                factory,
-                brush,
-                icons,
-                shell: None,
-                round_stroke,
-                dash_stroke,
-                progress,
-                tile,
-                album_mask: Default::default(),
-                rim: None,
-                album_accent: None,
-                ambient: None,
-                formats,
-                swap,
-                _target: target,
-                _composition: composition,
-                wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok(),
-                artwork: None,
-                artwork_bytes: Vec::new(),
-                backdrop: None,
-            })
+            let ui_weight = if bold_text {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            };
+            let mono_weight = if bold_text {
+                DWRITE_FONT_WEIGHT_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            };
+            Ok([
+                format(ui, 11.5, ui_weight)?,
+                format(ui, 13.5, ui_weight)?,
+                format(ui, 16.0, DWRITE_FONT_WEIGHT_BOLD)?,
+                format(mono, 12.5, mono_weight)?,
+                format(mono, 40.0, DWRITE_FONT_WEIGHT_BOLD)?,
+                format(mono, 10.5, mono_weight)?,
+            ])
         }
     }
 
