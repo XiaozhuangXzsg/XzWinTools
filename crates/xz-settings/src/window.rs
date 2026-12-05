@@ -591,7 +591,7 @@ impl SettingsApp {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            text("v2.2 · Pure Rust & DirectComposition")
+            text("v2.3 · Pure Rust & DirectComposition")
                 .size(11)
                 .color(tokens.text_muted),
         ]

@@ -4,7 +4,36 @@
 
 ---
 
-## 当前里程碑状态：v2.2 双进程单实例、双主题设置中心、iOS 27 悬浮窗、模块自由排布与 `tiny-skia` 极限内存瘦身已完成
+## 当前里程碑状态：v2.3 设置中心全面居中、第一层模块化硬件遥测、第二层彩色极简矢量图标与仿 iOS 长按拖拽已完成
+
+- **核心升级与交付清单（v2.3）**：
+  1. **设置中心全局文字与图标居中校准（`crates/xz-settings/src/{window.rs, ui/widgets.rs}`）**：
+     - 修复侧栏 6 枚导航按钮文字与图标贴顶偏移，外层显式包裹 `height(Length::Fill)` + `align_y(Vertical::Center)` 与对称 `Padding`，使其与 `FluentMica` `3×16px` 天蓝指示条精准同轴；统一修正 `secondary_button`、`compact_icon_button`、`primary_button` 与 `segmented_control` 的 CJK 行盒居中。
+  2. **第一层悬停胶囊高度模块化 + 全量硬件遥测（`crates/xz-core/`, `crates/xz-bridges/`, `crates/xz-render/`）**：
+     - 统一三态宽度上限由 `760px` 放宽至 **`960px`**（默认 `560px`），新增 `PeekBarConfig` 支持 11 类微模块自由开关、排序与溢出优雅省略：`MiniMedia`、`Waveform`、`Microphone`、`Battery`（无电池台式机自动隐藏）、`Cpu`（% + GHz）、`Gpu`（% + VRAM G）、`Memory`（% + used G）、`Network`（↑↓ B/s–MB/s）、`DiskIo`（R/W）、`Clock`、`PluginRings`。
+     - `xz-bridges/src/system.rs` 与 `system/pdh.rs` 纯 Rust 离线集成 `sysinfo`、DXGI 显存、动态 `pdh.dll`（GPU 引擎占用 + 磁盘读写）与 CoreAudio 麦克风检测，并在 Dormant 待机态跳过重度采集维持 `0.000%` 功耗。
+  3. **第二层 iOS 26/27 Liquid Glass 多彩极简矢量重构（`crates/xz-render/src/{panel_icons.rs, renderer.rs, dcomp.rs}`）**：
+     - 遵循 `ui-ux-pro-max`、`frontend-ui-engineering` 与 Stitch 生成稿（[stitch-v23-island.png](file:///d:/Project/XzWinTools/docs/design-refs/stitch-v23-island.png) / `docs/DESIGN.md` 第 6 章）：顶栏 5 导航 + 右侧固定/设置全面改用预烘焙纯矢量彩色图标与语义发光高亮胶囊，悬停时浮现极简暗玻璃中文微气泡提示；`2×2` 控制磁贴改用居中大号彩色图标 + 状态指示；二级「系统」页与主页时钟卡同步升级硬件圆环视觉（亮/暗对比均经单元测试验证 >= 4.5:1）。
+  4. **取消「布局」按键，改为双层仿 iOS 360ms 长按浮起拖动（`crates/xz-render/src/window.rs`）**：
+     - 移除 `Action::Layout` 与旧 `edit_layout`；为第一层微模块（`Slot::Peek`）与第二层主页三栏/`2×2` 磁贴（`Slot::Column` / `Slot::Tile`）实现统一 `PressTracker`：360ms 内短按维持原点击逻辑不误触；长按 360ms 蓄力后浮起放大（`1.045×` + 阴影 + 速度微倾斜），拖移越过同类邻位中线时实时换序，其余组件由独立 240Hz `SpringChannel` 丝滑让位，松手果冻落位并立即保存广播同步设置中心。
+
+---
+
+## v2.3 实测验证记录（`d:\Project\XzWinTools`）
+
+- **全仓质量门禁（最终代码态）**：
+  - `cargo --offline fmt --check`：退出码 `0`
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`：退出码 `0`
+  - `cargo test --offline --workspace`：**36/36** 非忽略单元测试通过（`xz-bridges` 6、`xz-core` 17、`xz-plugins` 2、`xz-render` 10 + 1 ignored、`xz-settings` 1、`xz-app` 0）
+  - 宿主机渲染集成测试 `composition_window_presents_handles_clicks_and_returns_to_idle`：在真实桌面通过（Dormant `0.000%` 单核 / `0.000%` 32 核）
+  - Release 编译与 CLI 冒烟：`target\release\xz-island.exe` 体积 **`6,903,296 bytes` (`6.58 MB`)**，`--check-config` 与 `--print-prompt mcp` 均退出码 `0`
+- **真机实测（`cua-driver` 桌面验收）**：
+  - 连续 3 次拉起 `--settings` 进程数严格 **= 1**；设置窗口内存 `WorkingSet64` 保持 **`24.19–26.84 MB`**（`Private 15.94–17.86 MB`）。
+  - 实机截屏核验 `ObsidianGlass`、`FluentMica` 与底部「第一层悬停胶囊微模块（11 类）」面板：全部文字图标垂直居中对齐、无溢出无偏移，测试后已恢复用户原 `%APPDATA%\XzIsland\config.toml`。
+
+---
+
+## 历史记录：v2.2 双进程单实例、双主题设置中心、iOS 27 悬浮窗、模块自由排布与 `tiny-skia` 极限内存瘦身（归档）
 
 - **核心升级与交付清单（v2.2）**：
   1. **Bug #1 修复：双进程互斥单实例 + 窗口唤醒（`crates/xz-bridges/src/environment.rs`, `crates/xz-app/src/main.rs`）**：
