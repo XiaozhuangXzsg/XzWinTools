@@ -2,10 +2,7 @@ use iced::{
     advanced::{layout, renderer, widget::Tree, Layout, Widget},
     alignment::{Horizontal, Vertical},
     border, gradient, mouse,
-    widget::{
-        button, column, container, horizontal_space, mouse_area, row, slider, stack, text,
-        vertical_space,
-    },
+    widget::{button, column, container, horizontal_space, mouse_area, row, slider, stack, text},
     Alignment, Background, Border, Color, Element, Gradient, Length, Padding, Point, Radians,
     Rectangle, Shadow, Size, Theme,
 };
@@ -22,7 +19,7 @@ pub fn card_box<'a, M: 'a>(
     content: Element<'a, M>,
 ) -> Element<'a, M> {
     container(content)
-        .padding(16)
+        .padding(18)
         .width(Length::Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(tokens.card_bg)),
@@ -32,12 +29,42 @@ pub fn card_box<'a, M: 'a>(
                 } else if tokens.is_liquid {
                     tokens.glass_top_rim
                 } else {
-                    tokens.border_subtle
+                    Color::TRANSPARENT
                 },
-                width: if tokens.is_liquid { 1.25 } else { 1.0 },
+                width: if highlighted {
+                    1.25
+                } else if tokens.is_liquid {
+                    0.75
+                } else {
+                    0.0
+                },
                 radius: border::radius(tokens.card_radius),
             },
-            shadow: Shadow::default(),
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, tokens.card_shadow_alpha),
+                offset: iced::Vector::new(0.0, 6.0),
+                blur_radius: 18.0,
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+pub fn grouped_well<'a, M: 'a>(tokens: ThemeTokens, content: Element<'a, M>) -> Element<'a, M> {
+    container(content)
+        .padding([6, 12])
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(tokens.nested_bg)),
+            border: Border {
+                color: if tokens.is_liquid {
+                    tokens.glass_bottom_rim
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if tokens.is_liquid { 0.65 } else { 0.0 },
+                radius: border::radius(tokens.control_radius + 1.0),
+            },
             ..Default::default()
         })
         .into()
@@ -109,9 +136,9 @@ pub fn secondary_button<'a, M: Clone + 'a>(
                 color: if active {
                     tokens.active_border
                 } else {
-                    tokens.border_subtle
+                    Color::TRANSPARENT
                 },
-                width: 1.0,
+                width: if active { 1.0 } else { 0.0 },
                 radius: border::radius(tokens.control_radius),
             },
             ..Default::default()
@@ -145,9 +172,9 @@ pub fn compact_icon_button<'a, M: Clone + 'a>(
                 color: if active {
                     tokens.active_border
                 } else {
-                    tokens.border_subtle
+                    Color::TRANSPARENT
                 },
-                width: 1.0,
+                width: if active { 1.0 } else { 0.0 },
                 radius: border::radius((tokens.control_radius - 2.0).max(4.0)),
             },
             ..Default::default()
@@ -177,8 +204,8 @@ pub fn primary_button<'a, M: Clone + 'a>(
                 background: Some(Background::Color(bg)),
                 text_color: tokens.primary_btn_fg,
                 border: Border {
-                    color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
-                    width: 1.0,
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
                     radius: border::radius(tokens.control_radius),
                 },
                 shadow: Shadow::default(),
@@ -188,15 +215,71 @@ pub fn primary_button<'a, M: Clone + 'a>(
         .into()
 }
 
-pub fn divider_line<'a, M: 'a>(tokens: ThemeTokens) -> Element<'a, M> {
-    container(vertical_space().height(0))
-        .width(Length::Fill)
-        .height(Length::Fixed(1.0))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(tokens.border_divider)),
-            ..Default::default()
-        })
-        .into()
+#[derive(Clone, Copy)]
+struct TransitionSeamQuad {
+    left: Color,
+    right: Color,
+}
+
+impl<M, Renderer> Widget<M, Theme, Renderer> for TransitionSeamQuad
+where
+    Renderer: renderer::Renderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(18.0), Length::Fill)
+    }
+
+    fn layout(
+        &self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fixed(18.0), Length::Fill, Size::ZERO))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        const STRIPS: usize = 6;
+        let strip_w = bounds.width / STRIPS as f32;
+        for i in 0..STRIPS {
+            let t = (i as f32 + 0.5) / STRIPS as f32;
+            let smooth = t * t * (3.0 - 2.0 * t);
+            let col = Color {
+                r: self.left.r + (self.right.r - self.left.r) * smooth,
+                g: self.left.g + (self.right.g - self.left.g) * smooth,
+                b: self.left.b + (self.right.b - self.left.b) * smooth,
+                a: self.left.a + (self.right.a - self.left.a) * smooth,
+            };
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle::new(
+                        Point::new(bounds.x + i as f32 * strip_w, bounds.y),
+                        Size::new(strip_w + 0.5, bounds.height),
+                    ),
+                    border: Border::default(),
+                    shadow: Shadow::default(),
+                },
+                Background::Color(col),
+            );
+        }
+    }
+}
+
+pub fn sidebar_canvas_blend<'a, M: 'a>(tokens: ThemeTokens) -> Element<'a, M> {
+    Element::new(TransitionSeamQuad {
+        left: tokens.sidebar_bg,
+        right: tokens.canvas_bg,
+    })
 }
 
 pub fn thin_slider_row<'a, M: Clone + 'a>(
@@ -447,8 +530,12 @@ where
             renderer::Quad {
                 bounds,
                 border: Border {
-                    color: self.tokens.border_subtle,
-                    width: 1.0,
+                    color: if self.tokens.is_liquid {
+                        self.tokens.glass_bottom_rim
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if self.tokens.is_liquid { 0.75 } else { 0.0 },
                     radius: border::radius(self.tokens.control_radius),
                 },
                 shadow: Shadow::default(),
@@ -468,8 +555,12 @@ where
             renderer::Quad {
                 bounds: pill_bounds,
                 border: Border {
-                    color: self.tokens.active_border,
-                    width: 1.0,
+                    color: if self.tokens.is_liquid {
+                        self.tokens.active_border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if self.tokens.is_liquid { 0.85 } else { 0.0 },
                     radius: border::radius((self.tokens.control_radius - 2.0).max(4.0)),
                 },
                 shadow: Shadow::default(),
@@ -612,18 +703,10 @@ where
                 border: Border {
                     color: if self.tokens.is_liquid {
                         self.tokens.glass_bottom_rim
-                    } else if self.tokens.kind == SettingsUiTheme::ObsidianGlass {
-                        self.tokens.active_border
                     } else {
                         Color::TRANSPARENT
                     },
-                    width: if self.tokens.is_liquid
-                        || self.tokens.kind == SettingsUiTheme::ObsidianGlass
-                    {
-                        1.0
-                    } else {
-                        0.0
-                    },
+                    width: if self.tokens.is_liquid { 0.8 } else { 0.0 },
                     radius: border::radius(self.tokens.control_radius),
                 },
                 shadow: Shadow::default(),
@@ -635,7 +718,10 @@ where
             draw_pill_glint(renderer, pill_bounds, self.tokens.glass_top_rim);
         }
 
-        if self.tokens.kind == SettingsUiTheme::FluentMica {
+        if matches!(
+            self.tokens.kind,
+            SettingsUiTheme::FluentMica | SettingsUiTheme::PureBlack
+        ) {
             let bar_h = 16.0 + stretch;
             let bar_y = y + (self.row_height - bar_h) / 2.0;
             renderer.fill_quad(
@@ -779,12 +865,12 @@ where
                 Color::from_rgb8(22, 40, 68),
                 Color::from_rgba(0.18, 0.56, 0.88, 0.32 + anim_pulse),
             ),
-            (
-                SettingsUiTheme::ObsidianGlass
-                | SettingsUiTheme::LiquidGlass
-                | SettingsUiTheme::PureBlack,
-                _,
-            ) => (
+            (SettingsUiTheme::PureBlack, _) => (
+                Color::from_rgb8(4, 6, 12),
+                Color::from_rgb8(11, 18, 34),
+                Color::from_rgba(0.18, 0.44, 0.90, 0.24 + anim_pulse),
+            ),
+            (SettingsUiTheme::ObsidianGlass | SettingsUiTheme::LiquidGlass, _) => (
                 Color::from_rgb8(9, 13, 22),
                 Color::from_rgb8(16, 26, 46),
                 Color::from_rgba(0.22, 0.48, 0.96, 0.30 + anim_pulse),
@@ -865,11 +951,36 @@ where
                 },
             };
             let rim_color = match self.notch_theme {
-                ThemeMode::LiquidGlass => Color::from_rgba(1.0, 1.0, 1.0, 0.72),
-                ThemeMode::PureBlack => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-                ThemeMode::Light => Color::from_rgba(0.06, 0.09, 0.16, 0.18),
-                _ => Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                ThemeMode::LiquidGlass => Color::from_rgba(1.0, 1.0, 1.0, 0.46),
+                ThemeMode::PureBlack => Color::from_rgba(1.0, 1.0, 1.0, 0.06),
+                ThemeMode::Light => Color::from_rgba(0.06, 0.09, 0.16, 0.12),
+                _ => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
             };
+            // Soft outer feathered drop halo across all 6 island themes (hollow outer rings keep glass center pure)
+            for (expand, f_alpha) in [(9.0_f32, 0.04_f32), (5.0, 0.08), (2.2, 0.13)] {
+                let halo_alpha = if self.notch_theme == ThemeMode::Light {
+                    f_alpha * 0.65
+                } else {
+                    f_alpha
+                };
+                qrect(
+                    renderer,
+                    l - expand,
+                    top - expand,
+                    nw + expand * 2.0,
+                    nh + expand * 2.0,
+                    border::Radius {
+                        top_left: 0.0,
+                        top_right: 0.0,
+                        bottom_left: corner + expand * 0.85,
+                        bottom_right: corner + expand * 0.85,
+                    },
+                    Background::Color(Color::TRANSPARENT),
+                    Color::from_rgba(0.02, 0.03, 0.06, halo_alpha),
+                    expand,
+                    Shadow::default(),
+                );
+            }
             let ear_w = (ear * 0.7).clamp(2.0, 14.0);
             qrect(
                 renderer,
@@ -1245,22 +1356,46 @@ where
                 let body_y = top + 26.0;
                 let body_h = (nh - 40.0).max(20.0);
                 let inner_w = nw - 24.0;
-                let gap = 7.0;
-                let col_w = ((inner_w - gap * 2.0) / 3.0).max(16.0);
-                for (slot_idx, kind) in self.layout.columns.iter().enumerate() {
-                    let x = l + 12.0 + slot_idx as f32 * (col_w + gap);
+                // Unified continuous glass surface (Tracel-inspired) with delicate 1px vertical hairlines
+                qrect(
+                    renderer,
+                    l + 12.0,
+                    body_y,
+                    inner_w,
+                    body_h,
+                    border::radius(10),
+                    Background::Color(card),
+                    Color::TRANSPARENT,
+                    0.0,
+                    Shadow::default(),
+                );
+                let col_w = (inner_w / 3.0).max(16.0);
+                for div_i in 1..3 {
+                    let dx = l + 12.0 + div_i as f32 * col_w;
                     qrect(
                         renderer,
-                        x,
-                        body_y,
-                        col_w,
-                        body_h,
-                        border::radius(8),
-                        Background::Color(card),
-                        Color::from_rgba(1.0, 1.0, 1.0, if is_liquid { 0.32 } else { 0.08 }),
-                        0.8,
+                        dx,
+                        body_y + 8.0,
+                        1.0,
+                        (body_h - 16.0).max(6.0),
+                        border::radius(0),
+                        Background::Color(Color::from_rgba(
+                            1.0,
+                            1.0,
+                            1.0,
+                            if self.notch_theme == ThemeMode::Light {
+                                0.20
+                            } else {
+                                0.11
+                            },
+                        )),
+                        Color::TRANSPARENT,
+                        0.0,
                         Shadow::default(),
                     );
+                }
+                for (slot_idx, kind) in self.layout.columns.iter().enumerate() {
+                    let x = l + 12.0 + slot_idx as f32 * col_w;
                     match kind {
                         HomeModuleKind::Media => {
                             qrect(
@@ -1322,7 +1457,20 @@ where
                             .enumerate()
                             {
                                 let rx = x + col_w * (0.22 + ring as f32 * 0.28) - 8.5;
-                                let ry = body_y + body_h - 28.0;
+                                let ry = body_y + body_h - 32.0;
+                                // Recessed BrimDeck-style gauge pod + luminous arc + mini segmented LEDs
+                                qrect(
+                                    renderer,
+                                    rx - 2.0,
+                                    ry - 2.0,
+                                    21.0,
+                                    25.0,
+                                    border::radius(5),
+                                    Background::Color(Color::from_rgba(0.03, 0.04, 0.08, 0.34)),
+                                    Color::TRANSPARENT,
+                                    0.0,
+                                    Shadow::default(),
+                                );
                                 qrect(
                                     renderer,
                                     rx,
@@ -1332,7 +1480,19 @@ where
                                     border::radius(999),
                                     Background::Color(Color::TRANSPARENT),
                                     rc,
-                                    2.0,
+                                    2.2,
+                                    Shadow::default(),
+                                );
+                                qrect(
+                                    renderer,
+                                    rx + 2.0,
+                                    ry + 19.0,
+                                    13.0,
+                                    2.2,
+                                    border::radius(1),
+                                    Background::Color(Color { a: 0.72, ..rc }),
+                                    Color::TRANSPARENT,
+                                    0.0,
                                     Shadow::default(),
                                 );
                             }

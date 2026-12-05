@@ -1073,11 +1073,29 @@ impl Canvas<'_> {
 
     fn home_surface(&self) -> Rect {
         let body = Rect::xywh(14., 52., self.width - 28., self.height - 84.);
-        self.g.rounded(
-            body,
-            16.,
-            color(0xFFFFFF, if self.p.light { 0.20 } else { 0.038 }),
-        );
+        let alpha = if self.p.glass.is_liquid {
+            if self.p.light {
+                0.34
+            } else {
+                0.065
+            }
+        } else if self.p.light {
+            0.22
+        } else {
+            0.042
+        };
+        self.g.rounded(body, 16., color(0xFFFFFF, alpha));
+        if self.p.glass.is_liquid {
+            self.g.line(
+                (body.left + 16., body.top + 0.7),
+                (body.right - 16., body.top + 0.7),
+                1.0,
+                D2D1_COLOR_F {
+                    a: self.p.glass.rim_top.a * 0.24,
+                    ..self.p.glass.rim_top
+                },
+            );
+        }
         body
     }
 

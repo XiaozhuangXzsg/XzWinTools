@@ -559,6 +559,16 @@ impl Graphics {
                 self.ctx
                     .DrawGeometry(rim_path, &self.brush, width, &self.round_stroke);
             }
+            // Clear the inner half of the outer feather stroke before compositing translucent glass.
+            self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+            self.brush.SetColor(&D2D1_COLOR_F {
+                r: 0.,
+                g: 0.,
+                b: 0.,
+                a: 0.,
+            });
+            self.ctx.FillGeometry(fill_path, &self.brush, None);
+            self.ctx.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
             let mut tint = style.tint;
             if let Some((bitmap, region)) = background {
                 let dest = d2rect(Rect::xywh(

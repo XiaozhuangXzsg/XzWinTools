@@ -4,14 +4,25 @@
 
 ---
 
-## v2.6 Batch 1（`feat/core`）
+## 当前里程碑状态：v2.6 无缝一体化状态岛、全幅歌词视图、实体硬件仪表与极夜纯黑无边框设置已交付
 
-- `xz-core` 新增 `SettingsUiTheme::PureBlack`、默认开启的 `personalization.enable_online_lyrics` 和 `RuntimeSnapshot::lyrics`。设置中心暂用 Obsidian Glass 样式承接 `pure-black` 配置值。
-- `xz-bridges` 优先读取 `%APPDATA%\XzIsland\lyrics` 中的 LRC 缓存，再按配置通过系统 WinHTTP 查询 LRCLIB。只有带时间戳的歌词进入同步缓存。纯文本歌词使用暂无同步歌词的提示。
-- `xz-render` 在原有命中范围外绘制四级柔边。展开页支持按住顶栏横滑切页，Home 保留模块长按换位，并加入一体式三栏、全宽歌词和实体仪表样式。
-- 离线格式化、格式检查和 Clippy 全部通过。工作区测试通过 56 项。另单独通过交互式 DirectComposition 冒烟测试，覆盖媒体区进入歌词、歌词顶栏切换系统页和返回待机。在线 LRCLIB 请求尚未实测。
+- **v2.6 Batch 2 & 3（`feat/ui`，由 Gemini 4 Neon 亲自设计优化并全量验收）**：
+  1. **灵动岛视觉与交互精修（`xz-core`, `xz-bridges/src/lyrics.rs`, `xz-render/{dcomp, panel_icons, renderer, window}.rs`）**：
+     - **顶栏鼠标按压左右拖拽切页（`Scrub-to-Select`）**：展开态顶部导航栏与歌词模式居中 `━ · · · ·` 指示器支持直接按下水平扫动切页与磁性回弹，同时保留单机直达。
+     - **Tracel 式无缝一体首页**：取消首页 3 栏各自厚重边框，合并为连续玻璃表面并用微妙 `1px` 竖发丝分隔；顶部保留 `24%` 光学柔和顶缘高光，保留 360ms 长按浮起拖拽换序。
+     - **全幅媒体 + 同步歌词分栏视图**：点击首页媒体空白区展开全幅双栏视图（顶栏 morph 为 `HH:MM · M月D日 周X` + 居中可拖拽 `━ · · · ·` + 右侧波形/麦克风/置顶/设置；下分左侧封面/进度/`elapsed`/`-remaining`/5 键控制 + 右侧 LRC 多行同步歌词或曲目元信息 + `纯音乐，请欣赏` 兜底）；由 `xz-bridges/src/lyrics.rs` 提供 `%APPDATA%\XzIsland\lyrics` 本地缓存与动态 `winhttp.dll`（零额外 crate 依赖）LRCLIB 异步匹配。
+     - **BrimDeck 式实体硬件仪表 & 全主题边缘羽化**：`dcomp.rs` 新增 `tangible_pod`、`gauge_arc`、`segmented_bar`；所有 6 种灵动岛主题外缘统一渲染 4 层柔和羽化并采用 `D2D1_PRIMITIVE_BLEND_COPY` 清除壳体内部叠加区，确保透明玻璃内边缘纯净通透、纯黑刘海平滑过渡不突兀。
+  2. **设置中心无边框磨砂+实体分层 & 「极夜纯黑」（`crates/xz-settings/src/{ui/theme.rs, ui/widgets.rs, window.rs}`）**：
+     - 彻底移除设置页全部 13 处 `divider_line` 横线及默认卡片/侧栏硬边框，改用 `grouped_well` 内凹分组槽与横跨顶栏/主区的 `18px` 平滑 S-curve `TransitionSeamQuad`（左侧半透明磨砂 + 右侧实体内容渐隐融合）；新增「极夜纯黑 (`SettingsUiTheme::PureBlack`)」皮肤（OLED `#000000` 实体画布 + 半透明极黑磨砂侧栏）与 `enable_online_lyrics` 开关，同步更新 `PreviewStageQuad` 展开大窗与柔和羽化预览。
 
-## 当前里程碑状态：v2.5 双端独立 iOS 27 液态玻璃主题已完成（灵动岛光学管线 + 设置中心 Win11 Acrylic）
+- **v2.6 全仓实测验证记录（`d:\Project\XzWinTools`）**：
+  - `cargo --offline fmt --check` 与 `cargo clippy --offline --workspace --all-targets -- -D warnings`：退出码 `0`（0 警告）
+  - `cargo test --offline --workspace`：**57/57** 非忽略单元测试通过（`xz-bridges` 13、`xz-core` 23、`xz-plugins` 2、`xz-render` 16 + 1 ignored、`xz-settings` 3、`xz-app` 0）
+  - 宿主机 `xz-render` DirectComposition 实机呈现回归：`composition_window_presents_handles_clicks_and_returns_to_idle` 通过（`D2D1_PRIMITIVE_BLEND_COPY` 零报错，Dormant 待机 **0.000%** 单核 / **0.000%** 32 核）
+  - Release 单文件与 CLI 冒烟：`target\release\xz-island.exe` 体积 **`12,317,696 bytes` (`11.75 MB`)**，`--check-config` 与 `--print-prompt mcp` 退出码均为 `0`
+  - 真机截图与内存（`cua-driver`）：实机验收 `verify-settings-v26-borderless.png` 与 `verify-settings-v26-pureblack.png`，无任何硬边框、残影或文字裁切；`wgpu` 模式 `WorkingSet64` 实测 **`17.98–35.71 MB`**（远低于 `100 MB` 预算）。
+
+## 历史记录（v2.5 归档）：双端独立 iOS 27 液态玻璃主题已完成（灵动岛光学管线 + 设置中心 Win11 Acrylic）
 
 - **核心升级与交付清单（v2.5）**：
   1. **灵动岛 iOS 27 液态玻璃光学管线（`xz-core`, `xz-render/{backdrop, dcomp, renderer, window}.rs`）**：

@@ -29,9 +29,9 @@ use crate::ui::{
     motion::{MotionController, SpringValue, LIQUID_PILL},
     theme::ThemeTokens,
     widgets::{
-        card_box, compact_icon_button, divider_line, heading, peek_kind_color, preview_stage_view,
-        primary_button, secondary_button, segmented_control, sidebar_pill_backdrop,
-        thin_slider_row, toggle_row, window_caption_button, CaptionIconKind,
+        card_box, compact_icon_button, grouped_well, heading, peek_kind_color, preview_stage_view,
+        primary_button, secondary_button, segmented_control, sidebar_canvas_blend,
+        sidebar_pill_backdrop, thin_slider_row, toggle_row, window_caption_button, CaptionIconKind,
     },
 };
 
@@ -129,6 +129,7 @@ pub enum Message {
     ToggleLiquidMotion(bool),
     ToggleWheelCycle(bool),
     TogglePeekOnActivity(bool),
+    ToggleOnlineLyrics(bool),
     TogglePeekModule(PeekModuleKind),
     MovePeekModule(usize, isize),
     ResetPeekBar,
@@ -275,6 +276,8 @@ impl SettingsApp {
         self.motion.sync_toggle("wheel_cycle", p.enable_wheel_cycle);
         self.motion.sync_toggle("peek_activity", p.peek_on_activity);
         self.motion
+            .sync_toggle("online_lyrics", p.enable_online_lyrics);
+        self.motion
             .sync_toggle("zero_fps_sleep", perf.dormant_zero_fps_sleep);
         self.motion
             .sync_toggle("battery_throttle", perf.battery_saver_throttle);
@@ -296,6 +299,7 @@ impl SettingsApp {
             "glass_glint",
             "wheel_cycle",
             "peek_activity",
+            "online_lyrics",
             "zero_fps_sleep",
             "battery_throttle",
             "fullscreen_pause",
@@ -340,8 +344,16 @@ impl SettingsApp {
             p.settings_liquid_tone,
             self.transparent_backdrop,
         ) {
-            (SettingsUiTheme::ObsidianGlass | SettingsUiTheme::PureBlack, _, _)
-            | (SettingsUiTheme::LiquidGlass, _, false) => SettingsBackdropKind::Obsidian,
+            (
+                SettingsUiTheme::ObsidianGlass
+                | SettingsUiTheme::PureBlack
+                | SettingsUiTheme::LiquidGlass,
+                _,
+                false,
+            ) => SettingsBackdropKind::Obsidian,
+            (SettingsUiTheme::ObsidianGlass | SettingsUiTheme::PureBlack, _, true) => {
+                SettingsBackdropKind::LiquidGlassDark
+            }
             (SettingsUiTheme::FluentMica, _, _) => SettingsBackdropKind::Mica,
             (SettingsUiTheme::LiquidGlass, LiquidGlassTone::Dark, true) => {
                 SettingsBackdropKind::LiquidGlassDark
@@ -581,6 +593,10 @@ impl SettingsApp {
                 self.config.personalization.peek_on_activity = v;
                 self.persist_and_broadcast();
             }
+            Message::ToggleOnlineLyrics(v) => {
+                self.config.personalization.enable_online_lyrics = v;
+                self.persist_and_broadcast();
+            }
             Message::TogglePeekModule(kind) => {
                 if let Some(item) = self
                     .config
@@ -795,7 +811,7 @@ impl SettingsApp {
                         .size(13.5)
                         .color(tokens.text_primary),
                     container(
-                        text("v2.5")
+                        text("v2.6")
                             .size(10.0)
                             .line_height(text::LineHeight::Relative(1.0))
                             .color(tokens.accent_bright),
@@ -813,17 +829,12 @@ impl SettingsApp {
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
-            .width(Length::Fixed(220.0))
+            .width(Length::Fixed(202.0))
             .height(Length::Fill)
             .padding([0, 18])
             .align_y(Vertical::Center)
             .style(move |_| container::Style {
                 background: Some(Background::Color(tokens.sidebar_bg)),
-                border: Border {
-                    color: tokens.border_subtle,
-                    width: 1.0,
-                    radius: border::radius(0),
-                },
                 ..Default::default()
             }),
         )
@@ -874,6 +885,7 @@ impl SettingsApp {
         container(
             row![
                 brand,
+                sidebar_canvas_blend(tokens),
                 container(row![drag_strip, controls].align_y(Alignment::Center))
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -899,7 +911,7 @@ impl SettingsApp {
         container(
             column![
                 titlebar,
-                row![sidebar, content]
+                row![sidebar, sidebar_canvas_blend(tokens), content]
                     .spacing(0)
                     .height(Length::Fill)
                     .width(Length::Fill),
@@ -918,7 +930,7 @@ impl SettingsApp {
     }
 
     fn view_sidebar(&self, tokens: ThemeTokens) -> Element<'_, Message> {
-        let header = text("v2.5 · Pure Rust & DirectComposition")
+        let header = text("v2.6 · Pure Rust & DirectComposition")
             .size(11)
             .color(tokens.text_muted);
 
@@ -1036,11 +1048,14 @@ impl SettingsApp {
         .padding(12)
         .width(Length::Fill)
         .style(move |_| container::Style {
-            background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.035))),
+            background: Some(Background::Color(if tokens.is_light {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.36)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.045)
+            })),
             border: Border {
-                color: tokens.border_subtle,
-                width: 1.0,
                 radius: border::radius(tokens.control_radius + 2.0),
+                ..Default::default()
             },
             ..Default::default()
         });
@@ -1053,17 +1068,12 @@ impl SettingsApp {
                 vertical_space(),
                 footer
             ]
-            .width(Length::Fixed(220.0))
+            .width(Length::Fixed(202.0))
             .height(Length::Fill)
             .padding(18),
         )
         .style(move |_| container::Style {
             background: Some(Background::Color(tokens.sidebar_bg)),
-            border: Border {
-                color: tokens.border_subtle,
-                width: 1.0,
-                radius: border::radius(0),
-            },
             ..Default::default()
         })
         .into()
@@ -1085,9 +1095,8 @@ impl SettingsApp {
                     Color::from_rgba(0.937, 0.267, 0.267, 0.12)
                 })),
                 border: Border {
-                    color: tokens.border_subtle,
-                    width: 1.0,
                     radius: border::radius(tokens.control_radius),
+                    ..Default::default()
                 },
                 ..Default::default()
             })
@@ -1114,7 +1123,7 @@ impl SettingsApp {
                     top: top_settle,
                     right: 28.0,
                     bottom: 24.0,
-                    left: 28.0,
+                    left: 14.0,
                 })
                 .width(Length::Fill),
         )
@@ -1200,14 +1209,18 @@ impl SettingsApp {
             .spacing(12)
             .align_y(Alignment::Center),
         )
-        .padding(16)
+        .padding(18)
         .width(Length::Fill)
         .style(move |_| container::Style {
             background: Some(Background::Color(tokens.card_bg)),
             border: Border {
-                color: tokens.border_subtle,
-                width: 1.0,
                 radius: border::radius(tokens.card_radius),
+                ..Default::default()
+            },
+            shadow: iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, tokens.card_shadow_alpha),
+                offset: iced::Vector::new(0.0, 6.0),
+                blur_radius: 18.0,
             },
             ..Default::default()
         });
@@ -1222,25 +1235,30 @@ impl SettingsApp {
                 tokens,
                 false,
                 column![
-                    self.toggle_item(
+                    grouped_well(
                         tokens,
-                        "autostart",
-                        "Windows 开机自动启动（托盘静默常驻）",
-                        "写入当前用户 HKCU 注册表自启项，不请求管理员权限",
-                        self.autostart,
-                        Message::ToggleAutostart,
+                        self.toggle_item(
+                            tokens,
+                            "autostart",
+                            "Windows 开机自动启动（托盘静默常驻）",
+                            "写入当前用户 HKCU 注册表自启项，不请求管理员权限",
+                            self.autostart,
+                            Message::ToggleAutostart,
+                        ),
                     ),
-                    divider_line(tokens),
-                    self.toggle_item(
+                    grouped_well(
                         tokens,
-                        "island_visible",
-                        "在屏幕中央顶部显示灵动岛",
-                        "关闭后主守护与托盘菜单仍保持可用，可随时重新唤出",
-                        self.config.general.island_visible,
-                        Message::ToggleIslandVisible,
+                        self.toggle_item(
+                            tokens,
+                            "island_visible",
+                            "在屏幕中央顶部显示灵动岛",
+                            "关闭后主守护与托盘菜单仍保持可用，可随时重新唤出",
+                            self.config.general.island_visible,
+                            Message::ToggleIslandVisible,
+                        ),
                     ),
                 ]
-                .spacing(4)
+                .spacing(8)
                 .into(),
             ),
             info_card,
@@ -1317,9 +1335,18 @@ impl SettingsApp {
         .style(move |_| container::Style {
             background: Some(Background::Color(tokens.card_bg)),
             border: Border {
-                color: tokens.border_subtle,
-                width: 1.0,
+                color: if tokens.is_liquid {
+                    tokens.glass_top_rim
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if tokens.is_liquid { 0.75 } else { 0.0 },
                 radius: border::radius(tokens.card_radius),
+            },
+            shadow: iced::Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.0, tokens.card_shadow_alpha),
+                offset: iced::Vector::new(0.0, 6.0),
+                blur_radius: 18.0,
             },
             ..Default::default()
         });
@@ -1353,11 +1380,16 @@ impl SettingsApp {
                         p.settings_ui_theme == SettingsUiTheme::LiquidGlass,
                         Message::SetUiTheme(SettingsUiTheme::LiquidGlass),
                     ),
+                    (
+                        "极夜纯黑",
+                        p.settings_ui_theme == SettingsUiTheme::PureBlack,
+                        Message::SetUiTheme(SettingsUiTheme::PureBlack),
+                    ),
                 ],
                 self.motion.style_seg.value,
                 self.motion.style_seg.velocity,
             ))
-            .width(Length::Fixed(348.0)),
+            .width(Length::Fixed(436.0)),
         ]
         .spacing(8)
         .push_maybe((p.settings_ui_theme == SettingsUiTheme::LiquidGlass).then(|| {
@@ -1527,15 +1559,17 @@ impl SettingsApp {
                     .padding([6, 10])
                     .width(Length::FillPortion(1))
                     .style(move |_| container::Style {
-                        background: Some(Background::Color(tokens.nested_bg)),
+                        background: Some(Background::Color(if item.enabled {
+                            tokens.nested_bg
+                        } else {
+                            Color {
+                                a: tokens.nested_bg.a * 0.55,
+                                ..tokens.nested_bg
+                            }
+                        })),
                         border: Border {
-                            color: if item.enabled {
-                                tokens.border_subtle
-                            } else {
-                                Color::from_rgba(1.0, 1.0, 1.0, 0.03)
-                            },
-                            width: 1.0,
                             radius: border::radius(tokens.control_radius),
+                            ..Default::default()
                         },
                         ..Default::default()
                     }),
@@ -1574,9 +1608,8 @@ impl SettingsApp {
                 .style(move |_| container::Style {
                     background: Some(Background::Color(tokens.nested_bg)),
                     border: Border {
-                        color: tokens.border_subtle,
-                        width: 1.0,
                         radius: border::radius(tokens.control_radius),
+                        ..Default::default()
                     },
                     ..Default::default()
                 }),
@@ -1610,9 +1643,8 @@ impl SettingsApp {
                 .style(move |_| container::Style {
                     background: Some(Background::Color(tokens.nested_bg)),
                     border: Border {
-                        color: tokens.border_subtle,
-                        width: 1.0,
                         radius: border::radius(tokens.control_radius),
+                        ..Default::default()
                     },
                     ..Default::default()
                 }),
@@ -1801,32 +1833,44 @@ impl SettingsApp {
                         .width(Length::FillPortion(1)),
                     ]
                     .spacing(18),
-                    divider_line(tokens),
-                    self.toggle_item(
+                    grouped_well(
                         tokens,
-                        "liquid_motion",
-                        "启用 240Hz 果冻弹性与指针微牵引",
-                        "指针靠近顶边微吸出及点击弹性按压回弹",
-                        p.enable_liquid_motion,
-                        Message::ToggleLiquidMotion,
-                    ),
-                    divider_line(tokens),
-                    self.toggle_item(
-                        tokens,
-                        "wheel_cycle",
-                        "悬停时支持鼠标滚轮切换模块",
-                        "快速在媒体、系统状态、剪贴板与通知间切换",
-                        p.enable_wheel_cycle,
-                        Message::ToggleWheelCycle,
-                    ),
-                    divider_line(tokens),
-                    self.toggle_item(
-                        tokens,
-                        "peek_activity",
-                        "新音乐播放或通知到达时在微刘海点亮呼吸提示线",
-                        "保持待机静默功耗的同时传达关键动态",
-                        p.peek_on_activity,
-                        Message::TogglePeekOnActivity,
+                        column![
+                            self.toggle_item(
+                                tokens,
+                                "liquid_motion",
+                                "启用 240Hz 果冻弹性与指针微牵引",
+                                "指针靠近顶边微吸出及点击弹性按压回弹",
+                                p.enable_liquid_motion,
+                                Message::ToggleLiquidMotion,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "wheel_cycle",
+                                "悬停时支持鼠标滚轮切换模块",
+                                "快速在媒体、系统状态、剪贴板与通知间切换",
+                                p.enable_wheel_cycle,
+                                Message::ToggleWheelCycle,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "peek_activity",
+                                "新音乐播放或通知到达时在微刘海点亮呼吸提示线",
+                                "保持待机静默功耗的同时传达关键动态",
+                                p.peek_on_activity,
+                                Message::TogglePeekOnActivity,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "online_lyrics",
+                                "开启在线同步歌词（LRCLIB + 本地缓存）",
+                                "点击灵动岛首页媒体空白区展开全幅歌词；优先读取本地 .lrc 缓存",
+                                p.enable_online_lyrics,
+                                Message::ToggleOnlineLyrics,
+                            ),
+                        ]
+                        .spacing(6)
+                        .into(),
                     ),
                 ]
                 .spacing(10)
@@ -1856,7 +1900,7 @@ impl SettingsApp {
                         .size(12.5)
                         .color(tokens.text_secondary),
                     peek_rows,
-                    divider_line(tokens),
+                    vertical_space().height(4),
                     text("第二层展开面板三栏与 2×2 快捷控制中心")
                         .size(12.5)
                         .color(tokens.text_secondary),
@@ -1894,9 +1938,8 @@ impl SettingsApp {
                         .style(move |_| container::Style {
                             background: Some(Background::Color(swatch_color)),
                             border: Border {
-                                color: tokens.border_subtle,
-                                width: 1.0,
                                 radius: border::radius(8.0),
+                                ..Default::default()
                             },
                             ..Default::default()
                         }),
@@ -1925,9 +1968,9 @@ impl SettingsApp {
                     color: if active {
                         tokens.active_border
                     } else {
-                        tokens.border_subtle
+                        Color::TRANSPARENT
                     },
-                    width: if active { 1.5 } else { 1.0 },
+                    width: if active { 1.4 } else { 0.0 },
                     radius: border::radius(tokens.control_radius + 2.0),
                 },
                 ..Default::default()
@@ -2015,41 +2058,45 @@ impl SettingsApp {
                         .color(tokens.text_primary),
                     gpu_adapter_buttons,
                     physical_gpus,
-                    divider_line(tokens),
-                    row![
-                        column![
-                            text("设置中心渲染引擎（内存与流畅度平衡）")
-                                .size(13)
-                                .color(tokens.text_primary),
-                            text("GPU 硬件加速提供零残影高刷体验；切换引擎后重新打开设置窗口生效")
-                                .size(11.5)
-                                .color(tokens.text_muted),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        container(segmented_control(
-                            tokens,
-                            vec![
-                                (
-                                    "GPU 加速",
-                                    perf.settings_renderer == SettingsRendererMode::AutoGpu,
-                                    Message::SetSettingsRenderer(SettingsRendererMode::AutoGpu),
-                                ),
-                                (
-                                    "轻量软件",
-                                    perf.settings_renderer == SettingsRendererMode::SoftwareLight,
-                                    Message::SetSettingsRenderer(
-                                        SettingsRendererMode::SoftwareLight,
+                    grouped_well(
+                        tokens,
+                        row![
+                            column![
+                                text("设置中心渲染引擎（内存与流畅度平衡）")
+                                    .size(13)
+                                    .color(tokens.text_primary),
+                                text("GPU 硬件加速提供零残影高刷体验；切换引擎后重新打开设置窗口生效")
+                                    .size(11.5)
+                                    .color(tokens.text_muted),
+                            ]
+                            .spacing(2)
+                            .width(Length::Fill),
+                            container(segmented_control(
+                                tokens,
+                                vec![
+                                    (
+                                        "GPU 加速",
+                                        perf.settings_renderer == SettingsRendererMode::AutoGpu,
+                                        Message::SetSettingsRenderer(SettingsRendererMode::AutoGpu),
                                     ),
-                                ),
-                            ],
-                            self.renderer_seg_pos.value,
-                            self.renderer_seg_pos.velocity,
-                        ))
-                        .width(Length::Fixed(190.0)),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
+                                    (
+                                        "轻量软件",
+                                        perf.settings_renderer
+                                            == SettingsRendererMode::SoftwareLight,
+                                        Message::SetSettingsRenderer(
+                                            SettingsRendererMode::SoftwareLight,
+                                        ),
+                                    ),
+                                ],
+                                self.renderer_seg_pos.value,
+                                self.renderer_seg_pos.velocity,
+                            ))
+                            .width(Length::Fixed(190.0)),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    ),
                 ]
                 .spacing(10)
                 .into(),
@@ -2081,43 +2128,52 @@ impl SettingsApp {
                 false,
                 column![
                     text("精细省电与监控开关").size(14).color(tokens.text_primary),
-                    self.toggle_item(
+                    grouped_well(
                         tokens,
-                        "zero_fps_sleep",
-                        "默认微刘海静态时进入 0 FPS 事件阻塞休眠（推荐）",
-                        "动画收敛后零 GPU 提交、零背景采样线程唤醒",
-                        perf.dormant_zero_fps_sleep,
-                        Message::ToggleZeroFpsSleep,
+                        self.toggle_item(
+                            tokens,
+                            "zero_fps_sleep",
+                            "默认微刘海静态时进入 0 FPS 事件阻塞休眠（推荐）",
+                            "动画收敛后零 GPU 提交、零背景采样线程唤醒",
+                            perf.dormant_zero_fps_sleep,
+                            Message::ToggleZeroFpsSleep,
+                        ),
                     ),
-                    divider_line(tokens),
-                    self.toggle_item(
+                    grouped_well(
                         tokens,
-                        "battery_throttle",
-                        "笔记本电池供电时自动限制动画峰值帧率以延长续航",
-                        "直流电源下自动上限封顶以降低整机功耗",
-                        perf.battery_saver_throttle,
-                        Message::ToggleBatteryThrottle,
+                        self.toggle_item(
+                            tokens,
+                            "battery_throttle",
+                            "笔记本电池供电时自动限制动画峰值帧率以延长续航",
+                            "直流电源下自动上限封顶以降低整机功耗",
+                            perf.battery_saver_throttle,
+                            Message::ToggleBatteryThrottle,
+                        ),
                     ),
-                    divider_line(tokens),
-                    self.toggle_item(
+                    grouped_well(
                         tokens,
-                        "fullscreen_pause",
-                        "全屏游戏或全屏视频时暂停渲染与动画",
-                        "保持低干扰并释放显存带宽",
-                        perf.fullscreen_pause,
-                        Message::ToggleFullscreenPause,
+                        self.toggle_item(
+                            tokens,
+                            "fullscreen_pause",
+                            "全屏游戏或全屏视频时暂停渲染与动画",
+                            "保持低干扰并释放显存带宽",
+                            perf.fullscreen_pause,
+                            Message::ToggleFullscreenPause,
+                        ),
                     ),
-                    divider_line(tokens),
-                    self.toggle_item(
+                    grouped_well(
                         tokens,
-                        "perf_overlay",
-                        "在展开面板角标显示实时 FPS / 帧耗时 / 内存微监控",
-                        "右下角极简等宽数值角标",
-                        perf.show_perf_overlay,
-                        Message::TogglePerfOverlay,
+                        self.toggle_item(
+                            tokens,
+                            "perf_overlay",
+                            "在展开面板角标显示实时 FPS / 帧耗时 / 内存微监控",
+                            "右下角极简等宽数值角标",
+                            perf.show_perf_overlay,
+                            Message::TogglePerfOverlay,
+                        ),
                     ),
                 ]
-                .spacing(4)
+                .spacing(8)
                 .into(),
             ),
         ]
@@ -2139,9 +2195,8 @@ impl SettingsApp {
                 .style(move |_| container::Style {
                     background: Some(Background::Color(tokens.nested_bg)),
                     border: Border {
-                        color: tokens.border_subtle,
-                        width: 1.0,
                         radius: border::radius(tokens.control_radius),
+                        ..Default::default()
                     },
                     ..Default::default()
                 }),
@@ -2205,9 +2260,8 @@ impl SettingsApp {
                     .style(move |_| container::Style {
                         background: Some(Background::Color(tokens.nested_bg)),
                         border: Border {
-                            color: tokens.border_subtle,
-                            width: 1.0,
                             radius: border::radius(tokens.control_radius),
+                            ..Default::default()
                         },
                         ..Default::default()
                     }),
@@ -2276,9 +2330,8 @@ impl SettingsApp {
                     .style(move |_| container::Style {
                         background: Some(Background::Color(tokens.nested_bg)),
                         border: Border {
-                            color: tokens.border_subtle,
-                            width: 1.0,
                             radius: border::radius(tokens.control_radius),
+                            ..Default::default()
                         },
                         ..Default::default()
                     }),
@@ -2335,25 +2388,30 @@ impl SettingsApp {
                 tokens,
                 false,
                 column![
-                    self.toggle_item(
+                    grouped_well(
                         tokens,
-                        "hide_fullscreen",
-                        "检测到全屏游戏或全屏视频时自动隐藏灵动岛",
-                        "通过 SHQueryUserNotificationState 与桌面矩形智能判定",
-                        d.hide_in_fullscreen,
-                        Message::ToggleHideFullscreen,
+                        self.toggle_item(
+                            tokens,
+                            "hide_fullscreen",
+                            "检测到全屏游戏或全屏视频时自动隐藏灵动岛",
+                            "通过 SHQueryUserNotificationState 与桌面矩形智能判定",
+                            d.hide_in_fullscreen,
+                            Message::ToggleHideFullscreen,
+                        ),
                     ),
-                    divider_line(tokens),
-                    self.toggle_item(
+                    grouped_well(
                         tokens,
-                        "click_through",
-                        "凹弧边缘外区域强制启用鼠标穿透（绝不误触网页标签页）",
-                        "精确依据三阶贝塞尔几何实时切换 WS_EX_TRANSPARENT",
-                        d.click_through_when_dormant,
-                        Message::ToggleClickThrough,
+                        self.toggle_item(
+                            tokens,
+                            "click_through",
+                            "凹弧边缘外区域强制启用鼠标穿透（绝不误触网页标签页）",
+                            "精确依据三阶贝塞尔几何实时切换 WS_EX_TRANSPARENT",
+                            d.click_through_when_dormant,
+                            Message::ToggleClickThrough,
+                        ),
                     ),
                 ]
-                .spacing(4)
+                .spacing(8)
                 .into(),
             ),
             card_box(
@@ -2438,24 +2496,33 @@ impl SettingsApp {
                 tokens,
                 false,
                 column![
-                    kv_row(
-                        "渲染与底层栈",
-                        format!(
-                            "Win32 + DirectComposition + Direct2D + Wisland 模糊 + Iced ({})",
-                            self.active_renderer_label
+                    grouped_well(
+                        tokens,
+                        kv_row(
+                            "渲染与底层栈",
+                            format!(
+                                "Win32 + DirectComposition + Direct2D + Wisland 模糊 + Iced ({})",
+                                self.active_renderer_label
+                            ),
                         ),
                     ),
-                    divider_line(tokens),
-                    kv_row("配置文件路径", config_path().display().to_string()),
-                    divider_line(tokens),
-                    kv_row("外部插件目录", plugins_dir().display().to_string()),
-                    divider_line(tokens),
-                    kv_row(
-                        "当前设置进程内存",
-                        format!("{:.1} MB（关闭窗口即完全释放）", self.memory_mb),
+                    grouped_well(
+                        tokens,
+                        kv_row("配置文件路径", config_path().display().to_string())
+                    ),
+                    grouped_well(
+                        tokens,
+                        kv_row("外部插件目录", plugins_dir().display().to_string())
+                    ),
+                    grouped_well(
+                        tokens,
+                        kv_row(
+                            "当前设置进程内存",
+                            format!("{:.1} MB（关闭窗口即完全释放）", self.memory_mb),
+                        ),
                     ),
                 ]
-                .spacing(2)
+                .spacing(8)
                 .into(),
             ),
         ]
@@ -2548,9 +2615,10 @@ fn load_window_icon() -> Option<iced::window::Icon> {
 
 fn settings_style_index(theme: SettingsUiTheme) -> f32 {
     match theme {
-        SettingsUiTheme::ObsidianGlass | SettingsUiTheme::PureBlack => 0.0,
+        SettingsUiTheme::ObsidianGlass => 0.0,
         SettingsUiTheme::FluentMica => 1.0,
         SettingsUiTheme::LiquidGlass => 2.0,
+        SettingsUiTheme::PureBlack => 3.0,
     }
 }
 
