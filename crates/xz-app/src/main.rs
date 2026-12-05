@@ -4,15 +4,13 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use xz_bridges::environment::{
-    acquire_single_instance, broadcast_reload_config, focus_window_by_title,
-};
+use xz_bridges::environment::{acquire_single_instance, focus_window_by_title};
 use xz_core::{load_config, RuntimeSnapshot};
 use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
-use xz_render::NotchCallbacks;
+use xz_render::{NotchCallbacks, RenderWakeup};
 use xz_settings::{
-    apply_tray_fps_mode, apply_tray_theme_mode, run_settings_window, spawn_tray_thread,
-    toggle_island_visibility_config, TrayCommand,
+    apply_tray_fps_mode, apply_tray_island_style, apply_tray_theme_mode, run_settings_window,
+    spawn_tray_thread, toggle_island_visibility_config, TrayCommand,
 };
 
 const SETTINGS_MUTEX: &str = "Local\\XzIsland.Settings.SingleInstance";
@@ -76,42 +74,40 @@ fn main() {
     xz_bridges::notifications::probe_notifications(runtime.clone());
 
     let running = Arc::new(AtomicBool::new(true));
-    let plugins_for_tray = plugins.clone();
+    let on_exit: Arc<dyn Fn() + Send + Sync> = {
+        let running = running.clone();
+        Arc::new(move || {
+            running.store(false, Ordering::SeqCst);
+            let _ = RenderWakeup::Shutdown.post();
+        })
+    };
+    let exit_for_tray = on_exit.clone();
     spawn_tray_thread(
         running.clone(),
         Arc::new(move |cmd| match cmd {
             TrayCommand::OpenSettings => spawn_settings_subprocess(),
             TrayCommand::ToggleIsland => toggle_island_visibility_config(),
-            TrayCommand::ReloadPlugins => {
-                let latest_cfg = load_config();
-                let next_plugins = load_external_plugins(&latest_cfg.plugins);
-                if let Ok(mut guard) = plugins_for_tray.lock() {
-                    *guard = next_plugins;
+            TrayCommand::ShowPopup(x, y) => {
+                if let Err(err) = RenderWakeup::ShowTrayMenu(x, y).post() {
+                    eprintln!("XzIsland tray menu unavailable: {err}");
                 }
-                broadcast_reload_config();
+            }
+            TrayCommand::SetIslandStyle(style) => apply_tray_island_style(style),
+            TrayCommand::ReloadPlugins => {
+                let _ = RenderWakeup::ReloadPlugins.post();
             }
             TrayCommand::SetTheme(mode) => apply_tray_theme_mode(mode),
             TrayCommand::SetAutoFps => apply_tray_fps_mode(xz_core::FpsMode::Auto),
             TrayCommand::SetManualFps(fps) => apply_tray_fps_mode(xz_core::FpsMode::Manual(fps)),
-            TrayCommand::Exit => {
-                if xz_render::RenderWakeup::Shutdown.post().is_err() {
-                    std::process::exit(0);
-                }
-            }
+            TrayCommand::Exit => exit_for_tray(),
         }),
     );
 
-    let plugins_for_cb = plugins.clone();
     let callbacks = NotchCallbacks {
+        on_exit,
         on_open_settings: Arc::new(spawn_settings_subprocess),
         on_media_cmd: Arc::new(move |cmd| media_ctrl.send(cmd)),
-        on_reload_plugins: Arc::new(move || {
-            let latest_cfg = load_config();
-            let next_plugins = load_external_plugins(&latest_cfg.plugins);
-            if let Ok(mut guard) = plugins_for_cb.lock() {
-                *guard = next_plugins;
-            }
-        }),
+        on_reload_plugins: Arc::new(|| {}),
     };
 
     if let Err(err) = xz_render::run_notch_loop(runtime, plugins, callbacks) {

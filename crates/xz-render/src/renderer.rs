@@ -417,7 +417,7 @@ pub(crate) fn draw(
                 0x22C55E
             };
             let x = (rect.left + rect.right) / 2.;
-            let y = rect.bottom * 0.5;
+            let y = (rect.top + rect.bottom) * 0.5;
             graphics.rounded(
                 Rect::xywh(x - 20., y - 2., 40., 4.),
                 2.,
@@ -449,7 +449,7 @@ pub(crate) fn draw(
         };
         let origin = Rect::xywh(
             (rect.left + rect.right - canvas_w * scale) / 2.,
-            center_y + frame.reveal_y,
+            rect.top + center_y + frame.reveal_y,
             0.,
             0.,
         );

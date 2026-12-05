@@ -25,12 +25,43 @@ impl Rect {
 
 pub(crate) const KAPPA: f32 = 0.552_284_8;
 
-pub(crate) fn radii(rect: Rect, geom: &NotchGeometry) -> (f32, f32, f32, f32) {
-    let ear = geom.ear_radius.max(0.);
-    let corner = geom.bottom_radius.min((rect.right - rect.left) / 2.);
-    // Compress the vertical radii when the two curves meet in the shallow dormant state.
-    let squash = ((rect.bottom - rect.top).max(0.) / (ear + corner).max(f32::EPSILON)).min(1.);
-    (ear, ear * squash, corner, corner * squash)
+pub(crate) fn flush_notch(rect: Rect, geom: &NotchGeometry) -> bool {
+    geom.detach < 0.02 && rect.top <= 0.5 && geom.top_radius <= 0.5
+}
+
+pub(crate) fn radii(rect: Rect, geom: &NotchGeometry, tilt: f32) -> (f32, f32, f32, f32, f32) {
+    let half_width = (rect.right - rect.left) / 2.;
+    let height = rect.bottom - rect.top;
+    let flush = flush_notch(rect, geom);
+    // Fade the ears into the inset top corners before the shell leaves the screen edge.
+    let flare = if flush {
+        1.
+    } else if geom.detach < 0.5 && rect.top <= 1. {
+        (1. - geom.detach.max(0.) * 1.8).max(0.) * (1. - rect.top / 0.5).clamp(0., 1.)
+    } else {
+        0.
+    };
+    let ear = geom.ear_radius.max(0.) * flare;
+    let top = if flush {
+        0.
+    } else {
+        geom.top_radius.clamp(0., half_width.min(height / 2.))
+    };
+    let corner = geom.bottom_radius.min(half_width);
+    let bottom_height = if rect.top > 0.5 {
+        corner.min(height / 2.)
+    } else {
+        corner
+    };
+    let top_height = ear.max(top);
+    let squash = (height / (top_height + bottom_height).max(f32::EPSILON)).min(1.);
+    (
+        (ear - tilt * flare).max(0.) - top,
+        (ear + tilt * flare).max(0.) - top,
+        top_height * squash,
+        corner,
+        bottom_height * squash,
+    )
 }
 
 pub fn point_in_notch(px: f32, py: f32, rect: Rect, geom: &NotchGeometry) -> bool {
@@ -44,10 +75,7 @@ pub(crate) fn point_in_tilted_notch(
     geom: &NotchGeometry,
     tilt: f32,
 ) -> bool {
-    let (ear, _, _, _) = radii(rect, geom);
-    if !(rect.top..=rect.bottom).contains(&py)
-        || !(rect.left - ear + tilt..=rect.right + ear + tilt).contains(&px)
-    {
+    if !(rect.top..=rect.bottom).contains(&py) {
         return false;
     }
 
@@ -56,16 +84,13 @@ pub(crate) fn point_in_tilted_notch(
 }
 
 pub(crate) fn horizontal_edges(rect: Rect, geom: &NotchGeometry, y: f32, tilt: f32) -> (f32, f32) {
-    let (ear, ear_height, corner, corner_height) = radii(rect, geom);
+    let (left_top, right_top, top_height, corner, corner_height) = radii(rect, geom, tilt);
     let y = y - rect.top;
     let height = rect.bottom - rect.top;
-    if y < ear_height || y == 0. {
-        let t = if ear_height > 0. { y / ear_height } else { 0. };
+    if y < top_height || y == 0. {
+        let t = if top_height > 0. { y / top_height } else { 0. };
         let reach = 1. - quarter_at_height(t);
-        (
-            rect.left - (ear - tilt) * reach,
-            rect.right + (ear + tilt) * reach,
-        )
+        (rect.left - left_top * reach, rect.right + right_top * reach)
     } else if y > height - corner_height {
         let inset = corner * (1. - quarter_at_height((height - y) / corner_height));
         (rect.left + inset, rect.right - inset)
@@ -111,6 +136,7 @@ mod tests {
                 height,
                 ear_radius: 10.,
                 bottom_radius: 10.,
+                ..NotchGeometry::default()
             },
         )
     }
@@ -132,6 +158,33 @@ mod tests {
     }
 
     #[test]
+    fn capsule_rejects_screen_gap_and_corners_at_both_edges() {
+        let (_, mut geom) = geometry(40.);
+        geom.top_radius = 20.;
+        geom.bottom_radius = 20.;
+        geom.detach = 1.;
+        let rect = Rect::xywh(50., 10., 100., 40.);
+        assert_eq!(horizontal_edges(rect, &geom, 10., 2.5), (70., 130.));
+        assert_eq!(horizontal_edges(rect, &geom, 50., 2.5), (70., 130.));
+        assert!(point_in_notch(100., 10., rect, &geom));
+        assert!(point_in_notch(50., 30., rect, &geom));
+        assert!(!point_in_notch(100., 9.99, rect, &geom));
+        assert!(!point_in_notch(50., 10., rect, &geom));
+        assert!(!point_in_notch(150., 50., rect, &geom));
+    }
+
+    #[test]
+    fn detached_morph_keeps_the_top_edge_inside_the_shell_bounds() {
+        let (_, mut geom) = geometry(40.);
+        geom.top_radius = 4.;
+        geom.detach = 0.2;
+        let rect = Rect::xywh(50., 2., 100., 40.);
+        assert_eq!(horizontal_edges(rect, &geom, 2., 2.5), (54., 146.));
+        assert!(!point_in_tilted_notch(49., 2., rect, &geom, 2.5));
+        assert!(!point_in_tilted_notch(100., 1., rect, &geom, 2.5));
+    }
+
+    #[test]
     fn tilt_changes_only_the_ears() {
         let (rect, geom) = geometry(40.);
         assert_eq!(horizontal_edges(rect, &geom, 0., 2.5), (42.5, 162.5));
@@ -150,7 +203,7 @@ mod tests {
             for x in [60., 100., 140.] {
                 assert!(point_in_notch(x, height, rect, &geom));
             }
-            let (_, join, _, _) = radii(rect, &geom);
+            let (_, _, join, _, _) = radii(rect, &geom, 0.);
             assert!(point_in_notch(50., join, rect, &geom));
         }
     }

@@ -2,7 +2,7 @@
 mod panel_icons;
 use crate::{
     backdrop::{BackdropFrame, ScreenRect},
-    geometry::{radii, Rect, KAPPA},
+    geometry::{flush_notch, radii, Rect, KAPPA},
 };
 pub(crate) use panel_icons::Icon;
 use panel_icons::PanelIcons;
@@ -91,7 +91,7 @@ pub(crate) struct Graphics {
 }
 
 struct ShellPaths {
-    geometry: [f32; 7],
+    geometry: [f32; 9],
     fill: ID2D1PathGeometry,
     rim: ID2D1PathGeometry,
 }
@@ -397,6 +397,8 @@ impl Graphics {
             rect.bottom,
             geom.ear_radius,
             geom.bottom_radius,
+            geom.top_radius,
+            geom.detach,
             tilt,
         ];
         if let Some(shell) = self.shell.as_ref().filter(|s| s.geometry == geometry) {
@@ -419,9 +421,9 @@ impl Graphics {
         tilt: f32,
         filled: bool,
     ) -> Result<ID2D1PathGeometry> {
-        let (ear, eh, corner, ch) = radii(rect, geom);
+        let (left_top, right_top, eh, corner, ch) = radii(rect, geom, tilt);
+        let flush = flush_notch(rect, geom);
         let (l, r, t, b) = (rect.left, rect.right, rect.top, rect.bottom);
-        let (left_ear, right_ear) = (ear - tilt, ear + tilt);
         unsafe {
             let path = self.factory.CreatePathGeometry()?;
             let sink = path.Open()?;
@@ -432,15 +434,25 @@ impl Graphics {
                     point3: c,
                 })
             };
-            if filled {
-                sink.BeginFigure(point(l - left_ear, t - 1.5), D2D1_FIGURE_BEGIN_FILLED);
-                sink.AddLine(point(r + right_ear, t - 1.5));
-                sink.AddLine(point(r + right_ear, t));
+            if filled && flush {
+                sink.BeginFigure(point(l - left_top, t - 1.5), D2D1_FIGURE_BEGIN_FILLED);
+                sink.AddLine(point(r + right_top, t - 1.5));
+                sink.AddLine(point(r + right_top, t));
+            } else if !flush {
+                sink.BeginFigure(
+                    point(l - left_top, t),
+                    if filled {
+                        D2D1_FIGURE_BEGIN_FILLED
+                    } else {
+                        D2D1_FIGURE_BEGIN_HOLLOW
+                    },
+                );
+                sink.AddLine(point(r + right_top, t));
             } else {
-                sink.BeginFigure(point(r + right_ear, t), D2D1_FIGURE_BEGIN_HOLLOW);
+                sink.BeginFigure(point(r + right_top, t), D2D1_FIGURE_BEGIN_HOLLOW);
             }
             cubic(
-                point(r + right_ear * (1. - KAPPA), t),
+                point(r + right_top * (1. - KAPPA), t),
                 point(r, t + eh * (1. - KAPPA)),
                 point(r, t + eh),
             );
@@ -459,10 +471,10 @@ impl Graphics {
             sink.AddLine(point(l, t + eh));
             cubic(
                 point(l, t + eh * (1. - KAPPA)),
-                point(l - left_ear * (1. - KAPPA), t),
-                point(l - left_ear, t),
+                point(l - left_top * (1. - KAPPA), t),
+                point(l - left_top, t),
             );
-            sink.EndFigure(if filled {
+            sink.EndFigure(if filled || !flush {
                 D2D1_FIGURE_END_CLOSED
             } else {
                 D2D1_FIGURE_END_OPEN

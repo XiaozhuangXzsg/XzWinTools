@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, PersonalizationConfig};
+use crate::config::{AppConfig, IslandStyle, PersonalizationConfig};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NotchState {
@@ -161,6 +161,11 @@ impl SpringChannel {
     }
 
     pub fn step_tuned(&mut self, dt_sec: f32, stiffness: f32, damping_ratio: f32) -> bool {
+        self.integrate_tuned(dt_sec, stiffness, damping_ratio);
+        self.settle(0.08, 0.25)
+    }
+
+    fn integrate_tuned(&mut self, dt_sec: f32, stiffness: f32, damping_ratio: f32) {
         let dt = dt_sec.clamp(0.001, 0.05);
         let n = (dt * 240.0).ceil().clamp(1.0, 16.0) as u32;
         let h = dt / n as f32;
@@ -168,7 +173,6 @@ impl SpringChannel {
         for _ in 0..n {
             self.integrate(h, stiffness, c);
         }
-        self.settle(0.08, 0.25)
     }
 
     fn integrate(&mut self, dt: f32, stiffness: f32, damping: f32) {
@@ -193,12 +197,15 @@ impl SpringChannel {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct NotchGeometry {
     pub width: f32,
     pub height: f32,
     pub ear_radius: f32,
     pub bottom_radius: f32,
+    pub top_offset: f32,
+    pub top_radius: f32,
+    pub detach: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +215,7 @@ pub struct NotchAnimator {
     pub ear_radius: SpringChannel,
     pub bottom_radius: SpringChannel,
     pub content_opacity: SpringChannel,
+    pub detach: SpringChannel,
     pub pull_y: SpringChannel,
     pub tilt_x: SpringChannel,
     pub press_recoil: SpringChannel,
@@ -218,25 +226,44 @@ pub struct NotchAnimator {
 
 impl NotchAnimator {
     pub fn new(p: &PersonalizationConfig) -> Self {
-        Self {
+        let mut animator = Self {
             width: SpringChannel::new(p.island_width),
             height: SpringChannel::new(p.dormant_height),
             ear_radius: SpringChannel::new((p.ear_radius * 0.55).clamp(5.0, 14.0)),
             bottom_radius: SpringChannel::new(p.dormant_height),
             content_opacity: SpringChannel::new(0.0),
+            detach: SpringChannel::new(0.0),
             pull_y: SpringChannel::new(0.0),
             tilt_x: SpringChannel::new(0.0),
             press_recoil: SpringChannel::new(0.0),
             content_offset_y: SpringChannel::new(-6.0),
             pulse: SpringChannel::new(0.0),
             target_state: NotchState::Dormant,
+        };
+        animator.set_target(NotchState::Dormant, p);
+        for channel in [
+            &mut animator.height,
+            &mut animator.ear_radius,
+            &mut animator.bottom_radius,
+            &mut animator.content_opacity,
+            &mut animator.content_offset_y,
+            &mut animator.detach,
+        ] {
+            channel.value = channel.target;
         }
+        animator
     }
 
     pub fn set_target(&mut self, state: NotchState, p: &PersonalizationConfig) {
         self.target_state = state;
         self.width = SpringChannel::new(p.island_width);
+        let capsule = p.island_style == IslandStyle::Capsule;
+        self.detach.target = if capsule { 1.0 } else { 0.0 };
         let (height, ear, bottom, opacity, offset) = match state {
+            NotchState::Dormant if capsule => {
+                let height = p.hover_height.clamp(34.0, 44.0);
+                (height, 0.0, (height * 0.5).clamp(16.0, 22.0), 1.0, 0.0)
+            }
             NotchState::Dormant => (
                 p.dormant_height,
                 (p.ear_radius * 0.55).clamp(5.0, 14.0),
@@ -256,7 +283,7 @@ impl NotchAnimator {
             }
         };
         self.height.target = height;
-        self.ear_radius.target = ear;
+        self.ear_radius.target = if capsule { 0.0 } else { ear };
         self.bottom_radius.target = bottom;
         self.content_opacity.target = opacity;
         self.content_offset_y.target = offset;
@@ -297,32 +324,41 @@ impl NotchAnimator {
         moving |= self.tilt_x.step_tuned(dt_sec, 240.0, 0.82);
         moving |= self.press_recoil.step_tuned(dt_sec, 520.0, 0.58);
         moving |= self.pulse.step_tuned(dt_sec, 360.0, 0.85);
+        self.detach.integrate_tuned(dt_sec, 320.0, 0.68);
+        moving |= self.detach.settle(0.002, 0.02);
         moving
     }
 
     pub fn is_animating(&self) -> bool {
-        [
-            &self.width,
-            &self.height,
-            &self.ear_radius,
-            &self.bottom_radius,
-            &self.content_opacity,
-            &self.pull_y,
-            &self.tilt_x,
-            &self.press_recoil,
-            &self.content_offset_y,
-            &self.pulse,
-        ]
-        .into_iter()
-        .any(SpringChannel::is_moving)
+        (self.detach.value - self.detach.target).abs() >= 0.002
+            || self.detach.velocity.abs() >= 0.02
+            || [
+                &self.width,
+                &self.height,
+                &self.ear_radius,
+                &self.bottom_radius,
+                &self.content_opacity,
+                &self.pull_y,
+                &self.tilt_x,
+                &self.press_recoil,
+                &self.content_offset_y,
+                &self.pulse,
+            ]
+            .into_iter()
+            .any(SpringChannel::is_moving)
     }
 
     pub fn current(&self) -> NotchGeometry {
+        let detach = self.detach.value;
+        let ear_compression = 1.0 - 0.18 * (detach / 0.55).clamp(0.0, 1.0);
         NotchGeometry {
             width: self.width.value.max(40.0),
             height: self.height.value.max(4.0),
-            ear_radius: self.ear_radius.value.max(4.0),
+            ear_radius: self.ear_radius.value.max(0.0) * ear_compression,
             bottom_radius: self.bottom_radius.value.max(4.0),
+            top_offset: (detach * 10.0).clamp(0.0, 18.0),
+            top_radius: self.bottom_radius.value * detach.clamp(0.0, 1.0),
+            detach,
         }
     }
 }
@@ -443,6 +479,39 @@ mod tests {
         p.island_width = 760.0;
         anim.set_target(NotchState::Dormant, &p);
         assert_eq!(anim.current().width, 760.0);
+        assert!(!anim.is_animating());
+    }
+
+    #[test]
+    fn capsule_detach_bounces_and_settles_in_all_three_states() {
+        let mut p = PersonalizationConfig::default();
+        let mut anim = NotchAnimator::new(&p);
+        p.island_style = IslandStyle::Capsule;
+        let mut peak: f32 = 0.;
+        for state in [
+            NotchState::Dormant,
+            NotchState::HoverPeek,
+            NotchState::ExpandedPanel,
+        ] {
+            anim.set_target(state, &p);
+            for _ in 0..240 {
+                anim.step(1. / 240.);
+                peak = peak.max(anim.detach.value);
+            }
+            let geom = anim.current();
+            assert_eq!(geom.top_offset, 10.);
+            assert_eq!(geom.top_radius, geom.bottom_radius);
+            assert_eq!(geom.ear_radius, 0.);
+            assert_eq!(anim.content_opacity.value, 1.);
+            assert!(!anim.is_animating());
+        }
+        assert!(peak > 1.01);
+        p.island_style = IslandStyle::Notch;
+        anim.set_target(NotchState::Dormant, &p);
+        for _ in 0..240 {
+            anim.step(1. / 240.);
+        }
+        assert_eq!(anim.current().top_offset, 0.);
         assert!(!anim.is_animating());
     }
 

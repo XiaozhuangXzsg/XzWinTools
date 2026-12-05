@@ -3,6 +3,7 @@ use crate::{
     dcomp::{Graphics, SHELL_FEATHER_MARGIN},
     geometry::{horizontal_edges, point_in_tilted_notch, Rect},
     renderer::{self, center, Action, Frame, Hit, Slot, SlotVisual},
+    tray_popup::{self, Popup},
     NotchCallbacks, RenderWakeup, SharedPlugins,
 };
 use std::{
@@ -44,7 +45,7 @@ use xz_bridges::{
     AudioCommand, MediaCommand, SharedRuntime,
 };
 use xz_core::{
-    AppConfig, DisplayConfig, FrameBudget, FramePacer, MonitorStrategy, NotchAnimator,
+    AppConfig, DisplayConfig, FrameBudget, FramePacer, IslandStyle, MonitorStrategy, NotchAnimator,
     NotchGeometry, NotchState, NotchTab, RuntimeSnapshot, SpringChannel, ThemeMode,
 };
 
@@ -55,6 +56,7 @@ const CLASS: PCWSTR = w!("XzIsland.Native.Notch.Test");
 const DISPLAY_CHECK: Duration = Duration::from_millis(300);
 const DORMANT_POLL: Duration = Duration::from_millis(60);
 const OPEN_POLL: Duration = Duration::from_millis(16);
+const SHOW_TRAY_MENU: u32 = WM_APP + 1;
 const GLOW_BREATH: Duration = Duration::from_millis(1200);
 
 #[derive(Clone, Copy)]
@@ -96,6 +98,10 @@ pub(crate) fn post(command: RenderWakeup) -> Result<()> {
         RenderWakeup::ReloadPlugins => 1,
         RenderWakeup::ToggleVisibility => 2,
         RenderWakeup::Shutdown => 3,
+        RenderWakeup::ShowTrayMenu(x, y) => unsafe {
+            let hwnd = FindWindowW(CLASS, PCWSTR::null())?;
+            return PostMessageW(hwnd, SHOW_TRAY_MENU, WPARAM(x as usize), LPARAM(y as isize));
+        },
     }];
     if id == 0 {
         return Err(Error::from_win32());
@@ -110,6 +116,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
     let queue = |event| EVENTS.with_borrow_mut(|events| events.push(event));
     let coords = || ((lp.0 as i16) as i32, ((lp.0 >> 16) as i16) as i32);
     match message {
+        SHOW_TRAY_MENU => {
+            queue(Event::Wake(RenderWakeup::ShowTrayMenu(
+                wp.0 as i32,
+                lp.0 as i32,
+            )));
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => {
@@ -263,7 +276,7 @@ impl Placement {
             let scale = dpi as f32 / 96.;
             let width = (((p.island_width + 2. * p.ear_radius + 32.) * scale).ceil() as i32)
                 .clamp(1, (rect.right - rect.left).max(1));
-            let height = (((p.expanded_height * 1.05 + 20.) * scale).ceil() as i32)
+            let height = (((p.expanded_height * 1.05 + 30.) * scale).ceil() as i32)
                 .clamp(1, (rect.bottom - rect.top).max(1));
             Ok(Self {
                 monitor,
@@ -300,7 +313,7 @@ impl Placement {
         }
     }
 
-    fn shape(self, animator: &NotchAnimator, motion: bool) -> Shape {
+    fn shape(self, animator: &NotchAnimator, motion: bool, drag_stretch: f32) -> Shape {
         let mut geom = animator.current();
         let tilt = if motion {
             geom.height +=
@@ -311,8 +324,15 @@ impl Placement {
         };
         let host_w = self.width as f32 / self.scale();
         geom.width = geom.width.min(self.max_notch_width);
-        geom.height = geom.height.clamp(1., self.height as f32 / self.scale());
-        let bounds = Rect::xywh((host_w - geom.width) / 2., 0., geom.width, geom.height);
+        let host_h = self.height as f32 / self.scale();
+        geom.top_offset = geom.top_offset.min((host_h - 1.).max(0.));
+        geom.height = (geom.height + drag_stretch).clamp(1., (host_h - geom.top_offset).max(1.));
+        let bounds = Rect::xywh(
+            (host_w - geom.width) / 2.,
+            geom.top_offset,
+            geom.width,
+            geom.height,
+        );
         Shape { bounds, geom, tilt }
     }
 }
@@ -399,7 +419,7 @@ impl Host {
             let (left, right) = horizontal_edges(
                 shape.bounds,
                 &shape.geom,
-                ((row - pad).max(0) as f32 / scale).min(shape.bounds.bottom),
+                ((row - pad).max(0) as f32 / scale).clamp(shape.bounds.top, shape.bounds.bottom),
                 shape.tilt,
             );
             (
@@ -544,6 +564,7 @@ struct PressTracker {
     last_swap: Option<(f32, f32)>,
     sampled_at: Instant,
     within_slop: bool,
+    within_click_slop: bool,
     dragging: bool,
     tilt: f32,
 }
@@ -560,6 +581,7 @@ impl PressTracker {
             last_swap: None,
             sampled_at: now,
             within_slop: true,
+            within_click_slop: true,
             dragging: false,
             tilt: 0.,
         }
@@ -571,7 +593,12 @@ impl PressTracker {
             .as_secs_f32()
             .max(0.001);
         self.tilt = ((point.0 - self.pointer.0) / dt * 0.00015).clamp(-0.05, 0.05);
-        self.within_slop &= (point.0 - self.origin.0).hypot(point.1 - self.origin.1) < CLICK_SLOP;
+        let dx = point.0 - self.origin.0;
+        let dy = point.1 - self.origin.1;
+        let within_slop = dx.hypot(dy) < CLICK_SLOP;
+        self.within_slop &= within_slop;
+        self.within_click_slop &= within_slop || dx.abs() < CLICK_SLOP && dy.abs() <= 10.;
+
         self.pointer = point;
         self.sampled_at = now;
     }
@@ -583,7 +610,7 @@ impl PressTracker {
     }
 
     fn clicks(&self, now: Instant) -> bool {
-        self.within_slop
+        self.within_click_slop
             && !self.dragging
             && now.saturating_duration_since(self.started_at) < LONG_PRESS
     }
@@ -702,6 +729,53 @@ fn should_trigger_hover(required: Option<Duration>, dwell: Duration) -> bool {
     required.is_some_and(|delay| dwell >= delay)
 }
 
+struct MorphDrag {
+    origin: (f32, f32),
+    style: IslandStyle,
+    active: bool,
+    dy: f32,
+}
+
+impl MorphDrag {
+    fn sample(&mut self, local: (f32, f32), slot_dragging: bool) {
+        let dx = local.0 - self.origin.0;
+        let dy = local.1 - self.origin.1;
+        let vertical = dy.abs() > dx.abs() * 1.35;
+        self.active |= !slot_dragging
+            && match self.style {
+                IslandStyle::Notch => dy > 10. && vertical,
+                IslandStyle::Capsule => dy < 0. && (dy < -10. && vertical || local.1 <= 14.),
+            };
+        self.dy = dy;
+    }
+
+    fn destination(&self, y: f32, released: bool) -> Option<IslandStyle> {
+        if !self.active {
+            return None;
+        }
+        match self.style {
+            IslandStyle::Notch if released && self.dy >= 38. => Some(IslandStyle::Capsule),
+            IslandStyle::Capsule if self.dy < 0. && (y <= 14. || self.dy <= -28. || released) => {
+                Some(IslandStyle::Notch)
+            }
+            _ => None,
+        }
+    }
+
+    fn pull(&self) -> (f32, f32) {
+        match self.style {
+            IslandStyle::Notch => {
+                let detach = (self.dy / 56.).clamp(0., 0.72);
+                (detach, 19. * detach)
+            }
+            IslandStyle::Capsule => {
+                let pull = (-self.dy / 28.).clamp(0., 1.);
+                ((1. - pull).powi(2), 5. * pull)
+            }
+        }
+    }
+}
+
 struct Interaction {
     pub lyrics_mode: bool,
     tab_slide: SpringChannel,
@@ -714,6 +788,8 @@ struct Interaction {
     wheel: i32,
     hits: Vec<Hit>,
     tracker: Option<PressTracker>,
+    morph: Option<MorphDrag>,
+    drag_stretch: SpringChannel,
     slots: [SlotMotion; Slot::COUNT],
     original_order: Option<(
         xz_core::config::PeekBarConfig,
@@ -887,6 +963,8 @@ impl Interaction {
             wheel: 0,
             hits: Vec::new(),
             tracker: None,
+            morph: None,
+            drag_stretch: SpringChannel::new(0.),
             slots: std::array::from_fn(|_| SlotMotion::new()),
             original_order: None,
             drop_target: None,
@@ -990,6 +1068,7 @@ impl Interaction {
     fn finish_press(&mut self, s: &mut RuntimeSnapshot) {
         self.tab_scrub = None;
         self.tracker = None;
+        self.morph = None;
         self.drop_target = None;
         if let Some((peek, home)) = self.original_order.take() {
             let p = &s.config.personalization;
@@ -1075,7 +1154,16 @@ impl Interaction {
                         _ => None,
                     })
                     .min_by_key(|slot| !matches!(slot, Slot::Tile(_)));
-                let slot = slot.filter(|_| s.state != NotchState::Dormant);
+                let slot = slot.filter(|_| {
+                    content_for(s.state, s.config.personalization.island_style)
+                        != NotchState::Dormant
+                });
+                self.morph = Some(MorphDrag {
+                    origin: local,
+                    style: s.config.personalization.island_style,
+                    active: false,
+                    dy: 0.,
+                });
                 let mut tracker = PressTracker::new(slot, local, (x + pos.x, y + pos.y), now);
                 if let Some(rect) = slot.and_then(|slot| slot_rect(&self.hits, slot)) {
                     let at = center(rect);
@@ -1083,27 +1171,40 @@ impl Interaction {
                 }
                 self.tracker = Some(tracker);
             }
-            Event::Move(x, y, now) => {
+            Event::Move(x, y, now) | Event::Release(x, y, now) => {
                 let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
+                let released = matches!(event, Event::Release(..));
                 if let Some(tracker) = &mut self.tracker {
+                    if let Some(morph) = &mut self.morph {
+                        let claimed = tracker.dragging
+                            || self.tab_scrub.as_ref().is_some_and(|scrub| scrub.dragging);
+                        morph.sample(local, claimed);
+                        if morph.active {
+                            tracker.moved(local, now);
+                            tracker.within_slop = false;
+                            self.tab_scrub = None;
+                            let destination = morph.destination(local.1, released);
+                            if destination.is_some() || released {
+                                self.finish_press(s);
+                                self.hover.since = None;
+                            }
+                            return destination.map_or(Effect::None, Effect::Style);
+                        }
+                    }
                     tracker.update(now);
                     tracker.moved(local, now);
                 }
                 self.scrub_to(s, local);
-            }
-            Event::Release(x, y, now) => {
-                let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
-                self.scrub_to(s, local);
-                let scrubbed = self.tab_scrub.as_ref().is_some_and(|scrub| scrub.dragging);
-                let click = self.tracker.as_mut().and_then(|tracker| {
-                    tracker.update(now);
-                    tracker.moved(local, now);
-                    (!scrubbed && tracker.clicks(now)).then_some(tracker.screen_origin)
-                });
-                self.track_drag(now, s);
-                self.finish_press(s);
-                if let Some((x, y)) = click {
-                    return self.event(Event::Click(x - pos.x, y - pos.y), pos, s, cards);
+                if released {
+                    let scrubbed = self.tab_scrub.as_ref().is_some_and(|scrub| scrub.dragging);
+                    let click = self.tracker.as_ref().and_then(|tracker| {
+                        (!scrubbed && tracker.clicks(now)).then_some(tracker.screen_origin)
+                    });
+                    self.track_drag(now, s);
+                    self.finish_press(s);
+                    if let Some((x, y)) = click {
+                        return self.event(Event::Click(x - pos.x, y - pos.y), pos, s, cards);
+                    }
                 }
             }
             Event::Wheel(delta) => {
@@ -1212,6 +1313,7 @@ impl Interaction {
 
 enum Effect {
     None,
+    Style(IslandStyle),
     Settings,
     Media(MediaCommand),
     Mute,
@@ -1222,6 +1324,9 @@ impl Effect {
     fn run(self, runtime: &SharedRuntime, callbacks: &NotchCallbacks) {
         match self {
             Self::None => {}
+            Self::Style(style) => {
+                update_config(runtime, |cfg| cfg.personalization.island_style = style)
+            }
             Self::Settings => (callbacks.on_open_settings)(),
             Self::Media(cmd) => (callbacks.on_media_cmd)(cmd),
             Self::Mute => apply_audio_command(runtime, AudioCommand::ToggleMute),
@@ -1232,6 +1337,42 @@ impl Effect {
             }
         }
     }
+}
+
+fn update_config(runtime: &SharedRuntime, update: impl FnOnce(&mut AppConfig)) {
+    if let Ok(mut s) = runtime_lock(runtime) {
+        let mut next = s.config.clone();
+        update(&mut next);
+        match xz_core::save_config(&next) {
+            Ok(()) => {
+                s.config = next;
+                environment::broadcast_reload_config();
+            }
+            Err(error) => eprintln!("XzIsland configuration save failed: {error}"),
+        }
+    }
+}
+
+fn content_for(state: NotchState, style: IslandStyle) -> NotchState {
+    if state == NotchState::Dormant && style == IslandStyle::Capsule {
+        NotchState::HoverPeek
+    } else {
+        state
+    }
+}
+
+fn reload_plugins(
+    runtime: &SharedRuntime,
+    plugins: &SharedPlugins,
+    callbacks: &NotchCallbacks,
+) -> Result<()> {
+    let config = runtime_lock(runtime)?.config.plugins.clone();
+    let fresh = xz_plugins::load_external_plugins(&config);
+    if let Ok(mut cards) = plugins.lock() {
+        *cards = fresh;
+    }
+    (callbacks.on_reload_plugins)();
+    Ok(())
 }
 
 fn cursor() -> POINT {
@@ -1379,7 +1520,8 @@ pub(crate) fn run(
     let mut interaction = Interaction::new();
     let start = Instant::now();
     let (mut last_step, mut last_draw, mut next_display) = (start, None::<Instant>, start);
-    let (mut frame_state, mut content_state) = (NotchState::Dormant, NotchState::Dormant);
+    let mut frame_state = NotchState::Dormant;
+    let mut content_state = NotchState::Dormant;
     let mut hardware_hidden = true;
     let mut last_activity = (false, false);
     let mut glow_since = None;
@@ -1387,6 +1529,7 @@ pub(crate) fn run(
     let mut trim_pending = false;
     let mut dirty = true;
     let mut next_frame = start;
+    let mut popup: Option<Popup> = None;
 
     while let Some(events) = pump() {
         let now = Instant::now();
@@ -1394,12 +1537,57 @@ pub(crate) fn run(
         let mut reload_graphics_config = false;
         let mut inspect_display = now >= next_display;
         let mut force_geometry = false;
+        if let Some(menu) = &mut popup {
+            match menu.update() {
+                Ok((true, command)) => {
+                    drop(popup.take());
+                    if let Some(command) = command {
+                        use tray_popup::Command;
+                        match command {
+                            Command::Style(style) => Effect::Style(style).run(&runtime, &callbacks),
+                            Command::Theme(theme) => update_config(&runtime, |cfg| {
+                                cfg.personalization.theme_mode = theme
+                            }),
+                            Command::Fps(mode) => {
+                                update_config(&runtime, |cfg| cfg.performance.fps_mode = mode)
+                            }
+                            Command::Visibility => update_config(&runtime, |cfg| {
+                                cfg.general.island_visible = !cfg.general.island_visible;
+                            }),
+                            Command::ReloadPlugins => {
+                                reload_plugins(&runtime, &plugins, &callbacks)?
+                            }
+                            Command::Settings => (callbacks.on_open_settings)(),
+                            Command::Exit => {
+                                (callbacks.on_exit)();
+                                return Ok(());
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
+                Ok((false, _)) => {}
+                Err(error) => {
+                    eprintln!("XzIsland tray popup render failed: {error}");
+                    drop(popup.take());
+                }
+            }
+        }
         for event in events {
             match event {
-                Event::Wheel(_) if frame_state == NotchState::Dormant => continue,
+                Event::Wheel(_) if content_state == NotchState::Dormant => continue,
                 Event::Move(..) if interaction.tracker.is_none() => continue,
                 Event::Release(..) | Event::Cancel if interaction.tracker.is_none() => continue,
                 Event::Wake(RenderWakeup::Shutdown) => return Ok(()),
+                Event::Wake(RenderWakeup::ShowTrayMenu(x, y)) => {
+                    drop(popup.take());
+                    let config = runtime_lock(&runtime)?.config.clone();
+                    match Popup::show(x, y, &config) {
+                        Ok(menu) => popup = Some(menu),
+                        Err(error) => eprintln!("XzIsland tray popup could not open: {error}"),
+                    }
+                    continue;
+                }
                 Event::Wake(RenderWakeup::ReloadConfig | RenderWakeup::ReloadPlugins) => {
                     if matches!(event, Event::Wake(RenderWakeup::ReloadConfig)) {
                         let mut s = runtime_lock(&runtime)?;
@@ -1411,12 +1599,7 @@ pub(crate) fn run(
                         inspect_display = true;
                         force_geometry = true;
                     }
-                    let config = runtime_lock(&runtime)?.config.plugins.clone();
-                    let fresh = xz_plugins::load_external_plugins(&config);
-                    if let Ok(mut cards) = plugins.lock() {
-                        *cards = fresh;
-                    }
-                    (callbacks.on_reload_plugins)();
+                    reload_plugins(&runtime, &plugins, &callbacks)?;
                 }
                 Event::Wake(RenderWakeup::ToggleVisibility) => {
                     let mut s = runtime_lock(&runtime)?;
@@ -1427,6 +1610,21 @@ pub(crate) fn run(
                     force_geometry = true;
                 }
                 _ => {
+                    if let Event::Down(x, y, _) = event {
+                        let scale = placement.scale();
+                        let inside = HIT_SHAPE.with_borrow(|hit| {
+                            hit.as_ref().is_some_and(|(pos, shape)| {
+                                *pos == placement
+                                    && shape.contains(x as f32 / scale, y as f32 / scale)
+                            })
+                        });
+                        if !inside {
+                            if unsafe { GetCapture() } == host.hwnd {
+                                let _ = unsafe { ReleaseCapture() };
+                            }
+                            continue;
+                        }
+                    }
                     let effect = {
                         let mut s = runtime_lock(&runtime)?;
                         let cards = plugins
@@ -1444,7 +1642,11 @@ pub(crate) fn run(
                         }
                         effect
                     };
+                    let committed_style = matches!(effect, Effect::Style(_));
                     effect.run(&runtime, &callbacks);
+                    if committed_style && unsafe { GetCapture() } == host.hwnd {
+                        let _ = unsafe { ReleaseCapture() };
+                    }
                 }
             }
             dirty = true;
@@ -1490,6 +1692,26 @@ pub(crate) fn run(
             hit.as_ref()
                 .is_some_and(|(pos, shape)| *pos == placement && shape.contains(x, y))
         });
+        // Reconcile capture with the physical pointer when Windows omits an outside-region move.
+        if let Some(press) = interaction.tracker.as_ref().filter(|_| !inside) {
+            let client = (mouse.x - placement.x, mouse.y - placement.y);
+            let down = unsafe { GetAsyncKeyState(1) } < 0;
+            if !down || press.pointer != (x, y) {
+                let event = if down {
+                    Event::Move(client.0, client.1, now)
+                } else {
+                    Event::Release(client.0, client.1, now)
+                };
+                let effect =
+                    interaction.event(event, placement, &mut *runtime_lock(&runtime)?, &[]);
+                let stop_capture = !down || matches!(effect, Effect::Style(_));
+                effect.run(&runtime, &callbacks);
+                if stop_capture && unsafe { GetCapture() } == host.hwnd {
+                    let _ = unsafe { ReleaseCapture() };
+                }
+                dirty = true;
+            }
+        }
         let tip =
             (inside && frame_state == NotchState::ExpandedPanel && interaction.tracker.is_none())
                 .then(|| {
@@ -1505,6 +1727,7 @@ pub(crate) fn run(
         interaction.hovered_tip = tip;
         let (
             state,
+            style,
             mut budget,
             hidden,
             paused,
@@ -1548,44 +1771,34 @@ pub(crate) fn run(
                 interaction.hover.since = None;
                 s.state
             } else {
+                let shell_top = HIT_SHAPE
+                    .with_borrow(|hit| hit.as_ref().map_or(0., |(_, shape)| shape.bounds.top));
                 let sample = HoverSample {
                     left_down: false,
                     center_offset: x - center,
                     notch_half_width: half_width,
-                    y,
+                    y: y - shell_top,
                     speed: interaction.hover.speed,
-                    browser_maximized: interaction.hover.browser_maximized,
+                    browser_maximized: interaction.hover.browser_maximized
+                        && s.config.personalization.island_style == IslandStyle::Notch,
                 };
-                interaction.update(&s, inside, sample, now)
+                interaction.update(&s, inside && popup.is_none(), sample, now)
             };
             if paused {
                 interaction.finish_press(&mut s);
             } else if !hidden {
-                // A non-activating window can miss captured pointer messages outside its region.
-                if let Some(tracker) = interaction
-                    .tracker
-                    .as_mut()
-                    .filter(|p| p.dragging && !inside)
-                {
-                    if unsafe { GetAsyncKeyState(1) } >= 0 {
-                        interaction.finish_press(&mut s);
-                        if unsafe { GetCapture() } == host.hwnd {
-                            let _ = unsafe { ReleaseCapture() };
-                        }
-                        dirty = true;
-                    } else if tracker.pointer != (x, y) {
-                        tracker.moved((x, y), now);
-                        dirty = true;
-                    }
-                }
                 dirty |= interaction.track_drag(now, &mut s);
             }
             let p = &s.config.personalization;
             animator.set_target(s.state, p);
             let distance_x = ((x - center).abs() - half_width).max(0.);
             let proximity = (1. - y / 18.).clamp(0., 1.) * (1. - distance_x / 16.).clamp(0., 1.);
-            let near_strip =
-                !hidden && !paused && s.state == NotchState::Dormant && y >= 0. && proximity > 0.;
+            let near_strip = !hidden
+                && !paused
+                && s.state == NotchState::Dormant
+                && p.island_style == IslandStyle::Notch
+                && y >= 0.
+                && proximity > 0.;
             if p.enable_liquid_motion && near_strip {
                 animator.set_cursor_pull(4. * proximity, ((x - center) / half_width) * proximity);
             } else {
@@ -1594,7 +1807,7 @@ pub(crate) fn run(
             if p.enable_liquid_motion
                 && !hidden
                 && !paused
-                && s.state == NotchState::Dormant
+                && content_for(s.state, p.island_style) == NotchState::Dormant
                 && (active.0 || active.1)
             {
                 if activity_changed || frame_state != s.state {
@@ -1607,6 +1820,8 @@ pub(crate) fn run(
                 &s.config.performance,
                 s.state,
                 animator.is_animating()
+                    || interaction.drag_stretch.is_moving()
+                    || interaction.morph.as_ref().is_some_and(|drag| drag.active)
                     || interaction
                         .tracker
                         .as_ref()
@@ -1635,6 +1850,7 @@ pub(crate) fn run(
                     && s.toggles.click_through;
             (
                 s.state,
+                p.island_style,
                 budget,
                 hidden,
                 paused,
@@ -1660,8 +1876,8 @@ pub(crate) fn run(
             luminance.suspend();
             last_sample = None;
             last_region = blur_region;
-            // The settled Dormant frame already omitted the capture before entering sleep.
-            dirty |= blur_region.is_some() || content_state != NotchState::Dormant;
+            // The final dormant draw drops the capture before the worker is paused.
+            dirty |= blur_region.is_some();
         }
         if !matches!(theme, ThemeMode::Auto | ThemeMode::LiquidGlass) {
             luminance.suspend();
@@ -1708,6 +1924,13 @@ pub(crate) fn run(
             }
             dirty = true;
         }
+        if state == NotchState::Dormant
+            && style == IslandStyle::Capsule
+            && (content_state == NotchState::Dormant || !animator.is_animating())
+        {
+            dirty |= content_state != NotchState::HoverPeek;
+            content_state = NotchState::HoverPeek;
+        }
         let pointer = (inside && content_state != NotchState::Dormant).then_some((x, y));
         let glint_pointer = pointer.filter(|_| specular_glint);
         if liquid && content_state != NotchState::Dormant {
@@ -1752,7 +1975,16 @@ pub(crate) fn run(
         if render {
             let dt = now.duration_since(last_step).as_secs_f32();
             animator.step(dt);
-            let shape = placement.shape(&animator, motion);
+            if let Some(drag) = interaction.morph.as_ref().filter(|drag| drag.active) {
+                let (detach, stretch) = drag.pull();
+                animator.detach.value = detach;
+                animator.detach.velocity = 0.;
+                interaction.drag_stretch.value = stretch;
+                interaction.drag_stretch.velocity = 0.;
+            } else {
+                interaction.drag_stretch.step_tuned(dt, 320., 0.68);
+            }
+            let shape = placement.shape(&animator, motion, interaction.drag_stretch.value);
             if content_state != NotchState::Dormant {
                 let phase = (now - start).as_secs_f32();
                 for (i, bar) in waveform.iter_mut().enumerate() {
@@ -1766,7 +1998,7 @@ pub(crate) fn run(
                 }
             }
             if !animator.is_animating() && state == NotchState::Dormant {
-                content_state = state;
+                content_state = content_for(state, style);
             }
             interaction.animate_slots(now, dt);
             let hovered = interaction
@@ -1883,7 +2115,9 @@ pub(crate) fn run(
                 let sample = {
                     let capture = backdrop.frame.lock().unwrap();
                     if let Some(sample) = capture.as_ref().filter(|f| {
-                        frame.state != NotchState::Dormant && Some(f.region()) == blur_region
+                        frame.state != NotchState::Dormant
+                            && (state != NotchState::Dormant || animator.is_animating())
+                            && Some(f.region()) == blur_region
                     }) {
                         g.update_backdrop(sample)?;
                         let region = sample.region();
@@ -1938,12 +2172,7 @@ pub(crate) fn run(
             let next_shape = shape;
             let changed_shape = HIT_SHAPE.with_borrow(|shape| {
                 shape.as_ref().is_none_or(|(pos, old)| {
-                    *pos != placement
-                        || old.geom.width != next_shape.geom.width
-                        || old.geom.height != next_shape.geom.height
-                        || old.geom.ear_radius != next_shape.geom.ear_radius
-                        || old.geom.bottom_radius != next_shape.geom.bottom_radius
-                        || old.tilt != next_shape.tilt
+                    *pos != placement || old.geom != next_shape.geom || old.tilt != next_shape.tilt
                 })
             });
             if changed_shape {
@@ -1969,7 +2198,10 @@ pub(crate) fn run(
             next_frame = now + interval.unwrap_or(DORMANT_POLL);
         }
 
-        let cadence = if !near_strip && (state == NotchState::Dormant || hidden || paused) {
+        let cadence = if interaction.tracker.is_none()
+            && !near_strip
+            && (state == NotchState::Dormant || hidden || paused)
+        {
             DORMANT_POLL
         } else {
             OPEN_POLL
@@ -2021,6 +2253,131 @@ mod tests {
             refresh: 60,
             max_notch_width: 560.,
         }
+    }
+
+    #[test]
+    fn dormant_capsule_stays_inside_its_host_and_can_sleep() {
+        let mut cfg = AppConfig::default();
+        cfg.personalization.island_style = IslandStyle::Capsule;
+        let animator = NotchAnimator::new(&cfg.personalization);
+        let placement = panel_placement();
+        let shape = placement.shape(&animator, false, 0.);
+        assert_eq!(shape.bounds.top, 10.);
+        assert!(shape.bounds.bottom <= placement.height as f32);
+        assert!(!shape.contains(280., 9.));
+        assert!(shape.contains(280., 11.));
+        assert_eq!(
+            content_for(NotchState::Dormant, IslandStyle::Capsule),
+            NotchState::HoverPeek
+        );
+        assert_eq!(
+            FramePacer::compute_budget(
+                &cfg.performance,
+                NotchState::Dormant,
+                animator.is_animating(),
+                false,
+                60,
+                false,
+                false
+            ),
+            FrameBudget::SleepUntilEvent,
+        );
+    }
+
+    #[test]
+    fn notch_pull_commits_at_38_dp_and_shorter_pulls_cancel() {
+        let now = Instant::now();
+        for dy in [37, 38, 52] {
+            let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+            let mut ui = Interaction::new();
+            let pos = panel_placement();
+            ui.event(Event::Down(280, 3, now), pos, &mut s, &[]);
+            assert!(matches!(
+                ui.event(Event::Move(281, 3 + dy, now), pos, &mut s, &[]),
+                Effect::None
+            ));
+            let pull = ui.morph.as_ref().filter(|drag| drag.active).unwrap().pull();
+            assert!((0.6..=0.72).contains(&pull.0));
+            assert!(pull.1 > 0.);
+            let effect = ui.event(Event::Release(281, 3 + dy, now), pos, &mut s, &[]);
+            assert_eq!(
+                matches!(effect, Effect::Style(IslandStyle::Capsule)),
+                dy >= 38
+            );
+            assert!(ui.tracker.is_none());
+            assert_eq!(s.state, NotchState::Dormant);
+        }
+    }
+
+    #[test]
+    fn capsule_pull_commits_by_distance_edge_or_upward_release() {
+        let now = Instant::now();
+        let pos = panel_placement();
+        for (origin, x, y, release) in [
+            (49, 281, 21, false), // 28 dp
+            (20, 300, 14, false), // magnetic screen edge
+            (40, 281, 27, true),  // upward gesture released
+        ] {
+            let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+            s.config.personalization.island_style = IslandStyle::Capsule;
+            let mut ui = Interaction::new();
+            ui.event(Event::Down(280, origin, now), pos, &mut s, &[]);
+            let effect = ui.event(
+                if release {
+                    Event::Release(x, y, now)
+                } else {
+                    Event::Move(x, y, now)
+                },
+                pos,
+                &mut s,
+                &[],
+            );
+            assert!(matches!(effect, Effect::Style(IslandStyle::Notch)));
+            assert!(ui.tracker.is_none());
+            assert_eq!(s.state, NotchState::Dormant);
+        }
+    }
+
+    #[test]
+    fn normal_click_and_lifted_slot_swap_keep_priority() {
+        let now = Instant::now();
+        let pos = panel_placement();
+        for style in [IslandStyle::Notch, IslandStyle::Capsule] {
+            let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+            s.config.personalization.island_style = style;
+            let mut ui = Interaction::new();
+            ui.event(Event::Down(280, 26, now), pos, &mut s, &[]);
+            ui.event(Event::Release(280, 34, now), pos, &mut s, &[]);
+            assert_eq!(s.state, NotchState::ExpandedPanel);
+        }
+
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.config.personalization.island_style = IslandStyle::Capsule;
+        let mut ui = Interaction::new();
+        let a = Rect::xywh(20., 16., 40., 34.);
+        let b = Rect::xywh(66., 16., 40., 34.);
+        ui.hits.extend([
+            Hit {
+                rect: a,
+                action: Action::Slot(Slot::Peek(0)),
+            },
+            Hit {
+                rect: b,
+                action: Action::Slot(Slot::Peek(1)),
+            },
+        ]);
+        let mut expected = s.config.personalization.peek_bar.clone();
+        expected.items.swap(0, 1);
+        ui.event(Event::Down(40, 33, now), pos, &mut s, &[]);
+        let held = now + LONG_PRESS;
+        ui.track_drag(held, &mut s);
+        assert!(ui.tracker.as_ref().unwrap().dragging);
+        let effect = ui.event(Event::Move(87, 14, held), pos, &mut s, &[]);
+        assert!(matches!(effect, Effect::None));
+        assert!(!ui.morph.as_ref().unwrap().active);
+        ui.event(Event::Move(90, 33, held), pos, &mut s, &[]);
+        assert!(ui.track_drag(held, &mut s));
+        assert_eq!(s.config.personalization.peek_bar, expected);
     }
 
     #[test]
@@ -2360,6 +2717,7 @@ mod tests {
                         on_open_settings: Arc::new(move || settings.store(true, Ordering::Release)),
                         on_media_cmd: Arc::new(|_| {}),
                         on_reload_plugins: Arc::new(|| {}),
+                        on_exit: Arc::new(|| {}),
                     },
                 )
             })
@@ -2381,27 +2739,42 @@ mod tests {
             await_state("initial visibility", &|| find().is_ok_and(visible))?;
             let hwnd = find()?;
             await_state("initial dormancy", &|| {
-                runtime_lock(&runtime)
-                    .is_ok_and(|s| s.perf.sleeping && s.perf.process_memory_mb > 0.)
+                runtime_lock(&runtime).is_ok_and(|s| s.perf.sleeping)
             })?;
-            let presents = PRESENT_COUNT.load(Ordering::Relaxed);
-            let start = Instant::now();
-            let before = process_cpu_time()?;
-            thread::sleep(Duration::from_secs(2));
-            let cpu = (process_cpu_time()? - before).as_secs_f64();
-            let processors = thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-            eprintln!(
-                "Dormant: {:.3}% of one logical CPU, {:.3}% across {processors:.0} logical CPUs",
+            let check_idle = |label: &str| -> Result<()> {
+                let presents = PRESENT_COUNT.load(Ordering::Relaxed);
+                let start = Instant::now();
+                let before = process_cpu_time()?;
+                thread::sleep(Duration::from_secs(2));
+                let cpu = (process_cpu_time()? - before).as_secs_f64();
+                let processors = thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+                eprintln!(
+                "{label} dormant: {:.3}% of one logical CPU, {:.3}% across {processors:.0} logical CPUs",
                 100. * cpu / start.elapsed().as_secs_f64(),
                 100. * cpu / start.elapsed().as_secs_f64() / processors
             );
-            let after = PRESENT_COUNT.load(Ordering::Relaxed);
-            if presents == 0 || presents != after {
-                return Err(Error::new(
-                    E_FAIL,
-                    format!("Dormant swap chain present count changed: {presents} -> {after}"),
-                ));
-            }
+                let after = PRESENT_COUNT.load(Ordering::Relaxed);
+                if presents == 0 || presents != after {
+                    return Err(Error::new(
+                        E_FAIL,
+                        format!("Dormant swap chain present count changed: {presents} -> {after}"),
+                    ));
+                }
+                Ok(())
+            };
+            check_idle("Notch")?;
+            let set_style = |style| -> Result<()> {
+                let presents = PRESENT_COUNT.load(Ordering::Relaxed);
+                runtime_lock(&runtime)?.config.personalization.island_style = style;
+                await_state("island style animation to settle", &|| {
+                    PRESENT_COUNT.load(Ordering::Relaxed) != presents
+                        && runtime_lock(&runtime)
+                            .is_ok_and(|s| s.perf.sleeping && s.perf.current_fps == 0.)
+                })
+            };
+            set_style(IslandStyle::Capsule)?;
+            check_idle("Capsule")?;
+            set_style(IslandStyle::Notch)?;
             let mut bounds = windows::Win32::Foundation::RECT::default();
             unsafe { GetClientRect(hwnd, &mut bounds)? };
             let width = bounds.right;
@@ -2428,6 +2801,34 @@ mod tests {
             await_state("System via the lyrics tab strip", &|| {
                 runtime_lock(&runtime).is_ok_and(|s| s.active_tab == NotchTab::System)
             })?;
+            let find_popup = || unsafe { FindWindowW(tray_popup::CLASS, PCWSTR::null()) };
+            let cursor = cursor();
+            post(RenderWakeup::ShowTrayMenu(cursor.x, cursor.y))?;
+            await_state("tray popup visibility", &|| find_popup().is_ok_and(visible))?;
+            let menu = find_popup()?;
+            unsafe { PostMessageW(menu, WM_KEYDOWN, WPARAM(0x1b), LPARAM(0))? };
+            await_state("tray popup dismissal", &|| find_popup().is_err())?;
+
+            settings.store(false, Ordering::Release);
+            post(RenderWakeup::ShowTrayMenu(cursor.x, cursor.y))?;
+            await_state("tray popup reopening", &|| find_popup().is_ok_and(visible))?;
+            let menu = find_popup()?;
+            let mut rect = windows::Win32::Foundation::RECT::default();
+            unsafe {
+                GetClientRect(menu, &mut rect)?;
+                let x = rect.right * 50 / 252;
+                let y = rect.bottom * 283 / 344;
+                PostMessageW(
+                    menu,
+                    WM_LBUTTONUP,
+                    WPARAM(0),
+                    LPARAM(((y << 16) | x) as isize),
+                )?;
+            }
+            await_state("tray settings action and dismissal", &|| {
+                settings.load(Ordering::Acquire) && find_popup().is_err()
+            })?;
+
             post(RenderWakeup::ToggleVisibility)?;
             await_state("hidden dormancy", &|| {
                 !visible(hwnd)
@@ -2460,7 +2861,11 @@ mod tests {
             1.0,
             true,
         )?;
-        let shape = pos.shape(&NotchAnimator::new(&snapshot.config.personalization), false);
+        let shape = pos.shape(
+            &NotchAnimator::new(&snapshot.config.personalization),
+            false,
+            0.,
+        );
         let bounds = Rect {
             bottom: 42.,
             ..shape.bounds

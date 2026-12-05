@@ -8,6 +8,8 @@ pub mod geometry;
 #[cfg(windows)]
 mod renderer;
 #[cfg(windows)]
+mod tray_popup;
+#[cfg(windows)]
 mod window;
 
 use std::sync::{Arc, Mutex};
@@ -20,12 +22,14 @@ pub type SharedPlugins = Arc<Mutex<Vec<PluginCardSnapshot>>>;
 pub enum RenderWakeup {
     ReloadConfig,
     ReloadPlugins,
+    ShowTrayMenu(i32, i32),
     ToggleVisibility,
     Shutdown,
 }
 
 #[derive(Clone)]
 pub struct NotchCallbacks {
+    pub on_exit: Arc<dyn Fn() + Send + Sync>,
     pub on_open_settings: Arc<dyn Fn() + Send + Sync>,
     pub on_media_cmd: Arc<dyn Fn(MediaCommand) + Send + Sync>,
     pub on_reload_plugins: Arc<dyn Fn() + Send + Sync>,

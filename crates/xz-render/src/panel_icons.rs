@@ -22,10 +22,11 @@ pub(crate) enum Icon {
     Waveform,
     Loop,
     Volume,
+    LogOut,
 }
 
 pub(super) struct PanelIcons {
-    symbols: [ID2D1PathGeometry; 19],
+    symbols: [ID2D1PathGeometry; 20],
     expand: ID2D1PathGeometry,
     pointer: ID2D1PathGeometry,
     mute: ID2D1PathGeometry,
@@ -312,6 +313,12 @@ impl PanelIcons {
                         finish(sink, false);
                     }
                 })?,
+                // Lucide log-out: door, shaft and chevron.
+                outline(&[
+                    &[(0., -7.), (-7., -7.), (-7., 7.), (0., 7.)],
+                    &[(-2., 0.), (8., 0.)],
+                    &[(4., -4.), (8., 0.), (4., 4.)],
+                ])?,
             ],
             expand: path(&|sink| {
                 for (x, y) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {

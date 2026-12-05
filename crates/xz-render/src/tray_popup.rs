@@ -1,0 +1,513 @@
+use crate::{
+    dcomp::{color, Font, Graphics, Icon},
+    geometry::Rect,
+};
+use std::{cell::Cell, sync::OnceLock};
+use windows::{
+    core::{w, Error, Result, HRESULT},
+    Win32::{
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::{Dwm::*, Gdi::*},
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+use xz_core::{AppConfig, FpsMode, IslandStyle, ThemeMode};
+
+pub(crate) const CLASS: windows::core::PCWSTR = w!("XzIsland.Native.TrayPopup");
+// The windows projection gates this ABI on Win32_UI_Controls.
+#[repr(C)]
+struct Margins {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const Margins) -> HRESULT;
+}
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WIDTH: f32 = 252.;
+const HEIGHT: f32 = 344.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Command {
+    Style(IslandStyle),
+    Theme(ThemeMode),
+    Fps(FpsMode),
+    Visibility,
+    ReloadPlugins,
+    Settings,
+    Exit,
+}
+
+const FORMS: [(IslandStyle, &str); 2] = [
+    (IslandStyle::Notch, "贴顶刘海"),
+    (IslandStyle::Capsule, "悬浮胶囊"),
+];
+const THEMES: [(ThemeMode, &str, u32); 6] = [
+    (ThemeMode::Auto, "自动适应", 0x8092AC),
+    (ThemeMode::LiquidGlass, "液态玻璃", 0x9ECADF),
+    (ThemeMode::PureBlack, "纯黑物理刘海", 0x000000),
+    (ThemeMode::PureBlackGlass, "暗夜纯黑毛玻璃", 0x0C0D10),
+    (ThemeMode::Dark, "深色毛玻璃", 0x303441),
+    (ThemeMode::Light, "浅色毛玻璃", 0xEEF0F5),
+];
+const FPS: [(FpsMode, &str); 4] = [
+    (FpsMode::Auto, "智能"),
+    (FpsMode::Manual(60), "60"),
+    (FpsMode::Manual(120), "120"),
+    (FpsMode::Manual(240), "240"),
+];
+const ROWS: [(Command, &str, Icon); 4] = [
+    (Command::Visibility, "显示 / 隐藏灵动岛", Icon::System),
+    (Command::ReloadPlugins, "热重载外部插件", Icon::Loop),
+    (Command::Settings, "打开设置中心", Icon::Settings),
+    (Command::Exit, "退出 XzIsland", Icon::LogOut),
+];
+
+fn form_rect(i: usize) -> Rect {
+    Rect::xywh(21. + 106. * i as f32, 57., 104., 30.)
+}
+
+fn swatch_rect(i: usize) -> Rect {
+    Rect::xywh(19. + 36. * i as f32, 105., 34., 32.)
+}
+
+fn fps_rect(i: usize) -> Rect {
+    Rect::xywh(21. + 53. * i as f32, 163., 51., 27.)
+}
+
+fn row_rect(i: usize) -> Rect {
+    Rect::xywh(17., 201. + 33. * i as f32, 218., 32.)
+}
+
+fn command_at((x, y): (f32, f32)) -> Option<Command> {
+    FORMS
+        .iter()
+        .enumerate()
+        .map(|(i, &(style, _))| (form_rect(i), Command::Style(style)))
+        .chain(
+            THEMES
+                .iter()
+                .enumerate()
+                .map(|(i, &(theme, _, _))| (swatch_rect(i), Command::Theme(theme))),
+        )
+        .chain(
+            FPS.iter()
+                .enumerate()
+                .map(|(i, &(fps, _))| (fps_rect(i), Command::Fps(fps))),
+        )
+        .chain(
+            ROWS.iter()
+                .enumerate()
+                .map(|(i, &(cmd, _, _))| (row_rect(i), cmd)),
+        )
+        .find_map(|(rect, cmd)| rect.contains(x, y).then_some(cmd))
+}
+
+#[derive(Default)]
+struct Input {
+    pointer: Option<Option<(i32, i32)>>,
+    click: Option<(i32, i32)>,
+    close: bool,
+}
+
+thread_local! {
+    static INPUT: Cell<Input> = const { Cell::new(Input { pointer: None, click: None, close: false }) };
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let point = || ((lp.0 as i16) as i32, ((lp.0 >> 16) as i16) as i32);
+    let close = match msg {
+        WM_ACTIVATE => wp.0 as u16 == WA_INACTIVE as u16,
+        WM_KEYDOWN => wp.0 == usize::from(VK_ESCAPE.0),
+        WM_KILLFOCUS | WM_CLOSE | WM_CANCELMODE | WM_DPICHANGED | WM_DISPLAYCHANGE => true,
+        _ => false,
+    };
+    if close {
+        INPUT.with(|input| {
+            let mut value = input.take();
+            value.close = true;
+            input.set(value);
+        });
+        return LRESULT(0);
+    }
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            unsafe {
+                BeginPaint(hwnd, &mut paint);
+                let _ = EndPaint(hwnd, &paint);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE | WM_MOUSELEAVE | WM_LBUTTONUP => {
+            INPUT.with(|input| {
+                let mut value = input.take();
+                if msg == WM_LBUTTONUP {
+                    value.click = Some(point());
+                }
+                value.pointer = Some((msg != WM_MOUSELEAVE).then(point));
+                input.set(value);
+            });
+            if msg == WM_MOUSEMOVE {
+                let _ = unsafe {
+                    TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    })
+                };
+            }
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+fn fit(work: RECT, cursor: POINT, width: i32, height: i32, gap: i32) -> (i32, i32) {
+    let above = cursor.y.saturating_sub(gap).saturating_sub(height);
+    let y = if above >= work.top {
+        above
+    } else {
+        cursor.y.saturating_add(gap)
+    };
+    (
+        cursor
+            .x
+            .saturating_sub(width / 2)
+            .clamp(work.left, work.right - width),
+        y.clamp(work.top, work.bottom - height),
+    )
+}
+
+struct PopupWindow(HWND);
+
+impl Drop for PopupWindow {
+    fn drop(&mut self) {
+        let _ = unsafe { DestroyWindow(self.0) };
+        INPUT.with(Cell::take);
+    }
+}
+
+pub(crate) struct Popup {
+    graphics: Graphics,
+    _window: PopupWindow,
+    acrylic: bool,
+    scale: f32,
+    size: (f32, f32),
+    hovered: Option<Command>,
+    style: IslandStyle,
+    theme: ThemeMode,
+    fps: FpsMode,
+    visible: bool,
+}
+
+impl Popup {
+    pub(crate) fn show(x: i32, y: i32, config: &AppConfig) -> Result<Self> {
+        unsafe {
+            let cursor = POINT { x, y };
+            let monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return Err(Error::from_win32());
+            }
+            let (mut dpi, mut dpi_y) = (96, 96);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
+            let work = info.rcWork;
+            let dpi = dpi
+                .min(((work.right - work.left) as f32 * 96. / WIDTH) as u32)
+                .min(((work.bottom - work.top) as f32 * 96. / HEIGHT) as u32)
+                .max(1);
+            let scale = dpi as f32 / 96.;
+            let (width, height) = (
+                (WIDTH * scale).ceil() as i32,
+                (HEIGHT * scale).ceil() as i32,
+            );
+            let (x, y) = fit(work, cursor, width, height, (8. * scale).round() as i32);
+
+            static REGISTERED: OnceLock<()> = OnceLock::new();
+            let instance = HINSTANCE(GetModuleHandleW(None)?.0);
+            if REGISTERED.get().is_none() {
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(wndproc),
+                    hInstance: instance,
+                    lpszClassName: CLASS,
+                    hCursor: LoadCursorW(None, IDC_ARROW)?,
+                    ..Default::default()
+                };
+                if RegisterClassW(&class) == 0 {
+                    return Err(Error::from_win32());
+                }
+                let _ = REGISTERED.set(());
+            }
+
+            INPUT.with(Cell::take);
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                CLASS,
+                w!("XzIsland Native"),
+                WS_POPUP,
+                x,
+                y,
+                width,
+                height,
+                None,
+                None,
+                instance,
+                None,
+            )?;
+            let window = PopupWindow(hwnd);
+            let set = |attribute, value: i32| {
+                DwmSetWindowAttribute(
+                    hwnd,
+                    attribute,
+                    (&value as *const i32).cast(),
+                    size_of::<i32>() as u32,
+                )
+            };
+            let _ = set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+            let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
+            let _ = set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
+            let acrylic = set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW.0).is_ok()
+                && DwmExtendFrameIntoClientArea(
+                    hwnd,
+                    &Margins {
+                        left: -1,
+                        right: -1,
+                        top: -1,
+                        bottom: -1,
+                    },
+                )
+                .is_ok();
+            if !acrylic {
+                let radius = (18. * scale).round() as i32;
+                let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius);
+                if !region.is_invalid() && SetWindowRgn(hwnd, region, false) == 0 {
+                    let _ = DeleteObject(region);
+                }
+            }
+            let popup = Self {
+                graphics: Graphics::new(
+                    hwnd,
+                    width as u32,
+                    height as u32,
+                    dpi,
+                    config.performance.gpu_preference,
+                    1.,
+                    false,
+                )?,
+                _window: window,
+                acrylic,
+                scale,
+                size: (width as f32 / scale, height as f32 / scale),
+                hovered: None,
+                style: config.personalization.island_style,
+                theme: config.personalization.theme_mode,
+                fps: config.performance.fps_mode,
+                visible: config.general.island_visible,
+            };
+            popup.draw()?;
+            let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(hwnd);
+            Ok(popup)
+        }
+    }
+
+    pub(crate) fn update(&mut self) -> Result<(bool, Option<Command>)> {
+        let input = INPUT.with(Cell::take);
+        let at = |(x, y): (i32, i32)| command_at((x as f32 / self.scale, y as f32 / self.scale));
+        let command = input.click.and_then(at);
+        if input.close || command.is_some() {
+            return Ok((true, command));
+        }
+        let hovered = input
+            .pointer
+            .map_or(self.hovered, |pointer| pointer.and_then(at));
+        // Pointer events invalidate only on a change. Keep the highlight across unrelated wakes.
+        if hovered != self.hovered {
+            self.hovered = hovered;
+            self.draw()?;
+        }
+        Ok((false, None))
+    }
+
+    fn draw(&self) -> Result<()> {
+        let g = &self.graphics;
+        let ink = color(0xF4F6FA, 1.);
+        let secondary = color(0xA1A9B8, 1.);
+        let accent = color(0x8CBAFF, 1.);
+        let track = color(0xF4F6FA, 0.065);
+        let highlight = color(0xF4F6FA, 0.10);
+        let selected = color(0x3B82F6, 0.25);
+        let shell = Rect::xywh(0., 0., self.size.0, self.size.1);
+        g.begin();
+        g.rounded(
+            shell,
+            0.,
+            color(0x1C1C22, if self.acrylic { 0.72 } else { 1. }),
+        );
+        g.border(
+            Rect::xywh(0.5, 0.5, WIDTH - 1., HEIGHT - 1.),
+            9.,
+            color(0xF4F6FA, 0.14),
+            false,
+        );
+        g.text(
+            "XzIsland Native",
+            Rect::xywh(19., 12., 164., 33.),
+            Font::Title,
+            ink,
+            false,
+        );
+        let badge = Rect::xywh(187., 18., 46., 22.);
+        g.rounded(badge, 11., track);
+        g.text("v2.7", badge, Font::MicroMono, secondary, true);
+
+        g.rounded(Rect::xywh(17., 53., 218., 38.), 19., track);
+        for (i, &(style, label)) in FORMS.iter().enumerate() {
+            let rect = form_rect(i);
+            let active = style == self.style;
+            if active || self.hovered == Some(Command::Style(style)) {
+                g.rounded(rect, 15., if active { selected } else { highlight });
+            }
+            g.text(
+                label,
+                rect,
+                Font::Ui,
+                if active { ink } else { secondary },
+                true,
+            );
+        }
+
+        let preview_theme = match self.hovered {
+            Some(Command::Theme(theme)) => theme,
+            _ => self.theme,
+        };
+        for (i, &(theme, label, rgb)) in THEMES.iter().enumerate() {
+            let rect = swatch_rect(i);
+            let cx = (rect.left + rect.right) / 2.;
+            let ring = Rect::xywh(cx - 13., 108., 26., 26.);
+            let dot = Rect::xywh(cx - 10., 111., 20., 20.);
+            g.rounded(dot, 10., color(rgb, 1.));
+            g.border(dot, 10., color(0xF4F6FA, 0.22), false);
+            if self.theme == theme || preview_theme == theme {
+                g.border(
+                    ring,
+                    13.,
+                    if self.theme == theme {
+                        accent
+                    } else {
+                        secondary
+                    },
+                    false,
+                );
+            }
+            if preview_theme == theme {
+                g.text(
+                    label,
+                    Rect::xywh(17., 135., 218., 18.),
+                    Font::Small,
+                    secondary,
+                    true,
+                );
+            }
+        }
+
+        g.rounded(Rect::xywh(17., 159., 218., 35.), 17., track);
+        for (i, &(fps, label)) in FPS.iter().enumerate() {
+            let rect = fps_rect(i);
+            let active = self.fps == fps;
+            if active || self.hovered == Some(Command::Fps(fps)) {
+                g.rounded(rect, 13., if active { selected } else { highlight });
+            }
+            let font = if fps == FpsMode::Auto {
+                Font::Small
+            } else {
+                Font::Mono
+            };
+            g.text(
+                label,
+                rect,
+                font,
+                if active { ink } else { secondary },
+                true,
+            );
+        }
+
+        for (i, &(command, label, icon)) in ROWS.iter().enumerate() {
+            let rect = row_rect(i);
+            if self.hovered == Some(command) {
+                g.rounded(rect, 8., highlight);
+            }
+            let cy = (rect.top + rect.bottom) / 2.;
+            g.symbol(icon, 32., cy, 0.85, secondary);
+            g.text(
+                label,
+                Rect::xywh(49., rect.top, 160., 32.),
+                Font::Ui,
+                ink,
+                false,
+            );
+            if command == Command::Visibility {
+                let status = if self.visible { 0x22C55E } else { 0x727B8E };
+                g.rounded(Rect::xywh(215., cy - 3., 6., 6.), 3., color(status, 1.));
+            }
+        }
+        g.present()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_fits_negative_origins_and_a_taskbar_on_either_edge() {
+        let work = RECT {
+            left: -1910,
+            top: -1060,
+            right: 0,
+            bottom: -40,
+        };
+        assert_eq!(
+            fit(work, POINT { x: -10, y: -15 }, 378, 516, 12),
+            (-378, -556)
+        );
+        assert_eq!(
+            fit(work, POINT { x: -1900, y: -1070 }, 378, 516, 12),
+            (-1910, -1058)
+        );
+    }
+
+    #[test]
+    fn popup_hit_targets_follow_the_drawn_controls() {
+        assert_eq!(
+            command_at((180., 70.)),
+            Some(Command::Style(IslandStyle::Capsule))
+        );
+        assert_eq!(
+            command_at((215., 120.)),
+            Some(Command::Theme(ThemeMode::Light))
+        );
+        assert_eq!(
+            command_at((156., 176.)),
+            Some(Command::Fps(FpsMode::Manual(120)))
+        );
+        assert_eq!(command_at((40., 315.)), Some(Command::Exit));
+        assert_eq!(command_at((120., 146.)), None);
+    }
+}
