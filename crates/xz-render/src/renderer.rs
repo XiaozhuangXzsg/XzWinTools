@@ -53,6 +53,7 @@ pub(crate) enum Action {
     Tab(NotchTab),
     TabScrub,
     ToggleLyrics,
+    TogglePeekPin,
     CycleSession(isize),
     SelectSession(usize),
     CycleSleepTimer,
@@ -65,6 +66,7 @@ pub(crate) enum Action {
     MarkAllRead,
     Media(MediaCommand),
     Seek,
+    SeekTo(f64),
     ToggleHover,
     ToggleClickThrough,
     Mute,
@@ -138,26 +140,27 @@ pub(crate) struct MediaControls {
 
 impl MediaControls {
     pub fn new(area: Rect, expanded: bool) -> Self {
-        let x = area.left + 12.;
-        let w = area.right - x - 12.;
-        let cy = 204.;
-        let slot = |fraction: f32, max_w: f32| {
-            let bw = 36_f32.min(max_w);
-            Rect::xywh(x + w * fraction - bw / 2., cy - 18., bw, 36.)
+        let x = area.left + if expanded { 16. } else { 12. };
+        let w = (area.right - x - if expanded { 16. } else { 12. }).max(110.);
+        let slot_at = |center_x: f32, cy: f32, bw: f32, bh: f32| {
+            Rect::xywh(center_x - bw / 2., cy - bh / 2., bw, bh)
         };
         let transport = if expanded {
-            [2, 3, 4].map(|i| slot((i as f32 + 0.5) / 7., w / 7. - 1.))
+            let cx = x + w * 0.5;
+            let gap = (w * 0.24).clamp(42., 62.);
+            [-gap, 0., gap].map(|dx| slot_at(cx + dx, 192., 36., 36.))
         } else {
-            [0.20, 0.50, 0.80].map(|fraction| slot(fraction, w * 0.28))
+            [0.20, 0.50, 0.80]
+                .map(|fraction| slot_at(x + w * fraction, 198., 34_f32.min(w * 0.28), 34.))
         };
         Self {
             area,
-            seek: Rect::xywh(x, 146., w, 15.),
+            seek: Rect::xywh(x, if expanded { 140. } else { 146. }, w, 18.),
             transport,
-            lyrics: expanded.then(|| slot(0.5 / 7., w / 7. - 1.)),
-            sleep_timer: expanded.then(|| slot(1.5 / 7., w / 7. - 1.)),
-            audio_outputs: expanded.then(|| slot(5.5 / 7., w / 7. - 1.)),
-            mute: expanded.then(|| slot(6.5 / 7., w / 7. - 1.)),
+            lyrics: expanded.then(|| slot_at(x + w * 0.16, 232., 34., 28.)),
+            sleep_timer: expanded.then(|| slot_at(x + w * 0.387, 232., 34., 28.)),
+            audio_outputs: expanded.then(|| slot_at(x + w * 0.613, 232., 34., 28.)),
+            mute: expanded.then(|| slot_at(x + w * 0.84, 232., 34., 28.)),
         }
     }
 
@@ -658,27 +661,105 @@ impl Canvas<'_> {
 
     fn peek(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) {
         use PeekModuleKind::*;
+        let pin_hit = Rect::xywh(self.width - 30., 6., 24., 30.);
+        self.hits.push(Hit {
+            rect: pin_hit,
+            action: Action::TogglePeekPin,
+        });
+        let show_pin = self
+            .frame
+            .pointer
+            .is_some_and(|(px, _)| px >= self.width - 54.);
+        if show_pin {
+            let hovered = self
+                .frame
+                .pointer
+                .is_some_and(|(px, py)| pin_hit.contains(px, py));
+            if hovered || self.frame.peek_pinned {
+                self.g.rounded(
+                    Rect::xywh(self.width - 28., 11., 20., 20.),
+                    10.,
+                    D2D1_COLOR_F {
+                        a: if self.frame.peek_pinned { 0.16 } else { 0.08 },
+                        ..self.p.ink
+                    },
+                );
+            }
+            self.g.symbol(
+                Icon::Pin,
+                self.width - 18.,
+                21.,
+                0.68,
+                if self.frame.peek_pinned {
+                    self.p.ink
+                } else {
+                    self.p.secondary
+                },
+            );
+        }
         if self.frame.peek_pinned {
-            self.g
-                .symbol(Icon::Pin, self.width - 12., 21., 0.65, self.p.secondary);
+            self.g.rounded(
+                Rect::xywh(self.width * 0.5 - 6., 38., 12., 2.),
+                1.,
+                D2D1_COLOR_F {
+                    a: 0.34,
+                    ..self.p.ink
+                },
+            );
         }
         if self.frame.immersive_music {
+            self.g
+                .album(Rect::xywh(18., 8., 26., 26.), 7., color(0xFFFFFF, 0.08));
+            let controls_right = self.width - if show_pin { 32. } else { 18. };
+            let controls_left = controls_right - 88.;
+            let commands = [
+                MediaCommand::Previous,
+                MediaCommand::TogglePlayPause,
+                MediaCommand::Next,
+            ];
+            for (i, command) in commands.into_iter().enumerate() {
+                let rect = Rect::xywh(controls_left + i as f32 * 30., 7., 28., 28.);
+                let (cx, cy) = center(rect);
+                self.control_surface(rect, 0.94, self.p.ink, false);
+                self.g
+                    .playback_icon(i, s.media.is_playing, cx, cy, 0.80, self.p.ink);
+                self.hits.push(Hit {
+                    rect,
+                    action: Action::Media(command),
+                });
+            }
             let (_, lines) = current_lyrics(s);
             let active = active_lyric_index(lines, lyric_position_ms(s));
-            let label = active.map_or(s.media.title.as_str(), |i| lines[i].text.as_str());
+            let (clean_title, _) =
+                xz_core::clean_media_metadata(&s.media.title, &s.media.artist, &s.media.source_app);
+            let label = active
+                .map(|i| lines[i].text.as_str())
+                .filter(|t| !t.is_empty())
+                .unwrap_or(if clean_title.is_empty() {
+                    "正在聆听"
+                } else {
+                    clean_title.as_str()
+                });
             let pop = self.frame.lyric_pop;
-            self.text(
+            let text_left = 54.;
+            let text_w = (controls_left - text_left - 10.).max(40.);
+            self.g.text_scaled(
                 label,
-                Rect::xywh(22., 4. - pop * 2., self.width - 44., 34.),
+                Rect::xywh(text_left, 6. + (1. - pop) * 1.5, text_w, 30.),
                 Font::Ui,
+                D2D1_COLOR_F {
+                    a: 0.88 + 0.12 * pop,
+                    ..self.p.ink
+                },
                 true,
+                1.0 + 0.025 * pop,
             );
             return;
         }
         let mut used = 0.;
         let mut slots = [(0, MiniMedia, 0.); PeekModuleKind::ALL.len()];
         let mut count = 0;
-        let available = (self.width - 40.).max(0.);
+        let available = (self.width - 44.).max(0.);
         for (i, item) in s
             .config
             .personalization
@@ -1258,11 +1339,19 @@ impl Canvas<'_> {
             .frame
             .seek_preview
             .map_or(s.media.position_sec, |ratio| f64::from(ratio) * d);
-        self.progress(
-            Rect::xywh(x, 152., width, 3.2),
+        let seek_hovered = self.frame.seek_preview.is_some()
+            || self
+                .frame
+                .pointer
+                .is_some_and(|(px, py)| controls.seek.contains(px, py));
+        let bar_y = if expanded { 147. } else { 152. };
+        self.progress_bar(
+            Rect::xywh(x, bar_y, width, 3.2),
             if d > 0. { (position / d) as f32 } else { 0. },
+            expanded && d > 0.,
+            seek_hovered,
         );
-        let times = Rect::xywh(x, 158., width, 18.);
+        let times = Rect::xywh(x, bar_y + 7., width, 18.);
         self.secondary(&stamp(position), times, Font::MicroMono);
         let end = if expanded && d > 0. {
             format!("-{}", stamp((d - position).max(0.)))
@@ -1275,13 +1364,13 @@ impl Canvas<'_> {
             let (cx, cy) = center(rect);
             let scale = self.frame.press[i];
             if i == 1 {
-                let rad = 16.5 * scale;
+                let rad = (if expanded { 17.5 } else { 16.0 }) * scale;
                 let ring = Rect::xywh(cx - rad, cy - rad, rad * 2., rad * 2.);
                 self.g.rounded(
                     ring,
                     rad,
                     D2D1_COLOR_F {
-                        a: if self.p.light { 0.12 } else { 0.13 },
+                        a: if self.p.light { 0.12 } else { 0.14 },
                         ..self.p.ink
                     },
                 );
@@ -1299,7 +1388,7 @@ impl Canvas<'_> {
         ) {
             self.control_surface(lyrics, 1., self.p.ink, true);
             let (lx, ly) = center(lyrics);
-            self.g.symbol(Icon::Lyrics, lx, ly, 0.92, self.p.ink);
+            self.g.symbol(Icon::Lyrics, lx, ly, 0.90, self.p.ink);
 
             let (sx, sy) = center(sleep_btn);
             let timer_active = s.sleep_timer_remaining_sec.is_some();
@@ -1308,7 +1397,7 @@ impl Canvas<'_> {
                 Icon::SleepTimer,
                 sx,
                 sy,
-                0.92,
+                0.90,
                 if timer_active {
                     self.p.ink
                 } else {
@@ -1323,7 +1412,7 @@ impl Canvas<'_> {
                 };
                 self.g.text(
                     &badge,
-                    Rect::xywh(sleep_btn.left, sleep_btn.bottom - 9., 36., 11.),
+                    Rect::xywh(sleep_btn.left - 1., sleep_btn.bottom - 9., 36., 11.),
                     Font::MicroMono,
                     self.p.ink,
                     true,
@@ -1336,7 +1425,7 @@ impl Canvas<'_> {
                 Icon::Headphones,
                 ax,
                 ay,
-                0.92,
+                0.90,
                 if self.frame.audio_pane {
                     self.p.ink
                 } else {
@@ -1348,9 +1437,9 @@ impl Canvas<'_> {
             let (tint, alert) = self.semantic(Semantic::Notification);
             self.control_surface(mute, 1., tint, s.toggles.muted);
             if s.toggles.muted {
-                self.g.tile_icon(QuickTileKind::Mute, mx, my, 0.9, alert);
+                self.g.tile_icon(QuickTileKind::Mute, mx, my, 0.88, alert);
             } else {
-                self.g.symbol(Icon::Volume, mx, my, 0.9, self.p.ink);
+                self.g.symbol(Icon::Volume, mx, my, 0.88, self.p.ink);
             }
         }
         controls.push_hits(self.hits, d > 0.);
@@ -1383,11 +1472,15 @@ impl Canvas<'_> {
 
     fn full_span_lyrics(&mut self, s: &RuntimeSnapshot) {
         let body = self.home_surface();
+        let split = (self.width * 0.48).clamp(256., 340.);
+        let x = body.left + 16.;
+        let cover = Rect::xywh(x, 66., 58., 58.);
         let p = &s.config.personalization;
+        let rgb = self.g.active_media_rgb();
         match p.media_visual_effect {
             MediaVisualEffect::AlbumContour => self.g.media_contour_glow(
                 body,
-                self.g.active_media_rgb(),
+                rgb,
                 s.audio_peak,
                 p.media_beat_intensity,
                 self.p.light,
@@ -1397,22 +1490,40 @@ impl Canvas<'_> {
                 self.frame.aurora_phase,
                 s.audio_peak,
                 p.media_beat_intensity,
-                self.g.active_media_rgb(),
+                rgb,
                 self.p.light,
             ),
-            MediaVisualEffect::SpectrumBars
-            | MediaVisualEffect::PulseRings
-            | MediaVisualEffect::SilkRibbon
-            | MediaVisualEffect::Minimal => {}
+            MediaVisualEffect::SpectrumBars => self.g.media_spectrum_bars(
+                body,
+                self.frame.aurora_phase,
+                s.audio_peak,
+                p.media_beat_intensity,
+                rgb,
+                self.p.light,
+            ),
+            MediaVisualEffect::PulseRings => self.g.media_pulse_rings(
+                center(cover),
+                self.frame.aurora_phase,
+                s.audio_peak,
+                p.media_beat_intensity,
+                rgb,
+                self.p.light,
+            ),
+            MediaVisualEffect::SilkRibbon => self.g.media_silk_ribbon(
+                body,
+                self.frame.aurora_phase,
+                s.audio_peak,
+                p.media_beat_intensity,
+                rgb,
+                self.p.light,
+            ),
+            MediaVisualEffect::Minimal => {}
         }
-        let split = self.width * 0.50;
         self.home_divider(split, body);
         let media = Rect {
             right: split,
             ..body
         };
-        let x = body.left + 12.;
-        let cover = Rect::xywh(x, 66., 58., 58.);
         self.g.album(cover, 12., color(0xFFFFFF, 0.08));
         self.hits.push(Hit {
             rect: cover,
@@ -1420,11 +1531,11 @@ impl Canvas<'_> {
         });
 
         let label_x = x + 70.;
-        let width = split - label_x - 10.;
+        let width = split - label_x - 12.;
         let mut title_top = 70.;
         if s.media_sessions.len() > 1 {
             let prev = Rect::xywh(label_x, 58., 18., 18.);
-            let next = Rect::xywh(split - 28., 58., 18., 18.);
+            let next = Rect::xywh(split - 30., 58., 18., 18.);
             let (px, py) = center(prev);
             let (nx, ny) = center(next);
             self.g
@@ -1448,15 +1559,13 @@ impl Canvas<'_> {
             });
             title_top = 77.;
         }
-        let title = if s.media.title.is_empty() {
+        let is_music = xz_core::is_music_player_source(&s.media.source_app);
+        let (clean_title, clean_artist) =
+            xz_core::clean_media_metadata(&s.media.title, &s.media.artist, &s.media.source_app);
+        let title = if clean_title.is_empty() {
             "等待媒体播放"
         } else {
-            &s.media.title
-        };
-        let artist = if s.media.artist.is_empty() {
-            &s.media.source_app
-        } else {
-            &s.media.artist
+            &clean_title
         };
         self.text(
             title,
@@ -1464,11 +1573,20 @@ impl Canvas<'_> {
             Font::Title,
             false,
         );
-        self.secondary(
-            artist,
-            Rect::xywh(label_x, title_top + 25., width, 22.),
-            Font::Ui,
-        );
+        let subtitle = if is_music && !clean_artist.is_empty() {
+            clean_artist.as_str()
+        } else if !s.media.album.trim().is_empty() {
+            s.media.album.trim()
+        } else {
+            ""
+        };
+        if !subtitle.is_empty() {
+            self.secondary(
+                subtitle,
+                Rect::xywh(label_x, title_top + 25., width, 22.),
+                Font::Ui,
+            );
+        }
         self.media_controls(s, media, true);
 
         let region = Rect::xywh(
@@ -1487,51 +1605,88 @@ impl Canvas<'_> {
         if status == LyricsStatus::Synced && !lines.is_empty() {
             let pos = lyric_position_ms(s);
             let active = active_lyric_index(lines, pos);
-            let visible = visible_lyric_range(lines.len(), active);
-            let row = 29.;
-            let drift = self.frame.lyric_index.map_or(0., |index| {
-                (index as f32 - self.frame.lyric_scroll).clamp(-1., 1.) * row
-            });
-            let top = cy - visible.len() as f32 * row / 2. + drift;
-            for (i, index) in visible.enumerate() {
-                let current = Some(index) == active;
-                let ink = if current {
-                    self.p.ink
-                } else if active.is_some_and(|active| index < active) {
-                    self.p.lyric_ink(0.04)
-                } else {
-                    self.p.lyric_ink(0.22)
-                };
-                self.g.text(
-                    &lines[index].text,
-                    r(
-                        top + i as f32 * row
-                            - if current {
-                                2. * self.frame.lyric_pop
-                            } else {
-                                0.
+            let active_slice_idx = active.unwrap_or(0) as f32;
+            let smooth_offset = self
+                .frame
+                .lyric_index
+                .map_or(0., |full_idx| self.frame.lyric_scroll - full_idx as f32);
+            let smooth_pos = active_slice_idx + smooth_offset;
+            let row = 30.;
+            self.g.with_clip(region, || {
+                for (i, line) in lines.iter().enumerate() {
+                    let delta = i as f32 - smooth_pos;
+                    let abs_d = delta.abs();
+                    if abs_d > 3.6 {
+                        continue;
+                    }
+                    let y = cy - row * 0.5 + delta * row;
+                    let current = Some(i) == active;
+                    let fade = (1. - (abs_d / 3.4)).clamp(0.06, 1.0).powf(1.45);
+                    let ink = if current {
+                        D2D1_COLOR_F {
+                            a: (0.94 + 0.06 * self.frame.lyric_pop).clamp(0., 1.),
+                            ..self.p.ink
+                        }
+                    } else {
+                        let base = self.p.lyric_ink(if abs_d < 1.35 { 0.34 } else { 0.08 });
+                        D2D1_COLOR_F {
+                            a: (base.a * fade).clamp(0.10, 0.90),
+                            ..base
+                        }
+                    };
+                    let row_rect = r(y, row);
+                    if current {
+                        self.g.rounded(
+                            Rect::xywh(
+                                row_rect.left + 8.,
+                                row_rect.top + 1.,
+                                row_rect.right - row_rect.left - 16.,
+                                row - 2.,
+                            ),
+                            10.,
+                            D2D1_COLOR_F {
+                                a: 0.055 * (0.65 + 0.35 * self.frame.lyric_pop),
+                                ..self.p.ink
                             },
-                        row,
-                    ),
-                    if current { Font::Title } else { Font::Ui },
-                    ink,
-                    true,
-                );
-            }
+                        );
+                    }
+                    let scale = if abs_d < 0.75 {
+                        1.0 + 0.095 * (1. - abs_d / 0.75) * (0.72 + 0.28 * self.frame.lyric_pop)
+                    } else {
+                        (1.0 - (abs_d - 0.75) * 0.045).clamp(0.86, 1.0)
+                    };
+                    self.g.text_scaled(
+                        &line.text,
+                        row_rect,
+                        if current { Font::Title } else { Font::Ui },
+                        ink,
+                        true,
+                        scale,
+                    );
+                    if row_rect.bottom > region.top && row_rect.top < region.bottom {
+                        self.hits.push(Hit {
+                            rect: row_rect,
+                            action: Action::SeekTo(line.time_ms as f64 / 1000.),
+                        });
+                    }
+                }
+            });
         } else {
             let label = match status {
                 LyricsStatus::Instrumental => "纯音乐，请欣赏",
                 LyricsStatus::Loading => "正在匹配同步歌词...",
                 _ => "暂无同步歌词",
             };
-            let metadata: Vec<_> = [
-                ("歌手", s.media.artist.as_str()),
-                ("专辑", s.media.album.as_str()),
-                ("来源", s.media.source_app.as_str()),
-            ]
-            .into_iter()
-            .filter(|(_, value)| !value.trim().is_empty())
-            .collect();
+            let mut metadata = Vec::new();
+            if is_music && !clean_artist.is_empty() {
+                metadata.push(("歌手", clean_artist.as_str()));
+            }
+            if !s.media.album.trim().is_empty() {
+                metadata.push(("专辑", s.media.album.trim()));
+            }
+            if !s.media.source_app.trim().is_empty() {
+                metadata.push(("来源", s.media.source_app.trim()));
+            }
             let top = cy - (32. + metadata.len() as f32 * 23.) / 2.;
             self.text(label, r(top, 32.), Font::Title, true);
             for (i, (name, value)) in metadata.into_iter().enumerate() {
@@ -1552,11 +1707,22 @@ impl Canvas<'_> {
             Rect::xywh(
                 region.left + 4.,
                 region.top + 10.,
-                region.right - region.left - 8.,
+                region.right - region.left - 110.,
                 22.,
             ),
             Font::Ui,
             false,
+        );
+        self.g.text_right(
+            "拖动或滚轮切换",
+            Rect::xywh(
+                region.left + 4.,
+                region.top + 12.,
+                region.right - region.left - 8.,
+                18.,
+            ),
+            Font::MicroMono,
+            self.p.secondary,
         );
         if s.audio_outputs.is_empty() {
             self.secondary(
@@ -1869,6 +2035,10 @@ impl Canvas<'_> {
     }
 
     fn progress(&self, r: Rect, fraction: f32) {
+        self.progress_bar(r, fraction, false, false);
+    }
+
+    fn progress_bar(&self, r: Rect, fraction: f32, show_thumb: bool, active: bool) {
         let rad = (r.bottom - r.top) * 0.5;
         self.g.rounded(
             r,
@@ -1886,6 +2056,26 @@ impl Canvas<'_> {
                     ..r
                 },
                 rad,
+                self.p.ink,
+            );
+        }
+        if show_thumb {
+            let cy = (r.top + r.bottom) * 0.5;
+            let tx = r.left + w;
+            let tr = if active { 5.2 } else { 3.8 };
+            if active {
+                self.g.rounded(
+                    Rect::xywh(tx - 8., cy - 8., 16., 16.),
+                    8.,
+                    D2D1_COLOR_F {
+                        a: 0.18,
+                        ..self.p.ink
+                    },
+                );
+            }
+            self.g.rounded(
+                Rect::xywh(tx - tr, cy - tr, tr * 2., tr * 2.),
+                tr,
                 self.p.ink,
             );
         }
@@ -2267,9 +2457,9 @@ pub(crate) fn lyric_position_ms(s: &RuntimeSnapshot) -> u64 {
 pub(crate) fn visible_lyric_range(len: usize, active: Option<usize>) -> std::ops::Range<usize> {
     let start = active
         .unwrap_or(0)
-        .saturating_sub(2)
-        .min(len.saturating_sub(5));
-    start..(start + 5).min(len)
+        .saturating_sub(3)
+        .min(len.saturating_sub(7));
+    start..(start + 7).min(len)
 }
 
 fn outset(r: Rect, d: f32) -> Rect {

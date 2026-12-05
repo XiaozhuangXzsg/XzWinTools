@@ -869,6 +869,125 @@ impl Graphics {
         }
     }
 
+    /// Minimalist rounded vertical spectrum bars anchored along the lower horizon.
+    pub fn media_spectrum_bars(
+        &self,
+        bounds: Rect,
+        phase: f32,
+        peak: f32,
+        beat: f32,
+        rgb: u32,
+        light: bool,
+    ) {
+        let width = bounds.right - bounds.left - 36.;
+        if width < 48. {
+            return;
+        }
+        const BARS: usize = 24;
+        let energy = (0.16 + peak.clamp(0., 1.) * beat.clamp(0., 3.) * 0.85).clamp(0.10, 1.5);
+        let pitch = (width / BARS as f32).clamp(4.0, 16.0);
+        let bar_w = (pitch * 0.42).clamp(2.2, 4.5);
+        let total_w = (BARS - 1) as f32 * pitch + bar_w;
+        let start_x = (bounds.left + bounds.right - total_w) * 0.5;
+        let base_y = bounds.bottom - 10.;
+        let base_alpha = if light { 0.24 } else { 0.30 };
+        for i in 0..BARS {
+            let t = i as f32 / (BARS - 1) as f32;
+            let envelope = (t * std::f32::consts::PI).sin().powf(0.8);
+            let harmonic =
+                0.55 + 0.45 * (phase * (2.6 + (i % 5) as f32 * 0.42) + i as f32 * 0.65).sin();
+            let h = (4. + 24. * envelope * energy * harmonic).clamp(3., 32.);
+            let alpha = base_alpha * (0.35 + 0.65 * envelope);
+            self.rounded(
+                Rect::xywh(start_x + i as f32 * pitch, base_y - h, bar_w, h),
+                bar_w * 0.5,
+                color(rgb, alpha),
+            );
+        }
+    }
+
+    /// Expanding concentric sonic pulse rings centered around album artwork.
+    pub fn media_pulse_rings(
+        &self,
+        center_pt: (f32, f32),
+        phase: f32,
+        peak: f32,
+        beat: f32,
+        rgb: u32,
+        light: bool,
+    ) {
+        let energy = (0.28 + peak.clamp(0., 1.) * beat.clamp(0., 3.) * 0.65).clamp(0.18, 1.35);
+        let base_alpha = if light { 0.24 } else { 0.30 };
+        for ring in 0..3 {
+            let progress = (phase * 0.48 + ring as f32 / 3.0).fract();
+            let radius = 32. + progress * 46. * energy.min(1.15);
+            let alpha = base_alpha * (1. - progress).powf(1.4) * (0.55 + 0.45 * energy.min(1.0));
+            let ellipse = D2D1_ELLIPSE {
+                point: point(center_pt.0, center_pt.1),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            unsafe {
+                self.brush.SetColor(&color(rgb, alpha));
+                self.ctx
+                    .DrawEllipse(&ellipse, &self.brush, (2.2 - progress * 1.1).max(0.8), None);
+            }
+        }
+    }
+
+    /// Dual translucent silk ribbon waves floating gently across the card floor.
+    pub fn media_silk_ribbon(
+        &self,
+        bounds: Rect,
+        phase: f32,
+        peak: f32,
+        beat: f32,
+        rgb: u32,
+        light: bool,
+    ) {
+        let width = bounds.right - bounds.left;
+        if width < 32. {
+            return;
+        }
+        let amp = (6. + 13. * peak.clamp(0., 1.) * beat.clamp(0., 3.)).clamp(5., 26.);
+        let base_alpha = if light { 0.14 } else { 0.19 };
+        for (layer, (speed, lift, thick, mult)) in [
+            (0.85_f32, 18.0_f32, 14.0_f32, 1.0_f32),
+            (1.25, 26.0, 9.0, 0.72),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Ok(path) = (unsafe { self.factory.CreatePathGeometry() }) else {
+                continue;
+            };
+            let Ok(sink) = (unsafe { path.Open() }) else {
+                continue;
+            };
+            let steps = 24usize;
+            let base_y = bounds.bottom - lift;
+            let sample = |i: usize| {
+                let t = i as f32 / steps as f32;
+                let x = bounds.left + 6. + (width - 12.) * t;
+                let env = (t * std::f32::consts::PI).sin();
+                let y = base_y - amp * env * (t * 4.4 + phase * speed + layer as f32 * 1.3).sin()
+                    + amp * 0.35 * env * (t * 7.8 - phase * 0.7).cos();
+                point(x, y)
+            };
+            unsafe {
+                sink.BeginFigure(sample(0), D2D1_FIGURE_BEGIN_FILLED);
+                for i in 1..=steps {
+                    sink.AddLine(sample(i));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                let _ = sink.Close();
+                self.brush.SetColor(&color(rgb, base_alpha * mult));
+                self.ctx
+                    .DrawGeometry(&path, &self.brush, thick, Some(&self.round_stroke));
+            }
+        }
+    }
+
     pub fn active_media_rgb(&self) -> u32 {
         self.album_accent.unwrap_or(0x60A5FA)
     }
@@ -898,6 +1017,37 @@ impl Graphics {
                 DWRITE_TEXT_ALIGNMENT_LEADING
             },
         );
+    }
+
+    /// Draws text with an optional smooth scale anchored around the rectangle center.
+    pub fn text_scaled(
+        &self,
+        text: &str,
+        rect: Rect,
+        font: Font,
+        fill: D2D1_COLOR_F,
+        center: bool,
+        scale: f32,
+    ) {
+        if (scale - 1.0).abs() < 0.005 {
+            self.text(text, rect, font, fill, center);
+            return;
+        }
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        let mut prior = Matrix3x2::default();
+        unsafe { self.ctx.GetTransform(&mut prior) };
+        let scaled = Matrix3x2 {
+            M11: prior.M11 * scale,
+            M12: prior.M12 * scale,
+            M21: prior.M21 * scale,
+            M22: prior.M22 * scale,
+            M31: prior.M31 + prior.M11 * (cx * (1.0 - scale)) + prior.M21 * (cy * (1.0 - scale)),
+            M32: prior.M32 + prior.M12 * (cx * (1.0 - scale)) + prior.M22 * (cy * (1.0 - scale)),
+        };
+        unsafe { self.ctx.SetTransform(&scaled) };
+        self.text(text, rect, font, fill, center);
+        unsafe { self.ctx.SetTransform(&prior) };
     }
     pub fn text_right(&self, text: &str, rect: Rect, font: Font, fill: D2D1_COLOR_F) {
         self.text_aligned(text, rect, font, fill, DWRITE_TEXT_ALIGNMENT_TRAILING);

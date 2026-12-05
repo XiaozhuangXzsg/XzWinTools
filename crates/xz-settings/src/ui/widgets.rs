@@ -1,8 +1,12 @@
 use iced::{
-    advanced::{layout, renderer, widget::Tree, Layout, Widget},
+    advanced::{
+        layout, renderer,
+        widget::{tree, Tree},
+        Clipboard, Layout, Shell, Widget,
+    },
     alignment::{Horizontal, Vertical},
-    border, gradient, mouse,
-    widget::{button, column, container, horizontal_space, mouse_area, row, slider, stack, text},
+    border, event, gradient, mouse,
+    widget::{button, column, container, horizontal_space, mouse_area, row, slider, text},
     Alignment, Background, Border, Color, Element, Gradient, Length, Padding, Point, Radians,
     Rectangle, Shadow, Size, Theme,
 };
@@ -421,44 +425,212 @@ pub fn toggle_row<'a, M: Clone + 'a>(
     .into()
 }
 
-#[derive(Clone, Copy)]
-struct SegmentedQuad {
+#[derive(Clone, Copy, Debug, Default)]
+struct SegmentedDragState {
+    pressed: bool,
+    dragging: bool,
+    drag_pos: f32,
+    drag_vel: f32,
+    origin_x: f32,
+    last_x: f32,
+    last_emitted: Option<usize>,
+}
+
+struct DraggableSegmented<'a, M> {
     tokens: ThemeTokens,
-    count: usize,
+    messages: Vec<M>,
+    children: Vec<Element<'a, M>>,
     pos: f32,
     vel: f32,
 }
 
-impl<M, Renderer> Widget<M, Theme, Renderer> for SegmentedQuad
-where
-    Renderer: renderer::Renderer,
-{
+impl<M> DraggableSegmented<'_, M> {
+    fn slot_geometry(bounds: Rectangle, count: usize) -> (f32, f32) {
+        let pad = 3.0;
+        let slot_w = ((bounds.width - pad * 2.0) / count.max(1) as f32).max(1.0);
+        (pad, slot_w)
+    }
+
+    fn position_for_x(bounds: Rectangle, count: usize, x: f32) -> f32 {
+        let (pad, slot_w) = Self::slot_geometry(bounds, count);
+        let max_idx = count.saturating_sub(1) as f32;
+        (((x - bounds.x - pad) / slot_w) - 0.5).clamp(0.0, max_idx)
+    }
+
+    fn click_index_for_x(bounds: Rectangle, count: usize, x: f32) -> usize {
+        let (pad, slot_w) = Self::slot_geometry(bounds, count);
+        let raw = ((x - bounds.x - pad) / slot_w).floor() as isize;
+        raw.clamp(0, count.saturating_sub(1) as isize) as usize
+    }
+}
+
+impl<M: Clone + 'static> Widget<M, Theme, iced::Renderer> for DraggableSegmented<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<SegmentedDragState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(SegmentedDragState::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.children.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.children);
+    }
+
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fill)
+        Size::new(Length::Fill, Length::Fixed(34.0))
     }
 
     fn layout(
         &self,
-        _tree: &mut Tree,
-        _renderer: &Renderer,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        layout::Node::new(limits.resolve(Length::Fill, Length::Fill, Size::ZERO))
+        let size = limits.resolve(Length::Fill, Length::Fixed(34.0), Size::ZERO);
+        let count = self.children.len().max(1);
+        let pad = 3.0;
+        let slot_w = ((size.width - pad * 2.0) / count as f32).max(1.0);
+        let slot_h = (size.height - pad * 2.0).max(1.0);
+        let child_limits =
+            layout::Limits::new(Size::new(slot_w, slot_h), Size::new(slot_w, slot_h));
+
+        let nodes = self
+            .children
+            .iter()
+            .zip(tree.children.iter_mut())
+            .enumerate()
+            .map(|(i, (child, child_tree))| {
+                child
+                    .as_widget()
+                    .layout(child_tree, renderer, &child_limits)
+                    .move_to(Point::new(pad + i as f32 * slot_w, pad))
+            })
+            .collect();
+
+        layout::Node::with_children(size, nodes)
+    }
+
+    fn on_event(
+        &mut self,
+        tree: &mut Tree,
+        event: iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        _viewport: &Rectangle,
+    ) -> event::Status {
+        let bounds = layout.bounds();
+        let count = self.messages.len();
+        if count == 0 {
+            return event::Status::Ignored;
+        }
+        let state = tree.state.downcast_mut::<SegmentedDragState>();
+        let (_, slot_w) = Self::slot_geometry(bounds, count);
+
+        match event {
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if let Some(p) = cursor.position_in(bounds) {
+                    let abs_x = bounds.x + p.x;
+                    state.pressed = true;
+                    state.dragging = false;
+                    state.origin_x = abs_x;
+                    state.last_x = abs_x;
+                    state.drag_pos = self.pos;
+                    state.drag_vel = 0.0;
+                    state.last_emitted = None;
+                    return event::Status::Captured;
+                }
+            }
+            iced::Event::Mouse(mouse::Event::CursorMoved { position }) if state.pressed => {
+                if !state.dragging && (position.x - state.origin_x).abs() >= 3.0 {
+                    state.dragging = true;
+                }
+                if state.dragging {
+                    let next_pos = Self::position_for_x(bounds, count, position.x);
+                    let delta_slots = (position.x - state.last_x) / slot_w;
+                    state.drag_vel =
+                        (state.drag_vel * 0.55 + delta_slots * 14.0).clamp(-18.0, 18.0);
+                    state.drag_pos = next_pos;
+                    state.last_x = position.x;
+                    let target_idx = (next_pos.round() as usize).min(count - 1);
+                    if state.last_emitted != Some(target_idx) {
+                        state.last_emitted = Some(target_idx);
+                        shell.publish(self.messages[target_idx].clone());
+                    }
+                }
+                return event::Status::Captured;
+            }
+            iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                if state.pressed =>
+            {
+                let release_x = cursor.position().map_or(state.last_x, |p| p.x);
+                let target_idx = if state.dragging {
+                    (Self::position_for_x(bounds, count, release_x).round() as usize).min(count - 1)
+                } else {
+                    Self::click_index_for_x(bounds, count, release_x)
+                };
+                let already_sent = state.dragging && state.last_emitted == Some(target_idx);
+                state.pressed = false;
+                state.dragging = false;
+                state.drag_vel = 0.0;
+                state.last_emitted = None;
+                if !already_sent {
+                    shell.publish(self.messages[target_idx].clone());
+                }
+                return event::Status::Captured;
+            }
+            _ => {}
+        }
+        event::Status::Ignored
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<SegmentedDragState>();
+        if state.dragging {
+            mouse::Interaction::Grabbing
+        } else if cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
     }
 
     fn draw(
         &self,
-        _tree: &Tree,
-        renderer: &mut Renderer,
-        _theme: &Theme,
-        _style: &renderer::Style,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
         layout: Layout<'_>,
-        _cursor: mouse::Cursor,
-        _viewport: &Rectangle,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
     ) {
+        use iced::advanced::Renderer as _;
+
         let bounds = layout.bounds();
         let w = bounds.width;
         let h = bounds.height;
+        let state = tree.state.downcast_ref::<SegmentedDragState>();
+        let (pos, vel) = if state.dragging {
+            (state.drag_pos, state.drag_vel)
+        } else {
+            (self.pos, self.vel)
+        };
+
         renderer.fill_quad(
             renderer::Quad {
                 bounds,
@@ -476,11 +648,11 @@ where
             Background::Color(self.tokens.nested_bg),
         );
 
-        let n = self.count.max(1) as f32;
+        let n = self.children.len().max(1) as f32;
         let pad = 3.0;
         let slot_w = ((w - pad * 2.0) / n).max(4.0);
-        let stretch = (self.vel.abs() * 0.45).min(6.0);
-        let x = bounds.x + (pad + self.pos * slot_w - stretch * 0.5).clamp(pad, w - pad - slot_w);
+        let stretch = (vel.abs() * 0.55).min(8.0) + if state.dragging { 2.0 } else { 0.0 };
+        let x = bounds.x + (pad + pos * slot_w - stretch * 0.5).clamp(pad, w - pad - slot_w);
         let pill_w = (slot_w + stretch).min((w - pad * 2.0).max(4.0));
         let pill_h = (h - pad * 2.0).max(4.0);
         let pill_bounds = Rectangle::new(Point::new(x, bounds.y + pad), Size::new(pill_w, pill_h));
@@ -488,20 +660,41 @@ where
             renderer::Quad {
                 bounds: pill_bounds,
                 border: Border {
-                    color: if self.tokens.is_liquid {
+                    color: if self.tokens.is_liquid || state.dragging {
                         self.tokens.active_border
                     } else {
                         Color::TRANSPARENT
                     },
-                    width: if self.tokens.is_liquid { 0.85 } else { 0.0 },
+                    width: if self.tokens.is_liquid || state.dragging {
+                        0.85
+                    } else {
+                        0.0
+                    },
                     radius: border::radius((self.tokens.control_radius - 2.0).max(4.0)),
                 },
                 shadow: Shadow::default(),
             },
             Background::Color(self.tokens.nav_active_bg),
         );
-        if self.tokens.is_liquid {
+        if self.tokens.is_liquid || state.dragging {
             draw_pill_glint(renderer, pill_bounds, self.tokens.glass_top_rim);
+        }
+
+        for ((child, child_tree), child_layout) in self
+            .children
+            .iter()
+            .zip(tree.children.iter())
+            .zip(layout.children())
+        {
+            child.as_widget().draw(
+                child_tree,
+                renderer,
+                theme,
+                style,
+                child_layout,
+                cursor,
+                viewport,
+            );
         }
     }
 }
@@ -524,65 +717,50 @@ fn draw_pill_glint(renderer: &mut impl renderer::Renderer, bounds: Rectangle, co
     );
 }
 
-pub fn segmented_control<'a, M: Clone + 'a>(
+pub fn segmented_control<'a, M: Clone + 'static>(
     tokens: ThemeTokens,
     items: Vec<(&'a str, bool, M)>,
     spring_pos: f32,
     spring_vel: f32,
 ) -> Element<'a, M> {
-    let count = items.len().max(1);
-    let mut buttons = row![].spacing(0).width(Length::Fill).height(Length::Fill);
+    let mut messages = Vec::with_capacity(items.len());
+    let mut children = Vec::with_capacity(items.len());
     for (label, active, msg) in items {
-        buttons = buttons.push(
-            button(
-                container(
-                    text(label)
-                        .size(12)
-                        .line_height(text::LineHeight::Relative(1.0))
-                        .align_x(Horizontal::Center)
-                        .align_y(Vertical::Center)
-                        .color(if active {
-                            tokens.text_primary
-                        } else {
-                            tokens.text_secondary
-                        }),
-                )
-                .padding(Padding {
-                    top: 1.0,
-                    right: 0.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                })
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill),
+        messages.push(msg);
+        children.push(
+            container(
+                text(label)
+                    .size(12)
+                    .line_height(text::LineHeight::Relative(1.0))
+                    .align_x(Horizontal::Center)
+                    .align_y(Vertical::Center)
+                    .color(if active {
+                        tokens.text_primary
+                    } else {
+                        tokens.text_secondary
+                    }),
             )
-            .width(Length::FillPortion(1))
-            .height(Length::Fill)
-            .padding(0)
-            .style(|_, _| button::Style {
-                background: None,
-                text_color: Color::TRANSPARENT,
-                border: Border::default(),
-                ..Default::default()
+            .padding(Padding {
+                top: 1.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
             })
-            .on_press(msg),
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into(),
         );
     }
 
-    stack![
-        Element::new(SegmentedQuad {
-            tokens,
-            count,
-            pos: spring_pos,
-            vel: spring_vel,
-        }),
-        buttons,
-    ]
-    .width(Length::Fill)
-    .height(Length::Fixed(34.0))
-    .into()
+    Element::new(DraggableSegmented {
+        tokens,
+        messages,
+        children,
+        pos: spring_pos,
+        vel: spring_vel,
+    })
 }
 
 #[derive(Clone, Copy)]

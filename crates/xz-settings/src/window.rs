@@ -129,6 +129,9 @@ pub enum Message {
     SetIslandStyle(IslandStyle),
     SetMediaVisualEffect(MediaVisualEffect),
     MediaBeatIntensityChanged(f32),
+    TogglePeekPinned(bool),
+    ToggleSmartImmersiveLyrics(bool),
+    ToggleWheelResizeIsland(bool),
     ToggleLiquidMotion(bool),
     ToggleWheelCycle(bool),
     TogglePeekOnActivity(bool),
@@ -280,6 +283,11 @@ impl SettingsApp {
         self.motion.sync_toggle("bold_text", p.bold_text);
         self.motion
             .sync_toggle("glass_glint", p.glass_specular_glint);
+        self.motion.sync_toggle("peek_pinned", p.peek_pinned);
+        self.motion
+            .sync_toggle("smart_immersive_lyrics", p.smart_immersive_lyrics);
+        self.motion
+            .sync_toggle("wheel_resize_island", p.wheel_resize_island);
         self.motion
             .sync_toggle("liquid_motion", p.enable_liquid_motion);
         self.motion.sync_toggle("wheel_cycle", p.enable_wheel_cycle);
@@ -304,6 +312,9 @@ impl SettingsApp {
             "autostart",
             "island_visible",
             "bold_text",
+            "peek_pinned",
+            "smart_immersive_lyrics",
+            "wheel_resize_island",
             "liquid_motion",
             "glass_glint",
             "wheel_cycle",
@@ -606,6 +617,18 @@ impl SettingsApp {
             }
             Message::MediaBeatIntensityChanged(v) => {
                 self.config.personalization.media_beat_intensity = (v * 100.0).round() / 100.0;
+                self.persist_and_broadcast();
+            }
+            Message::TogglePeekPinned(v) => {
+                self.config.personalization.peek_pinned = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleSmartImmersiveLyrics(v) => {
+                self.config.personalization.smart_immersive_lyrics = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleWheelResizeIsland(v) => {
+                self.config.personalization.wheel_resize_island = v;
                 self.persist_and_broadcast();
             }
             Message::ToggleLiquidMotion(v) => {
@@ -949,7 +972,7 @@ impl SettingsApp {
                         .size(14.0)
                         .color(tokens.text_primary),
                     container(
-                        text("v2.7")
+                        text("v2.8")
                             .size(10.0)
                             .line_height(text::LineHeight::Relative(1.0))
                             .color(tokens.accent_bright),
@@ -1711,7 +1734,7 @@ impl SettingsApp {
             heading(
                 tokens,
                 "个性化与外观",
-                "v2.7 极简单色交互、双形态拖拽切换、MediaDeck 媒体中枢与光学玻璃材质"
+                "v2.8 极简单色交互、可拖动液态控件、MediaDeck 声枢与 QQ 音乐 / 网易云沉浸歌词"
             ),
             style_controls,
             preview_card,
@@ -1747,23 +1770,26 @@ impl SettingsApp {
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
-                    row![
-                        text("媒体中枢视觉特效").size(12.5).color(tokens.text_secondary),
+                    column![
+                        text("媒体中枢视觉特效（支持横向拖动或点击切换 6 种动感样式）")
+                            .size(12.5)
+                            .color(tokens.text_secondary),
                         container(segmented_control(
                             tokens,
                             vec![
-                                ("专辑轮廓光", p.media_visual_effect == MediaVisualEffect::AlbumContour, Message::SetMediaVisualEffect(MediaVisualEffect::AlbumContour)),
+                                ("专辑轮廓", p.media_visual_effect == MediaVisualEffect::AlbumContour, Message::SetMediaVisualEffect(MediaVisualEffect::AlbumContour)),
                                 ("极光波浪", p.media_visual_effect == MediaVisualEffect::AuroraWave, Message::SetMediaVisualEffect(MediaVisualEffect::AuroraWave)),
+                                ("频谱律动", p.media_visual_effect == MediaVisualEffect::SpectrumBars, Message::SetMediaVisualEffect(MediaVisualEffect::SpectrumBars)),
+                                ("同心声波", p.media_visual_effect == MediaVisualEffect::PulseRings, Message::SetMediaVisualEffect(MediaVisualEffect::PulseRings)),
+                                ("丝绸光带", p.media_visual_effect == MediaVisualEffect::SilkRibbon, Message::SetMediaVisualEffect(MediaVisualEffect::SilkRibbon)),
                                 ("极简纯净", p.media_visual_effect == MediaVisualEffect::Minimal, Message::SetMediaVisualEffect(MediaVisualEffect::Minimal)),
                             ],
                             self.media_fx_seg.value,
                             self.media_fx_seg.velocity,
                         ))
-                        .width(Length::Fixed(316.0)),
-                        horizontal_space(),
+                        .width(Length::Fill),
                     ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
+                    .spacing(8),
                     thin_slider_row(
                         tokens,
                         "WASAPI 音频律动响应强度",
@@ -1954,6 +1980,30 @@ impl SettingsApp {
                     grouped_well(
                         tokens,
                         column![
+                            self.toggle_item(
+                                tokens,
+                                "peek_pinned",
+                                "普通刘海常驻固定（悬停右端隐形微图钉 / 中键一键切换）",
+                                "开启后离开普通刘海也不缩回隐藏细边；展开顶栏右键可直退至此常驻态",
+                                p.peek_pinned,
+                                Message::TogglePeekPinned,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "smart_immersive_lyrics",
+                                "智能识别 QQ 音乐 / 网易云沉浸式歌词胶囊",
+                                "播放音乐软件时自动切换左封面·中歌词·右极简三键，悬停右键可随时换回微模块",
+                                p.smart_immersive_lyrics,
+                                Message::ToggleSmartImmersiveLyrics,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "wheel_resize_island",
+                                "鼠标悬停灵动岛区域支持滚轮展开 / 缩小",
+                                "向下滚轮逐级展开、向上滚轮缩小；展开页内通知/剪贴板/设备列表优先滚动列表",
+                                p.wheel_resize_island,
+                                Message::ToggleWheelResizeIsland,
+                            ),
                             self.toggle_item(
                                 tokens,
                                 "liquid_motion",
@@ -2758,10 +2808,10 @@ fn media_fx_index(effect: MediaVisualEffect) -> f32 {
     match effect {
         MediaVisualEffect::AlbumContour => 0.0,
         MediaVisualEffect::AuroraWave => 1.0,
-        MediaVisualEffect::SpectrumBars
-        | MediaVisualEffect::PulseRings
-        | MediaVisualEffect::SilkRibbon
-        | MediaVisualEffect::Minimal => 2.0,
+        MediaVisualEffect::SpectrumBars => 2.0,
+        MediaVisualEffect::PulseRings => 3.0,
+        MediaVisualEffect::SilkRibbon => 4.0,
+        MediaVisualEffect::Minimal => 5.0,
     }
 }
 

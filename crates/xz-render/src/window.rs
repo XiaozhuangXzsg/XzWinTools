@@ -1497,7 +1497,21 @@ impl Interaction {
                     }
                 }
             }
-            Event::Click(..) if s.state != NotchState::ExpandedPanel => {
+            Event::Click(x, y) if s.state != NotchState::ExpandedPanel => {
+                let (lx, ly) = (x as f32 / pos.scale(), y as f32 / pos.scale());
+                if let Some(hit) = self.hits.iter().find(|hit| {
+                    matches!(hit.action, Action::TogglePeekPin | Action::Media(_))
+                        && hit.rect.contains(lx, ly)
+                }) {
+                    match &hit.action {
+                        Action::TogglePeekPin => {
+                            self.leave = None;
+                            return Effect::TogglePeekPin(!s.config.personalization.peek_pinned);
+                        }
+                        Action::Media(cmd) => return Effect::Media(*cmd),
+                        _ => {}
+                    }
+                }
                 s.state = NotchState::ExpandedPanel;
                 self.hover.since = None;
                 self.page = 0;
@@ -1536,6 +1550,9 @@ impl Interaction {
                             }
                             self.lyrics_blend.target = if self.lyrics_mode { 100. } else { 0. };
                             self.hits.clear();
+                        }
+                        Action::TogglePeekPin => {
+                            return Effect::TogglePeekPin(!s.config.personalization.peek_pinned);
                         }
                         Action::ToggleAudioOutputs => {
                             self.audio_pane = !self.audio_pane;
@@ -1591,6 +1608,9 @@ impl Interaction {
                             return Effect::Media(MediaCommand::Seek(
                                 f64::from(fraction) * s.media.duration_sec,
                             ));
+                        }
+                        Action::SeekTo(seconds) => {
+                            return Effect::Media(MediaCommand::Seek(*seconds));
                         }
                         Action::ToggleHover => s.toggles.hover_expand = !s.toggles.hover_expand,
                         Action::ToggleClickThrough => {
@@ -2480,9 +2500,10 @@ pub(crate) fn run(
                 let (snapshot, artwork) = {
                     let s = runtime_lock(&runtime)?;
                     let show_art = (frame.state == NotchState::HoverPeek
-                        && s.config.personalization.peek_bar.items.iter().any(|item| {
-                            item.enabled && item.kind == xz_core::PeekModuleKind::MiniMedia
-                        }))
+                        && (frame.immersive_music
+                            || s.config.personalization.peek_bar.items.iter().any(|item| {
+                                item.enabled && item.kind == xz_core::PeekModuleKind::MiniMedia
+                            })))
                         || (frame.state == NotchState::ExpandedPanel
                             && (s.active_tab == NotchTab::Home || frame.lyrics_blend > 0.));
                     let artwork = (show_art && g.artwork_changed(&s.media.thumbnail_bytes))
@@ -3057,13 +3078,13 @@ mod tests {
 
         let expanded = renderer::MediaControls::new(Rect::xywh(14., 52., 260., 192.), true);
         expanded.push_hits(&mut ui.hits, true);
-        assert!(matches!(click(&mut ui, 244, 204), Effect::Mute));
+        assert!(matches!(click(&mut ui, 222, 232), Effect::Mute));
         assert!(ui.lyrics_mode);
         assert!(matches!(
-            click(&mut ui, 76, 204),
+            click(&mut ui, 118, 232),
             Effect::Media(MediaCommand::SetSleepTimer(Some(900)))
         ));
-        assert!(matches!(click(&mut ui, 210, 204), Effect::None));
+        assert!(matches!(click(&mut ui, 170, 232), Effect::None));
         assert!(ui.audio_pane);
         expanded.push_hits(&mut ui.hits, true);
         assert!(matches!(click(&mut ui, 54, 85), Effect::None));

@@ -4,6 +4,24 @@
 
 ---
 
+## 当前里程碑状态：v2.8 Stitch 美学升级、6 样式 MediaDeck、Apple 弹簧歌词、沉浸听歌胶囊、滚轮缩放与可拖动分段控件已交付
+
+- **Batch 0（Stitch MCP + UI/UX Pro Max 视觉基准）**：
+  - 通过 Stitch MCP 生成 `XzIsland Native v2.8 Showcase`（Project `16362539813304980644` / Design System `assets/6566062164326310017` / Screen `4c532123c3614920b6520543b757da1c`），导出并检视参考图 [stitch-v28-showcase.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/stitch-v28-showcase.png)，规范写入 [docs/DESIGN.md](file:///d:/Project/XzWinTools/docs/DESIGN.md) 第 11 节。
+- **Batch 1–3 核心与 UI 交付（`crates/xz-core`, `crates/xz-bridges`, `crates/xz-app`, `crates/xz-render`, `crates/xz-settings`）**：
+  1. **MediaDeck 左侧自适应宽裕布局 & 6 种音频动效（`dcomp.rs`, `renderer.rs`）**：左侧栏自适应 `split = (width * 0.48).clamp(256., 340.)`，拆分为居中 3 键播控行 + 独立 4 图标工具条；智能识别音乐播放器（仅音乐应用显示歌手，浏览器/视频隐藏歌手前缀）；新增 `media_spectrum_bars`、`media_pulse_rings`、`media_silk_ribbon` 与 6 档 `MediaVisualEffect` 全覆盖；支持进度条按住拖动实时预览 + 精确 Seek（`SeekDrag` / `Action::SeekTo`）。
+  2. **胶囊上角裁剪修复、右键/中键/滚轮与微弱固定机制（`window.rs`, `renderer.rs`, `config.rs`, `frame_pacer.rs`）**：`Host::region` 采用邻接扫描线并集 `region_row_span` 消除胶囊左上/右上角缺口；展开态顶栏空白右键返回可见普通态、各子视图空白右键逐层回退；新增右上角微弱图钉（`Action::TogglePeekPin`）+ 中键切换 `peek_pinned`（锁定后底部保留 `12×2px` 微小指示点）；悬停滚轮展开/缩回（`wheel_resize_island`，可滚动子页面内优先滚动内容）；音频设备页支持垂直按住拖拽与滚轮选择。
+  3. **QQ 音乐 / 网易云智能沉浸歌词胶囊 & Apple 弹簧歌词页（`state.rs`, `system.rs`, `lyrics.rs`, `dcomp.rs`, `renderer.rs`）**：`is_music_player_source` + `clean_media_metadata` 识别并清洗后缀；`FramePacer::compute_budget_for_surface` 与系统桥接在胶囊/固定条保持 `1 Hz` 空闲、播放时 `15–60 Hz` 实时刷新；`HoverPeek` 沉浸听歌态显示 `26×26` 封面 + 居中实时歌词 + 右侧 3 个极简播控图标（可直接点击）；`ExpandedPanel` 歌词采用 7 行 `lyric_scroll`（`210.0 / 0.78`）+ `lyric_pop` + `text_scaled` 连续弹簧分层滚动并支持点击跳转。
+  4. **托盘退出联动关闭设置窗口 & 设置中心可拖动分段控件（`environment.rs`, `xz-app/main.rs`, `xz-settings/src/ui/widgets.rs`, `xz-settings/src/window.rs`）**：`on_exit` 与主循环收尾调用 `close_window_by_title("XzIsland 设置中心")` 投递 `WM_CLOSE`；设置中心新增自定义 `DraggableSegmented` 控件，支持全部 8 组横向分段条与 6 档视觉特效栏按住水平滑动选择，并暴露 `peek_pinned`、`smart_immersive_lyrics`、`wheel_resize_island` 开关。
+
+- **v2.8 全仓实测验证记录（最终代码态）**：
+  - `cargo --offline fmt --check` 与 `cargo clippy --offline --workspace --all-targets -- -D warnings`：通过（0 警告）
+  - `cargo test --offline --workspace`：**81 passed, 0 failed, 1 ignored**（`xz-bridges` 17、`xz-core` 29、`xz-plugins` 2、`xz-render` 30 + 1 ignored、`xz-settings` 3、`xz-app` 0）
+  - `composition_window_presents_handles_clicks_and_returns_to_idle`：通过（`Notch dormant: 0.000%`、`Capsule dormant: 0.781%` 单逻辑核 / `0.024%` 全核）
+  - Release 构建与 CLI 冒烟：`target\release\xz-island.exe` 体积 **`12,358,144 bytes` (`11.79 MB`)**，`--check-config` 与 `--print-prompt mcp` 退出码 `0`
+  - `cua-driver` 真机设置中心验证：[verify-settings-v28-init.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v28-init.png)、[verify-settings-v28-dragged.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v28-dragged.png)、[verify-settings-v28-toggles.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v28-toggles.png)（水平拖动实测切换 `贴顶刘海 -> 悬浮胶囊`、`专辑轮廓 -> 同心声波`、`WASAPI 205%`；内存 `WorkingSet64` `15.6–33.3 MB`；`Alt+F4` 关闭 `"XzIsland 设置中心"` 后进程数归 `0`）。
+  - *待物理屏幕确认项*：主岛因 `WDA_EXCLUDEFROMCAPTURE` 被截屏屏蔽，真机上的主岛胶囊上角/沉浸歌词视觉、QQ 音乐与网易云实际播放识别、滚轮缩放与右键/中键交互手感及托盘退出实机联动关闭需由用户在物理桌面确认。
+
 ## v2.8 Batch 1（feat/core）
 
 - `PersonalizationConfig` 新增 `peek_pinned`、`smart_immersive_lyrics`、`wheel_resize_island`，旧 TOML 默认分别为 false、true、true。`MediaVisualEffect` 新增 `SpectrumBars`、`PulseRings`、`SilkRibbon`，Batch 1 暂用极简渲染，具体图形由 Batch 2 接入。
