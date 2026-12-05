@@ -264,6 +264,12 @@ pub struct PersonalizationConfig {
     pub enable_liquid_motion: bool,
     #[serde(default = "default_true")]
     pub enable_online_lyrics: bool,
+    #[serde(default)]
+    pub peek_pinned: bool,
+    #[serde(default = "default_true")]
+    pub smart_immersive_lyrics: bool,
+    #[serde(default = "default_true")]
+    pub wheel_resize_island: bool,
     pub dormant_width: f32,
     pub dormant_height: f32,
     pub hover_width: f32,
@@ -309,6 +315,9 @@ pub enum MediaVisualEffect {
     #[default]
     AlbumContour,
     AuroraWave,
+    SpectrumBars,
+    PulseRings,
+    SilkRibbon,
     Minimal,
 }
 
@@ -352,6 +361,9 @@ impl Default for PersonalizationConfig {
             blur_downscale: default_blur_downscale(),
             enable_liquid_motion: default_liquid_motion(),
             enable_online_lyrics: default_true(),
+            peek_pinned: false,
+            smart_immersive_lyrics: true,
+            wheel_resize_island: true,
             dormant_width: default_island_width(),
             dormant_height: 6.0,
             hover_width: default_island_width(),
@@ -590,7 +602,7 @@ fn v24_preferences_round_trip_through_toml() {
 
 #[cfg(test)]
 #[test]
-fn v27_media_preferences_migrate_and_round_trip() {
+fn v28_media_preferences_migrate_and_round_trip() {
     let mut config: AppConfig = toml::from_str("[personalization]\n").unwrap();
     let defaults = &config.personalization;
     assert_eq!(defaults.island_style, IslandStyle::Notch);
@@ -600,6 +612,10 @@ fn v27_media_preferences_migrate_and_round_trip() {
     );
     assert_eq!(defaults.media_beat_intensity, 1.0);
 
+    assert!(!defaults.peek_pinned);
+    assert!(defaults.smart_immersive_lyrics);
+    assert!(defaults.wheel_resize_island);
+
     for (style, style_name) in [
         (IslandStyle::Notch, "notch"),
         (IslandStyle::Capsule, "capsule"),
@@ -607,11 +623,17 @@ fn v27_media_preferences_migrate_and_round_trip() {
         for (effect, effect_name) in [
             (MediaVisualEffect::AlbumContour, "album-contour"),
             (MediaVisualEffect::AuroraWave, "aurora-wave"),
+            (MediaVisualEffect::SpectrumBars, "spectrum-bars"),
+            (MediaVisualEffect::PulseRings, "pulse-rings"),
+            (MediaVisualEffect::SilkRibbon, "silk-ribbon"),
             (MediaVisualEffect::Minimal, "minimal"),
         ] {
             config.personalization.island_style = style;
             config.personalization.media_visual_effect = effect;
             config.personalization.media_beat_intensity = 2.25;
+            config.personalization.peek_pinned = style == IslandStyle::Capsule;
+            config.personalization.smart_immersive_lyrics = style == IslandStyle::Notch;
+            config.personalization.wheel_resize_island = style == IslandStyle::Notch;
             let encoded = toml::to_string(&config).unwrap();
             assert!(encoded.contains(&format!("island_style = \"{style_name}\"")));
             assert!(encoded.contains(&format!("media_visual_effect = \"{effect_name}\"")));

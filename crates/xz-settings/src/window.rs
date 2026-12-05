@@ -2758,7 +2758,10 @@ fn media_fx_index(effect: MediaVisualEffect) -> f32 {
     match effect {
         MediaVisualEffect::AlbumContour => 0.0,
         MediaVisualEffect::AuroraWave => 1.0,
-        MediaVisualEffect::Minimal => 2.0,
+        MediaVisualEffect::SpectrumBars
+        | MediaVisualEffect::PulseRings
+        | MediaVisualEffect::SilkRibbon
+        | MediaVisualEffect::Minimal => 2.0,
     }
 }
 

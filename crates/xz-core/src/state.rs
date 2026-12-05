@@ -548,3 +548,136 @@ mod tests {
         assert_eq!(anim.pulse.value, 0.0);
     }
 }
+
+const MUSIC_PLAYER_NAMES: &[&str] = &[
+    "qqmusic",
+    "cloudmusic",
+    "netease",
+    "kugou",
+    "kuwo",
+    "sodamusic",
+    "spotify",
+    "applemusic",
+    "itunes",
+    "lx-music",
+    "foobar2000",
+    "musicbee",
+    "yesplaymusic",
+    "aimp",
+    "listen1",
+];
+const NON_MUSIC_SOURCES: &[&str] = &[
+    "chrome",
+    "msedge",
+    "firefox",
+    "brave",
+    "opera",
+    "vivaldi",
+    "bilibili",
+    "potplayer",
+    "vlc",
+    "mpv",
+    "movies",
+    "video",
+    "mpc-hc",
+    "mpc-be",
+    "iina",
+    "kodi",
+];
+
+pub fn is_music_player_source(source_app: &str) -> bool {
+    let source = source_app.to_lowercase();
+    let arc = source
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == "arc");
+    !arc && !NON_MUSIC_SOURCES.iter().any(|name| source.contains(name))
+        && (source.contains("music") || MUSIC_PLAYER_NAMES.iter().any(|name| source.contains(name)))
+}
+
+pub fn clean_media_metadata(title: &str, artist: &str, source_app: &str) -> (String, String) {
+    fn strip_player_suffix(value: &str) -> &str {
+        let mut value = value.trim();
+        while let Some((text, suffix)) = value.rsplit_once(" - ") {
+            if !matches!(
+                suffix.to_ascii_lowercase().as_str(),
+                "qq音乐" | "网易云音乐" | "酷狗音乐" | "spotify"
+            ) {
+                break;
+            }
+            value = text.trim_end();
+        }
+        value
+    }
+
+    let title = strip_player_suffix(title);
+    let artist = strip_player_suffix(artist);
+    let label = artist.to_lowercase();
+    let source = source_app.trim().to_lowercase();
+    let source_name = source.rsplit(['\\', '/', '!']).next().unwrap_or_default();
+    let source_name = source_name.strip_suffix(".exe").unwrap_or(source_name);
+    let placeholder = artist.eq_ignore_ascii_case(title)
+        || label == source
+        || label == source_name
+        || [".exe", "qqmusic", "cloudmusic", "chrome", "msedge"]
+            .iter()
+            .any(|name| label.contains(name))
+        || ["qq音乐", "网易云音乐", "酷狗音乐", "spotify"].contains(&label.as_str())
+        || MUSIC_PLAYER_NAMES.contains(&label.as_str());
+    (
+        title.to_owned(),
+        if placeholder {
+            String::new()
+        } else {
+            artist.to_owned()
+        },
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn identifies_dedicated_music_players_before_generic_music_sources() {
+    for source in [
+        "QQMusic.exe",
+        "SpotifyAB.SpotifyMusic",
+        "Apple Music",
+        "ArcadeMusic",
+        "foobar2000",
+    ] {
+        assert!(is_music_player_source(source), "{source}");
+    }
+    for source in [
+        "",
+        "chrome.exe - Spotify",
+        "MSEdge Music",
+        "Arc.exe",
+        "Arc Music",
+        "BilibiliMusic",
+        "VLC Music",
+        "mpv.exe",
+    ] {
+        assert!(!is_music_player_source(source), "{source}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cleans_music_suffixes_and_placeholder_artists() {
+    for (raw, artist) in [
+        (" Song - QQ音乐 ", "QQMusic.exe"),
+        ("Song - 网易云音乐", " CLOUDMUSIC "),
+        ("Song - 酷狗音乐", " song "),
+        ("Song - spotify", " chrome "),
+        ("Song", " msedge "),
+        ("Song", "  "),
+        ("Song", "SpotifyAB.SpotifyMusic"),
+    ] {
+        assert_eq!(
+            clean_media_metadata(raw, artist, "SpotifyAB.SpotifyMusic"),
+            ("Song".into(), String::new())
+        );
+    }
+    assert_eq!(
+        clean_media_metadata("Song - Spotify", "Artist - QQ音乐", "qqmusic"),
+        ("Song".into(), "Artist".into())
+    );
+}

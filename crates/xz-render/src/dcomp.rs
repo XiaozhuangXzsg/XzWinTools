@@ -730,6 +730,17 @@ impl Graphics {
         }
     }
 
+    pub fn with_clip(&self, rect: Rect, draw: impl FnOnce()) {
+        unsafe {
+            self.ctx
+                .PushAxisAlignedClip(&d2rect(rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        draw();
+        unsafe {
+            self.ctx.PopAxisAlignedClip();
+        }
+    }
+
     pub fn mask(&self, path: &ID2D1Geometry, opacity: f32) {
         unsafe {
             let mut layer = D2D1_LAYER_PARAMETERS1 {

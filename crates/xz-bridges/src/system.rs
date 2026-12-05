@@ -9,7 +9,7 @@ use sysinfo::{Networks, System};
 #[cfg(windows)]
 use crate::audio_devices::{enumerate_audio_outputs, set_default_audio_device, RenderMeter};
 #[cfg(windows)]
-use xz_core::{NotchState, RuntimeSnapshot, SystemSnapshot};
+use xz_core::{IslandStyle, NotchState, RuntimeSnapshot, SystemSnapshot};
 
 #[cfg(windows)]
 mod pdh;
@@ -62,7 +62,7 @@ pub fn start_system_worker(runtime: SharedRuntime) {
                 let Ok(snapshot) = runtime.lock() else {
                     break;
                 };
-                let awake = snapshot.state != NotchState::Dormant;
+                let awake = telemetry_awake(&snapshot);
                 drop(snapshot);
                 if awake {
                     Some(optional_sample(&mut pdh))
@@ -100,7 +100,7 @@ pub fn start_system_worker(runtime: SharedRuntime) {
             sample.on_battery = on_battery;
             sample.perf.process_memory_mb = memory;
             #[cfg(windows)]
-            if let Some(optional) = optional.filter(|_| sample.state != NotchState::Dormant) {
+            if let Some(optional) = optional.filter(|_| telemetry_awake(&sample)) {
                 sample.system.gpu_percent = optional.gpu_percent;
                 sample.system.gpu_vram_used_gb = optional.gpu_vram_used_gb;
                 sample.system.gpu_vram_total_gb = optional.gpu_vram_total_gb;
@@ -117,6 +117,12 @@ pub fn start_system_worker(runtime: SharedRuntime) {
             }
         }
     });
+}
+
+#[cfg(windows)]
+fn telemetry_awake(snapshot: &RuntimeSnapshot) -> bool {
+    let p = &snapshot.config.personalization;
+    snapshot.state != NotchState::Dormant || p.island_style == IslandStyle::Capsule || p.peek_pinned
 }
 
 #[cfg(windows)]
@@ -141,7 +147,7 @@ impl OutputSample {
             let Ok(snapshot) = shared.lock() else {
                 return false;
             };
-            let awake = snapshot.state != NotchState::Dormant;
+            let awake = telemetry_awake(&snapshot);
             let playing = awake && snapshot.media.is_playing;
             let default_id = snapshot
                 .audio_outputs
@@ -188,12 +194,11 @@ impl OutputSample {
                 self.meter = Some(None);
             }
             if let Ok(mut snapshot) = shared.lock() {
-                snapshot.audio_peak =
-                    if snapshot.state != NotchState::Dormant && snapshot.media.is_playing {
-                        peak.and_then(Result::ok).unwrap_or_default()
-                    } else {
-                        0.0
-                    };
+                snapshot.audio_peak = if telemetry_awake(&snapshot) && snapshot.media.is_playing {
+                    peak.and_then(Result::ok).unwrap_or_default()
+                } else {
+                    0.0
+                };
             }
             drop(shared);
 
@@ -213,7 +218,7 @@ impl OutputSample {
 fn refresh_audio_outputs(runtime: &SharedRuntime, awake_only: bool) {
     if let Ok(outputs) = enumerate_audio_outputs() {
         if let Ok(mut snapshot) = runtime.lock() {
-            if !awake_only || snapshot.state != NotchState::Dormant {
+            if !awake_only || telemetry_awake(&snapshot) {
                 snapshot.audio_outputs = outputs;
             }
         }

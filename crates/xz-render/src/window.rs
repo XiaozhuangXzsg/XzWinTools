@@ -63,7 +63,9 @@ const GLOW_BREATH: Duration = Duration::from_millis(1200);
 enum Event {
     Wake(RenderWakeup),
     Display,
-    Wheel(i16),
+    Wheel(i16, i32, i32),
+    RightClick(i32, i32),
+    MiddleClick(i32, i32),
     Down(i32, i32, Instant),
     Click(i32, i32),
     Move(i32, i32, Instant),
@@ -145,6 +147,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
             queue(Event::Down(x, y, Instant::now()));
             LRESULT(0)
         }
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+            let (x, y) = coords();
+            queue(if message == WM_RBUTTONDOWN {
+                Event::RightClick(x, y)
+            } else {
+                Event::MiddleClick(x, y)
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP | WM_MBUTTONUP => LRESULT(0),
         WM_MOUSEMOVE if unsafe { GetCapture() } == hwnd => {
             let (x, y) = coords();
             queue(Event::Move(x, y, Instant::now()));
@@ -163,7 +175,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
             unsafe { DefWindowProcW(hwnd, message, wp, lp) }
         }
         WM_MOUSEWHEEL => {
-            queue(Event::Wheel((wp.0 >> 16) as i16));
+            let (x, y) = coords();
+            queue(Event::Wheel((wp.0 >> 16) as i16, x, y));
             LRESULT(0)
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
@@ -193,7 +206,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
     }
 }
 
-struct Shape {
+pub(crate) struct Shape {
     bounds: Rect,
     geom: NotchGeometry,
     tilt: f32,
@@ -206,7 +219,7 @@ impl Shape {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Placement {
+pub(crate) struct Placement {
     monitor: HMONITOR,
     x: i32,
     y: i32,
@@ -414,25 +427,18 @@ impl Host {
         // Pad the native window region for paint. Shape::contains still tests only the shell.
         let scale = position.scale();
         let pad = (SHELL_FEATHER_MARGIN * scale).ceil() as i32;
-        let height = ((shape.bounds.bottom * scale).ceil() as i32 + pad).min(position.height);
-        let edges = |row: i32| {
-            let (left, right) = horizontal_edges(
-                shape.bounds,
-                &shape.geom,
-                ((row - pad).max(0) as f32 / scale).clamp(shape.bounds.top, shape.bounds.bottom),
-                shape.tilt,
-            );
-            (
-                ((left * scale).floor() as i32 - pad).max(0),
-                ((right * scale).ceil() as i32 + pad).min(position.width),
-            )
-        };
-        let mut polygon = Vec::with_capacity(height as usize * 4);
-        for (rows, left_side) in [(0..height, true), (0..height, false)] {
+        let start_y = ((shape.bounds.top * scale).floor() as i32 - pad).max(0);
+        let end_y = ((shape.bounds.bottom * scale).ceil() as i32 + pad).min(position.height);
+        let mut polygon = Vec::with_capacity((end_y - start_y).max(0) as usize * 4);
+        for left_side in [true, false] {
             let mut previous = None;
-            for i in rows {
-                let row = if left_side { i } else { height - 1 - i };
-                let (left, right) = edges(row);
+            for i in start_y..end_y {
+                let row = if left_side {
+                    i
+                } else {
+                    end_y - 1 - (i - start_y)
+                };
+                let (left, right) = region_row_span(position, shape, row, pad);
                 let x = if left_side { left } else { right };
                 if previous != Some(x) {
                     let y = if left_side { row } else { row + 1 };
@@ -446,7 +452,7 @@ impl Host {
             if let Some(x) = previous {
                 polygon.push(POINT {
                     x,
-                    y: if left_side { height } else { 0 },
+                    y: if left_side { end_y } else { start_y },
                 });
             }
         }
@@ -457,6 +463,33 @@ impl Host {
             }
         }
     }
+}
+
+pub(crate) fn region_row_span(
+    position: Placement,
+    shape: &Shape,
+    row: i32,
+    pad: i32,
+) -> (i32, i32) {
+    let scale = position.scale();
+    let (left, right) = [row - pad, row, row + pad]
+        .into_iter()
+        .map(|r| {
+            horizontal_edges(
+                shape.bounds,
+                &shape.geom,
+                (r as f32 / scale).clamp(shape.bounds.top, shape.bounds.bottom),
+                shape.tilt,
+            )
+        })
+        .fold(
+            (f32::INFINITY, f32::NEG_INFINITY),
+            |(left, right), (l, r)| (left.min(l), right.max(r)),
+        );
+    (
+        ((left * scale).floor() as i32 - pad).clamp(0, position.width),
+        ((right * scale).ceil() as i32 + pad).clamp(0, position.width),
+    )
 }
 
 impl Drop for Host {
@@ -776,7 +809,27 @@ impl MorphDrag {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SurfaceDrag {
+    Seek(Rect),
+    Audio {
+        origin_y: f32,
+        scroll: f32,
+        row_height: f32,
+    },
+}
+
 struct Interaction {
+    surface_drag: Option<SurfaceDrag>,
+    seek_preview: SpringChannel,
+    audio_scroll: SpringChannel,
+    audio_drag_index: Option<usize>,
+    lyric_scroll: SpringChannel,
+    lyric_pop: SpringChannel,
+    lyric_index: Option<usize>,
+    immersive_override: Option<bool>,
+    immersive_track: (String, String, String),
+    suppress_hover: bool,
     pub lyrics_mode: bool,
     pub audio_pane: bool,
     tab_slide: SpringChannel,
@@ -953,6 +1006,16 @@ fn control_index(action: &Action, tiles: &[xz_core::QuickTileKind; 4]) -> Option
 impl Interaction {
     fn new() -> Self {
         Self {
+            surface_drag: None,
+            seek_preview: SpringChannel::new(0.),
+            audio_scroll: SpringChannel::new(0.),
+            audio_drag_index: None,
+            lyric_scroll: SpringChannel::new(0.),
+            lyric_pop: SpringChannel::new(0.),
+            lyric_index: None,
+            immersive_override: None,
+            immersive_track: Default::default(),
+            suppress_hover: false,
             lyrics_mode: false,
             audio_pane: false,
             tab_slide: SpringChannel::new(0.),
@@ -1046,6 +1109,7 @@ impl Interaction {
         s.active_tab = tab;
         self.page = 0;
         if tab != NotchTab::Home {
+            self.audio_pane = false;
             self.lyrics_mode = false;
             self.lyrics_blend.target = 0.;
         }
@@ -1068,6 +1132,8 @@ impl Interaction {
     }
 
     fn finish_press(&mut self, s: &mut RuntimeSnapshot) {
+        self.surface_drag = None;
+        self.audio_drag_index = None;
         self.tab_scrub = None;
         self.tracker = None;
         self.morph = None;
@@ -1101,15 +1167,22 @@ impl Interaction {
         sample.left_down = left_down;
         let outside_click = !inside && left_down && !self.left_down;
         self.left_down = left_down;
+        if !inside {
+            self.suppress_hover = false;
+        }
         if self.tracker.is_some() {
             self.leave = None;
             return s.state;
         }
         if s.state == NotchState::Dormant {
             self.leave = None;
-            let required = (inside && s.toggles.hover_expand && !s.toggles.focus_mode)
-                .then(|| sample.required_dwell(&s.config.display, p.hover_delay_ms))
-                .flatten();
+            if p.peek_pinned && p.island_style == IslandStyle::Notch {
+                return NotchState::HoverPeek;
+            }
+            let required =
+                (inside && !self.suppress_hover && s.toggles.hover_expand && !s.toggles.focus_mode)
+                    .then(|| sample.required_dwell(&s.config.display, p.hover_delay_ms))
+                    .flatten();
             if required.is_none() {
                 self.hover.since = None;
             } else if should_trigger_hover(
@@ -1118,7 +1191,13 @@ impl Interaction {
             ) {
                 return NotchState::HoverPeek;
             }
-        } else if !s.toggles.pinned && !inside {
+        } else if !inside
+            && !match s.state {
+                NotchState::HoverPeek => p.peek_pinned,
+                NotchState::ExpandedPanel => s.toggles.pinned,
+                NotchState::Dormant => false,
+            }
+        {
             let since = self.leave.get_or_insert(now);
             if outside_click
                 || now.duration_since(*since)
@@ -1133,6 +1212,59 @@ impl Interaction {
         s.state
     }
 
+    fn collapse_to_peek(&mut self, s: &mut RuntimeSnapshot) {
+        s.state = NotchState::HoverPeek;
+        self.leave = None;
+        self.hover.since = None;
+        self.hits.clear();
+    }
+
+    fn immersive_music(&mut self, s: &RuntimeSnapshot) -> bool {
+        let media = &s.media;
+        let smart = s.config.personalization.smart_immersive_lyrics
+            && media.is_playing
+            && xz_core::is_music_player_source(&media.source_app);
+        if self.immersive_override.is_some()
+            && (!smart
+                || (
+                    &self.immersive_track.0,
+                    &self.immersive_track.1,
+                    &self.immersive_track.2,
+                ) != (&media.title, &media.artist, &media.source_app))
+        {
+            self.immersive_override = None;
+        }
+        smart && self.immersive_override.unwrap_or(true)
+    }
+
+    fn update_lyrics(&mut self, s: &RuntimeSnapshot, visible: bool) {
+        let active = visible
+            .then(|| {
+                xz_bridges::lyrics::active_lyric_index(
+                    renderer::current_lyrics(s).1,
+                    renderer::lyric_position_ms(s),
+                )
+            })
+            .flatten();
+        if active != self.lyric_index {
+            let index = active.unwrap_or_default() as f32;
+            if self.lyric_index.is_none() || active.is_none() {
+                self.lyric_scroll = SpringChannel::new(index);
+            }
+            self.lyric_scroll.target = index;
+            self.lyric_pop = SpringChannel::new(if active.is_some() { 1. } else { 0. });
+            self.lyric_pop.target = 0.;
+            self.lyric_index = active;
+        }
+    }
+
+    fn audio_index_at(&self, local: (f32, f32)) -> Option<usize> {
+        self.hits.iter().find_map(|hit| match hit.action {
+            Action::AudioOutputIndex(index) if hit.rect.contains(local.0, local.1) => Some(index),
+            _ => None,
+        })
+    }
+
     fn event(
         &mut self,
         event: Event,
@@ -1144,6 +1276,34 @@ impl Interaction {
             Event::Cancel => self.finish_press(s),
             Event::Down(x, y, now) => {
                 let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
+                if s.state == NotchState::ExpandedPanel {
+                    self.surface_drag = self.hits.iter().find_map(|hit| {
+                        if !hit.rect.contains(local.0, local.1) {
+                            return None;
+                        }
+                        match hit.action {
+                            Action::Seek => {
+                                self.seek_preview =
+                                    SpringChannel::new(seek_percent(hit.rect, local.0));
+                                Some(SurfaceDrag::Seek(hit.rect))
+                            }
+                            Action::AudioList(row_height) if self.audio_pane => {
+                                Some(SurfaceDrag::Audio {
+                                    origin_y: local.1,
+                                    scroll: self.audio_scroll.value,
+                                    row_height,
+                                })
+                            }
+                            _ => None,
+                        }
+                    });
+                    if self.surface_drag.is_some() {
+                        self.audio_drag_index = self.audio_index_at(local);
+                        self.tracker =
+                            Some(PressTracker::new(None, local, (x + pos.x, y + pos.y), now));
+                        return Effect::None;
+                    }
+                }
                 self.tab_scrub = (s.state == NotchState::ExpandedPanel)
                     .then(|| TabScrub::at(&self.hits, local))
                     .flatten();
@@ -1176,6 +1336,38 @@ impl Interaction {
             Event::Move(x, y, now) | Event::Release(x, y, now) => {
                 let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
                 let released = matches!(event, Event::Release(..));
+                if let Some(drag) = self.surface_drag {
+                    if let Some(tracker) = &mut self.tracker {
+                        tracker.moved(local, now);
+                    }
+                    let effect = match drag {
+                        SurfaceDrag::Seek(rect) => {
+                            self.seek_preview.target = seek_percent(rect, local.0);
+                            Effect::Media(MediaCommand::Seek(
+                                f64::from(self.seek_preview.target / 100.) * s.media.duration_sec,
+                            ))
+                        }
+                        SurfaceDrag::Audio {
+                            origin_y,
+                            scroll,
+                            row_height,
+                        } => {
+                            self.audio_scroll.target = (scroll + (origin_y - local.1) / row_height)
+                                .clamp(0., renderer::max_audio_scroll(s));
+                            self.audio_drag_index = self.audio_index_at(local);
+                            self.audio_drag_index
+                                .and_then(|i| s.audio_outputs.get(i))
+                                .map_or(Effect::None, |device| {
+                                    Effect::SetOutputDevice(device.id.clone())
+                                })
+                        }
+                    };
+                    if released {
+                        self.finish_press(s);
+                        return effect;
+                    }
+                    return Effect::None;
+                }
                 if let Some(tracker) = &mut self.tracker {
                     if let Some(morph) = &mut self.morph {
                         let claimed = tracker.dragging
@@ -1209,11 +1401,93 @@ impl Interaction {
                     }
                 }
             }
-            Event::Wheel(delta) => {
+            Event::MiddleClick(..)
+                if self.tracker.is_none()
+                    && content_for(s.state, s.config.personalization.island_style)
+                        == NotchState::HoverPeek =>
+            {
+                self.leave = None;
+                return Effect::TogglePeekPin(!s.config.personalization.peek_pinned);
+            }
+            Event::RightClick(_, y)
+                if self.tracker.is_none() && s.state == NotchState::ExpandedPanel =>
+            {
+                if y as f32 / pos.scale() <= 48. {
+                    self.collapse_to_peek(s);
+                } else if self.audio_pane {
+                    self.audio_pane = false;
+                } else if self.lyrics_mode {
+                    self.lyrics_mode = false;
+                    self.lyrics_blend.target = 0.;
+                } else if s.active_tab != NotchTab::Home {
+                    self.select_tab(s, NotchTab::Home);
+                } else {
+                    self.collapse_to_peek(s);
+                }
+                self.hits.clear();
+            }
+            Event::RightClick(..)
+                if self.tracker.is_none()
+                    && content_for(s.state, s.config.personalization.island_style)
+                        == NotchState::HoverPeek =>
+            {
+                let current = self.immersive_music(s);
+                let m = &s.media;
+                if s.config.personalization.smart_immersive_lyrics
+                    && m.is_playing
+                    && xz_core::is_music_player_source(&m.source_app)
+                {
+                    self.immersive_track =
+                        (m.title.clone(), m.artist.clone(), m.source_app.clone());
+                    self.immersive_override = Some(!current);
+                    self.hits.clear();
+                }
+            }
+            Event::Wheel(delta, _, y) if self.tracker.is_none() => {
                 self.wheel += i32::from(delta);
                 let steps = self.wheel / 120;
                 self.wheel %= 120;
-                if s.state == NotchState::HoverPeek && s.config.personalization.enable_wheel_cycle {
+                if steps == 0 {
+                    return Effect::None;
+                }
+                let p = &s.config.personalization;
+                let scrollable =
+                    s.state == NotchState::ExpandedPanel && y as f32 / pos.scale() > 48.;
+                if scrollable && self.audio_pane {
+                    self.audio_scroll.target = (self.audio_scroll.target - steps as f32)
+                        .clamp(0., renderer::max_audio_scroll(s));
+                } else if scrollable
+                    && matches!(
+                        s.active_tab,
+                        NotchTab::Notifications | NotchTab::Clipboard | NotchTab::Plugins
+                    )
+                {
+                    self.page = self
+                        .page
+                        .saturating_add_signed(-steps as isize)
+                        .min(renderer::pages(s, cards) - 1);
+                    self.hits.clear();
+                } else if p.wheel_resize_island {
+                    let visible_bar = p.island_style == IslandStyle::Capsule || p.peek_pinned;
+                    let previous = s.state;
+                    for _ in 0..steps.unsigned_abs().min(2) {
+                        s.state = match (s.state, steps < 0) {
+                            (NotchState::Dormant, true) if !visible_bar => NotchState::HoverPeek,
+                            (NotchState::Dormant | NotchState::HoverPeek, true) => {
+                                NotchState::ExpandedPanel
+                            }
+                            (NotchState::ExpandedPanel, false) => NotchState::HoverPeek,
+                            (NotchState::HoverPeek, false) if !visible_bar => NotchState::Dormant,
+                            (state, _) => state,
+                        };
+                    }
+                    if s.state != previous {
+                        self.suppress_hover = s.state == NotchState::Dormant;
+                        self.leave = None;
+                        self.hover.since = None;
+                        self.hits.clear();
+                    }
+                } else if s.state == NotchState::HoverPeek && p.enable_wheel_cycle {
                     for _ in 0..steps.unsigned_abs() {
                         s.hover_view = if steps > 0 {
                             s.hover_view.prev()
@@ -1221,11 +1495,6 @@ impl Interaction {
                             s.hover_view.next()
                         };
                     }
-                } else if s.state == NotchState::ExpandedPanel {
-                    self.page = self
-                        .page
-                        .saturating_add_signed(-steps as isize)
-                        .min(renderer::pages(s, cards) - 1);
                 }
             }
             Event::Click(..) if s.state != NotchState::ExpandedPanel => {
@@ -1236,11 +1505,10 @@ impl Interaction {
             }
             Event::Click(x, y) => {
                 let (x, y) = (x as f32 / pos.scale(), y as f32 / pos.scale());
-                if let Some(hit) = self
-                    .hits
-                    .iter()
-                    .find(|hit| !matches!(hit.action, Action::Slot(_)) && hit.rect.contains(x, y))
-                {
+                if let Some(hit) = self.hits.iter().find(|hit| {
+                    !matches!(hit.action, Action::Slot(_) | Action::AudioList(_))
+                        && hit.rect.contains(x, y)
+                }) {
                     if let Some(i) = control_index(
                         &hit.action,
                         &s.config.personalization.home_layout.quick_tiles,
@@ -1273,9 +1541,12 @@ impl Interaction {
                             self.audio_pane = !self.audio_pane;
                             self.hits.clear();
                         }
-                        Action::SetAudioOutput(id) => {
-                            return Effect::SetOutputDevice(id.clone());
+                        Action::AudioOutputIndex(i) => {
+                            if let Some(device) = s.audio_outputs.get(*i) {
+                                return Effect::SetOutputDevice(device.id.clone());
+                            }
                         }
+                        Action::AudioList(_) => {}
                         Action::CycleSleepTimer => {
                             let next = match s.sleep_timer_remaining_sec {
                                 None | Some(0) => Some(15 * 60),
@@ -1316,7 +1587,7 @@ impl Interaction {
                         Action::Settings => return Effect::Settings,
                         Action::Media(cmd) => return Effect::Media(*cmd),
                         Action::Seek => {
-                            let fraction = (x - hit.rect.left) / (hit.rect.right - hit.rect.left);
+                            let fraction = seek_percent(hit.rect, x) / 100.;
                             return Effect::Media(MediaCommand::Seek(
                                 f64::from(fraction) * s.media.duration_sec,
                             ));
@@ -1341,9 +1612,14 @@ impl Interaction {
     }
 }
 
+fn seek_percent(rect: Rect, x: f32) -> f32 {
+    100. * ((x - rect.left) / (rect.right - rect.left)).clamp(0., 1.)
+}
+
 enum Effect {
     None,
     Style(IslandStyle),
+    TogglePeekPin(bool),
     Settings,
     Media(MediaCommand),
     Mute,
@@ -1357,6 +1633,9 @@ impl Effect {
             Self::None => {}
             Self::Style(style) => {
                 update_config(runtime, |cfg| cfg.personalization.island_style = style)
+            }
+            Self::TogglePeekPin(pinned) => {
+                update_config(runtime, |cfg| cfg.personalization.peek_pinned = pinned)
             }
             Self::Settings => (callbacks.on_open_settings)(),
             Self::Media(cmd) => (callbacks.on_media_cmd)(cmd),
@@ -1432,8 +1711,10 @@ fn snapshot_for_render(
     s: &RuntimeSnapshot,
     content: NotchState,
     lyrics_mode: bool,
+    immersive_music: bool,
 ) -> RuntimeSnapshot {
-    let show_lyrics = lyrics_mode && content == NotchState::ExpandedPanel;
+    let show_lyrics = (lyrics_mode && content == NotchState::ExpandedPanel)
+        || (immersive_music && content == NotchState::HoverPeek);
     let clipboard_count = match (content, s.active_tab) {
         (NotchState::ExpandedPanel, NotchTab::Clipboard) => s.clipboard.len(),
         _ => 0,
@@ -1609,7 +1890,6 @@ pub(crate) fn run(
         }
         for event in events {
             match event {
-                Event::Wheel(_) if content_state == NotchState::Dormant => continue,
                 Event::Move(..) if interaction.tracker.is_none() => continue,
                 Event::Release(..) | Event::Cancel if interaction.tracker.is_none() => continue,
                 Event::Wake(RenderWakeup::Shutdown) => return Ok(()),
@@ -1644,7 +1924,14 @@ pub(crate) fn run(
                     force_geometry = true;
                 }
                 _ => {
-                    if let Event::Down(x, y, _) = event {
+                    let hit_point = match event {
+                        Event::Down(x, y, _)
+                        | Event::RightClick(x, y)
+                        | Event::MiddleClick(x, y) => Some((x, y)),
+                        Event::Wheel(_, x, y) => Some((x - placement.x, y - placement.y)),
+                        _ => None,
+                    };
+                    if let Some((x, y)) = hit_point {
                         let scale = placement.scale();
                         let inside = HIT_SHAPE.with_borrow(|hit| {
                             hit.as_ref().is_some_and(|(pos, shape)| {
@@ -1653,7 +1940,9 @@ pub(crate) fn run(
                             })
                         });
                         if !inside {
-                            if unsafe { GetCapture() } == host.hwnd {
+                            if matches!(event, Event::Down(..))
+                                && unsafe { GetCapture() } == host.hwnd
+                            {
                                 let _ = unsafe { ReleaseCapture() };
                             }
                             continue;
@@ -1665,6 +1954,12 @@ pub(crate) fn run(
                             .lock()
                             .map_err(|_| Error::new(E_FAIL, "XzIsland plugin lock was poisoned"))?;
                         let previous = (s.active_tab, s.hover_view, interaction.page);
+                        let event = match event {
+                            Event::Wheel(delta, x, y) => {
+                                Event::Wheel(delta, x - placement.x, y - placement.y)
+                            }
+                            event => event,
+                        };
                         let effect = interaction.event(event, placement, &mut s, &cards);
                         if s.config.personalization.enable_liquid_motion {
                             if matches!(event, Event::Down(..)) {
@@ -1772,6 +2067,9 @@ pub(crate) fn run(
             specular_glint,
             near_strip,
             unread,
+            immersive_music,
+            peek_pinned,
+            visible_bar,
         ) = {
             let mut s = runtime_lock(&runtime)?;
             s.monitor_refresh_hz = placement.refresh;
@@ -1823,7 +2121,21 @@ pub(crate) fn run(
             } else if !hidden {
                 dirty |= interaction.track_drag(now, &mut s);
             }
+            let immersive_music = interaction.immersive_music(&s);
             let p = &s.config.personalization;
+            interaction.update_lyrics(
+                &s,
+                (s.state == NotchState::ExpandedPanel
+                    && interaction.lyrics_mode
+                    && !interaction.audio_pane)
+                    || (content_for(s.state, p.island_style) == NotchState::HoverPeek
+                        && immersive_music),
+            );
+            let visible_bar = p.island_style == IslandStyle::Capsule || p.peek_pinned;
+            interaction.audio_scroll.target = interaction
+                .audio_scroll
+                .target
+                .min(renderer::max_audio_scroll(&s));
             animator.set_target(s.state, p);
             let distance_x = ((x - center).abs() - half_width).max(0.);
             let proximity = (1. - y / 18.).clamp(0., 1.) * (1. - distance_x / 16.).clamp(0., 1.);
@@ -1850,9 +2162,14 @@ pub(crate) fn run(
             } else {
                 glow_since = None;
             }
-            let budget = FramePacer::compute_budget(
+            let budget_state = if p.peek_pinned && s.state == NotchState::HoverPeek && !inside {
+                NotchState::Dormant
+            } else {
+                s.state
+            };
+            let budget = FramePacer::compute_budget_for_surface(
                 &s.config.performance,
-                s.state,
+                budget_state,
                 animator.is_animating()
                     || interaction.drag_stretch.is_moving()
                     || interaction.morph.as_ref().is_some_and(|drag| drag.active)
@@ -1861,6 +2178,15 @@ pub(crate) fn run(
                         .as_ref()
                         .is_some_and(|p| p.slot.is_some())
                     || interaction.slots.iter().any(SlotMotion::moving)
+                    || [
+                        &interaction.audio_scroll,
+                        &interaction.lyric_scroll,
+                        &interaction.lyric_pop,
+                    ]
+                    .into_iter()
+                    .any(SpringChannel::is_moving)
+                    || matches!(interaction.surface_drag, Some(SurfaceDrag::Seek(_)))
+                        && interaction.seek_preview.is_moving()
                     || (s.state == NotchState::ExpandedPanel
                         && interaction
                             .press
@@ -1869,12 +2195,13 @@ pub(crate) fn run(
                             .chain(std::iter::once(&interaction.lyrics_blend))
                             .any(SpringChannel::is_moving)),
                 active.0
-                    || s.state == NotchState::HoverPeek
+                    || (s.state == NotchState::HoverPeek || visible_bar)
                         && s.system.mic_active
                         && !s.system.mic_muted,
                 placement.refresh,
                 s.fullscreen_active,
                 s.on_battery,
+                visible_bar,
             );
             let passthrough = hidden
                 || paused
@@ -1895,6 +2222,9 @@ pub(crate) fn run(
                 p.glass_specular_glint,
                 near_strip,
                 s.notifications.iter().filter(|n| !n.read).count(),
+                immersive_music,
+                p.peek_pinned,
+                visible_bar,
             )
         };
 
@@ -1902,7 +2232,7 @@ pub(crate) fn run(
             && theme != ThemeMode::PureBlack
             && !hidden
             && !paused
-            && (state != NotchState::Dormant || animator.is_animating()))
+            && (state != NotchState::Dormant || visible_bar || animator.is_animating()))
         .then(|| placement.screen_rect());
         let liquid = theme == ThemeMode::LiquidGlass;
         backdrop.configure(blur_region, downscale, animator.is_animating(), liquid);
@@ -2075,7 +2405,28 @@ pub(crate) fn run(
                     }
                 }
             }
+            for channel in [
+                &mut interaction.seek_preview,
+                &mut interaction.audio_scroll,
+                &mut interaction.lyric_scroll,
+                &mut interaction.lyric_pop,
+            ] {
+                if motion {
+                    channel.step_tuned(dt, 210., 0.78);
+                } else {
+                    *channel = SpringChannel::new(channel.target);
+                }
+            }
             let frame = Frame {
+                immersive_music,
+                peek_pinned,
+                seek_preview: matches!(interaction.surface_drag, Some(SurfaceDrag::Seek(_)))
+                    .then(|| (interaction.seek_preview.value / 100.).clamp(0., 1.)),
+                audio_scroll: interaction.audio_scroll.value,
+                audio_drag_index: interaction.audio_drag_index,
+                lyric_index: interaction.lyric_index,
+                lyric_scroll: interaction.lyric_scroll.value,
+                lyric_pop: interaction.lyric_pop.value.clamp(0., 1.),
                 hovered_tip: interaction.hovered_tip,
                 unread,
                 lifted: interaction
@@ -2141,6 +2492,7 @@ pub(crate) fn run(
                             &s,
                             frame.state,
                             frame.lyrics_mode || frame.lyrics_blend > 0.,
+                            frame.immersive_music,
                         ),
                         artwork,
                     )
@@ -2152,7 +2504,9 @@ pub(crate) fn run(
                     let capture = backdrop.frame.lock().unwrap();
                     if let Some(sample) = capture.as_ref().filter(|f| {
                         frame.state != NotchState::Dormant
-                            && (state != NotchState::Dormant || animator.is_animating())
+                            && (state != NotchState::Dormant
+                                || visible_bar
+                                || animator.is_animating())
                             && Some(f.region()) == blur_region
                     }) {
                         g.update_backdrop(sample)?;
@@ -2292,7 +2646,212 @@ mod tests {
     }
 
     #[test]
-    fn dormant_capsule_stays_inside_its_host_and_can_sleep() {
+    fn capsule_region_covers_top_corners_without_notches() {
+        let mut config = AppConfig::default();
+        config.personalization.island_style = IslandStyle::Capsule;
+        for dpi in [96, 144, 192] {
+            let pos = Placement {
+                dpi,
+                width: 1120,
+                ..panel_placement()
+            };
+            let shape = pos.shape(&NotchAnimator::new(&config.personalization), false, 0.);
+            let scale = pos.scale();
+            let pad = (SHELL_FEATHER_MARGIN * scale).ceil() as i32;
+            for offset in [0., 1., 3., 6., 10., 14.] {
+                let y = shape.bounds.top + offset;
+                let (left, right) = horizontal_edges(shape.bounds, &shape.geom, y, shape.tilt);
+                let row = (y * scale).round() as i32;
+                let (start, end) = region_row_span(pos, &shape, row, pad);
+                assert!(start <= (left * scale).floor() as i32);
+                assert!(end >= (right * scale).ceil() as i32);
+            }
+        }
+    }
+
+    #[test]
+    fn right_click_returns_one_level_and_header_holds_peek() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        let mut ui = Interaction::new();
+        let pos = panel_placement();
+        s.state = NotchState::ExpandedPanel;
+        s.active_tab = NotchTab::Clipboard;
+        ui.audio_pane = true;
+        ui.lyrics_mode = true;
+        ui.lyrics_blend.target = 100.;
+        ui.event(Event::RightClick(280, 110), pos, &mut s, &[]);
+        assert!(!ui.audio_pane && ui.lyrics_mode);
+        ui.event(Event::RightClick(280, 110), pos, &mut s, &[]);
+        assert!(!ui.lyrics_mode);
+        assert_eq!(ui.lyrics_blend.target, 0.);
+        ui.event(Event::RightClick(280, 110), pos, &mut s, &[]);
+        assert_eq!(s.active_tab, NotchTab::Home);
+        assert_eq!(s.state, NotchState::ExpandedPanel);
+        ui.event(Event::RightClick(280, 22), pos, &mut s, &[]);
+        assert_eq!(s.state, NotchState::HoverPeek);
+        assert!(ui.leave.is_none());
+        let sample = HoverSample {
+            left_down: false,
+            center_offset: 0.,
+            notch_half_width: 280.,
+            y: 15.,
+            speed: 0.,
+            browser_maximized: false,
+        };
+        assert_eq!(
+            ui.update(&s, true, sample, Instant::now()),
+            NotchState::HoverPeek
+        );
+    }
+
+    #[test]
+    fn middle_click_toggles_peek_pin_for_peek_and_dormant_capsule() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        let mut ui = Interaction::new();
+        let pos = panel_placement();
+        s.state = NotchState::HoverPeek;
+        assert!(matches!(
+            ui.event(Event::MiddleClick(280, 20), pos, &mut s, &[]),
+            Effect::TogglePeekPin(true)
+        ));
+        s.config.personalization.peek_pinned = true;
+        s.config.personalization.island_style = IslandStyle::Capsule;
+        s.state = NotchState::Dormant;
+        assert!(matches!(
+            ui.event(Event::MiddleClick(280, 20), pos, &mut s, &[]),
+            Effect::TogglePeekPin(false)
+        ));
+    }
+
+    #[test]
+    fn immersive_peek_keeps_lyrics_and_override_resets_on_stop_or_track_change() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        let mut ui = Interaction::new();
+        s.state = NotchState::HoverPeek;
+        s.media.title = "Song - QQ音乐".into();
+        s.media.artist = "QQMusic.exe".into();
+        s.media.source_app = "QQMusic.exe".into();
+        s.media.is_playing = true;
+        s.media.position_sec = 3.;
+        s.lyrics.track_key = xz_bridges::lyrics::track_key("Song", "");
+        s.lyrics.lines =
+            xz_bridges::lyrics::parse_lrc("[00:01.00]A\n[00:02.00]B\n[00:03.00]C\n[00:04.00]D");
+        s.lyrics.status = xz_core::LyricsStatus::Synced;
+
+        let immersive = ui.immersive_music(&s);
+        assert!(immersive);
+        let render = snapshot_for_render(&s, s.state, false, immersive);
+        assert_eq!(render.media.source_app, "QQMusic.exe");
+        assert_eq!(renderer::current_lyrics(&render).1.len(), 4);
+        ui.update_lyrics(&s, immersive);
+        assert_eq!(ui.lyric_index, Some(2));
+        s.media.position_sec = 4.;
+        ui.update_lyrics(&s, immersive);
+        assert_eq!(ui.lyric_scroll.target, 3.);
+        assert_eq!(ui.lyric_pop.value, 1.);
+
+        ui.event(Event::RightClick(280, 20), panel_placement(), &mut s, &[]);
+        assert!(!ui.immersive_music(&s));
+        s.media.is_playing = false;
+        assert!(!ui.immersive_music(&s));
+        assert!(ui.immersive_override.is_none());
+        s.media.is_playing = true;
+        assert!(ui.immersive_music(&s));
+        ui.event(Event::RightClick(280, 20), panel_placement(), &mut s, &[]);
+        s.media.title = "Next song".into();
+        assert!(ui.immersive_music(&s));
+    }
+
+    #[test]
+    fn wheel_resizes_and_prioritizes_scrollable_bodies() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        let mut ui = Interaction::new();
+        let pos = panel_placement();
+        ui.event(Event::Wheel(-120, 280, 3), pos, &mut s, &[]);
+        assert_eq!(s.state, NotchState::HoverPeek);
+        ui.event(Event::Wheel(-120, 280, 20), pos, &mut s, &[]);
+        assert_eq!(s.state, NotchState::ExpandedPanel);
+        s.active_tab = NotchTab::Clipboard;
+        s.clipboard = (0..5)
+            .map(|i| xz_core::ClipboardEntry {
+                id: i.to_string(),
+                text: String::new(),
+                source_app: String::new(),
+                timestamp_ms: 0,
+            })
+            .collect();
+        ui.event(Event::Wheel(-120, 280, 100), pos, &mut s, &[]);
+        assert_eq!(ui.page, 1);
+        ui.event(Event::Wheel(120, 280, 100), pos, &mut s, &[]);
+        assert_eq!(ui.page, 0);
+        assert_eq!(s.state, NotchState::ExpandedPanel);
+        ui.audio_pane = true;
+        s.audio_outputs = vec![xz_core::AudioOutputDevice::default(); 7];
+        ui.event(Event::Wheel(-120, 280, 100), pos, &mut s, &[]);
+        assert!(ui.audio_scroll.target > 0.);
+        assert_eq!(s.state, NotchState::ExpandedPanel);
+        ui.event(Event::Wheel(120, 280, 20), pos, &mut s, &[]);
+        assert_eq!(s.state, NotchState::HoverPeek);
+        ui.event(Event::Wheel(120, 280, 20), pos, &mut s, &[]);
+        assert_eq!(s.state, NotchState::Dormant);
+        s.config.personalization.island_style = IslandStyle::Capsule;
+        ui.event(Event::Wheel(-120, 280, 20), pos, &mut s, &[]);
+        assert_eq!(s.state, NotchState::ExpandedPanel);
+    }
+
+    #[test]
+    fn seek_and_audio_drags_commit_the_release_target() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        let mut ui = Interaction::new();
+        let pos = panel_placement();
+        let now = Instant::now();
+        s.state = NotchState::ExpandedPanel;
+        s.media.duration_sec = 120.;
+        ui.hits.push(Hit {
+            rect: Rect::xywh(20., 146., 100., 15.),
+            action: Action::Seek,
+        });
+        ui.event(Event::Down(40, 151, now), pos, &mut s, &[]);
+        ui.event(Event::Move(70, 151, now), pos, &mut s, &[]);
+        assert_eq!(ui.seek_preview.target, 50.);
+        assert!(
+            matches!(ui.event(Event::Release(95, 151, now), pos, &mut s, &[]),
+            Effect::Media(MediaCommand::Seek(t)) if (t - 90.).abs() < 0.01)
+        );
+
+        ui.audio_pane = true;
+        s.audio_outputs = (0..6)
+            .map(|i| xz_core::AudioOutputDevice {
+                id: i.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        ui.hits = vec![
+            Hit {
+                rect: Rect::xywh(300., 85., 150., 144.),
+                action: Action::AudioList(36.),
+            },
+            Hit {
+                rect: Rect::xywh(300., 85., 150., 32.),
+                action: Action::AudioOutputIndex(0),
+            },
+            Hit {
+                rect: Rect::xywh(300., 121., 150., 32.),
+                action: Action::AudioOutputIndex(1),
+            },
+        ];
+        ui.event(Event::Down(340, 132, now), pos, &mut s, &[]);
+        ui.event(Event::Move(340, 102, now), pos, &mut s, &[]);
+        assert!(ui.audio_scroll.target > 0.);
+        assert_eq!(ui.audio_drag_index, Some(0));
+        assert!(
+            matches!(ui.event(Event::Release(340, 102, now), pos, &mut s, &[]),
+            Effect::SetOutputDevice(id) if id == "0")
+        );
+    }
+
+    #[test]
+    fn dormant_capsule_stays_inside_its_host_and_refreshes_at_one_hz() {
         let mut cfg = AppConfig::default();
         cfg.personalization.island_style = IslandStyle::Capsule;
         let animator = NotchAnimator::new(&cfg.personalization);
@@ -2307,16 +2866,17 @@ mod tests {
             NotchState::HoverPeek
         );
         assert_eq!(
-            FramePacer::compute_budget(
+            FramePacer::compute_budget_for_surface(
                 &cfg.performance,
                 NotchState::Dormant,
-                animator.is_animating(),
+                false,
                 false,
                 60,
                 false,
-                false
+                false,
+                true,
             ),
-            FrameBudget::SleepUntilEvent,
+            FrameBudget::Interval(Duration::from_secs(1))
         );
     }
 
@@ -2785,7 +3345,7 @@ mod tests {
             await_state("initial dormancy", &|| {
                 runtime_lock(&runtime).is_ok_and(|s| s.perf.sleeping)
             })?;
-            let check_idle = |label: &str| -> Result<()> {
+            let check_idle = |label: &str, visible_bar| -> Result<()> {
                 let presents = PRESENT_COUNT.load(Ordering::Relaxed);
                 let start = Instant::now();
                 let before = process_cpu_time()?;
@@ -2798,7 +3358,14 @@ mod tests {
                 100. * cpu / start.elapsed().as_secs_f64() / processors
             );
                 let after = PRESENT_COUNT.load(Ordering::Relaxed);
-                if presents == 0 || presents != after {
+                let updates = after.saturating_sub(presents);
+                if presents == 0
+                    || if visible_bar {
+                        !(1..=3).contains(&updates)
+                    } else {
+                        updates != 0
+                    }
+                {
                     return Err(Error::new(
                         E_FAIL,
                         format!("Dormant swap chain present count changed: {presents} -> {after}"),
@@ -2806,18 +3373,23 @@ mod tests {
                 }
                 Ok(())
             };
-            check_idle("Notch")?;
+            check_idle("Notch", false)?;
             let set_style = |style| -> Result<()> {
                 let presents = PRESENT_COUNT.load(Ordering::Relaxed);
                 runtime_lock(&runtime)?.config.personalization.island_style = style;
                 await_state("island style animation to settle", &|| {
                     PRESENT_COUNT.load(Ordering::Relaxed) != presents
-                        && runtime_lock(&runtime)
-                            .is_ok_and(|s| s.perf.sleeping && s.perf.current_fps == 0.)
+                        && runtime_lock(&runtime).is_ok_and(|s| {
+                            if style == IslandStyle::Capsule {
+                                !s.perf.sleeping && (0.8..=1.2).contains(&s.perf.current_fps)
+                            } else {
+                                s.perf.sleeping && s.perf.current_fps == 0.
+                            }
+                        })
                 })
             };
             set_style(IslandStyle::Capsule)?;
-            check_idle("Capsule")?;
+            check_idle("Capsule", true)?;
             set_style(IslandStyle::Notch)?;
             let mut bounds = windows::Win32::Foundation::RECT::default();
             unsafe { GetClientRect(hwnd, &mut bounds)? };

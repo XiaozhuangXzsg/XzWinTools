@@ -78,6 +78,7 @@ fn main() {
         let running = running.clone();
         Arc::new(move || {
             running.store(false, Ordering::SeqCst);
+            xz_bridges::environment::close_window_by_title(SETTINGS_TITLE);
             let _ = RenderWakeup::Shutdown.post();
         })
     };
@@ -113,5 +114,6 @@ fn main() {
     if let Err(err) = xz_render::run_notch_loop(runtime, plugins, callbacks) {
         eprintln!("XzIsland notch loop error: {err}");
     }
+    xz_bridges::environment::close_window_by_title(SETTINGS_TITLE);
     running.store(false, Ordering::SeqCst);
 }

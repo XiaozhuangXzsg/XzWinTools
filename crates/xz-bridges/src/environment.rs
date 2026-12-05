@@ -103,6 +103,11 @@ pub fn acquire_single_instance(_: &str) -> Option<SingleInstanceGuard> {
 }
 
 #[cfg(not(windows))]
+pub fn close_window_by_title(_: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 pub fn focus_window_by_title(_: &str) -> bool {
     false
 }
@@ -188,7 +193,7 @@ mod native {
                 WindowsAndMessaging::{
                     FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect,
                     GetWindowThreadProcessId, IsZoomed, PostMessageW, RegisterWindowMessageW,
-                    SetForegroundWindow, ShowWindow, HWND_BROADCAST, SW_RESTORE,
+                    SetForegroundWindow, ShowWindow, HWND_BROADCAST, SW_RESTORE, WM_CLOSE,
                 },
             },
         },
@@ -245,6 +250,12 @@ mod native {
         unsafe { FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())) }
             .ok()
             .filter(|hwnd| !hwnd.is_invalid())
+    }
+
+    pub fn close_window_by_title(title: &str) -> bool {
+        find_window_by_title(title).is_some_and(|hwnd| unsafe {
+            PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
+        })
     }
 
     pub fn focus_window_by_title(title: &str) -> bool {

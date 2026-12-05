@@ -106,6 +106,18 @@ fn cache_dir() -> PathBuf {
         )
 }
 
+fn read_cache(path: &Path) -> Vec<LyricLine> {
+    let mut raw = String::new();
+    File::open(path)
+        .and_then(|file| {
+            file.take(MAX_LYRIC_BYTES as u64 + 1)
+                .read_to_string(&mut raw)
+        })
+        .ok()
+        .filter(|size| *size <= MAX_LYRIC_BYTES)
+        .map_or_else(Vec::new, |_| parse_lrc(&raw))
+}
+
 fn save_cache(path: &Path, lrc: &str) {
     let Some(dir) = path.parent() else { return };
     if fs::create_dir_all(dir).is_err() {
@@ -122,6 +134,7 @@ fn save_cache(path: &Path, lrc: &str) {
     }
 }
 
+#[derive(PartialEq, Eq)]
 struct Track {
     title: String,
     artist: String,
@@ -131,19 +144,18 @@ struct Track {
 
 impl Track {
     fn current(s: &RuntimeSnapshot) -> Self {
+        let (title, artist) =
+            xz_core::clean_media_metadata(&s.media.title, &s.media.artist, &s.media.source_app);
         Self {
-            title: s.media.title.trim().to_owned(),
-            artist: s.media.artist.trim().to_owned(),
+            title,
+            artist,
             album: s.media.album.trim().to_owned(),
             online: s.config.personalization.enable_online_lyrics,
         }
     }
 
     fn matches(&self, s: &RuntimeSnapshot) -> bool {
-        self.title == s.media.title.trim()
-            && self.artist == s.media.artist.trim()
-            && self.album == s.media.album.trim()
-            && self.online == s.config.personalization.enable_online_lyrics
+        *self == Self::current(s)
     }
 
     fn request_path(&self) -> String {
@@ -209,7 +221,7 @@ pub fn start_lyrics_worker(runtime: SharedRuntime) {
             let Some(shared) = runtime.upgrade() else {
                 break;
             };
-            let track = {
+            let (track, legacy_key) = {
                 let Ok(snapshot) = shared.lock() else {
                     break;
                 };
@@ -219,7 +231,10 @@ pub fn start_lyrics_worker(runtime: SharedRuntime) {
                 {
                     continue;
                 }
-                Track::current(&snapshot)
+                (
+                    Track::current(&snapshot),
+                    track_key(&snapshot.media.title, &snapshot.media.artist),
+                )
             };
             drop(shared);
             let key = track_key(&track.title, &track.artist);
@@ -227,15 +242,10 @@ pub fn start_lyrics_worker(runtime: SharedRuntime) {
                 publish(&track, &key, LyricsStatus::Idle, Vec::new());
             } else {
                 let path = dir.join(cache_filename(&key));
-                let mut raw = String::new();
-                let lines = File::open(&path)
-                    .and_then(|file| {
-                        file.take(MAX_LYRIC_BYTES as u64 + 1)
-                            .read_to_string(&mut raw)
-                    })
-                    .ok()
-                    .filter(|size| *size <= MAX_LYRIC_BYTES)
-                    .map_or_else(Vec::new, |_| parse_lrc(&raw));
+                let mut lines = read_cache(&path);
+                if lines.is_empty() && legacy_key != key && !legacy_key.is_empty() {
+                    lines = read_cache(&dir.join(cache_filename(&legacy_key)));
+                }
                 if !lines.is_empty() {
                     publish(&track, &key, LyricsStatus::Synced, lines);
                 } else if track.online && publish(&track, &key, LyricsStatus::Loading, Vec::new()) {
@@ -498,6 +508,23 @@ mod tests {
             assert_eq!(active_lyric_index(&lines, pos), expected);
         }
         assert_eq!(active_lyric_index(&[], 5000), None);
+    }
+
+    #[test]
+    fn decorated_player_metadata_uses_the_canonical_lyric_key() {
+        let mut snapshot = RuntimeSnapshot::with_config(xz_core::AppConfig::default());
+        snapshot.media.title = " Song - 网易云音乐 ".into();
+        snapshot.media.artist = "Artist - QQ音乐".into();
+        snapshot.media.source_app = "cloudmusic.exe".into();
+        let track = Track::current(&snapshot);
+        assert_eq!(track_key(&track.title, &track.artist), "Song - Artist");
+        assert_eq!(
+            track.request_path(),
+            "/api/get?track_name=Song&artist_name=Artist&album_name="
+        );
+        snapshot.media.title = "Song".into();
+        snapshot.media.artist = "Artist".into();
+        assert!(track.matches(&snapshot));
     }
 
     #[test]

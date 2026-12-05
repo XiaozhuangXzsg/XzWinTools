@@ -4,6 +4,15 @@
 
 ---
 
+## v2.8 Batch 1（feat/core）
+
+- `PersonalizationConfig` 新增 `peek_pinned`、`smart_immersive_lyrics`、`wheel_resize_island`，旧 TOML 默认分别为 false、true、true。`MediaVisualEffect` 新增 `SpectrumBars`、`PulseRings`、`SilkRibbon`，Batch 1 暂用极简渲染，具体图形由 Batch 2 接入。
+- `FramePacer::compute_budget_for_surface` 区分隐藏刘海、空闲可见条和活动可见条。可见条维持 1 Hz 或 15–30 Hz，系统桥接在胶囊与固定预览中继续采样硬件、音频设备及峰值。设置中心在托盘退出和渲染循环收尾时收到关闭请求。
+- 胶囊原生裁剪按相邻扫描线并集补足上角。右键逐层返回或切换沉浸歌词，中键固定预览，滚轮缩放并优先滚动列表。进度条和音频列表支持按住拖动，以松手位置提交请求。
+- `Frame` 传入 `immersive_music`、`peek_pinned`、`seek_preview`、`audio_scroll`、`audio_drag_index`、`lyric_scroll`、`lyric_pop`。同步歌词使用清理后的标题与歌手匹配缓存，同时支持读取旧缓存键。实际音频设备切换及 Win32 窗口关闭仍待交互桌面验收。
+
+- 离线 fmt 与 Clippy 通过，工作区测试 81 个通过、0 个失败、1 个交互桌面测试按默认配置忽略。Cargo 清单与锁文件无变动。
+
 ## 当前里程碑状态：v2.7 极简单色主页、双形态悬浮胶囊、MediaDeck 声枢、原生 Acrylic 托盘与无条纹浮动设置中心已交付
 
 - **v2.7 Batch 2B & Batch 3（`feat/ui`，由 Gemini 4 Neon 亲自操刀完成 UI 重塑与实机验收）**：

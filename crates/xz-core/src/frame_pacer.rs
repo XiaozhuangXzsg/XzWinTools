@@ -32,6 +32,51 @@ impl FrameBudget {
 pub struct FramePacer;
 
 impl FramePacer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_budget_for_surface(
+        perf: &PerformanceConfig,
+        state: NotchState,
+        is_animating: bool,
+        has_live_activity: bool,
+        monitor_hz: u32,
+        fullscreen: bool,
+        on_battery: bool,
+        visible_bar: bool,
+    ) -> FrameBudget {
+        if fullscreen && perf.fullscreen_pause {
+            return FrameBudget::SleepUntilEvent;
+        }
+        if state == NotchState::Dormant && !is_animating {
+            if visible_bar {
+                if !has_live_activity {
+                    return FrameBudget::Interval(Duration::from_secs(1));
+                }
+                let fps = match perf.fps_mode {
+                    FpsMode::Auto => 30,
+                    FpsMode::Manual(fps) => fps.clamp(15, 30),
+                };
+                let fps = if on_battery && perf.battery_saver_throttle {
+                    fps.min(24)
+                } else {
+                    fps
+                };
+                return FrameBudget::Interval(Duration::from_nanos(1_000_000_000 / u64::from(fps)));
+            }
+            if !perf.dormant_zero_fps_sleep && perf.fps_mode == FpsMode::Auto {
+                return FrameBudget::Interval(Duration::from_secs(1));
+            }
+        }
+        Self::compute_budget(
+            perf,
+            state,
+            is_animating,
+            has_live_activity,
+            monitor_hz,
+            fullscreen,
+            on_battery,
+        )
+    }
+
     pub fn compute_budget(
         perf: &PerformanceConfig,
         state: NotchState,
@@ -99,6 +144,38 @@ impl FramePacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dormant_surface_budgets_distinguish_hidden_idle_and_playing() {
+        let mut perf = PerformanceConfig::default();
+        let budget = |perf: &PerformanceConfig, live, battery, visible| {
+            FramePacer::compute_budget_for_surface(
+                perf,
+                NotchState::Dormant,
+                false,
+                live,
+                165,
+                false,
+                battery,
+                visible,
+            )
+        };
+        assert_eq!(
+            budget(&perf, true, false, false),
+            FrameBudget::SleepUntilEvent
+        );
+        assert_eq!(
+            budget(&perf, false, false, true),
+            FrameBudget::Interval(Duration::from_secs(1))
+        );
+        assert_eq!(budget(&perf, true, false, true).target_fps(), 30);
+        assert_eq!(budget(&perf, true, true, true).target_fps(), 24);
+        perf.fps_mode = FpsMode::Manual(15);
+        assert_eq!(budget(&perf, true, false, true).target_fps(), 15);
+        perf.dormant_zero_fps_sleep = false;
+        perf.fps_mode = FpsMode::Auto;
+        assert!(budget(&perf, false, false, false).target_fps() > 0);
+    }
 
     #[test]
     fn auto_mode_sleeps_at_zero_fps_when_dormant_and_static() {

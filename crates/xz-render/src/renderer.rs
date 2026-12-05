@@ -57,7 +57,8 @@ pub(crate) enum Action {
     SelectSession(usize),
     CycleSleepTimer,
     ToggleAudioOutputs,
-    SetAudioOutput(String),
+    AudioList(f32),
+    AudioOutputIndex(usize),
     ActivateMediaSource,
     Pin,
     Settings,
@@ -230,6 +231,14 @@ pub(crate) struct Frame {
     pub lyrics_mode: bool,
     pub lyrics_blend: f32,
     pub audio_pane: bool,
+    pub immersive_music: bool,
+    pub peek_pinned: bool,
+    pub seek_preview: Option<f32>,
+    pub audio_scroll: f32,
+    pub audio_drag_index: Option<usize>,
+    pub lyric_index: Option<usize>,
+    pub lyric_scroll: f32,
+    pub lyric_pop: f32,
     pub aurora_phase: f32,
     pub press: [f32; 7],
     pub handle_hover: bool,
@@ -528,6 +537,13 @@ pub(crate) fn draw(
     Ok(hits)
 }
 
+const AUDIO_VISIBLE_ROWS: usize = 4;
+const AUDIO_ROW_HEIGHT: f32 = 36.;
+
+pub(crate) fn max_audio_scroll(s: &RuntimeSnapshot) -> f32 {
+    s.audio_outputs.len().saturating_sub(AUDIO_VISIBLE_ROWS) as f32
+}
+
 pub(crate) fn pages(s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) -> usize {
     match s.active_tab {
         NotchTab::Notifications => s.notifications.len().div_ceil(4),
@@ -642,6 +658,23 @@ impl Canvas<'_> {
 
     fn peek(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) {
         use PeekModuleKind::*;
+        if self.frame.peek_pinned {
+            self.g
+                .symbol(Icon::Pin, self.width - 12., 21., 0.65, self.p.secondary);
+        }
+        if self.frame.immersive_music {
+            let (_, lines) = current_lyrics(s);
+            let active = active_lyric_index(lines, lyric_position_ms(s));
+            let label = active.map_or(s.media.title.as_str(), |i| lines[i].text.as_str());
+            let pop = self.frame.lyric_pop;
+            self.text(
+                label,
+                Rect::xywh(22., 4. - pop * 2., self.width - 44., 34.),
+                Font::Ui,
+                true,
+            );
+            return;
+        }
         let mut used = 0.;
         let mut slots = [(0, MiniMedia, 0.); PeekModuleKind::ALL.len()];
         let mut count = 0;
@@ -1221,18 +1254,18 @@ impl Canvas<'_> {
         let x = controls.seek.left;
         let width = controls.seek.right - x;
         let d = s.media.duration_sec.max(0.);
+        let position = self
+            .frame
+            .seek_preview
+            .map_or(s.media.position_sec, |ratio| f64::from(ratio) * d);
         self.progress(
             Rect::xywh(x, 152., width, 3.2),
-            if d > 0. {
-                (s.media.position_sec / d) as f32
-            } else {
-                0.
-            },
+            if d > 0. { (position / d) as f32 } else { 0. },
         );
         let times = Rect::xywh(x, 158., width, 18.);
-        self.secondary(&stamp(s.media.position_sec), times, Font::MicroMono);
+        self.secondary(&stamp(position), times, Font::MicroMono);
         let end = if expanded && d > 0. {
-            format!("-{}", stamp((d - s.media.position_sec).max(0.)))
+            format!("-{}", stamp((d - position).max(0.)))
         } else {
             stamp(d)
         };
@@ -1367,7 +1400,10 @@ impl Canvas<'_> {
                 self.g.active_media_rgb(),
                 self.p.light,
             ),
-            MediaVisualEffect::Minimal => {}
+            MediaVisualEffect::SpectrumBars
+            | MediaVisualEffect::PulseRings
+            | MediaVisualEffect::SilkRibbon
+            | MediaVisualEffect::Minimal => {}
         }
         let split = self.width * 0.50;
         self.home_divider(split, body);
@@ -1445,13 +1481,7 @@ impl Canvas<'_> {
             self.audio_outputs_pane(s, region);
             return;
         }
-        let (status, lines) = if !s.lyrics.track_key.is_empty()
-            && s.lyrics.track_key == track_key(&s.media.title, &s.media.artist)
-        {
-            (s.lyrics.status, s.lyrics.lines.as_slice())
-        } else {
-            (LyricsStatus::Idle, &[][..])
-        };
+        let (status, lines) = current_lyrics(s);
         let cy = center(region).1;
         let r = |y, h| Rect::xywh(region.left, y, region.right - region.left, h);
         if status == LyricsStatus::Synced && !lines.is_empty() {
@@ -1459,7 +1489,10 @@ impl Canvas<'_> {
             let active = active_lyric_index(lines, pos);
             let visible = visible_lyric_range(lines.len(), active);
             let row = 29.;
-            let top = cy - visible.len() as f32 * row / 2.;
+            let drift = self.frame.lyric_index.map_or(0., |index| {
+                (index as f32 - self.frame.lyric_scroll).clamp(-1., 1.) * row
+            });
+            let top = cy - visible.len() as f32 * row / 2. + drift;
             for (i, index) in visible.enumerate() {
                 let current = Some(index) == active;
                 let ink = if current {
@@ -1471,7 +1504,15 @@ impl Canvas<'_> {
                 };
                 self.g.text(
                     &lines[index].text,
-                    r(top + i as f32 * row, row),
+                    r(
+                        top + i as f32 * row
+                            - if current {
+                                2. * self.frame.lyric_pop
+                            } else {
+                                0.
+                            },
+                        row,
+                    ),
                     if current { Font::Title } else { Font::Ui },
                     ink,
                     true,
@@ -1530,72 +1571,100 @@ impl Canvas<'_> {
             );
             return;
         }
-        for (i, dev) in s.audio_outputs.iter().take(4).enumerate() {
-            let row_rect = Rect::xywh(
-                region.left,
-                region.top + 38. + i as f32 * 36.,
-                region.right - region.left,
-                32.,
-            );
-            let hovered = self
-                .frame
-                .pointer
-                .is_some_and(|(x, y)| row_rect.contains(x, y));
-            if dev.is_default || hovered {
-                self.g.rounded(
-                    row_rect,
-                    9.,
-                    D2D1_COLOR_F {
-                        a: if dev.is_default { 0.12 } else { 0.06 },
-                        ..self.p.ink
+        let list = Rect::xywh(
+            region.left,
+            region.top + 38.,
+            region.right - region.left,
+            AUDIO_VISIBLE_ROWS as f32 * AUDIO_ROW_HEIGHT,
+        );
+        self.hits.push(Hit {
+            rect: list,
+            action: Action::AudioList(AUDIO_ROW_HEIGHT * self.scale),
+        });
+        let scroll = self.frame.audio_scroll.clamp(0., max_audio_scroll(s));
+        self.g.with_clip(list, || {
+            for (i, dev) in s
+                .audio_outputs
+                .iter()
+                .enumerate()
+                .skip(scroll.floor() as usize)
+                .take(AUDIO_VISIBLE_ROWS + 1)
+            {
+                let row_rect = Rect::xywh(
+                    list.left,
+                    list.top + (i as f32 - scroll) * AUDIO_ROW_HEIGHT,
+                    list.right - list.left,
+                    32.,
+                );
+                let hit_rect = Rect {
+                    top: row_rect.top.max(list.top),
+                    bottom: row_rect.bottom.min(list.bottom),
+                    ..row_rect
+                };
+                if hit_rect.bottom <= hit_rect.top {
+                    continue;
+                }
+                let hovered = self.frame.audio_drag_index == Some(i)
+                    || self
+                        .frame
+                        .pointer
+                        .is_some_and(|(x, y)| hit_rect.contains(x, y));
+                if dev.is_default || hovered {
+                    self.g.rounded(
+                        row_rect,
+                        9.,
+                        D2D1_COLOR_F {
+                            a: if dev.is_default { 0.12 } else { 0.06 },
+                            ..self.p.ink
+                        },
+                    );
+                }
+                let icon = match dev.kind {
+                    AudioDeviceKind::Bluetooth => Icon::Bluetooth,
+                    AudioDeviceKind::Headphones => Icon::Headphones,
+                    AudioDeviceKind::Speaker | AudioDeviceKind::Display => Icon::Volume,
+                };
+                let cy = center(row_rect).1;
+                self.g.symbol(
+                    icon,
+                    row_rect.left + 15.,
+                    cy,
+                    0.85,
+                    if dev.is_default {
+                        self.p.ink
+                    } else {
+                        self.p.secondary
                     },
                 );
-            }
-            let icon = match dev.kind {
-                AudioDeviceKind::Bluetooth => Icon::Bluetooth,
-                AudioDeviceKind::Headphones => Icon::Headphones,
-                AudioDeviceKind::Speaker | AudioDeviceKind::Display => Icon::Volume,
-            };
-            let cy = center(row_rect).1;
-            self.g.symbol(
-                icon,
-                row_rect.left + 15.,
-                cy,
-                0.85,
-                if dev.is_default {
-                    self.p.ink
-                } else {
-                    self.p.secondary
-                },
-            );
-            self.g.text(
-                &dev.name,
-                Rect::xywh(
-                    row_rect.left + 30.,
-                    row_rect.top,
-                    row_rect.right - row_rect.left - 48.,
-                    32.,
-                ),
-                Font::Small,
-                if dev.is_default {
-                    self.p.ink
-                } else {
-                    self.p.secondary
-                },
-                false,
-            );
-            if dev.is_default {
-                self.g.rounded(
-                    Rect::xywh(row_rect.right - 14., cy - 3., 6., 6.),
-                    3.,
-                    self.p.ink,
+                self.g.text(
+                    &dev.name,
+                    Rect::xywh(
+                        row_rect.left + 30.,
+                        row_rect.top,
+                        row_rect.right - row_rect.left - 48.,
+                        32.,
+                    ),
+                    Font::Small,
+                    if dev.is_default {
+                        self.p.ink
+                    } else {
+                        self.p.secondary
+                    },
+                    false,
                 );
+                if dev.is_default {
+                    self.g.rounded(
+                        Rect::xywh(row_rect.right - 14., cy - 3., 6., 6.),
+                        3.,
+                        self.p.ink,
+                    );
+                }
+                self.hits.push(Hit {
+                    rect: hit_rect,
+                    action: Action::AudioOutputIndex(i),
+                });
             }
-            self.hits.push(Hit {
-                rect: row_rect,
-                action: Action::SetAudioOutput(dev.id.clone()),
-            });
-        }
+        });
     }
 
     fn clock(&self, s: &RuntimeSnapshot, r: Rect) {
@@ -2178,6 +2247,17 @@ pub(crate) fn center(r: Rect) -> (f32, f32) {
 
 fn percent(pct: Option<f32>) -> String {
     pct.map_or_else(|| "--".into(), |value| format!("{value:.0}%"))
+}
+
+pub(crate) fn current_lyrics(s: &RuntimeSnapshot) -> (LyricsStatus, &[xz_core::LyricLine]) {
+    if !s.lyrics.track_key.is_empty() {
+        let (title, artist) =
+            xz_core::clean_media_metadata(&s.media.title, &s.media.artist, &s.media.source_app);
+        if s.lyrics.track_key == track_key(&title, &artist) {
+            return (s.lyrics.status, &s.lyrics.lines);
+        }
+    }
+    (LyricsStatus::Idle, &[])
 }
 
 pub(crate) fn lyric_position_ms(s: &RuntimeSnapshot) -> u64 {
