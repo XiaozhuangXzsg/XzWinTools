@@ -3,6 +3,7 @@ use xz_core::RuntimeSnapshot;
 
 pub mod clipboard;
 pub mod environment;
+pub mod lyrics;
 pub mod media;
 pub mod notifications;
 pub mod system;

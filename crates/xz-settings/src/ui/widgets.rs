@@ -779,7 +779,12 @@ where
                 Color::from_rgb8(22, 40, 68),
                 Color::from_rgba(0.18, 0.56, 0.88, 0.32 + anim_pulse),
             ),
-            (SettingsUiTheme::ObsidianGlass | SettingsUiTheme::LiquidGlass, _) => (
+            (
+                SettingsUiTheme::ObsidianGlass
+                | SettingsUiTheme::LiquidGlass
+                | SettingsUiTheme::PureBlack,
+                _,
+            ) => (
                 Color::from_rgb8(9, 13, 22),
                 Color::from_rgb8(16, 26, 46),
                 Color::from_rgba(0.22, 0.48, 0.96, 0.30 + anim_pulse),

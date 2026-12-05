@@ -65,6 +65,29 @@ pub struct MediaSnapshot {
     pub thumbnail_bytes: Vec<u8>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LyricLine {
+    pub time_ms: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LyricsStatus {
+    #[default]
+    Idle,
+    Loading,
+    Synced,
+    Instrumental,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LyricsSnapshot {
+    pub track_key: String,
+    pub status: LyricsStatus,
+    pub lines: Vec<LyricLine>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SystemSnapshot {
     pub cpu_percent: f32,
@@ -315,6 +338,7 @@ pub struct RuntimeSnapshot {
     pub on_battery: bool,
     pub monitor_refresh_hz: u32,
     pub media: MediaSnapshot,
+    pub lyrics: LyricsSnapshot,
     pub system: SystemSnapshot,
     pub notifications: Vec<NotificationEntry>,
     pub clipboard: Vec<ClipboardEntry>,
@@ -338,16 +362,8 @@ impl RuntimeSnapshot {
             fullscreen_active: false,
             on_battery: false,
             monitor_refresh_hz: 120,
-            media: MediaSnapshot {
-                is_playing: false,
-                title: "等待播放媒体".to_string(),
-                artist: "Windows SMTC".to_string(),
-                album: "XzIsland".to_string(),
-                source_app: "System".to_string(),
-                duration_sec: 0.0,
-                position_sec: 0.0,
-                thumbnail_bytes: Vec::new(),
-            },
+            media: MediaSnapshot::default(),
+            lyrics: LyricsSnapshot::default(),
             system: SystemSnapshot {
                 cpu_percent: 0.0,
                 memory_used_gb: 0.0,

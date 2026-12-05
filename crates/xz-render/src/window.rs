@@ -1,6 +1,6 @@
 use crate::{
     backdrop::{exclude_from_capture, BackdropWorker, LuminanceTracker, ScreenRect},
-    dcomp::Graphics,
+    dcomp::{Graphics, SHELL_FEATHER_MARGIN},
     geometry::{horizontal_edges, point_in_tilted_notch, Rect},
     renderer::{self, center, Action, Frame, Hit, Slot, SlotVisual},
     NotchCallbacks, RenderWakeup, SharedPlugins,
@@ -45,7 +45,7 @@ use xz_bridges::{
 };
 use xz_core::{
     AppConfig, DisplayConfig, FrameBudget, FramePacer, MonitorStrategy, NotchAnimator,
-    NotchGeometry, NotchState, RuntimeSnapshot, SpringChannel, ThemeMode,
+    NotchGeometry, NotchState, NotchTab, RuntimeSnapshot, SpringChannel, ThemeMode,
 };
 
 #[cfg(not(test))]
@@ -263,7 +263,7 @@ impl Placement {
             let scale = dpi as f32 / 96.;
             let width = (((p.island_width + 2. * p.ear_radius + 32.) * scale).ceil() as i32)
                 .clamp(1, (rect.right - rect.left).max(1));
-            let height = (((p.expanded_height * 1.05 + 8.) * scale).ceil() as i32)
+            let height = (((p.expanded_height * 1.05 + 20.) * scale).ceil() as i32)
                 .clamp(1, (rect.bottom - rect.top).max(1));
             Ok(Self {
                 monitor,
@@ -273,7 +273,9 @@ impl Placement {
                 height,
                 dpi: dpi.max(1),
                 refresh,
-                max_notch_width: (width as f32 / scale - 2. * (p.ear_radius.max(8.) + 5.)).max(1.),
+                max_notch_width: (width as f32 / scale
+                    - 2. * (p.ear_radius.max(8.) + SHELL_FEATHER_MARGIN))
+                    .max(1.),
             })
         }
     }
@@ -389,19 +391,20 @@ impl Host {
     }
 
     fn region(&self, position: Placement, shape: &Shape) {
-        // Give the antialiased rim one pixel of native region padding.
+        // Pad the native window region for paint. Shape::contains still tests only the shell.
         let scale = position.scale();
-        let height = ((shape.bounds.bottom * scale).ceil() as i32 + 1).min(position.height);
+        let pad = (SHELL_FEATHER_MARGIN * scale).ceil() as i32;
+        let height = ((shape.bounds.bottom * scale).ceil() as i32 + pad).min(position.height);
         let edges = |row: i32| {
             let (left, right) = horizontal_edges(
                 shape.bounds,
                 &shape.geom,
-                (row as f32 / scale).min(shape.bounds.bottom),
+                ((row - pad).max(0) as f32 / scale).min(shape.bounds.bottom),
                 shape.tilt,
             );
             (
-                (left * scale).floor() as i32 - 1,
-                (right * scale).ceil() as i32 + 1,
+                ((left * scale).floor() as i32 - pad).max(0),
+                ((right * scale).ceil() as i32 + pad).min(position.width),
             )
         };
         let mut polygon = Vec::with_capacity(height as usize * 4);
@@ -700,6 +703,10 @@ fn should_trigger_hover(required: Option<Duration>, dwell: Duration) -> bool {
 }
 
 struct Interaction {
+    pub lyrics_mode: bool,
+    tab_slide: SpringChannel,
+    lyrics_blend: SpringChannel,
+    tab_scrub: Option<TabScrub>,
     hover: HoverGuard,
     leave: Option<Instant>,
     left_down: bool,
@@ -715,6 +722,55 @@ struct Interaction {
     drop_target: Option<Slot>,
     hovered_tip: Option<(&'static str, Rect)>,
     press: [SpringChannel; 7],
+}
+
+struct TabScrub {
+    slots: [Rect; renderer::TABS.len()],
+    dragging: bool,
+}
+
+impl TabScrub {
+    fn at(hits: &[Hit], (x, y): (f32, f32)) -> Option<Self> {
+        if !hits
+            .iter()
+            .any(|hit| matches!(hit.action, Action::TabScrub) && hit.rect.contains(x, y))
+        {
+            return None;
+        }
+        let mut tabs = hits.iter().filter_map(|hit| match hit.action {
+            Action::Tab(_) => Some(hit.rect),
+            _ => None,
+        });
+        Some(Self {
+            slots: [
+                tabs.next()?,
+                tabs.next()?,
+                tabs.next()?,
+                tabs.next()?,
+                tabs.next()?,
+            ],
+            dragging: false,
+        })
+    }
+
+    fn position(&self, x: f32) -> f32 {
+        let boundary = |i: usize| (self.slots[i].right + self.slots[i + 1].left) * 0.5;
+        let last = self.slots.len() - 1;
+        let i = (0..last).find(|&i| x < boundary(i)).unwrap_or(last);
+        let mid = center(self.slots[i]).0;
+        let edge = if x < mid {
+            if i == 0 {
+                self.slots[i].left
+            } else {
+                boundary(i - 1)
+            }
+        } else if i == last {
+            self.slots[i].right
+        } else {
+            boundary(i)
+        };
+        (i as f32 + 0.5 * ((x - mid) / (edge - mid).abs()).clamp(-1., 1.)).clamp(0., last as f32)
+    }
 }
 
 fn slot_rect(hits: &[Hit], slot: Slot) -> Option<Rect> {
@@ -820,6 +876,10 @@ fn control_index(action: &Action, tiles: &[xz_core::QuickTileKind; 4]) -> Option
 impl Interaction {
     fn new() -> Self {
         Self {
+            lyrics_mode: false,
+            tab_slide: SpringChannel::new(0.),
+            lyrics_blend: SpringChannel::new(0.),
+            tab_scrub: None,
             hover: HoverGuard::default(),
             leave: None,
             left_down: false,
@@ -902,7 +962,33 @@ impl Interaction {
         changed
     }
 
+    fn select_tab(&mut self, s: &mut RuntimeSnapshot, tab: NotchTab) {
+        s.active_tab = tab;
+        self.page = 0;
+        if tab != NotchTab::Home {
+            self.lyrics_mode = false;
+            self.lyrics_blend.target = 0.;
+        }
+        self.tab_slide.target = tab as u8 as f32 * 100.;
+    }
+
+    fn scrub_to(&mut self, s: &mut RuntimeSnapshot, local: (f32, f32)) {
+        if let (Some(scrub), Some(press)) = (&mut self.tab_scrub, &self.tracker) {
+            scrub.dragging |= (local.0 - press.origin.0).abs() >= 3.;
+            if scrub.dragging {
+                let position = scrub.position(local.0);
+                self.tab_slide.value = position * 100.;
+                self.tab_slide.velocity = 0.;
+                let tab = renderer::TABS[position.round() as usize];
+                if tab != s.active_tab {
+                    self.select_tab(s, tab);
+                }
+            }
+        }
+    }
+
     fn finish_press(&mut self, s: &mut RuntimeSnapshot) {
+        self.tab_scrub = None;
         self.tracker = None;
         self.drop_target = None;
         if let Some((peek, home)) = self.original_order.take() {
@@ -977,6 +1063,9 @@ impl Interaction {
             Event::Cancel => self.finish_press(s),
             Event::Down(x, y, now) => {
                 let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
+                self.tab_scrub = (s.state == NotchState::ExpandedPanel)
+                    .then(|| TabScrub::at(&self.hits, local))
+                    .flatten();
                 // Tile hits are nested inside their column, so give them first refusal.
                 let slot = self
                     .hits
@@ -995,16 +1084,21 @@ impl Interaction {
                 self.tracker = Some(tracker);
             }
             Event::Move(x, y, now) => {
+                let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
                 if let Some(tracker) = &mut self.tracker {
                     tracker.update(now);
-                    tracker.moved((x as f32 / pos.scale(), y as f32 / pos.scale()), now);
+                    tracker.moved(local, now);
                 }
+                self.scrub_to(s, local);
             }
             Event::Release(x, y, now) => {
+                let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
+                self.scrub_to(s, local);
+                let scrubbed = self.tab_scrub.as_ref().is_some_and(|scrub| scrub.dragging);
                 let click = self.tracker.as_mut().and_then(|tracker| {
                     tracker.update(now);
-                    tracker.moved((x as f32 / pos.scale(), y as f32 / pos.scale()), now);
-                    tracker.clicks(now).then_some(tracker.screen_origin)
+                    tracker.moved(local, now);
+                    (!scrubbed && tracker.clicks(now)).then_some(tracker.screen_origin)
                 });
                 self.track_drag(now, s);
                 self.finish_press(s);
@@ -1052,8 +1146,21 @@ impl Interaction {
                     }
                     match &hit.action {
                         Action::Tab(tab) => {
-                            s.active_tab = *tab;
-                            self.page = 0;
+                            self.select_tab(s, *tab);
+                            self.hits.clear();
+                        }
+                        Action::TabScrub => {
+                            if let Some(scrub) = TabScrub::at(&self.hits, (x, y)) {
+                                self.select_tab(
+                                    s,
+                                    renderer::TABS[scrub.position(x).round() as usize],
+                                );
+                                self.hits.clear();
+                            }
+                        }
+                        Action::ToggleLyrics => {
+                            self.lyrics_mode = !self.lyrics_mode;
+                            self.lyrics_blend.target = if self.lyrics_mode { 100. } else { 0. };
                             self.hits.clear();
                         }
                         Action::Page(delta) => {
@@ -1146,8 +1253,12 @@ fn pump() -> Option<Vec<Event>> {
     Some(EVENTS.with_borrow_mut(std::mem::take))
 }
 
-fn snapshot_for_render(s: &RuntimeSnapshot, content: NotchState) -> RuntimeSnapshot {
-    use xz_core::NotchTab;
+fn snapshot_for_render(
+    s: &RuntimeSnapshot,
+    content: NotchState,
+    lyrics_mode: bool,
+) -> RuntimeSnapshot {
+    let show_lyrics = lyrics_mode && content == NotchState::ExpandedPanel;
     let clipboard_count = match (content, s.active_tab) {
         (NotchState::ExpandedPanel, NotchTab::Clipboard) => s.clipboard.len(),
         _ => 0,
@@ -1171,11 +1282,33 @@ fn snapshot_for_render(s: &RuntimeSnapshot, content: NotchState) -> RuntimeSnaps
             is_playing: s.media.is_playing,
             title: s.media.title.clone(),
             artist: s.media.artist.clone(),
-            album: String::new(),
-            source_app: String::new(),
+            album: if show_lyrics {
+                s.media.album.clone()
+            } else {
+                String::new()
+            },
+            source_app: if show_lyrics {
+                s.media.source_app.clone()
+            } else {
+                String::new()
+            },
             duration_sec: s.media.duration_sec,
             position_sec: s.media.position_sec,
             thumbnail_bytes: Vec::new(),
+        },
+        lyrics: if show_lyrics {
+            let active = xz_bridges::lyrics::active_lyric_index(
+                &s.lyrics.lines,
+                renderer::lyric_position_ms(s),
+            );
+            xz_core::LyricsSnapshot {
+                track_key: s.lyrics.track_key.clone(),
+                status: s.lyrics.status,
+                lines: s.lyrics.lines[renderer::visible_lyric_range(s.lyrics.lines.len(), active)]
+                    .to_vec(),
+            }
+        } else {
+            Default::default()
         },
         system: s.system.clone(),
         notifications,
@@ -1248,7 +1381,6 @@ pub(crate) fn run(
     let mut glow_since = None;
     let mut waveform: [SpringChannel; 6] = std::array::from_fn(|_| SpringChannel::new(0.));
     let mut trim_pending = false;
-    let mut tab_slide = SpringChannel::new(0.);
     let mut dirty = true;
     let mut next_frame = start;
 
@@ -1480,7 +1612,8 @@ pub(crate) fn run(
                         && interaction
                             .press
                             .iter()
-                            .chain(std::iter::once(&tab_slide))
+                            .chain(std::iter::once(&interaction.tab_slide))
+                            .chain(std::iter::once(&interaction.lyrics_blend))
                             .any(SpringChannel::is_moving)),
                 active.0
                     || s.state == NotchState::HoverPeek
@@ -1571,10 +1704,10 @@ pub(crate) fn run(
             }
             dirty = true;
         }
-        let pointer =
-            (inside && specular_glint && content_state != NotchState::Dormant).then_some((x, y));
+        let pointer = (inside && content_state != NotchState::Dormant).then_some((x, y));
+        let glint_pointer = pointer.filter(|_| specular_glint);
         if liquid && content_state != NotchState::Dormant {
-            dirty |= match (last_glint, pointer) {
+            dirty |= match (last_glint, glint_pointer) {
                 (Some((prev_x, prev_y)), Some((x, y))) => {
                     (x - prev_x).abs() > 0.5 || (y - prev_y).abs() > 0.5
                 }
@@ -1639,14 +1772,31 @@ pub(crate) fn run(
                 .map(|h| &h.action);
             if content_state == NotchState::ExpandedPanel {
                 let s = runtime_lock(&runtime)?;
-                tab_slide.target = s.active_tab as u8 as f32 * 100.;
+                let slide = &mut interaction.tab_slide;
+                slide.target = s.active_tab as u8 as f32 * 100.;
+                if !interaction
+                    .tab_scrub
+                    .as_ref()
+                    .is_some_and(|scrub| scrub.dragging)
+                {
+                    if motion {
+                        slide.step_tuned(dt, 500., 0.83);
+                    } else {
+                        slide.value = slide.target;
+                        slide.velocity = 0.;
+                    }
+                }
                 let hover_control = hovered.and_then(|h| {
                     control_index(h, &s.config.personalization.home_layout.quick_tiles)
                 });
                 for (i, channel) in interaction.press.iter_mut().enumerate() {
                     channel.target = if hover_control == Some(i) { 102. } else { 100. };
                 }
-                for ch in std::iter::once(&mut tab_slide).chain(interaction.press.iter_mut()) {
+                for ch in interaction
+                    .press
+                    .iter_mut()
+                    .chain(std::iter::once(&mut interaction.lyrics_blend))
+                {
                     if motion {
                         ch.step_tuned(dt, 500., 0.83);
                     } else {
@@ -1673,7 +1823,9 @@ pub(crate) fn run(
                 }),
                 drop_target: interaction.drop_target,
                 handle_hover: matches!(hovered, Some(Action::Collapse)),
-                tab_slide: tab_slide.value / 100.,
+                tab_slide: interaction.tab_slide.value / 100.,
+                lyrics_mode: interaction.lyrics_mode,
+                lyrics_blend: (interaction.lyrics_blend.value / 100.).clamp(0., 1.),
                 press: std::array::from_fn(|i| interaction.press[i].value / 100.),
                 state: content_state,
                 bounds: shape.bounds,
@@ -1681,6 +1833,7 @@ pub(crate) fn run(
                 dpi_scale: placement.scale(),
                 theme,
                 liquid_light,
+                specular_glint,
                 pointer: pointer.filter(|_| content_state != NotchState::Dormant),
                 tilt: shape.tilt,
                 reveal_y: if motion {
@@ -1708,10 +1861,17 @@ pub(crate) fn run(
                             item.enabled && item.kind == xz_core::PeekModuleKind::MiniMedia
                         }))
                         || (frame.state == NotchState::ExpandedPanel
-                            && s.active_tab == xz_core::NotchTab::Home);
+                            && (s.active_tab == NotchTab::Home || frame.lyrics_blend > 0.));
                     let artwork = (show_art && g.artwork_changed(&s.media.thumbnail_bytes))
                         .then(|| s.media.thumbnail_bytes.clone());
-                    (snapshot_for_render(&s, frame.state), artwork)
+                    (
+                        snapshot_for_render(
+                            &s,
+                            frame.state,
+                            frame.lyrics_mode || frame.lyrics_blend > 0.,
+                        ),
+                        artwork,
+                    )
                 };
                 if let Some(artwork) = artwork {
                     g.update_artwork(&artwork);
@@ -1800,7 +1960,7 @@ pub(crate) fn run(
                 s.perf.frame_time_ms = frame_start.elapsed().as_secs_f32() * 1000.;
                 last_draw = Some(now);
             }
-            last_glint = if liquid { frame.pointer } else { None };
+            last_glint = if liquid { glint_pointer } else { None };
             dirty = false;
             next_frame = now + interval.unwrap_or(DORMANT_POLL);
         }
@@ -1845,6 +2005,106 @@ mod tests {
         },
         thread,
     };
+
+    fn panel_placement() -> Placement {
+        Placement {
+            monitor: HMONITOR::default(),
+            x: 0,
+            y: 0,
+            width: 560,
+            height: 296,
+            dpi: 96,
+            refresh: 60,
+            max_notch_width: 560.,
+        }
+    }
+
+    #[test]
+    fn tab_scrubbing_selects_live_before_long_press_and_settles_on_release() {
+        let placement = panel_placement();
+        let now = Instant::now();
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.state = NotchState::ExpandedPanel;
+        let mut ui = Interaction::new();
+
+        for lyrics in [false, true] {
+            s.active_tab = NotchTab::Home;
+            ui.lyrics_mode = lyrics;
+            ui.lyrics_blend.target = if lyrics { 100. } else { 0. };
+            ui.tab_slide = SpringChannel::new(0.);
+            ui.hits.clear();
+            let tabs = renderer::tab_rects(560., 0., lyrics);
+            renderer::push_tab_strip(&mut ui.hits, tabs);
+            let x = |i: usize| center(tabs[i]).0.round() as i32;
+            ui.event(Event::Down(x(0), 25, now), placement, &mut s, &[]);
+            assert_eq!(s.active_tab, NotchTab::Home);
+            let early = now + Duration::from_millis(17);
+            for i in [1, 2, 3, 4, 3] {
+                ui.event(Event::Move(x(i), 25, early), placement, &mut s, &[]);
+                assert_eq!(s.active_tab, renderer::TABS[i]);
+                assert!(!ui.lyrics_mode);
+                assert_eq!(ui.lyrics_blend.target, 0.);
+            }
+            let move_x = x(3) + 5;
+            ui.event(Event::Move(move_x, 25, early), placement, &mut s, &[]);
+            assert!((300. ..350.).contains(&ui.tab_slide.value));
+            ui.event(Event::Release(move_x, 25, early), placement, &mut s, &[]);
+            assert_eq!(s.active_tab, NotchTab::Clipboard);
+            assert_eq!(ui.tab_slide.target, 300.);
+            assert!(ui.tab_scrub.is_none());
+            for _ in 0..240 {
+                ui.tab_slide.step_tuned(1. / 240., 500., 0.83);
+            }
+            assert_eq!(ui.tab_slide.value, 300.);
+        }
+
+        ui.hits.clear();
+        let tabs = renderer::tab_rects(560., 3., false);
+        renderer::push_tab_strip(&mut ui.hits, tabs);
+        let x = center(tabs[2]).0.round() as i32;
+        ui.event(Event::Down(x, 25, now), placement, &mut s, &[]);
+        assert_eq!(s.active_tab, NotchTab::Clipboard);
+        ui.event(Event::Release(x, 25, now), placement, &mut s, &[]);
+        assert_eq!(s.active_tab, NotchTab::System);
+    }
+
+    #[test]
+    fn media_clicks_give_transport_and_seek_priority_over_lyrics() {
+        let placement = panel_placement();
+        let now = Instant::now();
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.state = NotchState::ExpandedPanel;
+        s.media.duration_sec = 120.;
+        let mut ui = Interaction::new();
+        let mut click = |ui: &mut Interaction, x, y| {
+            ui.event(Event::Down(x, y, now), placement, &mut s, &[]);
+            ui.event(Event::Release(x, y, now), placement, &mut s, &[])
+        };
+        let compact = renderer::MediaControls::new(Rect::xywh(14., 52., 172., 192.), false);
+        compact.push_hits(&mut ui.hits, true);
+        ui.hits.push(Hit {
+            rect: Rect::xywh(14., 52., 172., 192.),
+            action: Action::Slot(Slot::Column(0)),
+        });
+        assert!(matches!(
+            click(&mut ui, 100, 212),
+            Effect::Media(MediaCommand::TogglePlayPause)
+        ));
+        assert!(matches!(
+            click(&mut ui, 100, 157),
+            Effect::Media(MediaCommand::Seek(position)) if (position - 60.).abs() < 0.01
+        ));
+        assert!(!ui.lyrics_mode);
+        assert!(matches!(click(&mut ui, 100, 91), Effect::None));
+        assert!(ui.lyrics_mode);
+
+        let expanded = renderer::MediaControls::new(Rect::xywh(14., 52., 260., 192.), true);
+        expanded.push_hits(&mut ui.hits, true);
+        assert!(matches!(click(&mut ui, 242, 212), Effect::Mute));
+        assert!(ui.lyrics_mode);
+        assert!(matches!(click(&mut ui, 54, 85), Effect::None));
+        assert!(!ui.lyrics_mode);
+    }
 
     #[test]
     fn hover_guard_requires_centered_slow_dwell_and_no_drag() {
@@ -2069,7 +2329,18 @@ mod tests {
         config.display.hide_in_fullscreen = false;
         config.performance.fullscreen_pause = false;
         config.personalization.theme_mode = ThemeMode::LiquidGlass;
-        let snapshot = RuntimeSnapshot::with_config(config);
+        let mut snapshot = RuntimeSnapshot::with_config(config);
+        snapshot.media.title = "测试曲目".into();
+        snapshot.media.artist = "测试歌手".into();
+        snapshot.media.position_sec = 3.;
+        snapshot.media.duration_sec = 60.;
+        snapshot.lyrics = xz_core::LyricsSnapshot {
+            track_key: xz_bridges::lyrics::track_key(&snapshot.media.title, &snapshot.media.artist),
+            status: xz_core::LyricsStatus::Synced,
+            lines: xz_bridges::lyrics::parse_lrc(
+                "[00:01.00]第一行\n[00:03.00]第二行\n[00:05.00]第三行",
+            ),
+        };
         synthetic_backdrop_presents(&snapshot).expect("synthetic backdrop present");
         let runtime = Arc::new(Mutex::new(snapshot));
         runtime.lock().unwrap().toggles.hover_expand = false;
@@ -2146,6 +2417,13 @@ mod tests {
             thread::sleep(Duration::from_millis(500));
             post_click(width / 2 + (246. * scale) as i32, (22. * scale) as i32)?;
             await_state("settings callback", &|| settings.load(Ordering::Acquire))?;
+            post_click(width / 2 - (210. * scale) as i32, (89. * scale) as i32)?;
+            thread::sleep(Duration::from_millis(350));
+            // The physical center is the System dot in lyrics mode and empty in the normal tab row.
+            post_click(width / 2, (25. * scale) as i32)?;
+            await_state("System via the lyrics tab strip", &|| {
+                runtime_lock(&runtime).is_ok_and(|s| s.active_tab == NotchTab::System)
+            })?;
             post(RenderWakeup::ToggleVisibility)?;
             await_state("hidden dormancy", &|| {
                 !visible(hwnd)

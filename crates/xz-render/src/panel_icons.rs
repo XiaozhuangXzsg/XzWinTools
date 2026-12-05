@@ -18,10 +18,14 @@ pub(crate) enum Icon {
     DiskDrive,
     Check,
     Mail,
+    Lyrics,
+    Waveform,
+    Loop,
+    Volume,
 }
 
 pub(super) struct PanelIcons {
-    symbols: [ID2D1PathGeometry; 15],
+    symbols: [ID2D1PathGeometry; 19],
     expand: ID2D1PathGeometry,
     pointer: ID2D1PathGeometry,
     mute: ID2D1PathGeometry,
@@ -269,6 +273,44 @@ impl PanelIcons {
                 path(&|sink| {
                     rounded(sink, -8., -6., 16., 12., 2.);
                     line(sink, &[(-7.5, -4.), (0., 1.), (7.5, -4.)], false);
+                })?,
+                outline(&[
+                    &[(-7., -6.), (7., -6.)],
+                    &[(-7., -1.), (7., -1.)],
+                    &[(-7., 4.), (2., 4.)],
+                    &[(5., 2.), (7., 4.), (5., 6.)],
+                ])?,
+                outline(&[
+                    &[(-8., -2.), (-8., 2.)],
+                    &[(-4., -5.), (-4., 5.)],
+                    &[(0., -8.), (0., 8.)],
+                    &[(4., -5.), (4., 5.)],
+                    &[(8., -2.), (8., 2.)],
+                ])?,
+                outline(&[
+                    &[(-7., -1.), (-7., -5.), (7., -5.)],
+                    &[(4., -8.), (7., -5.), (4., -2.)],
+                    &[(7., 1.), (7., 5.), (-7., 5.)],
+                    &[(-4., 8.), (-7., 5.), (-4., 2.)],
+                ])?,
+                path(&|sink| unsafe {
+                    line(
+                        sink,
+                        &[
+                            (-8., -3.),
+                            (-5., -3.),
+                            (0., -7.),
+                            (0., 7.),
+                            (-5., 3.),
+                            (-8., 3.),
+                        ],
+                        true,
+                    );
+                    for (x, y) in [(3., 3.), (6., 6.)] {
+                        sink.BeginFigure(point(x, -y), D2D1_FIGURE_BEGIN_HOLLOW);
+                        curve(sink, (x + 2., -y * 0.5), (x + 2., y * 0.5), (x, y));
+                        finish(sink, false);
+                    }
                 })?,
             ],
             expand: path(&|sink| {

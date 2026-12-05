@@ -54,7 +54,7 @@ impl ThemeTokens {
         transparent_backdrop: bool,
     ) -> Self {
         match kind {
-            SettingsUiTheme::ObsidianGlass => Self {
+            SettingsUiTheme::ObsidianGlass | SettingsUiTheme::PureBlack => Self {
                 kind,
                 is_liquid: false,
                 is_light: false,

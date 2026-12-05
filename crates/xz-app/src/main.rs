@@ -70,6 +70,7 @@ fn main() {
     let runtime = Arc::new(Mutex::new(RuntimeSnapshot::with_config(cfg)));
 
     let media_ctrl = xz_bridges::media::start_media_worker(runtime.clone());
+    xz_bridges::lyrics::start_lyrics_worker(runtime.clone());
     xz_bridges::system::start_system_worker(runtime.clone());
     xz_bridges::clipboard::start_clipboard_worker(runtime.clone());
     xz_bridges::notifications::probe_notifications(runtime.clone());

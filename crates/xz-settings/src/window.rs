@@ -340,9 +340,8 @@ impl SettingsApp {
             p.settings_liquid_tone,
             self.transparent_backdrop,
         ) {
-            (SettingsUiTheme::ObsidianGlass, _, _) | (SettingsUiTheme::LiquidGlass, _, false) => {
-                SettingsBackdropKind::Obsidian
-            }
+            (SettingsUiTheme::ObsidianGlass | SettingsUiTheme::PureBlack, _, _)
+            | (SettingsUiTheme::LiquidGlass, _, false) => SettingsBackdropKind::Obsidian,
             (SettingsUiTheme::FluentMica, _, _) => SettingsBackdropKind::Mica,
             (SettingsUiTheme::LiquidGlass, LiquidGlassTone::Dark, true) => {
                 SettingsBackdropKind::LiquidGlassDark
@@ -645,6 +644,7 @@ impl SettingsApp {
                     settings_ui_theme: p.settings_ui_theme,
                     settings_liquid_tone: p.settings_liquid_tone,
                     settings_glass_opacity: p.settings_glass_opacity,
+                    enable_online_lyrics: p.enable_online_lyrics,
                     ..Default::default()
                 };
                 self.font_seg_pos.set_target(1.0);
@@ -2548,7 +2548,7 @@ fn load_window_icon() -> Option<iced::window::Icon> {
 
 fn settings_style_index(theme: SettingsUiTheme) -> f32 {
     match theme {
-        SettingsUiTheme::ObsidianGlass => 0.0,
+        SettingsUiTheme::ObsidianGlass | SettingsUiTheme::PureBlack => 0.0,
         SettingsUiTheme::FluentMica => 1.0,
         SettingsUiTheme::LiquidGlass => 2.0,
     }

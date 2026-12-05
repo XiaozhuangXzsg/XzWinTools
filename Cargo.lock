@@ -4320,6 +4320,7 @@ name = "xz-bridges"
 version = "2.0.0"
 dependencies = [
  "base64",
+ "serde_json",
  "sysinfo",
  "windows 0.58.0",
  "xz-core",

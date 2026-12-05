@@ -11,10 +11,15 @@ use windows::{
         System::SystemInformation::GetLocalTime,
     },
 };
-use xz_bridges::{system::format_rate_bps, MediaCommand};
+use xz_bridges::{
+    lyrics::{active_lyric_index, track_key},
+    system::format_rate_bps,
+    MediaCommand,
+};
 use xz_core::{
-    HomeModuleKind, NotchGeometry, NotchState, NotchTab, NotificationEntry, PeekModuleKind,
-    PluginCardSnapshot, QuickTileKind, RuntimeSnapshot, TextRole, ThemeMode, UiNode,
+    HomeModuleKind, LyricsStatus, NotchGeometry, NotchState, NotchTab, NotificationEntry,
+    PeekModuleKind, PluginCardSnapshot, QuickTileKind, RuntimeSnapshot, TextRole, ThemeMode,
+    UiNode,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -46,6 +51,8 @@ pub(crate) enum Action {
     Collapse,
     Slot(Slot),
     Tab(NotchTab),
+    TabScrub,
+    ToggleLyrics,
     Pin,
     Settings,
     MarkAllRead,
@@ -79,6 +86,101 @@ pub(crate) struct Hit {
     pub action: Action,
 }
 
+pub(crate) const TABS: [NotchTab; 5] = [
+    NotchTab::Home,
+    NotchTab::Notifications,
+    NotchTab::System,
+    NotchTab::Clipboard,
+    NotchTab::Plugins,
+];
+
+pub(crate) fn tab_rects(width: f32, slide: f32, lyrics_mode: bool) -> [Rect; TABS.len()] {
+    let mut left = if lyrics_mode { width / 2. - 60. } else { 16. };
+    std::array::from_fn(|i| {
+        let weight = (1. - (i as f32 - slide).abs()).max(0.);
+        let width = if lyrics_mode { 24. } else { 36. + 48. * weight };
+        let rect = Rect::xywh(left, 10., width, 30.);
+        left += width + if lyrics_mode { 0. } else { 4. };
+        rect
+    })
+}
+
+pub(crate) fn push_tab_strip(hits: &mut Vec<Hit>, rects: [Rect; TABS.len()]) {
+    hits.extend(TABS.into_iter().zip(rects).map(|(tab, rect)| Hit {
+        rect,
+        action: Action::Tab(tab),
+    }));
+    hits.push(Hit {
+        rect: Rect {
+            right: rects[TABS.len() - 1].right,
+            ..rects[0]
+        },
+        action: Action::TabScrub,
+    });
+}
+
+pub(crate) struct MediaControls {
+    area: Rect,
+    seek: Rect,
+    transport: [Rect; 3],
+    lyrics: Option<Rect>,
+    mute: Option<Rect>,
+}
+
+impl MediaControls {
+    pub fn new(area: Rect, expanded: bool) -> Self {
+        let x = area.left + 12.;
+        let w = area.right - x - 12.;
+        let transport = if expanded {
+            [2, 3, 4].map(|i| Self::button(x, w, (i as f32 + 0.5) / 6., w / 6. - 1.))
+        } else {
+            [0.16, 0.50, 0.84].map(|fraction| Self::button(x, w, fraction, w * 0.32))
+        };
+        Self {
+            area,
+            seek: Rect::xywh(x, 150., w, 15.),
+            transport,
+            lyrics: expanded.then(|| Self::button(x, w, 0.5 / 6., w / 6. - 1.)),
+            mute: expanded.then(|| Self::button(x, w, 5.5 / 6., w / 6. - 1.)),
+        }
+    }
+
+    fn button(x: f32, w: f32, fraction: f32, max_width: f32) -> Rect {
+        let width = 40_f32.min(max_width);
+        Rect::xywh(x + w * fraction - width / 2., 192., width, 40.)
+    }
+
+    pub fn push_hits(&self, hits: &mut Vec<Hit>, seekable: bool) {
+        if seekable {
+            hits.push(Hit {
+                rect: self.seek,
+                action: Action::Seek,
+            });
+        }
+        for (rect, command) in self.transport.into_iter().zip([
+            MediaCommand::Previous,
+            MediaCommand::TogglePlayPause,
+            MediaCommand::Next,
+        ]) {
+            hits.push(Hit {
+                rect,
+                action: Action::Media(command),
+            });
+        }
+        if let Some(rect) = self.mute {
+            hits.push(Hit {
+                rect,
+                action: Action::Mute,
+            });
+        }
+        // Keep the catch-all after every transport action. The column slot can still be held.
+        hits.push(Hit {
+            rect: self.area,
+            action: Action::ToggleLyrics,
+        });
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Frame {
     pub state: NotchState,
@@ -87,6 +189,7 @@ pub(crate) struct Frame {
     pub dpi_scale: f32,
     pub theme: ThemeMode,
     pub liquid_light: bool,
+    pub specular_glint: bool,
     pub pointer: Option<(f32, f32)>,
     pub tilt: f32,
     pub reveal_y: f32,
@@ -102,6 +205,8 @@ pub(crate) struct Frame {
     pub unread: usize,
     pub drop_target: Option<Slot>,
     pub tab_slide: f32,
+    pub lyrics_mode: bool,
+    pub lyrics_blend: f32,
     pub press: [f32; 7],
     pub handle_hover: bool,
 }
@@ -185,6 +290,7 @@ impl Palette {
             Self {
                 glass: GlassStyle {
                     is_liquid: true,
+                    light: liquid_light,
                     refraction: p.glass_refraction,
                     tint,
                     outline: color(0x101218, if liquid_light { 0.16 } else { 0.28 }),
@@ -208,6 +314,7 @@ impl Palette {
             Self {
                 light: true,
                 glass: GlassStyle {
+                    light: true,
                     tint: color(0xEEF0F5, (p.glass_opacity + 0.10).min(0.98)),
                     outline: color(0x101218, 0.16),
                     rim_top: color(0xFFFFFF, 0.78),
@@ -269,6 +376,17 @@ impl Palette {
         };
         (tint, ink)
     }
+
+    fn lyric_ink(&self, emphasis: f32) -> D2D1_COLOR_F {
+        // Secondary text provides a contrast floor for dimmed lyrics.
+        let mix = |quiet, strong| quiet + (strong - quiet) * emphasis;
+        D2D1_COLOR_F {
+            r: mix(self.secondary.r, self.ink.r),
+            g: mix(self.secondary.g, self.ink.g),
+            b: mix(self.secondary.b, self.ink.b),
+            a: 1.,
+        }
+    }
 }
 
 pub(crate) fn draw(
@@ -286,7 +404,7 @@ pub(crate) fn draw(
         (&path, &rim),
         &p.glass,
         rect,
-        frame.pointer,
+        frame.pointer.filter(|_| frame.specular_glint),
         frame.dpi_scale,
         frame.backdrop,
     )?;
@@ -347,6 +465,9 @@ pub(crate) fn draw(
             width: canvas_w,
             height: (geom.height / scale.max(0.001)).max(canvas_h),
             frame: Frame {
+                pointer: frame
+                    .pointer
+                    .map(|(x, y)| ((x - origin.left) / scale, (y - origin.top) / scale)),
                 hovered_tip: frame.hovered_tip.map(|(tip, rect)| {
                     (
                         tip,
@@ -770,14 +891,9 @@ impl Canvas<'_> {
     }
 
     fn panel(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot], page: usize) {
-        let tabs = [
-            (NotchTab::Home, Icon::Home, "主页"),
-            (NotchTab::Notifications, Icon::Notifications, "消息"),
-            (NotchTab::System, Icon::System, "系统"),
-            (NotchTab::Clipboard, Icon::Clipboard, "剪贴板"),
-            (NotchTab::Plugins, Icon::Plugins, "插件"),
-        ];
         let t = self.frame.tab_slide.clamp(0., 4.);
+        let lyrics_mode = self.frame.lyrics_mode && s.active_tab == NotchTab::Home;
+        let rects = tab_rects(self.width, t, lyrics_mode);
         let light = self.p.light;
         let frosted = if light {
             color(0x0F172A, 0.10)
@@ -785,45 +901,15 @@ impl Canvas<'_> {
             color(0xFFFFFF, 0.16)
         };
         let rim = color(0xFFFFFF, if light { 0.58 } else { 0.24 });
-        let pill = Rect::xywh(16. + t * 40., 10., 84., 30.);
-        if self.p.glass.is_liquid {
-            self.well(pill, 15.);
-        } else {
-            self.g.rounded(pill, 15., frosted);
-            self.g.border(outset(pill, -0.7), 14.3, rim, false);
-        }
-        let mut left = 16.;
-        for (i, (tab, icon, label)) in tabs.into_iter().enumerate() {
-            let weight = (1. - (i as f32 - t).abs()).max(0.);
-            let width = 36. + 48. * weight;
-            let rect = Rect::xywh(left, 10., width, 30.);
-            let label_width =
-                label.chars().count() as f32 * 11.5 * s.config.personalization.font_scale;
-            let (middle, y) = center(rect);
-            let x = middle - weight * (label_width + 6.) * 0.5;
-            self.g.symbol(icon, x, y, 1., self.p.ink);
-            let label_left = x + 14.;
-            if rect.right - label_left >= label_width {
-                let mut ink = self.p.ink;
-                ink.a *= ((weight - 0.5) * 2.).clamp(0., 1.);
-                self.g.text(
-                    label,
-                    Rect::xywh(label_left, 10., label_width + 1., 30.),
-                    Font::Small,
-                    ink,
-                    false,
-                );
-            }
-            if tab == NotchTab::Notifications && self.frame.unread > 0 {
-                let badge = Rect::xywh(x + 5., y - 11., 6., 6.);
-                self.g.rounded(badge, 3., color(0xFF4D4F, 1.));
-            }
-            self.hits.push(Hit {
-                rect,
-                action: Action::Tab(tab),
-            });
-            left += width + 4.;
-        }
+        let blend = self.frame.lyrics_blend.clamp(0., 1.);
+        let header = Rect::xywh(0., 0., self.width, 48.);
+        self.fading_content(header, 1. - blend, false, |c| {
+            c.navigation_tabs(s, t, tab_rects(c.width, t, false), frosted, rim);
+        });
+        self.fading_content(header, blend, false, |c| {
+            c.lyrics_header(s, tab_rects(c.width, t, true));
+        });
+        push_tab_strip(self.hits, rects);
         for (i, (icon, action)) in [(Icon::Pin, Action::Pin), (Icon::Settings, Action::Settings)]
             .into_iter()
             .enumerate()
@@ -843,13 +929,15 @@ impl Canvas<'_> {
             self.g.symbol(icon, x, y, 1., self.p.ink);
             self.hits.push(Hit { rect, action });
         }
-        match s.active_tab {
-            NotchTab::Home => self.home(s),
-            NotchTab::Notifications => self.notifications(s, page),
-            NotchTab::System => self.system(s),
-            NotchTab::Clipboard => self.clipboard(s, page),
-            NotchTab::Plugins => self.plugins(cards, page),
-        }
+        let body = Rect::xywh(0., 48., self.width, self.height - 48.);
+        self.fading_content(body, 1. - blend, !lyrics_mode, |c| match s.active_tab {
+            NotchTab::Home => c.home(s),
+            NotchTab::Notifications => c.notifications(s, page),
+            NotchTab::System => c.system(s),
+            NotchTab::Clipboard => c.clipboard(s, page),
+            NotchTab::Plugins => c.plugins(cards, page),
+        });
+        self.fading_content(body, blend, lyrics_mode, |c| c.full_span_lyrics(s));
         self.footer(s, cards, page);
         if let Some((tip, rect)) = self.frame.hovered_tip {
             let w = tip.chars().count() as f32 * 14. + 16.;
@@ -862,8 +950,155 @@ impl Canvas<'_> {
         }
     }
 
+    fn fading_content(
+        &mut self,
+        rect: Rect,
+        opacity: f32,
+        hit_test: bool,
+        draw: impl FnOnce(&mut Self),
+    ) {
+        if opacity == 0. {
+            return;
+        }
+        let hit_count = self.hits.len();
+        if opacity < 1. {
+            self.g.fade_layer(rect, opacity);
+        }
+        draw(self);
+        if opacity < 1. {
+            self.g.pop();
+        }
+        if !hit_test {
+            self.hits.truncate(hit_count);
+        }
+    }
+
+    fn navigation_tabs(
+        &self,
+        s: &RuntimeSnapshot,
+        slide: f32,
+        rects: [Rect; TABS.len()],
+        frosted: D2D1_COLOR_F,
+        rim: D2D1_COLOR_F,
+    ) {
+        let pill = Rect::xywh(16. + slide * 40., 10., 84., 30.);
+        if self.p.glass.is_liquid {
+            self.well(pill, 15.);
+        } else {
+            self.g.rounded(pill, 15., frosted);
+            self.g.border(outset(pill, -0.7), 14.3, rim, false);
+        }
+        for (i, ((icon, label), rect)) in [
+            (Icon::Home, "主页"),
+            (Icon::Notifications, "消息"),
+            (Icon::System, "系统"),
+            (Icon::Clipboard, "剪贴板"),
+            (Icon::Plugins, "插件"),
+        ]
+        .into_iter()
+        .zip(rects)
+        .enumerate()
+        {
+            let weight = (1. - (i as f32 - slide).abs()).max(0.);
+            let label_width =
+                label.chars().count() as f32 * 11.5 * s.config.personalization.font_scale;
+            let (middle, y) = center(rect);
+            let x = middle - weight * (label_width + 6.) * 0.5;
+            self.g.symbol(icon, x, y, 1., self.p.ink);
+            let label_left = x + 14.;
+            if rect.right - label_left >= label_width {
+                let mut ink = self.p.ink;
+                ink.a *= ((weight - 0.5) * 2.).clamp(0., 1.);
+                self.g.text(
+                    label,
+                    Rect::xywh(label_left, 10., label_width + 1., 30.),
+                    Font::Small,
+                    ink,
+                    false,
+                );
+            }
+            if i == NotchTab::Notifications as usize && self.frame.unread > 0 {
+                self.g
+                    .rounded(Rect::xywh(x + 5., y - 11., 6., 6.), 3., color(0xFF4D4F, 1.));
+            }
+        }
+    }
+
+    fn lyrics_header(&self, s: &RuntimeSnapshot, rects: [Rect; TABS.len()]) {
+        let t = unsafe { GetLocalTime() };
+        let weekday = ["日", "一", "二", "三", "四", "五", "六"][usize::from(t.wDayOfWeek).min(6)];
+        self.text(
+            &format!("{:02}:{:02}", t.wHour, t.wMinute),
+            Rect::xywh(20., 10., 65., 30.),
+            Font::BoldMono,
+            false,
+        );
+        self.secondary(
+            &format!("{}月{}日 周{weekday}", t.wMonth, t.wDay),
+            Rect::xywh(88., 10., self.width / 2. - 153., 30.),
+            Font::Small,
+        );
+        for rect in rects {
+            let (x, y) = center(rect);
+            self.g.rounded(
+                Rect::xywh(x - 2., y - 2., 4., 4.),
+                2.,
+                D2D1_COLOR_F {
+                    a: 0.38,
+                    ..self.p.ink
+                },
+            );
+        }
+        let (x, y) = center(rects[0]);
+        let x = x + 24. * self.frame.tab_slide.clamp(0., 4.);
+        self.g
+            .rounded(Rect::xywh(x - 9., y - 2., 18., 4.), 2., self.p.ink);
+
+        let audio = if s.media.is_playing {
+            self.semantic(Semantic::Home).1
+        } else {
+            self.p.secondary
+        };
+        let (mic, ink) = if s.system.mic_muted {
+            (Icon::MicMuted, self.semantic(Semantic::Notification).1)
+        } else if s.system.mic_active {
+            (Icon::Microphone, self.semantic(Semantic::Network).1)
+        } else {
+            (Icon::Microphone, self.p.secondary)
+        };
+        self.g
+            .symbol(Icon::Waveform, self.width - 124., 25., 0.9, audio);
+        self.g.symbol(mic, self.width - 99., 25., 0.9, ink);
+    }
+
+    fn home_surface(&self) -> Rect {
+        let body = Rect::xywh(14., 52., self.width - 28., self.height - 84.);
+        self.g.rounded(
+            body,
+            16.,
+            color(0xFFFFFF, if self.p.light { 0.20 } else { 0.038 }),
+        );
+        body
+    }
+
+    fn home_divider(&self, x: f32, body: Rect) {
+        self.g.line(
+            (x, body.top + 14.),
+            (x, body.bottom - 14.),
+            1.,
+            D2D1_COLOR_F {
+                a: 0.12,
+                ..self.p.ink
+            },
+        );
+    }
+
     fn home(&mut self, s: &RuntimeSnapshot) {
-        let width = (self.width - 52.) / 3.;
+        let body = self.home_surface();
+        let width = (body.right - body.left) / 3.;
+        for i in [1., 2.] {
+            self.home_divider(body.left + i * width, body);
+        }
         for lifted_pass in [false, true] {
             for (i, module) in s
                 .config
@@ -877,15 +1112,16 @@ impl Canvas<'_> {
                 if (self.frame.lifted == Some(slot)) != lifted_pass {
                     continue;
                 }
-                let r = Rect::xywh(14. + i as f32 * (width + 12.), 52., width, 192.);
-                self.slot(r, 16., slot, |c| {
-                    c.well(r, 16.);
-                    c.g.border(r, 16., c.p.border, false);
-                    match module {
-                        HomeModuleKind::Media => c.media(s, r),
-                        HomeModuleKind::ClockTelemetry => c.clock(s, r),
-                        HomeModuleKind::QuickTiles => c.tiles(s, r),
-                    }
+                let r = Rect::xywh(
+                    body.left + i as f32 * width,
+                    body.top,
+                    width,
+                    body.bottom - body.top,
+                );
+                self.slot(r, 16., slot, |c| match module {
+                    HomeModuleKind::Media => c.media(s, r),
+                    HomeModuleKind::ClockTelemetry => c.clock(s, r),
+                    HomeModuleKind::QuickTiles => c.tiles(s, r),
                 });
             }
         }
@@ -918,6 +1154,15 @@ impl Canvas<'_> {
             false,
         );
         self.secondary(&s.media.artist, Rect::xywh(x, 132., width, 22.), Font::Ui);
+        self.g
+            .symbol(Icon::Lyrics, r.right - 21., 72., 0.72, self.p.secondary);
+        self.media_controls(s, r, false);
+    }
+
+    fn media_controls(&mut self, s: &RuntimeSnapshot, area: Rect, expanded: bool) {
+        let controls = MediaControls::new(area, expanded);
+        let x = controls.seek.left;
+        let width = controls.seek.right - x;
         let d = s.media.duration_sec.max(0.);
         self.progress(
             Rect::xywh(x, 157., width, 4.),
@@ -927,51 +1172,171 @@ impl Canvas<'_> {
                 0.
             },
         );
-        if d > 0. {
-            self.hits.push(Hit {
-                rect: Rect::xywh(x, 150., width, 15.),
-                action: Action::Seek,
-            });
-        }
         let times = Rect::xywh(x, 163., width, 20.);
         self.secondary(&stamp(s.media.position_sec), times, Font::Mono);
-        self.g
-            .text_right(&stamp(d), times, Font::Mono, self.p.secondary);
-        for (i, cmd) in [
-            MediaCommand::Previous,
-            MediaCommand::TogglePlayPause,
-            MediaCommand::Next,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let cx = x + width * [0.16, 0.50, 0.84][i];
-            let cy = 212.;
+        let end = if expanded && d > 0. {
+            format!("-{}", stamp((d - s.media.position_sec).max(0.)))
+        } else {
+            stamp(d)
+        };
+        self.g.text_right(&end, times, Font::Mono, self.p.secondary);
+        for (i, rect) in controls.transport.into_iter().enumerate() {
+            let (cx, cy) = center(rect);
             let scale = self.frame.press[i];
-            let rect = Rect::xywh(cx - 20., cy - 20., 40., 40.);
-            if i == 1 {
-                let radius = 20. * scale;
-                let button = Rect::xywh(cx - radius, cy - radius, radius * 2., radius * 2.);
-                self.g
-                    .rounded(outset(button, 2.), radius + 2., color(0x4185FF, 0.18));
-                self.g.rounded(button, radius, color(0x357AF0, 1.));
-            }
+            let (tint, ink) = self.semantic(Semantic::Home);
+            self.control_surface(rect, scale, tint, i == 1);
             self.g.playback_icon(
                 i,
                 s.media.is_playing,
                 cx,
                 cy,
                 scale,
-                if i == 1 {
-                    color(0xFFFFFF, 1.)
-                } else {
-                    self.p.ink
-                },
+                if i == 1 { ink } else { self.p.ink },
             );
-            self.hits.push(Hit {
-                rect,
-                action: Action::Media(cmd),
-            });
+        }
+        if let (Some(lyrics), Some(mute)) = (controls.lyrics, controls.mute) {
+            let (tint, ink) = self.semantic(Semantic::Home);
+            self.control_surface(lyrics, 1., tint, true);
+            let (lx, ly) = center(lyrics);
+            self.g.symbol(Icon::Lyrics, lx, ly, 1., ink);
+            self.g
+                .symbol(Icon::Loop, x + width * 1.5 / 6., ly, 0.9, self.p.secondary);
+
+            let (mx, my) = center(mute);
+            let (tint, alert) = self.semantic(Semantic::Notification);
+            self.control_surface(mute, 1., tint, s.toggles.muted);
+            if s.toggles.muted {
+                self.g.tile_icon(QuickTileKind::Mute, mx, my, 0.9, alert);
+            } else {
+                self.g.symbol(Icon::Volume, mx, my, 0.9, self.p.ink);
+            }
+        }
+        controls.push_hits(self.hits, d > 0.);
+    }
+
+    fn control_surface(&self, rect: Rect, scale: f32, tint: D2D1_COLOR_F, active: bool) {
+        let (x, y) = center(rect);
+        let hovered = self.frame.pointer.is_some_and(|(x, y)| rect.contains(x, y));
+        if active || hovered {
+            let w = (rect.right - rect.left) * scale;
+            let h = (rect.bottom - rect.top) * scale;
+            let fill = if active {
+                D2D1_COLOR_F {
+                    a: if hovered { 0.18 } else { 0.13 },
+                    ..tint
+                }
+            } else {
+                D2D1_COLOR_F {
+                    a: 0.075,
+                    ..self.p.ink
+                }
+            };
+            self.g.rounded(
+                Rect::xywh(x - w / 2., y - h / 2., w, h),
+                w.min(h) / 2.,
+                fill,
+            );
+        }
+    }
+
+    fn full_span_lyrics(&mut self, s: &RuntimeSnapshot) {
+        let body = self.home_surface();
+        let split = self.width * 0.49;
+        self.home_divider(split, body);
+        let media = Rect {
+            right: split,
+            ..body
+        };
+        let x = body.left + 12.;
+        self.g.album(
+            Rect::xywh(x, 69., 62., 62.),
+            12.,
+            self.semantic(Semantic::Home).0,
+        );
+        let title = if s.media.title.is_empty() {
+            "等待媒体播放"
+        } else {
+            &s.media.title
+        };
+        let artist = if s.media.artist.is_empty() {
+            &s.media.source_app
+        } else {
+            &s.media.artist
+        };
+        let label_x = x + 74.;
+        let width = split - label_x - 10.;
+        self.text(
+            title,
+            Rect::xywh(label_x, 74., width, 27.),
+            Font::Title,
+            false,
+        );
+        self.secondary(artist, Rect::xywh(label_x, 102., width, 24.), Font::Ui);
+        self.media_controls(s, media, true);
+
+        let region = Rect::xywh(
+            split + 16.,
+            body.top,
+            body.right - split - 32.,
+            body.bottom - body.top,
+        );
+        let (status, lines) = if !s.lyrics.track_key.is_empty()
+            && s.lyrics.track_key == track_key(&s.media.title, &s.media.artist)
+        {
+            (s.lyrics.status, s.lyrics.lines.as_slice())
+        } else {
+            (LyricsStatus::Idle, &[][..])
+        };
+        let cy = center(region).1;
+        let r = |y, h| Rect::xywh(region.left, y, region.right - region.left, h);
+        if status == LyricsStatus::Synced && !lines.is_empty() {
+            let pos = lyric_position_ms(s);
+            let active = active_lyric_index(lines, pos);
+            let visible = visible_lyric_range(lines.len(), active);
+            let row = 29.;
+            let top = cy - visible.len() as f32 * row / 2.;
+            for (i, index) in visible.enumerate() {
+                let current = Some(index) == active;
+                let ink = if current {
+                    self.p.ink
+                } else if active.is_some_and(|active| index < active) {
+                    self.p.lyric_ink(0.04)
+                } else {
+                    self.p.lyric_ink(0.22)
+                };
+                self.g.text(
+                    &lines[index].text,
+                    r(top + i as f32 * row, row),
+                    if current { Font::Title } else { Font::Ui },
+                    ink,
+                    true,
+                );
+            }
+        } else {
+            let label = match status {
+                LyricsStatus::Instrumental => "纯音乐，请欣赏",
+                LyricsStatus::Loading => "正在匹配同步歌词...",
+                _ => "暂无同步歌词",
+            };
+            let metadata: Vec<_> = [
+                ("歌手", s.media.artist.as_str()),
+                ("专辑", s.media.album.as_str()),
+                ("来源", s.media.source_app.as_str()),
+            ]
+            .into_iter()
+            .filter(|(_, value)| !value.trim().is_empty())
+            .collect();
+            let top = cy - (32. + metadata.len() as f32 * 23.) / 2.;
+            self.text(label, r(top, 32.), Font::Title, true);
+            for (i, (name, value)) in metadata.into_iter().enumerate() {
+                self.g.text(
+                    &format!("{name}：{value}"),
+                    r(top + 32. + i as f32 * 23., 23.),
+                    Font::Small,
+                    self.p.secondary,
+                    true,
+                );
+            }
         }
     }
     fn clock(&self, s: &RuntimeSnapshot, r: Rect) {
@@ -990,10 +1355,17 @@ impl Canvas<'_> {
             self.p.secondary,
             true,
         );
-        self.hardware(s, Rect::xywh(r.left + 6., 134., w - 12., 63.), false);
+        self.hardware(s, Rect::xywh(r.left + 6., 134., w - 12., 60.), false);
         let half = w * 0.5;
-        self.rates(s, Rect::xywh(r.left + 5., 200., half - 6., 36.), true);
-        self.rates(s, Rect::xywh(r.left + half, 200., half - 5., 36.), false);
+        for (i, (label, network)) in [("网络", true), ("磁盘", false)].into_iter().enumerate() {
+            let x = r.left + 5. + i as f32 * half;
+            self.secondary(
+                label,
+                Rect::xywh(x + 4., 195., half - 13., 14.),
+                Font::Small,
+            );
+            self.rates(s, Rect::xywh(x, 209., half - 9., 32.), network);
+        }
     }
 
     fn hardware(&self, s: &RuntimeSnapshot, r: Rect, large: bool) {
@@ -1040,27 +1412,55 @@ impl Canvas<'_> {
         .enumerate()
         {
             let x = r.left + w * (i as f32 + 0.5);
-            let cy = r.top + radius + 5.;
+            let cy = r.top + radius + if large { 9. } else { 5. };
             let value = percent(pct);
-            self.hardware_ring(
-                (x, cy),
-                radius,
-                pct,
+            let pod = Rect::xywh(x - w / 2. + 2., r.top, w - 4., r.bottom - r.top);
+            let ink = self.semantic(role).1;
+            let fraction = pct.unwrap_or(0.) / 100.;
+            self.g
+                .tangible_pod(pod, if large { 14. } else { 9. }, self.p.light);
+            self.g
+                .gauge_arc((x, cy), radius, fraction, self.p.border, ink);
+            self.g.text(
                 if large { &value } else { label },
-                role,
+                Rect::xywh(pod.left, cy - 8., w - 4., 16.),
+                if large { Font::Mono } else { Font::MicroMono },
+                self.p.ink,
+                true,
             );
-            let rect = Rect::xywh(x - w / 2., cy + radius + 4., w, 16.);
-            if large {
-                self.text(label, rect, Font::Mono, true);
-                self.text(
+            let label_y = cy + radius + if large { 0. } else { 1. };
+            self.g.text(
+                if large { label } else { &value },
+                Rect::xywh(pod.left, label_y, w - 4., 14.),
+                Font::MicroMono,
+                self.p.ink,
+                true,
+            );
+            if large && !detail.is_empty() {
+                self.g.text(
                     &detail,
-                    Rect::xywh(rect.left, rect.bottom + 2., w, 16.),
-                    Font::Mono,
+                    Rect::xywh(pod.left, label_y + 15., w - 4., 15.),
+                    if matches!(role, Semantic::Battery) {
+                        Font::Small
+                    } else {
+                        Font::Mono
+                    },
+                    self.p.secondary,
                     true,
                 );
-            } else {
-                self.text(&value, rect, Font::MicroMono, true);
             }
+            let span = (w * 0.66).min(72.);
+            self.g.segmented_bar(
+                Rect::xywh(
+                    x - span / 2.,
+                    pod.bottom - if large { 13. } else { 10. },
+                    span,
+                    if large { 4. } else { 3. },
+                ),
+                fraction,
+                self.p.border,
+                ink,
+            );
         }
     }
 
@@ -1105,19 +1505,7 @@ impl Canvas<'_> {
                     let (x, y) = center(rect);
                     let (tint, ink) = c.semantic(role);
                     let scale = c.frame.press[i + 3];
-                    let surface =
-                        Rect::xywh(x - w * scale / 2., y - h * scale / 2., w * scale, h * scale);
-                    if c.p.glass.is_liquid {
-                        c.well(surface, 14.);
-                        if on {
-                            c.g.rounded(surface, 14., D2D1_COLOR_F { a: 0.18, ..tint });
-                        }
-                    } else if on {
-                        c.highlight(surface, 14., tint);
-                    } else {
-                        c.g.rounded(surface, 14., c.p.border);
-                        c.g.border(surface, 14., c.p.border, false);
-                    }
+                    c.control_surface(rect, scale, tint, on);
                     c.g.tile_icon(kind, x, y - 5., 1.65 * scale, ink);
                     c.g.rounded(
                         Rect::xywh(x - 2.5, y + 23., 5., 5.),
@@ -1243,13 +1631,12 @@ impl Canvas<'_> {
     }
 
     fn system(&self, s: &RuntimeSnapshot) {
-        let hardware = Rect::xywh(17., 55., self.width - 34., 111.);
-        self.well(hardware, 14.);
-        self.hardware(s, Rect::xywh(25., 65., self.width - 50., 100.), true);
+        self.hardware(s, Rect::xywh(17., 57., self.width - 34., 107.), true);
         let width = (self.width - 46.) / 2.;
         for (i, (label, network)) in [("网络", true), ("磁盘", false)].into_iter().enumerate() {
             let x = 17. + i as f32 * (width + 12.);
-            self.well(Rect::xywh(x, 176., width, 66.), 12.);
+            self.g
+                .tangible_pod(Rect::xywh(x, 176., width, 66.), 12., self.p.light);
             self.secondary(label, Rect::xywh(x + 12., 183., width - 24., 19.), Font::Ui);
             self.rates(s, Rect::xywh(x + 12., 203., width - 24., 36.), network);
         }
@@ -1502,6 +1889,18 @@ fn percent(pct: Option<f32>) -> String {
     pct.map_or_else(|| "--".into(), |value| format!("{value:.0}%"))
 }
 
+pub(crate) fn lyric_position_ms(s: &RuntimeSnapshot) -> u64 {
+    (s.media.position_sec * 1000.) as u64
+}
+
+pub(crate) fn visible_lyric_range(len: usize, active: Option<usize>) -> std::ops::Range<usize> {
+    let start = active
+        .unwrap_or(0)
+        .saturating_sub(2)
+        .min(len.saturating_sub(5));
+    start..(start + 5).min(len)
+}
+
 fn outset(r: Rect, d: f32) -> Rect {
     Rect {
         left: r.left - d,
@@ -1595,6 +1994,32 @@ mod tests {
                 blend(color(rgb, 1.), tint, tint.a)
             });
             let well = blend(base, palette.well, palette.well.a);
+            let home = blend(
+                base,
+                color(0xFFFFFF, 1.),
+                if palette.light { 0.20 } else { 0.038 },
+            );
+            let pod = blend(
+                home,
+                color(0x101218, 1.),
+                if palette.light { 0.075 } else { 0.26 },
+            );
+            for surface in [home, pod] {
+                for ink in [
+                    palette.ink,
+                    palette.secondary,
+                    palette.lyric_ink(0.04),
+                    palette.lyric_ink(0.22),
+                ] {
+                    let (a, b) = (luminance(surface), luminance(ink));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(
+                        ratio >= 4.5,
+                        "text contrast {ratio:.2} in {theme:?}, light surface = {}",
+                        palette.light
+                    );
+                }
+            }
             for role in [
                 Semantic::Home,
                 Semantic::Cpu,

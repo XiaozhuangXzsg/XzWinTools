@@ -4,6 +4,13 @@
 
 ---
 
+## v2.6 Batch 1（`feat/core`）
+
+- `xz-core` 新增 `SettingsUiTheme::PureBlack`、默认开启的 `personalization.enable_online_lyrics` 和 `RuntimeSnapshot::lyrics`。设置中心暂用 Obsidian Glass 样式承接 `pure-black` 配置值。
+- `xz-bridges` 优先读取 `%APPDATA%\XzIsland\lyrics` 中的 LRC 缓存，再按配置通过系统 WinHTTP 查询 LRCLIB。只有带时间戳的歌词进入同步缓存。纯文本歌词使用暂无同步歌词的提示。
+- `xz-render` 在原有命中范围外绘制四级柔边。展开页支持按住顶栏横滑切页，Home 保留模块长按换位，并加入一体式三栏、全宽歌词和实体仪表样式。
+- 离线格式化、格式检查和 Clippy 全部通过。工作区测试通过 56 项。另单独通过交互式 DirectComposition 冒烟测试，覆盖媒体区进入歌词、歌词顶栏切换系统页和返回待机。在线 LRCLIB 请求尚未实测。
+
 ## 当前里程碑状态：v2.5 双端独立 iOS 27 液态玻璃主题已完成（灵动岛光学管线 + 设置中心 Win11 Acrylic）
 
 - **核心升级与交付清单（v2.5）**：

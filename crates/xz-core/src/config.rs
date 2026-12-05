@@ -19,6 +19,8 @@ pub enum SettingsUiTheme {
     ObsidianGlass,
     FluentMica,
     LiquidGlass,
+    #[serde(rename = "pure-black")]
+    PureBlack,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -254,6 +256,8 @@ pub struct PersonalizationConfig {
     pub blur_downscale: u32,
     #[serde(default = "default_liquid_motion")]
     pub enable_liquid_motion: bool,
+    #[serde(default = "default_true")]
+    pub enable_online_lyrics: bool,
     pub dormant_width: f32,
     pub dormant_height: f32,
     pub hover_width: f32,
@@ -317,6 +321,7 @@ impl Default for PersonalizationConfig {
             island_width: default_island_width(),
             blur_downscale: default_blur_downscale(),
             enable_liquid_motion: default_liquid_motion(),
+            enable_online_lyrics: default_true(),
             dormant_width: default_island_width(),
             dormant_height: 6.0,
             hover_width: default_island_width(),
@@ -587,6 +592,24 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyrics_and_pure_black_settings_round_trip() {
+        let defaults: AppConfig = toml::from_str("[personalization]").unwrap();
+        assert!(defaults.personalization.enable_online_lyrics);
+        assert_eq!(
+            defaults.personalization.settings_ui_theme,
+            SettingsUiTheme::ObsidianGlass
+        );
+
+        let mut config = AppConfig::default();
+        config.personalization.settings_ui_theme = SettingsUiTheme::PureBlack;
+        config.personalization.enable_online_lyrics = false;
+        let raw = toml::to_string(&config).unwrap();
+        assert!(raw.contains("settings_ui_theme = \"pure-black\""));
+        assert!(raw.contains("enable_online_lyrics = false"));
+        assert_eq!(toml::from_str::<AppConfig>(&raw).unwrap(), config);
+    }
 
     #[test]
     fn config_round_trips_and_clamps_bounds() {

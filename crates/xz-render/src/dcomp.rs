@@ -40,11 +40,15 @@ pub(crate) enum Font {
     Mono,
     Clock,
     MicroMono,
+    BoldMono,
 }
+
+pub(crate) const SHELL_FEATHER_MARGIN: f32 = 9.;
 
 #[derive(Default)]
 pub(crate) struct GlassStyle {
     pub is_liquid: bool,
+    pub light: bool,
     pub refraction: f32,
     pub bevel_top: D2D1_COLOR_F,
     pub bevel_bottom: D2D1_COLOR_F,
@@ -73,7 +77,7 @@ pub(crate) struct Graphics {
     glint: Option<(D2D1_COLOR_F, ID2D1RadialGradientBrush)>,
     album_accent: Option<u32>,
     ambient: Option<ID2D1RadialGradientBrush>,
-    formats: [IDWriteTextFormat; 6],
+    formats: [IDWriteTextFormat; 7],
     write: IDWriteFactory,
     font_scale: f32,
     bold_text: bool,
@@ -303,7 +307,7 @@ impl Graphics {
         write: &IDWriteFactory,
         scale: f32,
         bold_text: bool,
-    ) -> Result<[IDWriteTextFormat; 6]> {
+    ) -> Result<[IDWriteTextFormat; 7]> {
         unsafe {
             let mut collection: Option<IDWriteFontCollection> = None;
             write.GetSystemFontCollection(&mut collection, false)?;
@@ -356,6 +360,7 @@ impl Graphics {
                 format(mono, 12.5, mono_weight)?,
                 format(mono, 40.0, DWRITE_FONT_WEIGHT_BOLD)?,
                 format(mono, 10.5, mono_weight)?,
+                format(mono, 16., DWRITE_FONT_WEIGHT_BOLD)?,
             ])
         }
     }
@@ -529,7 +534,11 @@ impl Graphics {
         });
         let geometric_mask: ID2D1Geometry = fill_path.cast()?;
         unsafe {
-            let (top, end) = (style.rim_top, style.rim_bottom);
+            let faded = |ink: D2D1_COLOR_F, factor| D2D1_COLOR_F {
+                a: ink.a * factor,
+                ..ink
+            };
+            let (top, end) = (faded(style.rim_top, 0.45), faded(style.rim_bottom, 0.45));
             if !self
                 .rim
                 .as_ref()
@@ -540,6 +549,16 @@ impl Graphics {
             let rim = &self.rim.as_ref().unwrap().2;
             rim.SetEndPoint(point(0., bounds.bottom));
             self.begin();
+            let feather = if style.light {
+                [0.02, 0.045, 0.08, 0.12]
+            } else {
+                [0.03, 0.06, 0.11, 0.17]
+            };
+            for (width, alpha) in [16., 10., 5.5, 2.5].into_iter().zip(feather) {
+                self.brush.SetColor(&color(0x101218, alpha));
+                self.ctx
+                    .DrawGeometry(rim_path, &self.brush, width, &self.round_stroke);
+            }
             let mut tint = style.tint;
             if let Some((bitmap, region)) = background {
                 let dest = d2rect(Rect::xywh(
@@ -595,7 +614,7 @@ impl Graphics {
                     self.liquid_sheen(fill_path, bounds, style.refraction);
                 }
             }
-            self.brush.SetColor(&style.outline);
+            self.brush.SetColor(&faded(style.outline, 0.42));
             self.ctx
                 .DrawGeometry(rim_path, &self.brush, 1. / dpi_scale, None);
             self.ctx.DrawGeometry(
@@ -712,6 +731,21 @@ impl Graphics {
             };
             self.ctx.PushLayer(&layer, None);
             std::mem::ManuallyDrop::drop(&mut layer.geometricMask);
+        }
+    }
+
+    pub fn fade_layer(&self, rect: Rect, opacity: f32) {
+        unsafe {
+            self.ctx.PushLayer(
+                &D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: d2rect(rect),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: identity(),
+                    opacity,
+                    ..Default::default()
+                },
+                None,
+            );
         }
     }
 
@@ -858,6 +892,81 @@ impl Graphics {
             }
         }
     }
+
+    pub fn tangible_pod(&self, rect: Rect, radius: f32, light: bool) {
+        self.rounded(
+            rect,
+            radius,
+            color(0x101218, if light { 0.075 } else { 0.26 }),
+        );
+        let inset = Rect {
+            left: rect.left + 0.7,
+            top: rect.top + 0.7,
+            right: rect.right - 0.7,
+            bottom: rect.bottom - 0.7,
+        };
+        self.border(
+            inset,
+            radius - 0.7,
+            color(0xFFFFFF, if light { 0.46 } else { 0.09 }),
+            false,
+        );
+        self.line(
+            (rect.left + radius, rect.top + 1.4),
+            (rect.right - radius, rect.top + 1.4),
+            1.1,
+            color(0x101218, if light { 0.13 } else { 0.52 }),
+        );
+    }
+
+    pub fn gauge_arc(
+        &self,
+        center: (f32, f32),
+        radius: f32,
+        fraction: f32,
+        track: D2D1_COLOR_F,
+        ink: D2D1_COLOR_F,
+    ) {
+        let at = |t: f32| {
+            let (sin, cos) = ((t - 0.5) * std::f32::consts::PI * 1.54).sin_cos();
+            (center.0 + radius * sin, center.1 - radius * cos)
+        };
+        let thickness = if radius > 16. { 3.8 } else { 2.7 };
+        let fraction = fraction.clamp(0., 1.);
+        let steps = if radius > 16. { 25 } else { 15 };
+        for i in 0..steps {
+            let start = i as f32 / steps as f32;
+            let end = (i as f32 + 0.73) / steps as f32;
+            self.line(at(start), at(end), thickness, track);
+            if start < fraction {
+                self.line(at(start), at(end.min(fraction)), thickness, ink);
+            }
+        }
+        if fraction > 0. {
+            let at = at(fraction);
+            let glow = thickness * 1.55;
+            self.rounded(
+                Rect::xywh(at.0 - glow / 2., at.1 - glow / 2., glow, glow),
+                glow / 2.,
+                D2D1_COLOR_F { a: 0.23, ..ink },
+            );
+        }
+    }
+
+    pub fn segmented_bar(&self, rect: Rect, fraction: f32, track: D2D1_COLOR_F, ink: D2D1_COLOR_F) {
+        const SEGMENTS: usize = 8;
+        let pitch = (rect.right - rect.left) / SEGMENTS as f32;
+        let height = rect.bottom - rect.top;
+        let lit = (fraction.clamp(0., 1.) * SEGMENTS as f32).round() as usize;
+        for i in 0..SEGMENTS {
+            self.rounded(
+                Rect::xywh(rect.left + i as f32 * pitch, rect.top, pitch * 0.67, height),
+                height * 0.33,
+                if i < lit { ink } else { track },
+            );
+        }
+    }
+
     pub fn artwork_changed(&self, bytes: &[u8]) -> bool {
         self.artwork_bytes != bytes
     }
