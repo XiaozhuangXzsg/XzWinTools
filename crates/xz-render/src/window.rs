@@ -1231,6 +1231,7 @@ pub(crate) fn run(
     let backdrop = BackdropWorker::new();
     let mut luminance = LuminanceTracker::default();
     let mut last_sample = None;
+    let mut last_glint: Option<(f32, f32)> = None;
     let mut last_region = None;
     let timer = Timer::new();
     start_system_worker(runtime.clone());
@@ -1375,6 +1376,7 @@ pub(crate) fn run(
             theme,
             downscale,
             motion,
+            specular_glint,
             near_strip,
             unread,
         ) = {
@@ -1503,6 +1505,7 @@ pub(crate) fn run(
                 p.theme_mode,
                 p.blur_downscale,
                 p.enable_liquid_motion,
+                p.glass_specular_glint,
                 near_strip,
                 s.notifications.iter().filter(|n| !n.read).count(),
             )
@@ -1514,7 +1517,8 @@ pub(crate) fn run(
             && !paused
             && (state != NotchState::Dormant || animator.is_animating()))
         .then(|| placement.screen_rect());
-        backdrop.configure(blur_region, downscale, animator.is_animating());
+        let liquid = theme == ThemeMode::LiquidGlass;
+        backdrop.configure(blur_region, downscale, animator.is_animating(), liquid);
         if blur_region != last_region {
             luminance.suspend();
             last_sample = None;
@@ -1522,7 +1526,7 @@ pub(crate) fn run(
             // The settled Dormant frame already omitted the capture before entering sleep.
             dirty |= blur_region.is_some() || content_state != NotchState::Dormant;
         }
-        if theme != ThemeMode::Auto {
+        if !matches!(theme, ThemeMode::Auto | ThemeMode::LiquidGlass) {
             luminance.suspend();
             last_sample = None;
         } else if let Some(sample) = backdrop.frame.lock().unwrap().as_ref() {
@@ -1535,6 +1539,7 @@ pub(crate) fn run(
         } else if last_sample.take().is_some() {
             luminance.suspend();
         }
+        let liquid_light = liquid && luminance.theme() == ThemeMode::Light;
         let theme = if theme == ThemeMode::Auto {
             luminance.theme()
         } else {
@@ -1566,6 +1571,17 @@ pub(crate) fn run(
             }
             dirty = true;
         }
+        let pointer =
+            (inside && specular_glint && content_state != NotchState::Dormant).then_some((x, y));
+        if liquid && content_state != NotchState::Dormant {
+            dirty |= match (last_glint, pointer) {
+                (Some((prev_x, prev_y)), Some((x, y))) => {
+                    (x - prev_x).abs() > 0.5 || (y - prev_y).abs() > 0.5
+                }
+                (None, None) => false,
+                _ => true,
+            };
+        }
         host.passthrough(passthrough);
         if hidden && !hardware_hidden {
             host.show(false);
@@ -1580,7 +1596,7 @@ pub(crate) fn run(
         if state != NotchState::Dormant || animator.is_animating() {
             trim_pending = true;
         } else if sleeping && trim_pending {
-            backdrop.configure(None, downscale, false);
+            backdrop.configure(None, downscale, false, false);
             if let Some(g) = graphics.as_mut() {
                 g.release_backdrop();
             }
@@ -1664,6 +1680,8 @@ pub(crate) fn run(
                 opacity: animator.content_opacity.value,
                 dpi_scale: placement.scale(),
                 theme,
+                liquid_light,
+                pointer: pointer.filter(|_| content_state != NotchState::Dormant),
                 tilt: shape.tilt,
                 reveal_y: if motion {
                     animator.content_offset_y.value
@@ -1782,6 +1800,7 @@ pub(crate) fn run(
                 s.perf.frame_time_ms = frame_start.elapsed().as_secs_f32() * 1000.;
                 last_draw = Some(now);
             }
+            last_glint = if liquid { frame.pointer } else { None };
             dirty = false;
             next_frame = now + interval.unwrap_or(DORMANT_POLL);
         }
@@ -2049,6 +2068,7 @@ mod tests {
         let mut config = xz_core::AppConfig::default();
         config.display.hide_in_fullscreen = false;
         config.performance.fullscreen_pause = false;
+        config.personalization.theme_mode = ThemeMode::LiquidGlass;
         let snapshot = RuntimeSnapshot::with_config(config);
         synthetic_backdrop_presents(&snapshot).expect("synthetic backdrop present");
         let runtime = Arc::new(Mutex::new(snapshot));
@@ -2159,7 +2179,11 @@ mod tests {
             true,
         )?;
         let shape = pos.shape(&NotchAnimator::new(&snapshot.config.personalization), false);
-        let (fill, rim) = graphics.shell_paths(shape.bounds, &shape.geom, 0.)?;
+        let bounds = Rect {
+            bottom: 42.,
+            ..shape.bounds
+        };
+        let (fill, rim) = graphics.shell_paths(bounds, &shape.geom, 0.)?;
         let mut sample = BackdropFrame {
             seq: 1,
             width: 4,
@@ -2176,16 +2200,24 @@ mod tests {
             outline: color(0x101218, 0.28),
             rim_top: color(0xFFFFFF, 0.24),
             rim_bottom: color(0xFFFFFF, 0.05),
+            ..GlassStyle::default()
         };
-        for channel in [60, 120] {
+        let liquid = GlassStyle {
+            is_liquid: true,
+            refraction: 0.75,
+            bevel_top: color(0xBAE6FD, 0.42),
+            glint_color: color(0xFFFFFF, 0.20),
+            ..style
+        };
+        for (channel, layer) in [(60, &style), (120, &liquid)] {
             sample.bgra[2] = channel;
             sample.seq += 1;
             graphics.update_backdrop(&sample)?;
             graphics.glass_layered(
-                &fill,
-                &rim,
-                &style,
-                shape.bounds.bottom,
+                (&fill, &rim),
+                layer,
+                bounds,
+                Some((center(bounds).0, 20.)),
                 pos.scale(),
                 Some((sample.seq, sample.region())),
             )?;

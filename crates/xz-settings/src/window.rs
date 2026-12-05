@@ -205,7 +205,7 @@ impl SettingsApp {
         let autostart = get_autostart();
         let p = &config.personalization;
         let initial_blend = match p.settings_ui_theme {
-            SettingsUiTheme::ObsidianGlass => 0.0,
+            SettingsUiTheme::ObsidianGlass | SettingsUiTheme::LiquidGlass => 0.0,
             SettingsUiTheme::FluentMica => 1.0,
         };
         let preview_dims = preview_target(NotchState::HoverPeek, p);
@@ -409,7 +409,7 @@ impl SettingsApp {
             Message::SetUiTheme(theme) => {
                 self.config.personalization.settings_ui_theme = theme;
                 let blend = match theme {
-                    SettingsUiTheme::ObsidianGlass => 0.0,
+                    SettingsUiTheme::ObsidianGlass | SettingsUiTheme::LiquidGlass => 0.0,
                     SettingsUiTheme::FluentMica => 1.0,
                 };
                 self.motion.theme_blend.set_target(blend);
@@ -2364,6 +2364,7 @@ fn theme_mode_label(mode: ThemeMode) -> &'static str {
         ThemeMode::PureBlackGlass => "岛体：暗夜纯黑毛玻璃",
         ThemeMode::Dark => "岛体：深色毛玻璃",
         ThemeMode::Light => "岛体：浅色毛玻璃",
+        ThemeMode::LiquidGlass => "岛体：液态玻璃",
     }
 }
 

@@ -54,6 +54,7 @@ impl BackdropFrame {
 struct Capture {
     region: ScreenRect,
     downscale: u32,
+    vibrancy: bool,
 }
 
 #[derive(Default)]
@@ -95,10 +96,17 @@ impl BackdropWorker {
         }
     }
 
-    pub fn configure(&self, region: Option<ScreenRect>, downscale: u32, animated: bool) {
+    pub fn configure(
+        &self,
+        region: Option<ScreenRect>,
+        downscale: u32,
+        animated: bool,
+        vibrancy: bool,
+    ) {
         let capture = region.map(|region| Capture {
             region,
             downscale: downscale.clamp(6, 20),
+            vibrancy,
         });
         let mut settings = self.control.settings.lock().unwrap();
         if settings.capture != capture {
@@ -187,6 +195,9 @@ fn capture_frame(
     scratch.resize(bgra.len(), 0);
     box_blur(bgra, scratch, width as usize, height as usize);
     box_blur(scratch, bgra, width as usize, height as usize);
+    if capture.vibrancy {
+        boost_vibrancy(bgra);
+    }
     let luminance = bgra
         .as_chunks::<4>()
         .0
@@ -205,6 +216,15 @@ fn capture_frame(
         bgra: std::mem::take(bgra),
         luminance,
     })
+}
+
+pub(crate) fn boost_vibrancy(bgra: &mut [u8]) {
+    for [b, g, r, _] in bgra.as_chunks_mut::<4>().0 {
+        let luma = (77 * i32::from(*r) + 150 * i32::from(*g) + 29 * i32::from(*b)) >> 8;
+        for channel in [b, g, r] {
+            *channel = ((i32::from(*channel) - luma) * 5 / 4 + luma).clamp(0, 255) as u8;
+        }
+    }
 }
 
 fn grab_tiny(region: ScreenRect, width: u32, height: u32, pixels: &mut Vec<u8>) -> Option<()> {
@@ -374,6 +394,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vibrancy_preserves_gray_and_alpha_and_clamps_chroma() {
+        let mut pixels = [128, 128, 128, 20, 40, 100, 200, 65, 3, 40, 250, 255, 7];
+        boost_vibrancy(&mut pixels);
+        assert_eq!(
+            pixels,
+            [128, 128, 128, 20, 20, 95, 219, 65, 0, 26, 255, 255, 7]
+        );
+    }
+
+    #[test]
     fn stopping_capture_discards_frame_and_invalidates_inflight_generation() {
         let worker = BackdropWorker {
             control: Arc::default(),
@@ -386,7 +416,7 @@ mod tests {
             width: 12,
             height: 12,
         };
-        worker.configure(Some(region), 12, false);
+        worker.configure(Some(region), 12, false, false);
         let generation = worker.control.settings.lock().unwrap().generation;
         *worker.frame.lock().unwrap() = Some(BackdropFrame {
             seq: 1,
@@ -399,7 +429,7 @@ mod tests {
             bgra: vec![0; 4],
             luminance: 0.,
         });
-        worker.configure(None, 12, false);
+        worker.configure(None, 12, false, false);
         assert!(worker.frame.lock().unwrap().is_none());
         assert_ne!(
             worker.control.settings.lock().unwrap().generation,
