@@ -68,10 +68,23 @@ pub struct MediaSnapshot {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SystemSnapshot {
     pub cpu_percent: f32,
+    pub cpu_freq_ghz: f32,
+    pub gpu_percent: Option<f32>,
+    pub gpu_vram_used_gb: f32,
+    pub gpu_vram_total_gb: f32,
     pub memory_used_gb: f32,
     pub memory_total_gb: f32,
+    pub memory_percent: f32,
     pub download_mbps: f32,
     pub upload_mbps: f32,
+    pub download_bps: f32,
+    pub upload_bps: f32,
+    pub disk_read_bps: f32,
+    pub disk_write_bps: f32,
+    pub battery_percent: Option<u8>,
+    pub battery_charging: bool,
+    pub mic_muted: bool,
+    pub mic_active: bool,
     pub volume_percent: u8,
     pub muted: bool,
 }
@@ -343,6 +356,7 @@ impl RuntimeSnapshot {
                 upload_mbps: 0.0,
                 volume_percent: 50,
                 muted: false,
+                ..SystemSnapshot::default()
             },
             notifications: Vec::new(),
             clipboard: Vec::new(),

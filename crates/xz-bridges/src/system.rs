@@ -6,6 +6,14 @@ use std::{
 };
 use sysinfo::{Networks, System};
 
+#[cfg(windows)]
+use xz_core::{NotchState, SystemSnapshot};
+
+#[cfg(windows)]
+mod pdh;
+
+const BYTES_PER_GIB: f32 = 1_073_741_824.0;
+
 pub fn start_system_worker(runtime: SharedRuntime) {
     let runtime = Arc::downgrade(&runtime);
     thread::spawn(move || {
@@ -13,16 +21,19 @@ pub fn start_system_worker(runtime: SharedRuntime) {
         let mut networks = Networks::new_with_refreshed_list();
         system.refresh_cpu_usage();
         let mut last = Instant::now();
+        #[cfg(windows)]
+        let mut pdh = None;
         loop {
             thread::sleep(Duration::from_secs(1));
             let Some(runtime) = runtime.upgrade() else {
                 break;
             };
             system.refresh_cpu_usage();
+            system.refresh_cpu_frequency();
             system.refresh_memory();
             networks.refresh(true);
             let now = Instant::now();
-            let conversion = 8.0 / (1_000_000.0 * now.duration_since(last).as_secs_f32());
+            let elapsed = now.duration_since(last).as_secs_f32();
             last = now;
             let (down, up) = networks.values().fold((0., 0.), |(down, up), data| {
                 (
@@ -30,18 +41,62 @@ pub fn start_system_worker(runtime: SharedRuntime) {
                     up + data.transmitted() as f32,
                 )
             });
-            let battery = crate::environment::is_on_battery();
+            let (download_bps, upload_bps) = (down / elapsed, up / elapsed);
+            let (battery_percent, battery_charging) = crate::environment::battery_status();
+            let on_battery = crate::environment::is_on_battery();
             let memory = current_process_memory_mb();
+            #[cfg(windows)]
+            let optional = {
+                let Ok(snapshot) = runtime.lock() else {
+                    break;
+                };
+                let awake = snapshot.state != NotchState::Dormant;
+                drop(snapshot);
+                if awake {
+                    Some(optional_sample(&mut pdh))
+                } else {
+                    pdh = None;
+                    None
+                }
+            };
             let Ok(mut sample) = runtime.lock() else {
                 break;
             };
             sample.system.cpu_percent = system.global_cpu_usage();
-            sample.system.memory_used_gb = system.used_memory() as f32 / 1_073_741_824.;
-            sample.system.memory_total_gb = system.total_memory() as f32 / 1_073_741_824.;
-            sample.system.download_mbps = down * conversion;
-            sample.system.upload_mbps = up * conversion;
-            sample.on_battery = battery;
+            sample.system.cpu_freq_ghz = system
+                .cpus()
+                .iter()
+                .map(sysinfo::Cpu::frequency)
+                .max()
+                .unwrap_or(0) as f32
+                / 1000.0;
+            let used_memory = system.used_memory() as f32;
+            let total_memory = system.total_memory() as f32;
+            sample.system.memory_used_gb = used_memory / BYTES_PER_GIB;
+            sample.system.memory_total_gb = total_memory / BYTES_PER_GIB;
+            sample.system.memory_percent = if total_memory > 0.0 {
+                (100.0 * used_memory / total_memory).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            sample.system.download_bps = download_bps;
+            sample.system.upload_bps = upload_bps;
+            sample.system.download_mbps = download_bps * (8.0 / 1_000_000.0);
+            sample.system.upload_mbps = upload_bps * (8.0 / 1_000_000.0);
+            sample.system.battery_percent = battery_percent;
+            sample.system.battery_charging = battery_charging;
+            sample.on_battery = on_battery;
             sample.perf.process_memory_mb = memory;
+            #[cfg(windows)]
+            if let Some(optional) = optional.filter(|_| sample.state != NotchState::Dormant) {
+                sample.system.gpu_percent = optional.gpu_percent;
+                sample.system.gpu_vram_used_gb = optional.gpu_vram_used_gb;
+                sample.system.gpu_vram_total_gb = optional.gpu_vram_total_gb;
+                sample.system.disk_read_bps = optional.disk_read_bps;
+                sample.system.disk_write_bps = optional.disk_write_bps;
+                sample.system.mic_muted = optional.mic_muted;
+                sample.system.mic_active = optional.mic_active;
+            }
             #[cfg(windows)]
             if let Ok((volume, muted)) = audio(None) {
                 sample.system.volume_percent = volume;
@@ -50,6 +105,110 @@ pub fn start_system_worker(runtime: SharedRuntime) {
             }
         }
     });
+}
+
+pub fn format_rate_bps(bps: f32) -> String {
+    let bps = if bps.is_finite() { bps.max(0.0) } else { 0.0 };
+    for (scale, unit) in [(1e12, "TB/s"), (1e9, "GB/s"), (1e6, "MB/s"), (1e3, "KB/s")] {
+        if bps >= scale {
+            return format!("{:.1} {unit}", bps / scale);
+        }
+    }
+    format!("{bps:.0} B/s")
+}
+
+#[cfg(windows)]
+fn optional_sample(pdh: &mut Option<Option<pdh::Query>>) -> SystemSnapshot {
+    let (gpu_percent, disk_read_bps, disk_write_bps) = pdh
+        .get_or_insert_with(pdh::Query::open)
+        .as_mut()
+        .map_or((None, 0.0, 0.0), pdh::Query::sample);
+    let (gpu_vram_used_gb, gpu_vram_total_gb) = video_memory();
+    let (mic_muted, mic_active) = microphone().unwrap_or_default();
+    SystemSnapshot {
+        gpu_percent,
+        gpu_vram_used_gb,
+        gpu_vram_total_gb,
+        disk_read_bps,
+        disk_write_bps,
+        mic_muted,
+        mic_active,
+        ..SystemSnapshot::default()
+    }
+}
+
+#[cfg(windows)]
+fn video_memory() -> (f32, f32) {
+    use windows::{
+        core::Interface,
+        Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+        },
+    };
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return (0.0, 0.0);
+        };
+        let (mut used, mut total) = (0.0, 0.0);
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let Ok(adapter) = adapter.cast::<IDXGIAdapter3>() else {
+                continue;
+            };
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            if adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                .is_ok()
+            {
+                // DXGI reports local memory usage for this process.
+                used += info.CurrentUsage as f32 / BYTES_PER_GIB;
+                total += desc.DedicatedVideoMemory as f32 / BYTES_PER_GIB;
+            }
+        }
+        (used, total)
+    }
+}
+
+#[cfg(windows)]
+fn microphone() -> windows::core::Result<(bool, bool)> {
+    use windows::Win32::{
+        Media::Audio::{
+            eCapture, eConsole, AudioSessionStateActive, Endpoints::IAudioEndpointVolume,
+            IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+        },
+        System::Com::{CoCreateInstance, CLSCTX_ALL, CLSCTX_INPROC_SERVER},
+    };
+    let _apartment = crate::Apartment::enter()?;
+    unsafe {
+        let devices: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
+        let device = devices.GetDefaultAudioEndpoint(eCapture, eConsole)?;
+        let muted = device
+            .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+            .and_then(|endpoint| endpoint.GetMute())
+            .is_ok_and(|muted| muted.as_bool());
+        let active = device
+            .Activate::<IAudioSessionManager2>(CLSCTX_ALL, None)
+            .and_then(|manager| manager.GetSessionEnumerator())
+            .is_ok_and(|sessions| {
+                (0..sessions.GetCount().unwrap_or(0)).any(|index| {
+                    sessions
+                        .GetSession(index)
+                        .and_then(|session| session.GetState())
+                        .is_ok_and(|state| state == AudioSessionStateActive)
+                })
+            });
+        Ok((muted, active))
+    }
 }
 
 pub fn apply_audio_command(runtime: &SharedRuntime, cmd: AudioCommand) {
@@ -109,4 +268,25 @@ pub fn current_process_memory_mb() -> f32 {
         }
     }
     0.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_rate_bps;
+
+    #[test]
+    fn formats_byte_rates_with_decimal_units() {
+        for (rate, expected) in [
+            (0.0, "0 B/s"),
+            (-1.0, "0 B/s"),
+            (f32::NAN, "0 B/s"),
+            (520.0, "520 B/s"),
+            (1000.0, "1.0 KB/s"),
+            (1300.0, "1.3 KB/s"),
+            (4_200_000.0, "4.2 MB/s"),
+            (1_500_000_000.0, "1.5 GB/s"),
+        ] {
+            assert_eq!(format_rate_bps(rate), expected);
+        }
+    }
 }

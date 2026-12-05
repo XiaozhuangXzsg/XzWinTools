@@ -29,6 +29,94 @@ pub enum HomeModuleKind {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum PeekModuleKind {
+    MiniMedia,
+    Waveform,
+    Microphone,
+    Battery,
+    Cpu,
+    Gpu,
+    Memory,
+    Network,
+    DiskIo,
+    Clock,
+    PluginRings,
+}
+
+impl PeekModuleKind {
+    pub const ALL: [Self; 11] = [
+        Self::MiniMedia,
+        Self::Waveform,
+        Self::Cpu,
+        Self::Gpu,
+        Self::Memory,
+        Self::Network,
+        Self::Microphone,
+        Self::Battery,
+        Self::DiskIo,
+        Self::Clock,
+        Self::PluginRings,
+    ];
+
+    fn default_item(self) -> PeekModuleItem {
+        PeekModuleItem {
+            kind: self,
+            enabled: matches!(
+                self,
+                Self::MiniMedia
+                    | Self::Waveform
+                    | Self::Cpu
+                    | Self::Gpu
+                    | Self::Memory
+                    | Self::Network
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PeekModuleItem {
+    pub kind: PeekModuleKind,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct PeekBarConfig {
+    pub items: Vec<PeekModuleItem>,
+}
+
+impl Default for PeekBarConfig {
+    fn default() -> Self {
+        Self {
+            items: PeekModuleKind::ALL
+                .map(PeekModuleKind::default_item)
+                .to_vec(),
+        }
+    }
+}
+
+impl PeekBarConfig {
+    pub fn sanitize(&mut self) {
+        let mut missing = PeekModuleKind::ALL.map(Some);
+        self.items.retain(|item| {
+            let Some(slot) = missing.iter_mut().find(|slot| **slot == Some(item.kind)) else {
+                return false;
+            };
+            *slot = None;
+            true
+        });
+        self.items.extend(
+            missing
+                .into_iter()
+                .flatten()
+                .map(PeekModuleKind::default_item),
+        );
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum QuickTileKind {
     HoverExpand,
     ClickThrough,
@@ -141,6 +229,8 @@ pub struct PersonalizationConfig {
     pub settings_ui_theme: SettingsUiTheme,
     #[serde(default)]
     pub home_layout: HomeLayoutConfig,
+    #[serde(default)]
+    pub peek_bar: PeekBarConfig,
 }
 
 fn default_island_width() -> f32 {
@@ -176,6 +266,7 @@ impl Default for PersonalizationConfig {
             peek_on_activity: true,
             settings_ui_theme: SettingsUiTheme::default(),
             home_layout: HomeLayoutConfig::default(),
+            peek_bar: PeekBarConfig::default(),
         }
     }
 }
@@ -242,7 +333,7 @@ impl AppConfig {
         if p.island_width.is_nan() {
             p.island_width = default_island_width();
         }
-        p.island_width = p.island_width.clamp(360.0, 760.0);
+        p.island_width = p.island_width.clamp(360.0, 960.0);
         p.dormant_width = p.island_width;
         p.hover_width = p.island_width;
         p.expanded_width = p.island_width;
@@ -256,6 +347,7 @@ impl AppConfig {
         p.collapse_delay_ms = p.collapse_delay_ms.clamp(120, 2000);
         p.glass_opacity = p.glass_opacity.clamp(0.35, 0.98);
         p.home_layout.sanitize();
+        p.peek_bar.sanitize();
 
         if let FpsMode::Manual(fps) = self.performance.fps_mode {
             self.performance.fps_mode = FpsMode::Manual(fps.clamp(24, 240));
@@ -310,7 +402,7 @@ mod tests {
         cfg.performance.fps_mode = FpsMode::Manual(500);
         cfg.sanitize();
         let p = &cfg.personalization;
-        assert_eq!(p.island_width, 760.0);
+        assert_eq!(p.island_width, 960.0);
         assert_eq!(
             [p.dormant_width, p.hover_width, p.expanded_width],
             [p.island_width; 3]
@@ -320,6 +412,67 @@ mod tests {
         let raw = toml::to_string_pretty(&cfg).unwrap();
         let parsed: AppConfig = toml::from_str(&raw).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn peek_bar_round_trips_as_kebab_case() {
+        let config = PeekBarConfig::default();
+        let raw = toml::to_string(&config).unwrap();
+        let names: Vec<_> = raw
+            .lines()
+            .filter_map(|line| line.strip_prefix("kind = "))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                r#""mini-media""#,
+                r#""waveform""#,
+                r#""cpu""#,
+                r#""gpu""#,
+                r#""memory""#,
+                r#""network""#,
+                r#""microphone""#,
+                r#""battery""#,
+                r#""disk-io""#,
+                r#""clock""#,
+                r#""plugin-rings""#,
+            ]
+        );
+        assert_eq!(
+            config
+                .items
+                .iter()
+                .map(|item| item.enabled)
+                .collect::<Vec<_>>(),
+            [true, true, true, true, true, true, false, false, false, false, false]
+        );
+        assert_eq!(toml::from_str::<PeekBarConfig>(&raw).unwrap(), config);
+    }
+
+    #[test]
+    fn peek_bar_preserves_first_occurrence_and_backfills_in_default_order() {
+        use PeekModuleKind::*;
+        let clock = PeekModuleItem {
+            kind: Clock,
+            enabled: true,
+        };
+        let cpu = PeekModuleItem {
+            kind: Cpu,
+            enabled: false,
+        };
+        let mut config = AppConfig::default();
+        config.personalization.peek_bar.items = vec![clock, cpu, Cpu.default_item()];
+        config.sanitize();
+        let mut expected = vec![clock, cpu];
+        expected.extend(
+            PeekBarConfig::default()
+                .items
+                .into_iter()
+                .filter(|item| !matches!(item.kind, Clock | Cpu)),
+        );
+        assert_eq!(config.personalization.peek_bar.items, expected);
+        config.sanitize();
+        assert_eq!(config.personalization.peek_bar.items, expected);
     }
 
     #[test]
@@ -402,6 +555,7 @@ mod tests {
         assert_eq!(p.theme_mode, ThemeMode::Light);
         assert_eq!(p.settings_ui_theme, SettingsUiTheme::ObsidianGlass);
         assert_eq!(p.home_layout.columns, [Media, ClockTelemetry, QuickTiles]);
+        assert_eq!(p.peek_bar, PeekBarConfig::default());
         assert_eq!(
             p.home_layout.quick_tiles,
             [HoverExpand, ClickThrough, Mute, FocusMode]

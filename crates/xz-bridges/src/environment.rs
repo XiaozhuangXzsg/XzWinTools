@@ -10,6 +10,19 @@ pub fn is_on_battery() -> bool {
     false
 }
 #[cfg(not(windows))]
+pub fn battery_status() -> (Option<u8>, bool) {
+    (None, false)
+}
+
+#[cfg(any(windows, test))]
+fn parse_battery_status(flag: u8, percent: u8, ac_line_status: u8) -> (Option<u8>, bool) {
+    if flag & 128 != 0 || percent > 100 {
+        return (None, false);
+    }
+    (Some(percent), ac_line_status == 1 && flag & 8 != 0)
+}
+
+#[cfg(not(windows))]
 pub fn primary_monitor_refresh_hz() -> u32 {
     120
 }
@@ -222,6 +235,18 @@ mod native {
         unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.ACLineStatus == 0
     }
 
+    pub fn battery_status() -> (Option<u8>, bool) {
+        let mut status = SYSTEM_POWER_STATUS::default();
+        if unsafe { GetSystemPowerStatus(&mut status) }.is_err() {
+            return (None, false);
+        }
+        parse_battery_status(
+            status.BatteryFlag,
+            status.BatteryLifePercent,
+            status.ACLineStatus,
+        )
+    }
+
     pub fn primary_monitor_refresh_hz() -> u32 {
         let mut mode = DEVMODEW {
             dmSize: size_of::<DEVMODEW>() as u16,
@@ -305,6 +330,17 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_battery_presence_percentage_and_charging() {
+        assert_eq!(parse_battery_status(128 | 8, 50, 1), (None, false));
+        assert_eq!(parse_battery_status(255, 50, 1), (None, false));
+        assert_eq!(parse_battery_status(8, 255, 1), (None, false));
+        assert_eq!(parse_battery_status(8, 65, 1), (Some(65), true));
+        assert_eq!(parse_battery_status(8, 65, 0), (Some(65), false));
+        assert_eq!(parse_battery_status(8, 65, 255), (Some(65), false));
+        assert_eq!(parse_battery_status(1, 100, 1), (Some(100), false));
+    }
 
     #[cfg(windows)]
     #[test]
