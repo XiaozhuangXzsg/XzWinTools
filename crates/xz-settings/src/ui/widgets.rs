@@ -1,14 +1,18 @@
 use iced::{
     advanced::{layout, renderer, widget::Tree, Layout, Widget},
+    alignment::{Horizontal, Vertical},
     border, gradient, mouse,
     widget::{
         button, column, container, horizontal_space, mouse_area, row, slider, stack, text,
         vertical_space,
     },
-    Alignment, Background, Border, Color, Element, Gradient, Length, Point, Radians, Rectangle,
-    Shadow, Size, Theme, Vector,
+    Alignment, Background, Border, Color, Element, Gradient, Length, Padding, Point, Radians,
+    Rectangle, Shadow, Size, Theme, Vector,
 };
-use xz_core::{HomeLayoutConfig, HomeModuleKind, NotchState, SettingsUiTheme, ThemeMode};
+use xz_core::{
+    HomeLayoutConfig, HomeModuleKind, NotchState, PeekBarConfig, PeekModuleKind, SettingsUiTheme,
+    ThemeMode,
+};
 
 use super::theme::ThemeTokens;
 
@@ -58,14 +62,42 @@ pub fn heading<'a, M: 'a>(
     .into()
 }
 
+fn centered_label<'a, M: 'a>(
+    label: &'a str,
+    size: f32,
+    pad_h: f32,
+    height: f32,
+    color: Option<Color>,
+) -> Element<'a, M> {
+    let mut txt = text(label)
+        .size(size)
+        .line_height(text::LineHeight::Relative(1.0))
+        .align_x(Horizontal::Center)
+        .align_y(Vertical::Center);
+    if let Some(c) = color {
+        txt = txt.color(c);
+    }
+    container(txt)
+        .padding(Padding {
+            top: 1.0,
+            right: pad_h,
+            bottom: 0.0,
+            left: pad_h,
+        })
+        .height(Length::Fixed(height))
+        .center_x(Length::Shrink)
+        .center_y(Length::Fixed(height))
+        .into()
+}
+
 pub fn secondary_button<'a, M: Clone + 'a>(
     tokens: ThemeTokens,
     label: &'a str,
     active: bool,
     on_press: M,
 ) -> Element<'a, M> {
-    button(text(label).size(12.5))
-        .padding([7, 14])
+    button(centered_label(label, 12.5, 14.0, 32.0, None))
+        .padding(0)
         .style(move |_, status| button::Style {
             background: Some(Background::Color(if active {
                 tokens.nav_active_bg
@@ -94,13 +126,49 @@ pub fn secondary_button<'a, M: Clone + 'a>(
         .into()
 }
 
+pub fn compact_icon_button<'a, M: Clone + 'a>(
+    tokens: ThemeTokens,
+    label: &'a str,
+    active: bool,
+    on_press: M,
+) -> Element<'a, M> {
+    button(centered_label(label, 12.0, 9.0, 26.0, None))
+        .padding(0)
+        .style(move |_, status| button::Style {
+            background: Some(Background::Color(if active {
+                tokens.nav_active_bg
+            } else if matches!(status, button::Status::Hovered) {
+                tokens.control_hover_bg
+            } else {
+                tokens.control_bg
+            })),
+            text_color: if active {
+                tokens.accent_bright
+            } else {
+                tokens.text_primary
+            },
+            border: Border {
+                color: if active {
+                    tokens.active_border
+                } else {
+                    tokens.border_subtle
+                },
+                width: 1.0,
+                radius: border::radius((tokens.control_radius - 2.0).max(4.0)),
+            },
+            ..Default::default()
+        })
+        .on_press(on_press)
+        .into()
+}
+
 pub fn primary_button<'a, M: Clone + 'a>(
     tokens: ThemeTokens,
     label: &'a str,
     on_press: M,
 ) -> Element<'a, M> {
-    button(text(label).size(12.5))
-        .padding([8, 16])
+    button(centered_label(label, 12.5, 16.0, 34.0, None))
+        .padding(0)
         .style(move |_, status| {
             let hovered = matches!(status, button::Status::Hovered);
             let bg = if hovered {
@@ -435,11 +503,24 @@ pub fn segmented_control<'a, M: Clone + 'a>(
     for (label, active, msg) in items {
         buttons = buttons.push(
             button(
-                container(text(label).size(12).color(if active {
-                    tokens.text_primary
-                } else {
-                    tokens.text_secondary
-                }))
+                container(
+                    text(label)
+                        .size(12)
+                        .line_height(text::LineHeight::Relative(1.0))
+                        .align_x(Horizontal::Center)
+                        .align_y(Vertical::Center)
+                        .color(if active {
+                            tokens.text_primary
+                        } else {
+                            tokens.text_secondary
+                        }),
+                )
+                .padding(Padding {
+                    top: 1.0,
+                    right: 0.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -592,6 +673,7 @@ struct PreviewStageQuad {
     glass_opacity: f32,
     blur_downscale: u32,
     layout: HomeLayoutConfig,
+    peek_bar: PeekBarConfig,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -622,6 +704,19 @@ fn qrect<Renderer: renderer::Renderer>(
         },
         bg,
     );
+}
+
+pub fn peek_kind_color(kind: PeekModuleKind) -> Color {
+    match kind {
+        PeekModuleKind::MiniMedia | PeekModuleKind::Waveform => Color::from_rgb8(79, 139, 255),
+        PeekModuleKind::Microphone => Color::from_rgb8(251, 113, 133),
+        PeekModuleKind::Battery => Color::from_rgb8(52, 211, 153),
+        PeekModuleKind::Cpu => Color::from_rgb8(56, 189, 248),
+        PeekModuleKind::Gpu | PeekModuleKind::PluginRings => Color::from_rgb8(129, 140, 248),
+        PeekModuleKind::Memory | PeekModuleKind::Clock => Color::from_rgb8(96, 165, 250),
+        PeekModuleKind::Network => Color::from_rgb8(251, 191, 36),
+        PeekModuleKind::DiskIo => Color::from_rgb8(45, 212, 191),
+    }
 }
 
 impl<M, Renderer> Widget<M, Theme, Renderer> for PreviewStageQuad
@@ -655,30 +750,27 @@ where
         let w = b.width;
         let h = b.height;
 
-        let (base_top, base_bot, glow_a, glow_b) = match (self.ui_theme, self.notch_theme) {
+        let (base_top, base_bot, mid_silk) = match (self.ui_theme, self.notch_theme) {
             (_, ThemeMode::Light) => (
-                Color::from_rgb8(194, 212, 236),
-                Color::from_rgb8(216, 226, 240),
-                Color::from_rgba(0.29, 0.56, 0.96, 0.26),
-                Color::from_rgba(0.18, 0.72, 0.92, 0.18),
+                Color::from_rgb8(186, 206, 232),
+                Color::from_rgb8(216, 228, 244),
+                Color::from_rgba(0.29, 0.56, 0.96, 0.34),
             ),
             (SettingsUiTheme::FluentMica, _) => (
-                Color::from_rgb8(13, 22, 38),
-                Color::from_rgb8(24, 42, 72),
-                Color::from_rgba(0.24, 0.68, 0.98, 0.22),
-                Color::from_rgba(0.15, 0.45, 0.88, 0.18),
+                Color::from_rgb8(11, 19, 34),
+                Color::from_rgb8(22, 40, 68),
+                Color::from_rgba(0.18, 0.56, 0.88, 0.32),
             ),
             (SettingsUiTheme::ObsidianGlass, _) => (
-                Color::from_rgb8(10, 14, 24),
-                Color::from_rgb8(18, 28, 48),
-                Color::from_rgba(0.22, 0.48, 0.96, 0.24),
-                Color::from_rgba(0.10, 0.65, 0.92, 0.15),
+                Color::from_rgb8(9, 13, 22),
+                Color::from_rgb8(16, 26, 46),
+                Color::from_rgba(0.22, 0.48, 0.96, 0.30),
             ),
         };
 
-        let wp_grad = gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_4))
+        let wp_grad = gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_4 * 1.15))
             .add_stop(0.0, base_top)
-            .add_stop(0.55, glow_a)
+            .add_stop(0.52, mid_silk)
             .add_stop(1.0, base_bot);
         qrect(
             renderer,
@@ -693,34 +785,9 @@ where
             Shadow::default(),
         );
 
-        qrect(
-            renderer,
-            b.x + w * 0.20,
-            b.y + 12.0,
-            160.0,
-            160.0,
-            border::radius(999),
-            Background::Color(Color { a: 0.16, ..glow_a }),
-            Color::TRANSPARENT,
-            0.0,
-            Shadow::default(),
-        );
-        qrect(
-            renderer,
-            b.x + w * 0.56,
-            b.y + 20.0,
-            150.0,
-            150.0,
-            border::radius(999),
-            Background::Color(Color { a: 0.14, ..glow_b }),
-            Color::TRANSPARENT,
-            0.0,
-            Shadow::default(),
-        );
-
-        let scale = ((w - 72.0) / self.island_width.max(360.0))
+        let scale = ((w - 56.0) / self.island_width.max(360.0))
             .min((h - 22.0) / 276.0)
-            .clamp(0.34, 0.66);
+            .clamp(0.32, 0.66);
         let nw = self.island_width * scale;
         let nh = (self.anim_height * scale).max(5.0);
         let ear = (self.anim_ear * scale).max(4.0);
@@ -842,71 +909,249 @@ where
                 Shadow::default(),
             );
         } else if self.preview_state != NotchState::ExpandedPanel && nh < 64.0 {
-            let cover = (nh - 8.0).clamp(10.0, 22.0);
-            qrect(
-                renderer,
-                l + 10.0,
-                top + (nh - cover) / 2.0,
-                cover,
-                cover,
-                border::radius(4),
-                Background::Color(accent),
-                Color::TRANSPARENT,
-                0.0,
-                Shadow::default(),
-            );
-            qrect(
-                renderer,
-                l + 18.0 + cover,
-                top + nh * 0.38,
-                nw * 0.36,
-                (nh * 0.22).max(3.5),
-                border::radius(2),
-                Background::Color(Color { a: 0.72, ..ink }),
-                Color::TRANSPARENT,
-                0.0,
-                Shadow::default(),
-            );
-            for (i, amp) in [0.35_f32, 0.65, 0.48, 0.80, 0.56, 0.72, 0.40, 0.58]
-                .iter()
-                .enumerate()
-            {
-                let bh = *amp * nh * 0.65;
+            let mut cursor_x = l + 10.0;
+            let limit_r = r - 8.0;
+            for item in self.peek_bar.items.iter().filter(|item| item.enabled) {
+                let col = peek_kind_color(item.kind);
+                let slot_w = match item.kind {
+                    PeekModuleKind::MiniMedia => 76.0,
+                    PeekModuleKind::Waveform => 28.0,
+                    PeekModuleKind::Microphone | PeekModuleKind::Battery => 18.0,
+                    PeekModuleKind::Cpu | PeekModuleKind::Gpu | PeekModuleKind::Memory => 34.0,
+                    PeekModuleKind::Network | PeekModuleKind::DiskIo => 38.0,
+                    PeekModuleKind::Clock => 28.0,
+                    PeekModuleKind::PluginRings => 30.0,
+                };
+                if cursor_x + slot_w > limit_r {
+                    break;
+                }
+                match item.kind {
+                    PeekModuleKind::MiniMedia => {
+                        let cover = (nh - 8.0).clamp(10.0, 18.0);
+                        qrect(
+                            renderer,
+                            cursor_x,
+                            top + (nh - cover) / 2.0,
+                            cover,
+                            cover,
+                            border::radius(4),
+                            Background::Color(col),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                        qrect(
+                            renderer,
+                            cursor_x + cover + 5.0,
+                            top + nh * 0.40,
+                            (slot_w - cover - 9.0).max(14.0),
+                            (nh * 0.22).max(3.5),
+                            border::radius(2),
+                            Background::Color(Color { a: 0.72, ..ink }),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                    }
+                    PeekModuleKind::Waveform => {
+                        for (i, amp) in [0.35_f32, 0.72, 0.50, 0.84, 0.44].iter().enumerate() {
+                            let bh = (*amp * nh * 0.58).max(3.0);
+                            qrect(
+                                renderer,
+                                cursor_x + i as f32 * 4.8,
+                                top + (nh - bh) / 2.0,
+                                2.4,
+                                bh,
+                                border::radius(999),
+                                Background::Color(col),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                        }
+                    }
+                    PeekModuleKind::Microphone | PeekModuleKind::Battery => {
+                        let rs = 13.0;
+                        qrect(
+                            renderer,
+                            cursor_x + 2.0,
+                            top + (nh - rs) / 2.0,
+                            rs,
+                            rs,
+                            border::radius(999),
+                            Background::Color(Color::TRANSPARENT),
+                            col,
+                            1.8,
+                            Shadow::default(),
+                        );
+                    }
+                    PeekModuleKind::Cpu | PeekModuleKind::Gpu | PeekModuleKind::Memory => {
+                        let rs = 14.0;
+                        let ry = top + (nh - rs) / 2.0;
+                        qrect(
+                            renderer,
+                            cursor_x,
+                            ry,
+                            rs,
+                            rs,
+                            border::radius(999),
+                            Background::Color(Color::TRANSPARENT),
+                            col,
+                            1.9,
+                            Shadow::default(),
+                        );
+                        qrect(
+                            renderer,
+                            cursor_x + 17.0,
+                            ry + 2.0,
+                            13.0,
+                            3.5,
+                            border::radius(2),
+                            Background::Color(Color { a: 0.80, ..ink }),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                        qrect(
+                            renderer,
+                            cursor_x + 17.0,
+                            ry + 8.5,
+                            11.0,
+                            3.0,
+                            border::radius(2),
+                            Background::Color(Color { a: 0.55, ..col }),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                    }
+                    PeekModuleKind::Network | PeekModuleKind::DiskIo => {
+                        let ry = top + nh * 0.28;
+                        qrect(
+                            renderer,
+                            cursor_x + 2.0,
+                            ry,
+                            slot_w - 6.0,
+                            3.2,
+                            border::radius(2),
+                            Background::Color(col),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                        qrect(
+                            renderer,
+                            cursor_x + 2.0,
+                            ry + 6.8,
+                            slot_w - 10.0,
+                            3.2,
+                            border::radius(2),
+                            Background::Color(Color { a: 0.68, ..ink }),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                    }
+                    PeekModuleKind::Clock => {
+                        qrect(
+                            renderer,
+                            cursor_x + 2.0,
+                            top + (nh - 7.0) * 0.5,
+                            slot_w - 4.0,
+                            7.0,
+                            border::radius(3),
+                            Background::Color(Color { a: 0.78, ..ink }),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                    }
+                    PeekModuleKind::PluginRings => {
+                        for ri in 0..3 {
+                            let c = [
+                                Color::from_rgb8(129, 140, 248),
+                                Color::from_rgb8(52, 211, 153),
+                                Color::from_rgb8(56, 189, 248),
+                            ][ri];
+                            qrect(
+                                renderer,
+                                cursor_x + ri as f32 * 9.5,
+                                top + (nh - 9.0) * 0.5,
+                                8.0,
+                                8.0,
+                                border::radius(999),
+                                Background::Color(Color::TRANSPARENT),
+                                c,
+                                1.6,
+                                Shadow::default(),
+                            );
+                        }
+                    }
+                }
+                cursor_x += slot_w + 5.0;
+            }
+        } else if nh > 52.0 {
+            let nav_colors = [
+                Color::from_rgb8(79, 139, 255),
+                Color::from_rgb8(251, 113, 133),
+                Color::from_rgb8(56, 189, 248),
+                Color::from_rgb8(251, 191, 36),
+                Color::from_rgb8(129, 140, 248),
+            ];
+            for (i, c) in nav_colors.into_iter().enumerate() {
+                let x = l + 12.0 + i as f32 * 22.0;
                 qrect(
                     renderer,
-                    r - 56.0 + i as f32 * 5.2,
-                    top + (nh - bh) / 2.0,
-                    2.5,
-                    bh,
+                    x,
+                    top + 7.0,
+                    17.0,
+                    14.0,
+                    border::radius(5),
+                    Background::Color(if i == 0 { Color { a: 0.28, ..c } } else { card }),
+                    if i == 0 {
+                        Color { a: 0.65, ..c }
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    if i == 0 { 0.8 } else { 0.0 },
+                    Shadow::default(),
+                );
+                qrect(
+                    renderer,
+                    x + 5.0,
+                    top + 10.5,
+                    7.0,
+                    7.0,
                     border::radius(999),
-                    Background::Color(accent),
+                    Background::Color(c),
                     Color::TRANSPARENT,
                     0.0,
                     Shadow::default(),
                 );
             }
-        } else if nh > 52.0 {
-            qrect(
-                renderer,
-                l + 12.0,
-                top + 7.0,
-                38.0,
-                13.0,
-                border::radius(5),
-                Background::Color(Color { a: 0.30, ..accent }),
-                Color { a: 0.65, ..accent },
-                0.8,
-                Shadow::default(),
-            );
-            for i in 1..5 {
+            // Right-side Pin & Settings minimal icon capsules only (Layout button removed)
+            for i in 0..2 {
+                let x = r - 12.0 - 17.0 - i as f32 * 21.0;
                 qrect(
                     renderer,
-                    l + 55.0 + (i - 1) as f32 * 24.0,
-                    top + 8.0,
-                    18.0,
-                    11.0,
-                    border::radius(4),
+                    x,
+                    top + 7.0,
+                    17.0,
+                    14.0,
+                    border::radius(5),
                     Background::Color(card),
+                    Color::TRANSPARENT,
+                    0.0,
+                    Shadow::default(),
+                );
+                qrect(
+                    renderer,
+                    x + 5.0,
+                    top + 10.5,
+                    7.0,
+                    7.0,
+                    border::radius(999),
+                    Background::Color(Color::from_rgba(0.85, 0.90, 1.0, 0.75)),
                     Color::TRANSPARENT,
                     0.0,
                     Shadow::default(),
@@ -941,7 +1186,7 @@ where
                             22.0,
                             22.0,
                             border::radius(4),
-                            Background::Color(Color { a: 0.72, ..accent }),
+                            Background::Color(Color { a: 0.78, ..accent }),
                             Color::TRANSPARENT,
                             0.0,
                             Shadow::default(),
@@ -984,19 +1229,26 @@ where
                             0.0,
                             Shadow::default(),
                         );
-                        for ring in 0..2 {
-                            let rx = x + col_w * (0.30 + ring as f32 * 0.40) - 11.0;
-                            let ry = body_y + body_h - 31.0;
+                        for (ring, rc) in [
+                            Color::from_rgb8(56, 189, 248),
+                            Color::from_rgb8(129, 140, 248),
+                            Color::from_rgb8(96, 165, 250),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let rx = x + col_w * (0.22 + ring as f32 * 0.28) - 8.5;
+                            let ry = body_y + body_h - 28.0;
                             qrect(
                                 renderer,
                                 rx,
                                 ry,
-                                22.0,
-                                22.0,
+                                17.0,
+                                17.0,
                                 border::radius(999),
                                 Background::Color(Color::TRANSPARENT),
-                                accent,
-                                2.2,
+                                rc,
+                                2.0,
                                 Shadow::default(),
                             );
                         }
@@ -1004,13 +1256,19 @@ where
                     HomeModuleKind::QuickTiles => {
                         let tw = (col_w - 18.0) / 2.0;
                         let th = (body_h - 18.0) / 2.0;
-                        for ti in 0..4 {
+                        let tcols = [
+                            Color::from_rgb8(79, 139, 255),
+                            Color::from_rgb8(45, 212, 191),
+                            Color::from_rgb8(251, 113, 133),
+                            Color::from_rgb8(251, 191, 36),
+                        ];
+                        for (ti, tc) in tcols.into_iter().enumerate() {
                             let tx = x + 6.0 + (ti % 2) as f32 * (tw + 6.0);
                             let ty = body_y + 6.0 + (ti / 2) as f32 * (th + 6.0);
-                            let tile_bg = if ti == 0 || ti == 3 {
-                                Color { a: 0.72, ..accent }
+                            let tile_bg = if ti == 0 {
+                                Color { a: 0.30, ..tc }
                             } else {
-                                Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
                             };
                             qrect(
                                 renderer,
@@ -1020,6 +1278,18 @@ where
                                 th,
                                 border::radius(6),
                                 Background::Color(tile_bg),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                            qrect(
+                                renderer,
+                                tx + tw * 0.5 - 4.0,
+                                ty + th * 0.5 - 4.0,
+                                8.0,
+                                8.0,
+                                border::radius(999),
+                                Background::Color(tc),
                                 Color::TRANSPARENT,
                                 0.0,
                                 Shadow::default(),
@@ -1057,6 +1327,7 @@ pub fn preview_stage_view<'a, M: 'a>(
     glass_opacity: f32,
     blur_downscale: u32,
     layout: HomeLayoutConfig,
+    peek_bar: PeekBarConfig,
 ) -> Element<'a, M> {
     Element::new(PreviewStageQuad {
         ui_theme,
@@ -1070,5 +1341,6 @@ pub fn preview_stage_view<'a, M: 'a>(
         glass_opacity,
         blur_downscale,
         layout,
+        peek_bar,
     })
 }

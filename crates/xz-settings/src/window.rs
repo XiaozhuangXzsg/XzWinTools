@@ -1,6 +1,7 @@
 use std::time::Instant;
 
 use iced::{
+    alignment::Vertical,
     border,
     widget::{
         button, column, container, horizontal_space, mouse_area, row, scrollable, stack, text,
@@ -18,8 +19,8 @@ use xz_bridges::{
 };
 use xz_core::{
     config_path, load_config, plugins_dir, save_config, AppConfig, FpsMode, HomeLayoutConfig,
-    HomeModuleKind, MonitorStrategy, NotchState, PluginCardSnapshot, QuickTileKind,
-    SettingsUiTheme, ThemeMode, MANUAL_FPS_PRESETS,
+    HomeModuleKind, MonitorStrategy, NotchState, PeekBarConfig, PeekModuleKind, PluginCardSnapshot,
+    QuickTileKind, SettingsUiTheme, ThemeMode, MANUAL_FPS_PRESETS,
 };
 use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
 
@@ -28,8 +29,9 @@ use crate::ui::{
     motion::MotionController,
     theme::ThemeTokens,
     widgets::{
-        card_box, divider_line, heading, preview_stage_view, primary_button, secondary_button,
-        segmented_control, sidebar_pill_backdrop, thin_slider_row, toggle_row,
+        card_box, compact_icon_button, divider_line, heading, peek_kind_color, preview_stage_view,
+        primary_button, secondary_button, segmented_control, sidebar_pill_backdrop,
+        thin_slider_row, toggle_row,
     },
 };
 
@@ -116,6 +118,9 @@ pub enum Message {
     ToggleLiquidMotion(bool),
     ToggleWheelCycle(bool),
     TogglePeekOnActivity(bool),
+    TogglePeekModule(PeekModuleKind),
+    MovePeekModule(usize, isize),
+    ResetPeekBar,
     MoveColumn(usize, isize),
     MoveTile(usize, isize),
     ResetHomeLayout,
@@ -395,6 +400,36 @@ impl SettingsApp {
                 self.config.personalization.peek_on_activity = v;
                 self.persist_and_broadcast();
             }
+            Message::TogglePeekModule(kind) => {
+                if let Some(item) = self
+                    .config
+                    .personalization
+                    .peek_bar
+                    .items
+                    .iter_mut()
+                    .find(|item| item.kind == kind)
+                {
+                    item.enabled = !item.enabled;
+                    self.persist_and_broadcast();
+                }
+            }
+            Message::MovePeekModule(idx, delta) => {
+                let len = self.config.personalization.peek_bar.items.len() as isize;
+                let target = idx as isize + delta;
+                if (0..len).contains(&target) {
+                    self.config
+                        .personalization
+                        .peek_bar
+                        .items
+                        .swap(idx, target as usize);
+                    self.persist_and_broadcast();
+                }
+            }
+            Message::ResetPeekBar => {
+                self.config.personalization.peek_bar = PeekBarConfig::default();
+                self.persist_and_broadcast();
+                self.status_banner = Some(("第一层悬停胶囊微模块已恢复默认组合".into(), true));
+            }
             Message::MoveColumn(idx, delta) => {
                 let target = idx as isize + delta;
                 if (0..3).contains(&target) {
@@ -573,21 +608,35 @@ impl SettingsApp {
                 tokens.text_secondary
             };
             let btn = button(
-                row![
-                    tab.icon().view(icon_color, 16.0),
-                    text(tab.title()).size(13.5).color(if active {
-                        tokens.text_primary
-                    } else {
-                        tokens.text_secondary
-                    }),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center)
-                .padding([0, 8]),
+                container(
+                    row![
+                        tab.icon().view(icon_color, 16.0),
+                        text(tab.title())
+                            .size(13.5)
+                            .line_height(text::LineHeight::Relative(1.0))
+                            .align_y(Vertical::Center)
+                            .color(if active {
+                                tokens.text_primary
+                            } else {
+                                tokens.text_secondary
+                            }),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding {
+                    top: 1.0,
+                    right: 12.0,
+                    bottom: 0.0,
+                    left: 14.0,
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(Vertical::Center),
             )
             .width(Length::Fill)
             .height(Length::Fixed(row_h))
-            .padding([0, 8])
+            .padding(0)
             .style(move |_, status| button::Style {
                 background: if !active && matches!(status, button::Status::Hovered) {
                     Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04)))
@@ -879,6 +928,7 @@ impl SettingsApp {
                     p.glass_opacity,
                     p.blur_downscale,
                     p.home_layout.clone(),
+                    p.peek_bar.clone(),
                 ),
                 container(
                     row![
@@ -1007,12 +1057,94 @@ impl SettingsApp {
         .spacing(10)
         .width(Length::Fill);
 
-        // Layout reorder card (synchronized with live in-notch drag edit mode)
+        // Layout reorder card (Level-1 modular peek bar + Level-2 Home grid, synchronized with live 360ms drag)
+        let mut peek_rows = column![].spacing(6).width(Length::Fill);
+        let peek_items = &p.peek_bar.items;
+        for chunk_start in (0..peek_items.len()).step_by(2) {
+            let mut r = row![].spacing(8).width(Length::Fill);
+            let chunk_end = (chunk_start + 2).min(peek_items.len());
+            for (offset, &item) in peek_items[chunk_start..chunk_end].iter().enumerate() {
+                let idx = chunk_start + offset;
+                let dot_color = peek_kind_color(item.kind);
+                let title = peek_module_label(item.kind);
+                let pill_label = if item.enabled { "显示" } else { "隐藏" };
+                r = r.push(
+                    container(
+                        row![
+                            container(vertical_space().height(0))
+                                .width(Length::Fixed(8.0))
+                                .height(Length::Fixed(8.0))
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(if item.enabled {
+                                        dot_color
+                                    } else {
+                                        tokens.text_muted
+                                    })),
+                                    border: Border {
+                                        radius: border::radius(999),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }),
+                            text(title)
+                                .size(12.5)
+                                .line_height(text::LineHeight::Relative(1.0))
+                                .color(if item.enabled {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.text_muted
+                                }),
+                            horizontal_space(),
+                            compact_icon_button(
+                                tokens,
+                                pill_label,
+                                item.enabled,
+                                Message::TogglePeekModule(item.kind),
+                            ),
+                            compact_icon_button(
+                                tokens,
+                                "←",
+                                false,
+                                Message::MovePeekModule(idx, -1),
+                            ),
+                            compact_icon_button(
+                                tokens,
+                                "→",
+                                false,
+                                Message::MovePeekModule(idx, 1)
+                            ),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 10])
+                    .width(Length::FillPortion(1))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(tokens.nested_bg)),
+                        border: Border {
+                            color: if item.enabled {
+                                tokens.border_subtle
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.03)
+                            },
+                            width: 1.0,
+                            radius: border::radius(tokens.control_radius),
+                        },
+                        ..Default::default()
+                    }),
+                );
+            }
+            if chunk_start + 1 >= peek_items.len() {
+                r = r.push(container(vertical_space().height(0)).width(Length::FillPortion(1)));
+            }
+            peek_rows = peek_rows.push(r);
+        }
+
         let mut col_row = row![].spacing(10).width(Length::Fill);
         for (idx, &kind) in p.home_layout.columns.iter().enumerate() {
             let label = match kind {
                 HomeModuleKind::Media => "媒体播放卡",
-                HomeModuleKind::ClockTelemetry => "时钟与双环仪表",
+                HomeModuleKind::ClockTelemetry => "时钟与硬件环",
                 HomeModuleKind::QuickTiles => "2×2 快捷控制中心",
             };
             let slot_name = ["左栏", "中栏", "右栏"][idx];
@@ -1022,8 +1154,8 @@ impl SettingsApp {
                         text(slot_name).size(11).color(tokens.text_muted),
                         text(label).size(12.5).color(tokens.text_primary),
                         row![
-                            secondary_button(tokens, "←", false, Message::MoveColumn(idx, -1)),
-                            secondary_button(tokens, "→", false, Message::MoveColumn(idx, 1)),
+                            compact_icon_button(tokens, "←", false, Message::MoveColumn(idx, -1)),
+                            compact_icon_button(tokens, "→", false, Message::MoveColumn(idx, 1)),
                         ]
                         .spacing(6),
                     ]
@@ -1057,10 +1189,11 @@ impl SettingsApp {
                     row![
                         text(format!("{}. {tlabel}", idx + 1))
                             .size(12)
+                            .line_height(text::LineHeight::Relative(1.0))
                             .color(tokens.text_primary),
                         horizontal_space(),
-                        secondary_button(tokens, "↑", false, Message::MoveTile(idx, -1)),
-                        secondary_button(tokens, "↓", false, Message::MoveTile(idx, 1)),
+                        compact_icon_button(tokens, "↑", false, Message::MoveTile(idx, -1)),
+                        compact_icon_button(tokens, "↓", false, Message::MoveTile(idx, 1)),
                     ]
                     .spacing(4)
                     .align_y(Alignment::Center),
@@ -1127,9 +1260,9 @@ impl SettingsApp {
                         .color(tokens.text_primary),
                     thin_slider_row(
                         tokens,
-                        "统一灵动岛宽度（待机 / 悬停 / 展开全程同宽）",
+                        "统一灵动岛宽度（待机 / 悬停 / 展开全程同宽 · 建议 660+ 展示完整硬件栏）",
                         format!("{:.0} px", p.island_width),
-                        360.0..=760.0,
+                        360.0..=960.0,
                         p.island_width,
                         4.0,
                         Message::IslandWidthChanged,
@@ -1245,16 +1378,28 @@ impl SettingsApp {
                 column![
                     row![
                         column![
-                            text("悬浮窗模块排布").size(14).color(tokens.text_primary),
-                            text("与展开态顶栏「布局」拖拽同步：支持自由调整主页三栏与 2×2 控制中心磁贴顺序")
+                            text("灵动岛组件自定义与排布").size(14).color(tokens.text_primary),
+                            text("直接在灵动岛上鼠标长按 0.36 秒即可浮起拖动换序；此处亦可开关微模块与调整顺序")
                                 .size(11.5)
                                 .color(tokens.text_muted),
                         ]
                         .spacing(2),
                         horizontal_space(),
-                        secondary_button(tokens, "恢复默认布局", false, Message::ResetHomeLayout),
+                        row![
+                            secondary_button(tokens, "默认微模块", false, Message::ResetPeekBar),
+                            secondary_button(tokens, "默认主页排布", false, Message::ResetHomeLayout),
+                        ]
+                        .spacing(8),
                     ]
                     .align_y(Alignment::Center),
+                    text("第一层悬停胶囊微模块（11 类可自定义组合）")
+                        .size(12.5)
+                        .color(tokens.text_secondary),
+                    peek_rows,
+                    divider_line(tokens),
+                    text("第二层展开面板三栏与 2×2 快捷控制中心")
+                        .size(12.5)
+                        .color(tokens.text_secondary),
                     col_row,
                     tile_row,
                 ]
@@ -1745,6 +1890,22 @@ fn fps_preset_index(mode: FpsMode) -> usize {
             .iter()
             .position(|&p| p == fps)
             .map_or(0, |i| i + 1),
+    }
+}
+
+fn peek_module_label(kind: PeekModuleKind) -> &'static str {
+    match kind {
+        PeekModuleKind::MiniMedia => "迷你媒体",
+        PeekModuleKind::Waveform => "频谱波形",
+        PeekModuleKind::Microphone => "麦克风",
+        PeekModuleKind::Battery => "电量环",
+        PeekModuleKind::Cpu => "CPU 负载与主频",
+        PeekModuleKind::Gpu => "GPU 负载与显存",
+        PeekModuleKind::Memory => "内存占用",
+        PeekModuleKind::Network => "网速 ↑↓",
+        PeekModuleKind::DiskIo => "磁盘读写 R/W",
+        PeekModuleKind::Clock => "数字时钟",
+        PeekModuleKind::PluginRings => "插件微环",
     }
 }
 
