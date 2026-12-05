@@ -4,7 +4,39 @@
 
 ---
 
-## 当前里程碑状态：v2.3 设置中心全面居中、第一层模块化硬件遥测、第二层彩色极简矢量图标与仿 iOS 长按拖拽已完成
+## 当前里程碑状态：v2.4 无边框无缝设置、双显卡切换、字体清晰度、动态胶囊展开页与浏览器防误触已完成
+
+- **核心升级与交付清单（v2.4）**：
+  1. **设置中心预览残影根治 + 无边框无缝顶栏（`crates/xz-settings/src/{window.rs, ui/widgets.rs}`）**：
+     - `PreviewStageQuad::draw` 全量包裹于 `renderer.with_layer(bounds, ...)` 严密裁剪边界，彻底杜绝收缩回弹溢出现象；去除导致 `tiny-skia` 脏区条纹与 CPU 掉帧的动态高斯大半径阴影（`PreviewStageQuad`、`card_box`、`primary_button`、`swatch_card`），三态高频切换零残影。
+     - 关闭 Win32 原生标题栏（`decorations: false`），打造 `38px` 左侧侧栏同色无缝拖拽区 + 右侧自定义矢量 `─ / □ / ×` 按钮（支持双击最大化与窗口拖曳），并搭配 `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`。
+  2. **GPU 双显卡切换（核显/独显）与设置双引擎（`Cargo.toml`, `xz-core`, `xz-bridges`, `xz-render/dcomp.rs`, `xz-settings`）**：
+     - `xz-bridges::environment::enumerate_gpu_adapters()` 通过 DXGI 枚举本地物理 GPU（本机实测识别 `AMD Radeon(TM) 610M · 核显 (485 MB)` 与 `NVIDIA GeForce RTX 5070 Laptop GPU · 独显 (7891 MB)`），支持 `GpuPreference`（`Auto / LowPower / HighPerformance / AdapterLuid`）热重载无缝重创 D3D11 设备，主岛采用 `DXGI_SWAP_EFFECT_FLIP_DISCARD` 与多线程 D2D 上下文优化。
+     - `iced` 启用 `["wgpu", "tiny-skia", "advanced"]`：设置中心默认启用 `wgpu` GPU 加速并随显卡偏好同步 `WGPU_POWER_PREFERENCE`，实测常驻 `WorkingSet64 = 24.8–38.4 MB`（远低于 100 MB 预算）；同时保留「轻量软件渲染（`tiny-skia`，约 10–25 MB）」一键切换开关。
+  3. **灵动岛字体清晰度升级（`crates/xz-render/src/dcomp.rs`）**：
+     - 放大 6 档基础字号并默认启用真粗体（`Microsoft YaHei UI SemiBold/Bold` 触发 `msyhbd.ttc`、`Cascadia Mono SemiBold/Bold`、`MicroMono 10.5pt`、`Small 11.5pt`、`Mono 12.5pt`、`Ui 13.5pt`、`Title 16pt`、`Clock 40pt`），挂载 DirectWrite `enhancedContrast = 0.85` 渲染参数；开放三档字号缩放（`100% / 110% / 120%`）与清晰加粗开关。
+  4. **现代极简 Lucide 线性图标 + 动态胶囊导航与通知重构（`crates/xz-render/src/{panel_icons.rs, renderer.rs}`）**：
+     - 全面重绘 `1.55px` 圆帽平滑贝塞尔线性图标；展开页顶栏改为未激活纯图标、当前激活 Tab 平滑展开为通透磨砂胶囊（图标 + 短标签）；通知页重构为顶部 3 聚合摘要卡（QQ/微信/邮件语义色徽标 + 大号计数 + 时间戳）+ `✓ 全部已读` 胶囊按钮（`Action::MarkAllRead`）+ 彩色圆点单行列表。
+  5. **浏览器换标签页智能防误触（`crates/xz-bridges/src/environment.rs`, `crates/xz-render/src/window.rs`）**：
+     - 引入 `HoverGuard` 门控：屏蔽左键拖拽、`hover_trigger_width_ratio` 中央窄热区（默认 `45%`）、`max_trigger_speed_px_s`（`420 px/s`）横扫速度滤波，以及前台最大化浏览器检测（仅在 `y <= 2.5px` 且居中驻留 `>= browser_dwell_ms` 默认 `360ms` 时唤出；单击微刘海可随时零延迟打开）。
+
+---
+
+## v2.4 实测验证记录（`d:\Project\XzWinTools`）
+
+- **全仓质量门禁（最终代码态）**：
+  - `cargo --offline fmt --check`：退出码 `0`
+  - `cargo clippy --offline --workspace --all-targets -- -D warnings`：退出码 `0`
+  - `cargo test --offline --workspace`：**45/45** 非忽略单元测试通过（`xz-bridges` 9、`xz-core` 20、`xz-plugins` 2、`xz-render` 13 + 1 ignored、`xz-settings` 1、`xz-app` 0）
+  - 宿主机渲染集成测试 `composition_window_presents_handles_clicks_and_returns_to_idle`：在真实桌面通过（Dormant `0.000%` 单核 / `0.000%` 32 核）
+  - Release 编译与 CLI 冒烟：`target\release\xz-island.exe` 体积 **`12,174,336 bytes` (`11.61 MB`)**（内含 `wgpu` + `tiny-skia` 双引擎），`--check-config` 与 `--print-prompt mcp` 均退出码 `0`
+- **真机实测（`cua-driver` 桌面验收）**：
+  - `wgpu GPU 加速` 实测 `WorkingSet64 = 18.27–38.4 MB`（`Private ~306.9 MB`，UI 角标与任务管理器工作集一致维持 `24.8–38.4 MB < 100 MB`）；`tiny-skia` 轻量模式 `WorkingSet64 ≈ 9.95 MB`（`Private 20.25 MB`）。
+  - 实机截屏核验无边框一体化顶栏、预览区 `展开大窗 ↔ 待机细边` 切换零残影零溢出、性能页两行自适应多显卡选择栏（`AMD Radeon(TM) 610M` / `NVIDIA GeForce RTX 5070 Laptop GPU`）与浏览器防误触面板。
+
+---
+
+## 历史记录：v2.3 设置中心全面居中、第一层模块化硬件遥测、第二层彩色极简矢量图标与仿 iOS 长按拖拽（归档）
 
 - **核心升级与交付清单（v2.3）**：
   1. **设置中心全局文字与图标居中校准（`crates/xz-settings/src/{window.rs, ui/widgets.rs}`）**：

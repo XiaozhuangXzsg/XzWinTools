@@ -7,20 +7,20 @@ use iced::{
         button, column, container, horizontal_space, mouse_area, row, scrollable, stack, text,
         vertical_space,
     },
-    Alignment, Background, Border, Color, Element, Font, Length, Padding, Shadow, Subscription,
-    Task, Vector,
+    Alignment, Background, Border, Color, Element, Font, Length, Padding, Subscription, Task,
 };
 use xz_bridges::{
     clipboard::write_clipboard_text,
     environment::{
-        apply_settings_window_backdrop, broadcast_reload_config, get_autostart, set_autostart,
-        trim_working_set,
+        apply_settings_window_backdrop, broadcast_reload_config, enumerate_gpu_adapters,
+        get_autostart, set_autostart, trim_working_set, GpuAdapterInfo,
     },
 };
 use xz_core::{
-    config_path, load_config, plugins_dir, save_config, AppConfig, FpsMode, HomeLayoutConfig,
-    HomeModuleKind, MonitorStrategy, NotchState, PeekBarConfig, PeekModuleKind, PluginCardSnapshot,
-    QuickTileKind, SettingsUiTheme, ThemeMode, MANUAL_FPS_PRESETS,
+    config_path, load_config, plugins_dir, save_config, AppConfig, FpsMode, GpuPreference,
+    HomeLayoutConfig, HomeModuleKind, MonitorStrategy, NotchState, PeekBarConfig, PeekModuleKind,
+    PluginCardSnapshot, QuickTileKind, SettingsRendererMode, SettingsUiTheme, ThemeMode,
+    MANUAL_FPS_PRESETS,
 };
 use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
 
@@ -31,7 +31,7 @@ use crate::ui::{
     widgets::{
         card_box, compact_icon_button, divider_line, heading, peek_kind_color, preview_stage_view,
         primary_button, secondary_button, segmented_control, sidebar_pill_backdrop,
-        thin_slider_row, toggle_row,
+        thin_slider_row, toggle_row, window_caption_button, CaptionIconKind,
     },
 };
 
@@ -95,6 +95,11 @@ impl SettingsTab {
 #[derive(Clone, Debug)]
 pub enum Message {
     Tick(Instant),
+    TitlebarPress,
+    MinimizeWindow,
+    ToggleMaximize,
+    CloseWindow,
+    WindowMaximized(bool),
     SelectTab(SettingsTab),
     SetUiTheme(SettingsUiTheme),
     SetPreviewState(NotchState),
@@ -104,6 +109,8 @@ pub enum Message {
     ToggleAutostart(bool),
     ToggleIslandVisible(bool),
     // Personalization
+    SetFontScale(f32),
+    ToggleBoldText(bool),
     IslandWidthChanged(f32),
     DormantHeightChanged(f32),
     HoverHeightChanged(f32),
@@ -127,6 +134,8 @@ pub enum Message {
     ResetPersonalization,
     // Performance & FPS
     SetFpsMode(FpsMode),
+    SetGpuPreference(GpuPreference),
+    SetSettingsRenderer(SettingsRendererMode),
     ToggleZeroFpsSleep(bool),
     ToggleBatteryThrottle(bool),
     ToggleFullscreenPause(bool),
@@ -141,6 +150,10 @@ pub enum Message {
     SetMonitorStrategy(MonitorStrategy),
     ToggleHideFullscreen(bool),
     ToggleClickThrough(bool),
+    ToggleBrowserSmartGuard(bool),
+    HoverTriggerWidthChanged(f32),
+    BrowserDwellChanged(u32),
+    MaxTriggerSpeedChanged(f32),
 }
 
 struct SettingsApp {
@@ -149,6 +162,12 @@ struct SettingsApp {
     config: AppConfig,
     autostart: bool,
     plugins: Vec<PluginCardSnapshot>,
+    gpu_adapters: Vec<GpuAdapterInfo>,
+    gpu_adapter_labels: Vec<(u64, &'static str)>,
+    active_renderer_label: &'static str,
+    window_maximized: bool,
+    last_titlebar_click: Option<Instant>,
+    trim_on_settle: bool,
     prompt_kind: AgentPromptKind,
     status_banner: Option<(String, bool)>,
     memory_mb: f32,
@@ -156,12 +175,33 @@ struct SettingsApp {
     backdrop_synced: bool,
     fps_seg_pos: crate::ui::motion::SpringValue,
     preview_seg_pos: crate::ui::motion::SpringValue,
+    font_seg_pos: crate::ui::motion::SpringValue,
+    renderer_seg_pos: crate::ui::motion::SpringValue,
 }
 
 impl SettingsApp {
     fn boot() -> (Self, Task<Message>) {
         let config = load_config();
         let plugins = load_external_plugins(&config.plugins);
+        let gpu_adapters = enumerate_gpu_adapters();
+        let gpu_adapter_labels = gpu_adapters
+            .iter()
+            .map(|adapter| {
+                let kind_tag = if adapter.is_integrated {
+                    "核显"
+                } else {
+                    "独显"
+                };
+                let s: &'static str = Box::leak(
+                    format!(
+                        "{} · {} ({} MB)",
+                        adapter.name, kind_tag, adapter.dedicated_vram_mb
+                    )
+                    .into_boxed_str(),
+                );
+                (adapter.luid, s)
+            })
+            .collect();
         let autostart = get_autostart();
         let p = &config.personalization;
         let initial_blend = match p.settings_ui_theme {
@@ -170,6 +210,17 @@ impl SettingsApp {
         };
         let preview_dims = preview_target(NotchState::HoverPeek, p);
         let fps_idx = fps_preset_index(config.performance.fps_mode) as f32;
+        let font_idx = font_scale_index(p.font_scale) as f32;
+        let renderer_idx = match config.performance.settings_renderer {
+            SettingsRendererMode::AutoGpu => 0.0,
+            SettingsRendererMode::SoftwareLight => 1.0,
+        };
+        let active_renderer_label =
+            if std::env::var("ICED_BACKEND").ok().as_deref() == Some("tiny-skia") {
+                "轻量软件渲染"
+            } else {
+                "wgpu GPU 加速"
+            };
         let mut motion = MotionController::new(initial_blend, preview_dims);
         motion.trigger_page_enter();
         trim_working_set();
@@ -180,6 +231,12 @@ impl SettingsApp {
             config,
             autostart,
             plugins,
+            gpu_adapters,
+            gpu_adapter_labels,
+            active_renderer_label,
+            window_maximized: false,
+            last_titlebar_click: None,
+            trim_on_settle: true,
             prompt_kind: AgentPromptKind::TomlCard,
             status_banner: None,
             memory_mb: initial_mem,
@@ -187,6 +244,8 @@ impl SettingsApp {
             backdrop_synced: false,
             fps_seg_pos: crate::ui::motion::SpringValue::settled(fps_idx),
             preview_seg_pos: crate::ui::motion::SpringValue::settled(1.0),
+            font_seg_pos: crate::ui::motion::SpringValue::settled(font_idx),
+            renderer_seg_pos: crate::ui::motion::SpringValue::settled(renderer_idx),
         };
         app.sync_all_toggles();
         (app, Task::none())
@@ -199,6 +258,7 @@ impl SettingsApp {
         let d = &self.config.display;
         self.motion.sync_toggle("autostart", self.autostart);
         self.motion.sync_toggle("island_visible", g.island_visible);
+        self.motion.sync_toggle("bold_text", p.bold_text);
         self.motion
             .sync_toggle("liquid_motion", p.enable_liquid_motion);
         self.motion.sync_toggle("wheel_cycle", p.enable_wheel_cycle);
@@ -215,9 +275,12 @@ impl SettingsApp {
             .sync_toggle("hide_fullscreen", d.hide_in_fullscreen);
         self.motion
             .sync_toggle("click_through", d.click_through_when_dormant);
+        self.motion
+            .sync_toggle("browser_smart_guard", d.browser_smart_guard);
         for key in [
             "autostart",
             "island_visible",
+            "bold_text",
             "liquid_motion",
             "wheel_cycle",
             "peek_activity",
@@ -227,6 +290,7 @@ impl SettingsApp {
             "perf_overlay",
             "hide_fullscreen",
             "click_through",
+            "browser_smart_guard",
         ] {
             self.motion.toggle_stretch(key, false);
         }
@@ -260,7 +324,9 @@ impl SettingsApp {
     fn subscription(&self) -> Subscription<Message> {
         let animating = self.motion.is_animating()
             || self.fps_seg_pos.is_moving()
-            || self.preview_seg_pos.is_moving();
+            || self.preview_seg_pos.is_moving()
+            || self.font_seg_pos.is_moving()
+            || self.renderer_seg_pos.is_moving();
         if animating {
             iced::window::frames().map(Message::Tick)
         } else {
@@ -278,6 +344,40 @@ impl SettingsApp {
         }
 
         match msg {
+            Message::TitlebarPress => {
+                let now = Instant::now();
+                if self
+                    .last_titlebar_click
+                    .is_some_and(|prev| now.duration_since(prev).as_millis() < 320)
+                {
+                    self.last_titlebar_click = None;
+                    return iced::window::get_latest().and_then(|id| {
+                        Task::batch([
+                            iced::window::toggle_maximize(id),
+                            iced::window::get_maximized(id).map(Message::WindowMaximized),
+                        ])
+                    });
+                }
+                self.last_titlebar_click = Some(now);
+                return iced::window::get_latest().and_then(iced::window::drag);
+            }
+            Message::MinimizeWindow => {
+                return iced::window::get_latest().and_then(|id| iced::window::minimize(id, true));
+            }
+            Message::ToggleMaximize => {
+                return iced::window::get_latest().and_then(|id| {
+                    Task::batch([
+                        iced::window::toggle_maximize(id),
+                        iced::window::get_maximized(id).map(Message::WindowMaximized),
+                    ])
+                });
+            }
+            Message::CloseWindow => {
+                return iced::window::get_latest().and_then(iced::window::close);
+            }
+            Message::WindowMaximized(v) => {
+                self.window_maximized = v;
+            }
             Message::Tick(now) => {
                 let dt = self
                     .motion
@@ -287,7 +387,14 @@ impl SettingsApp {
                 self.fps_seg_pos.step(dt, crate::ui::motion::LIQUID_PILL);
                 self.preview_seg_pos
                     .step(dt, crate::ui::motion::LIQUID_PILL);
+                self.font_seg_pos.step(dt, crate::ui::motion::LIQUID_PILL);
+                self.renderer_seg_pos
+                    .step(dt, crate::ui::motion::LIQUID_PILL);
                 if !self.motion.is_animating() {
+                    if self.trim_on_settle {
+                        self.trim_on_settle = false;
+                        trim_working_set();
+                    }
                     self.memory_mb = xz_bridges::system::current_process_memory_mb();
                 }
             }
@@ -342,6 +449,15 @@ impl SettingsApp {
             },
             Message::ToggleIslandVisible(val) => {
                 self.config.general.island_visible = val;
+                self.persist_and_broadcast();
+            }
+            Message::SetFontScale(scale) => {
+                self.config.personalization.font_scale = scale;
+                self.font_seg_pos.set_target(font_scale_index(scale) as f32);
+                self.persist_and_broadcast();
+            }
+            Message::ToggleBoldText(v) => {
+                self.config.personalization.bold_text = v;
                 self.persist_and_broadcast();
             }
             Message::IslandWidthChanged(v) => {
@@ -463,8 +579,32 @@ impl SettingsApp {
                     settings_ui_theme: ui_theme,
                     ..Default::default()
                 };
+                self.font_seg_pos.set_target(1.0);
                 self.persist_and_broadcast();
                 self.status_banner = Some(("已恢复推荐 560 px 三态参数".into(), true));
+            }
+            Message::SetGpuPreference(pref) => {
+                self.config.performance.gpu_preference = pref;
+                self.persist_and_broadcast();
+                self.status_banner = Some((
+                    format!(
+                        "灵动岛 GPU 渲染适配器已切换为：{}",
+                        gpu_pref_label(pref, &self.gpu_adapters)
+                    ),
+                    true,
+                ));
+            }
+            Message::SetSettingsRenderer(mode) => {
+                self.config.performance.settings_renderer = mode;
+                self.renderer_seg_pos.set_target(match mode {
+                    SettingsRendererMode::AutoGpu => 0.0,
+                    SettingsRendererMode::SoftwareLight => 1.0,
+                });
+                self.persist_and_broadcast();
+                self.status_banner = Some((
+                    "已保存设置中心渲染引擎，重新打开设置窗口后生效".into(),
+                    true,
+                ));
             }
             Message::SetFpsMode(mode) => {
                 self.config.performance.fps_mode = mode;
@@ -548,20 +688,157 @@ impl SettingsApp {
                 self.config.display.click_through_when_dormant = v;
                 self.persist_and_broadcast();
             }
+            Message::ToggleBrowserSmartGuard(v) => {
+                self.config.display.browser_smart_guard = v;
+                self.persist_and_broadcast();
+            }
+            Message::HoverTriggerWidthChanged(v) => {
+                self.config.display.hover_trigger_width_ratio = (v * 100.0).round() / 100.0;
+                self.persist_and_broadcast();
+            }
+            Message::BrowserDwellChanged(v) => {
+                self.config.display.browser_dwell_ms = v;
+                self.persist_and_broadcast();
+            }
+            Message::MaxTriggerSpeedChanged(v) => {
+                self.config.display.max_trigger_speed_px_s = v.round();
+                self.persist_and_broadcast();
+            }
         }
         Task::none()
     }
 
+    fn view_titlebar(&self, tokens: ThemeTokens) -> Element<'_, Message> {
+        let brand = mouse_area(
+            container(
+                row![
+                    container(vertical_space().height(0))
+                        .width(Length::Fixed(18.0))
+                        .height(Length::Fixed(6.0))
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(tokens.accent)),
+                            border: Border {
+                                radius: border::radius(999),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                    text("XzIsland Native")
+                        .size(13.5)
+                        .color(tokens.text_primary),
+                    container(
+                        text("v2.4")
+                            .size(10.0)
+                            .line_height(text::LineHeight::Relative(1.0))
+                            .color(tokens.accent_bright),
+                    )
+                    .padding([2, 6])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(tokens.nav_active_bg)),
+                        border: Border {
+                            radius: border::radius(999),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fixed(220.0))
+            .height(Length::Fill)
+            .padding([0, 18])
+            .align_y(Vertical::Center)
+            .style(move |_| container::Style {
+                background: Some(Background::Color(tokens.sidebar_bg)),
+                border: Border {
+                    color: tokens.border_subtle,
+                    width: 1.0,
+                    radius: border::radius(0),
+                },
+                ..Default::default()
+            }),
+        )
+        .on_press(Message::TitlebarPress);
+
+        let drag_strip = mouse_area(
+            container(
+                row![
+                    horizontal_space(),
+                    text(self.active_renderer_label)
+                        .size(11.0)
+                        .color(tokens.text_muted),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding([0, 12])
+            .align_y(Vertical::Center),
+        )
+        .on_press(Message::TitlebarPress);
+
+        let max_icon = if self.window_maximized {
+            CaptionIconKind::Restore
+        } else {
+            CaptionIconKind::Maximize
+        };
+
+        let controls = row![
+            window_caption_button(
+                tokens,
+                CaptionIconKind::Minimize,
+                false,
+                Message::MinimizeWindow,
+            ),
+            window_caption_button(tokens, max_icon, false, Message::ToggleMaximize),
+            window_caption_button(tokens, CaptionIconKind::Close, true, Message::CloseWindow),
+        ]
+        .spacing(2)
+        .padding(Padding {
+            top: 2.0,
+            right: 6.0,
+            bottom: 2.0,
+            left: 0.0,
+        })
+        .align_y(Alignment::Center);
+
+        container(
+            row![
+                brand,
+                container(row![drag_strip, controls].align_y(Alignment::Center))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(tokens.canvas_bg)),
+                        ..Default::default()
+                    }),
+            ]
+            .height(Length::Fill)
+            .width(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(38.0))
+        .into()
+    }
+
     fn view(&self) -> Element<'_, Message> {
         let tokens = self.tokens();
+        let titlebar = self.view_titlebar(tokens);
         let sidebar = self.view_sidebar(tokens);
         let content = self.view_content(tokens);
 
         container(
-            row![sidebar, content]
-                .spacing(0)
-                .height(Length::Fill)
-                .width(Length::Fill),
+            column![
+                titlebar,
+                row![sidebar, content]
+                    .spacing(0)
+                    .height(Length::Fill)
+                    .width(Length::Fill),
+            ]
+            .spacing(0)
+            .width(Length::Fill)
+            .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
@@ -574,28 +851,9 @@ impl SettingsApp {
     }
 
     fn view_sidebar(&self, tokens: ThemeTokens) -> Element<'_, Message> {
-        let header = column![
-            row![
-                container(vertical_space().height(0))
-                    .width(Length::Fixed(18.0))
-                    .height(Length::Fixed(6.0))
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(tokens.accent)),
-                        border: Border {
-                            radius: border::radius(999),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                text("XzIsland Native").size(16).color(tokens.text_primary),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            text("v2.3 · Pure Rust & DirectComposition")
-                .size(11)
-                .color(tokens.text_muted),
-        ]
-        .spacing(4);
+        let header = text("v2.4 · Pure Rust & DirectComposition")
+            .size(11)
+            .color(tokens.text_muted);
 
         let row_h = 38.0;
         let row_gap = 6.0;
@@ -692,11 +950,6 @@ impl SettingsApp {
                             border: Border {
                                 radius: border::radius(999),
                                 ..Default::default()
-                            },
-                            shadow: Shadow {
-                                color: Color::from_rgba(0.133, 0.773, 0.369, 0.48),
-                                offset: Vector::ZERO,
-                                blur_radius: 8.0,
                             },
                             ..Default::default()
                         }),
@@ -1255,6 +1508,41 @@ impl SettingsApp {
                 tokens,
                 false,
                 column![
+                    text("灵动岛字体清晰度与字号缩放")
+                        .size(14)
+                        .color(tokens.text_primary),
+                    row![
+                        text("全局字号档位").size(12.5).color(tokens.text_secondary),
+                        container(segmented_control(
+                            tokens,
+                            vec![
+                                ("标准 100%", (p.font_scale - 1.0).abs() < 0.04, Message::SetFontScale(1.0)),
+                                ("偏大 110%", (p.font_scale - 1.1).abs() < 0.04, Message::SetFontScale(1.1)),
+                                ("大号 120%", p.font_scale >= 1.16, Message::SetFontScale(1.2)),
+                            ],
+                            self.font_seg_pos.value,
+                            self.font_seg_pos.velocity,
+                        ))
+                        .width(Length::Fixed(276.0)),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    self.toggle_item(
+                        tokens,
+                        "bold_text",
+                        "启用清晰加粗字体（微软雅黑真粗体与等宽加粗）",
+                        "搭配 DirectWrite 高对比度增强，解决磨砂层小字偏细不清问题",
+                        p.bold_text,
+                        Message::ToggleBoldText,
+                    ),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+            card_box(
+                tokens,
+                false,
+                column![
                     text("三态严格同宽与纵向几何 (dp)")
                         .size(14)
                         .color(tokens.text_primary),
@@ -1470,15 +1758,7 @@ impl SettingsApp {
                     width: if active { 1.5 } else { 1.0 },
                     radius: border::radius(tokens.control_radius + 2.0),
                 },
-                shadow: if active && tokens.kind == SettingsUiTheme::ObsidianGlass {
-                    Shadow {
-                        color: tokens.active_glow,
-                        offset: Vector::new(0.0, 2.0),
-                        blur_radius: 12.0,
-                    }
-                } else {
-                    Shadow::default()
-                },
+                ..Default::default()
             })
             .on_press(on_press),
         )
@@ -1502,11 +1782,105 @@ impl SettingsApp {
             ));
         }
 
+        let mut gpu_adapter_buttons = row![
+            secondary_button(
+                tokens,
+                "系统自动",
+                perf.gpu_preference == GpuPreference::Auto,
+                Message::SetGpuPreference(GpuPreference::Auto),
+            ),
+            secondary_button(
+                tokens,
+                "优先核显（省电）",
+                perf.gpu_preference == GpuPreference::LowPower,
+                Message::SetGpuPreference(GpuPreference::LowPower),
+            ),
+            secondary_button(
+                tokens,
+                "优先独显（高性能）",
+                perf.gpu_preference == GpuPreference::HighPerformance,
+                Message::SetGpuPreference(GpuPreference::HighPerformance),
+            ),
+        ]
+        .spacing(8);
+
+        let mut physical_gpus = column![].spacing(8).width(Length::Fill);
+        if self.gpu_adapter_labels.is_empty() {
+            physical_gpus = physical_gpus.push(
+                text("未枚举到独立 DXGI 物理适配器，将按系统默认显卡运行")
+                    .size(12)
+                    .color(tokens.text_muted),
+            );
+        } else {
+            for pair in self.gpu_adapter_labels.chunks(2) {
+                let mut row_items = row![].spacing(8).width(Length::Fill);
+                for &(luid, label) in pair {
+                    let selected = perf.gpu_preference == GpuPreference::AdapterLuid(luid);
+                    row_items = row_items.push(secondary_button(
+                        tokens,
+                        label,
+                        selected,
+                        Message::SetGpuPreference(GpuPreference::AdapterLuid(luid)),
+                    ));
+                }
+                physical_gpus = physical_gpus.push(row_items);
+            }
+        }
+        gpu_adapter_buttons = gpu_adapter_buttons.align_y(Alignment::Center);
+
         column![
             heading(
                 tokens,
                 "性能与帧率引擎",
                 "支持智能自适应高刷与手动锁定 30–240 FPS，默认微刘海静态零功耗休眠"
+            ),
+            card_box(
+                tokens,
+                false,
+                column![
+                    text("GPU 渲染适配器（核显 / 独显切换）")
+                        .size(14)
+                        .color(tokens.text_primary),
+                    gpu_adapter_buttons,
+                    physical_gpus,
+                    divider_line(tokens),
+                    row![
+                        column![
+                            text("设置中心渲染引擎（内存与流畅度平衡）")
+                                .size(13)
+                                .color(tokens.text_primary),
+                            text("GPU 硬件加速提供零残影高刷体验；切换引擎后重新打开设置窗口生效")
+                                .size(11.5)
+                                .color(tokens.text_muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        container(segmented_control(
+                            tokens,
+                            vec![
+                                (
+                                    "GPU 加速",
+                                    perf.settings_renderer == SettingsRendererMode::AutoGpu,
+                                    Message::SetSettingsRenderer(SettingsRendererMode::AutoGpu),
+                                ),
+                                (
+                                    "轻量软件",
+                                    perf.settings_renderer == SettingsRendererMode::SoftwareLight,
+                                    Message::SetSettingsRenderer(
+                                        SettingsRendererMode::SoftwareLight,
+                                    ),
+                                ),
+                            ],
+                            self.renderer_seg_pos.value,
+                            self.renderer_seg_pos.velocity,
+                        ))
+                        .width(Length::Fixed(190.0)),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(10)
+                .into(),
             ),
             card_box(
                 tokens,
@@ -1810,6 +2184,55 @@ impl SettingsApp {
                 .spacing(4)
                 .into(),
             ),
+            card_box(
+                tokens,
+                false,
+                column![
+                    text("浏览器换标签页智能防误触")
+                        .size(14)
+                        .color(tokens.text_primary),
+                    self.toggle_item(
+                        tokens,
+                        "browser_smart_guard",
+                        "最大化浏览器位于前台时启用防误触（顶边中央驻留或单击唤出）",
+                        "开启后切换网页标签页不会轻易误唤出；直接左键单击微刘海仍可立即展开",
+                        d.browser_smart_guard,
+                        Message::ToggleBrowserSmartGuard,
+                    ),
+                    thin_slider_row(
+                        tokens,
+                        "悬停触发核心热区宽度（仅中央比例内触发）",
+                        format!("{:.0}%", d.hover_trigger_width_ratio * 100.0),
+                        0.25..=1.0,
+                        d.hover_trigger_width_ratio,
+                        0.05,
+                        Message::HoverTriggerWidthChanged,
+                    ),
+                    row![
+                        thin_slider_row(
+                            tokens,
+                            "最大化浏览器顶边驻留延时",
+                            format!("{} ms", d.browser_dwell_ms),
+                            150.0..=1000.0,
+                            d.browser_dwell_ms as f32,
+                            10.0,
+                            |v| Message::BrowserDwellChanged(v.round() as u32),
+                        ),
+                        thin_slider_row(
+                            tokens,
+                            "快速横扫过滤速度阈值",
+                            format!("{:.0} px/s", d.max_trigger_speed_px_s),
+                            100.0..=1200.0,
+                            d.max_trigger_speed_px_s,
+                            20.0,
+                            Message::MaxTriggerSpeedChanged,
+                        ),
+                    ]
+                    .spacing(18),
+                ]
+                .spacing(10)
+                .into(),
+            ),
         ]
         .spacing(14)
         .into()
@@ -1845,8 +2268,10 @@ impl SettingsApp {
                 column![
                     kv_row(
                         "渲染与底层栈",
-                        "Win32 + DirectComposition + Direct2D + Wisland 模糊 + Iced tiny-skia"
-                            .to_string(),
+                        format!(
+                            "Win32 + DirectComposition + Direct2D + Wisland 模糊 + Iced ({})",
+                            self.active_renderer_label
+                        ),
                     ),
                     divider_line(tokens),
                     kv_row("配置文件路径", config_path().display().to_string()),
@@ -1893,6 +2318,29 @@ fn fps_preset_index(mode: FpsMode) -> usize {
     }
 }
 
+fn font_scale_index(scale: f32) -> usize {
+    if scale >= 1.16 {
+        2
+    } else if scale >= 1.05 {
+        1
+    } else {
+        0
+    }
+}
+
+fn gpu_pref_label(pref: GpuPreference, adapters: &[GpuAdapterInfo]) -> String {
+    match pref {
+        GpuPreference::Auto => "系统自动".to_string(),
+        GpuPreference::LowPower => "优先核显（省电）".to_string(),
+        GpuPreference::HighPerformance => "优先独显（高性能）".to_string(),
+        GpuPreference::AdapterLuid(luid) => adapters
+            .iter()
+            .find(|a| a.luid == luid)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| format!("指定显卡 ({luid:#x})")),
+    }
+}
+
 fn peek_module_label(kind: PeekModuleKind) -> &'static str {
     match kind {
         PeekModuleKind::MiniMedia => "迷你媒体",
@@ -1926,12 +2374,38 @@ fn load_window_icon() -> Option<iced::window::Icon> {
 }
 
 pub fn run_settings_window() -> Result<(), String> {
+    let config = load_config();
+    if std::env::var_os("ICED_BACKEND").is_none() {
+        let backend = match config.performance.settings_renderer {
+            SettingsRendererMode::AutoGpu => "wgpu",
+            SettingsRendererMode::SoftwareLight => "tiny-skia",
+        };
+        std::env::set_var("ICED_BACKEND", backend);
+    }
+    if config.performance.settings_renderer == SettingsRendererMode::AutoGpu
+        && std::env::var_os("WGPU_POWER_PREFERENCE").is_none()
+    {
+        let pref = match config.performance.gpu_preference {
+            GpuPreference::LowPower => Some("low"),
+            GpuPreference::HighPerformance => Some("high"),
+            GpuPreference::AdapterLuid(luid) => enumerate_gpu_adapters()
+                .into_iter()
+                .find(|a| a.luid == luid)
+                .map(|a| if a.is_integrated { "low" } else { "high" }),
+            GpuPreference::Auto => None,
+        };
+        if let Some(val) = pref {
+            std::env::set_var("WGPU_POWER_PREFERENCE", val);
+        }
+    }
+
     iced::application(SETTINGS_TITLE, SettingsApp::update, SettingsApp::view)
         .theme(|_| ThemeTokens::iced_theme())
         .subscription(SettingsApp::subscription)
         .window(iced::window::Settings {
             size: iced::Size::new(1080.0, 720.0),
             min_size: Some(iced::Size::new(860.0, 600.0)),
+            decorations: false,
             icon: load_window_icon(),
             ..Default::default()
         })

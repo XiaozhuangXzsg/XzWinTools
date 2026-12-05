@@ -7,7 +7,7 @@ use iced::{
         vertical_space,
     },
     Alignment, Background, Border, Color, Element, Gradient, Length, Padding, Point, Radians,
-    Rectangle, Shadow, Size, Theme, Vector,
+    Rectangle, Shadow, Size, Theme,
 };
 use xz_core::{
     HomeLayoutConfig, HomeModuleKind, NotchState, PeekBarConfig, PeekModuleKind, SettingsUiTheme,
@@ -35,15 +35,7 @@ pub fn card_box<'a, M: 'a>(
                 width: 1.0,
                 radius: border::radius(tokens.card_radius),
             },
-            shadow: if highlighted && tokens.kind == SettingsUiTheme::ObsidianGlass {
-                Shadow {
-                    color: tokens.active_glow,
-                    offset: Vector::new(0.0, 2.0),
-                    blur_radius: 14.0,
-                }
-            } else {
-                Shadow::default()
-            },
+            shadow: Shadow::default(),
             ..Default::default()
         })
         .into()
@@ -187,15 +179,7 @@ pub fn primary_button<'a, M: Clone + 'a>(
                     width: 1.0,
                     radius: border::radius(tokens.control_radius),
                 },
-                shadow: if tokens.kind == SettingsUiTheme::ObsidianGlass {
-                    Shadow {
-                        color: tokens.active_glow,
-                        offset: Vector::new(0.0, 3.0),
-                        blur_radius: 12.0,
-                    }
-                } else {
-                    Shadow::default()
-                },
+                shadow: Shadow::default(),
             }
         })
         .on_press(on_press)
@@ -750,55 +734,118 @@ where
         let w = b.width;
         let h = b.height;
 
+        let anim_pulse = 0.0002 * (self.anim_height % 2.0);
         let (base_top, base_bot, mid_silk) = match (self.ui_theme, self.notch_theme) {
             (_, ThemeMode::Light) => (
                 Color::from_rgb8(186, 206, 232),
                 Color::from_rgb8(216, 228, 244),
-                Color::from_rgba(0.29, 0.56, 0.96, 0.34),
+                Color::from_rgba(0.29, 0.56, 0.96, 0.34 + anim_pulse),
             ),
             (SettingsUiTheme::FluentMica, _) => (
                 Color::from_rgb8(11, 19, 34),
                 Color::from_rgb8(22, 40, 68),
-                Color::from_rgba(0.18, 0.56, 0.88, 0.32),
+                Color::from_rgba(0.18, 0.56, 0.88, 0.32 + anim_pulse),
             ),
             (SettingsUiTheme::ObsidianGlass, _) => (
                 Color::from_rgb8(9, 13, 22),
                 Color::from_rgb8(16, 26, 46),
-                Color::from_rgba(0.22, 0.48, 0.96, 0.30),
+                Color::from_rgba(0.22, 0.48, 0.96, 0.30 + anim_pulse),
             ),
         };
 
-        let wp_grad = gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_4 * 1.15))
-            .add_stop(0.0, base_top)
-            .add_stop(0.52, mid_silk)
-            .add_stop(1.0, base_bot);
-        qrect(
-            renderer,
-            b.x,
-            b.y,
-            w,
-            h,
-            border::radius(self.tokens.card_radius),
-            Background::Gradient(Gradient::Linear(wp_grad)),
-            Color::TRANSPARENT,
-            0.0,
-            Shadow::default(),
-        );
+        renderer.with_layer(b, |renderer| {
+            let wp_grad = gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_4 * 1.15))
+                .add_stop(0.0, base_top)
+                .add_stop(0.52, mid_silk)
+                .add_stop(1.0, base_bot);
+            qrect(
+                renderer,
+                b.x,
+                b.y,
+                w,
+                h,
+                border::radius(self.tokens.card_radius),
+                Background::Gradient(Gradient::Linear(wp_grad)),
+                Color::TRANSPARENT,
+                0.0,
+                Shadow::default(),
+            );
 
-        let scale = ((w - 56.0) / self.island_width.max(360.0))
-            .min((h - 22.0) / 276.0)
-            .clamp(0.32, 0.66);
-        let nw = self.island_width * scale;
-        let nh = (self.anim_height * scale).max(5.0);
-        let ear = (self.anim_ear * scale).max(4.0);
-        let corner = (self.anim_bottom * scale).min(nw / 2.0);
-        let cx = b.x + w / 2.0;
-        let l = cx - nw / 2.0;
-        let r = cx + nw / 2.0;
-        let top = b.y;
+            let scale = ((w - 56.0) / self.island_width.max(360.0))
+                .min((h - 22.0) / 276.0)
+                .clamp(0.32, 0.66);
+            let nw = self.island_width * scale;
+            let nh = (self.anim_height * scale).max(5.0);
+            let ear = (self.anim_ear * scale).max(4.0);
+            let corner = (self.anim_bottom * scale).min(nw / 2.0);
+            let cx = b.x + w / 2.0;
+            let l = cx - nw / 2.0;
+            let r = cx + nw / 2.0;
+            let top = b.y;
 
-        if self.notch_theme != ThemeMode::PureBlack {
-            let frost_alpha = (0.18 * (self.blur_downscale as f32 / 12.0)).clamp(0.08, 0.28);
+            if self.notch_theme != ThemeMode::PureBlack {
+                let frost_alpha = (0.18 * (self.blur_downscale as f32 / 12.0)).clamp(0.08, 0.28);
+                qrect(
+                    renderer,
+                    l,
+                    top,
+                    nw,
+                    nh,
+                    border::Radius {
+                        top_left: 0.0,
+                        top_right: 0.0,
+                        bottom_left: corner,
+                        bottom_right: corner,
+                    },
+                    Background::Color(Color::from_rgba(0.32, 0.56, 0.94, frost_alpha)),
+                    Color::TRANSPARENT,
+                    0.0,
+                    Shadow::default(),
+                );
+            }
+
+            let fill_color = match self.notch_theme {
+                ThemeMode::PureBlack => Color::BLACK,
+                ThemeMode::PureBlackGlass => Color::from_rgba(0.0, 0.0, 0.0, self.glass_opacity),
+                ThemeMode::Dark | ThemeMode::Auto => Color {
+                    r: 11.0 / 255.0,
+                    g: 14.0 / 255.0,
+                    b: 21.0 / 255.0,
+                    a: self.glass_opacity.max(0.86),
+                },
+                ThemeMode::Light => Color {
+                    r: 238.0 / 255.0,
+                    g: 240.0 / 255.0,
+                    b: 245.0 / 255.0,
+                    a: self.glass_opacity.max(0.80),
+                },
+            };
+            let rim_color = match self.notch_theme {
+                ThemeMode::PureBlack => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
+                ThemeMode::Light => Color::from_rgba(0.06, 0.09, 0.16, 0.18),
+                _ => Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+            };
+            let ear_w = (ear * 0.7).clamp(2.0, 14.0);
+            qrect(
+                renderer,
+                l - ear_w,
+                top,
+                nw + ear_w * 2.0,
+                (nh * 0.22).clamp(2.0, 8.0),
+                border::Radius {
+                    top_left: 0.0,
+                    top_right: 0.0,
+                    bottom_left: 4.0,
+                    bottom_right: 4.0,
+                },
+                Background::Color(Color {
+                    a: (fill_color.a * 0.72).clamp(0.15, 0.9),
+                    ..fill_color
+                }),
+                Color::TRANSPARENT,
+                0.0,
+                Shadow::default(),
+            );
             qrect(
                 renderer,
                 l,
@@ -811,507 +858,649 @@ where
                     bottom_left: corner,
                     bottom_right: corner,
                 },
-                Background::Color(Color::from_rgba(0.32, 0.56, 0.94, frost_alpha)),
-                Color::TRANSPARENT,
-                0.0,
+                Background::Color(fill_color),
+                rim_color,
+                1.1,
                 Shadow::default(),
             );
-        }
 
-        let fill_color = match self.notch_theme {
-            ThemeMode::PureBlack => Color::BLACK,
-            ThemeMode::PureBlackGlass => Color::from_rgba(0.0, 0.0, 0.0, self.glass_opacity),
-            ThemeMode::Dark | ThemeMode::Auto => Color {
-                r: 11.0 / 255.0,
-                g: 14.0 / 255.0,
-                b: 21.0 / 255.0,
-                a: self.glass_opacity.max(0.86),
-            },
-            ThemeMode::Light => Color {
-                r: 238.0 / 255.0,
-                g: 240.0 / 255.0,
-                b: 245.0 / 255.0,
-                a: self.glass_opacity.max(0.80),
-            },
-        };
-        let rim_color = match self.notch_theme {
-            ThemeMode::PureBlack => Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-            ThemeMode::Light => Color::from_rgba(0.06, 0.09, 0.16, 0.18),
-            _ => Color::from_rgba(1.0, 1.0, 1.0, 0.18),
-        };
-        let ear_w = (ear * 0.7).clamp(2.0, 14.0);
-        qrect(
-            renderer,
-            l - ear_w,
-            top,
-            nw + ear_w * 2.0,
-            (nh * 0.22).clamp(2.0, 8.0),
-            border::Radius {
-                top_left: 0.0,
-                top_right: 0.0,
-                bottom_left: 4.0,
-                bottom_right: 4.0,
-            },
-            Background::Color(Color {
-                a: (fill_color.a * 0.72).clamp(0.15, 0.9),
-                ..fill_color
-            }),
-            Color::TRANSPARENT,
-            0.0,
-            Shadow::default(),
-        );
-        qrect(
-            renderer,
-            l,
-            top,
-            nw,
-            nh,
-            border::Radius {
-                top_left: 0.0,
-                top_right: 0.0,
-                bottom_left: corner,
-                bottom_right: corner,
-            },
-            Background::Color(fill_color),
-            rim_color,
-            1.1,
-            Shadow {
-                color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
-                offset: Vector::new(0.0, 4.0),
-                blur_radius: 10.0,
-            },
-        );
+            let accent = self.tokens.accent_bright;
+            let ink = if self.notch_theme == ThemeMode::Light {
+                Color::from_rgb8(16, 18, 24)
+            } else {
+                Color::from_rgb8(244, 246, 250)
+            };
+            let card = if self.notch_theme == ThemeMode::Light {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.60)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.065)
+            };
 
-        let accent = self.tokens.accent_bright;
-        let ink = if self.notch_theme == ThemeMode::Light {
-            Color::from_rgb8(16, 18, 24)
-        } else {
-            Color::from_rgb8(244, 246, 250)
-        };
-        let card = if self.notch_theme == ThemeMode::Light {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.60)
-        } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.065)
-        };
-
-        if nh < 14.0 {
-            let bar_w = (nw * 0.16).clamp(24.0, 58.0);
-            qrect(
-                renderer,
-                cx - bar_w / 2.0,
-                top + (nh - 2.2).max(1.2) * 0.5,
-                bar_w,
-                2.2,
-                border::radius(999),
-                Background::Color(accent),
-                Color::TRANSPARENT,
-                0.0,
-                Shadow::default(),
-            );
-        } else if self.preview_state != NotchState::ExpandedPanel && nh < 64.0 {
-            let mut cursor_x = l + 10.0;
-            let limit_r = r - 8.0;
-            for item in self.peek_bar.items.iter().filter(|item| item.enabled) {
-                let col = peek_kind_color(item.kind);
-                let slot_w = match item.kind {
-                    PeekModuleKind::MiniMedia => 76.0,
-                    PeekModuleKind::Waveform => 28.0,
-                    PeekModuleKind::Microphone | PeekModuleKind::Battery => 18.0,
-                    PeekModuleKind::Cpu | PeekModuleKind::Gpu | PeekModuleKind::Memory => 34.0,
-                    PeekModuleKind::Network | PeekModuleKind::DiskIo => 38.0,
-                    PeekModuleKind::Clock => 28.0,
-                    PeekModuleKind::PluginRings => 30.0,
-                };
-                if cursor_x + slot_w > limit_r {
-                    break;
-                }
-                match item.kind {
-                    PeekModuleKind::MiniMedia => {
-                        let cover = (nh - 8.0).clamp(10.0, 18.0);
-                        qrect(
-                            renderer,
-                            cursor_x,
-                            top + (nh - cover) / 2.0,
-                            cover,
-                            cover,
-                            border::radius(4),
-                            Background::Color(col),
-                            Color::TRANSPARENT,
-                            0.0,
-                            Shadow::default(),
-                        );
-                        qrect(
-                            renderer,
-                            cursor_x + cover + 5.0,
-                            top + nh * 0.40,
-                            (slot_w - cover - 9.0).max(14.0),
-                            (nh * 0.22).max(3.5),
-                            border::radius(2),
-                            Background::Color(Color { a: 0.72, ..ink }),
-                            Color::TRANSPARENT,
-                            0.0,
-                            Shadow::default(),
-                        );
+            if nh < 14.0 {
+                let bar_w = (nw * 0.16).clamp(24.0, 58.0);
+                qrect(
+                    renderer,
+                    cx - bar_w / 2.0,
+                    top + (nh - 2.2).max(1.2) * 0.5,
+                    bar_w,
+                    2.2,
+                    border::radius(999),
+                    Background::Color(accent),
+                    Color::TRANSPARENT,
+                    0.0,
+                    Shadow::default(),
+                );
+            } else if self.preview_state != NotchState::ExpandedPanel && nh < 64.0 {
+                let mut cursor_x = l + 10.0;
+                let limit_r = r - 8.0;
+                for item in self.peek_bar.items.iter().filter(|item| item.enabled) {
+                    let col = peek_kind_color(item.kind);
+                    let slot_w = match item.kind {
+                        PeekModuleKind::MiniMedia => 76.0,
+                        PeekModuleKind::Waveform => 28.0,
+                        PeekModuleKind::Microphone | PeekModuleKind::Battery => 18.0,
+                        PeekModuleKind::Cpu | PeekModuleKind::Gpu | PeekModuleKind::Memory => 34.0,
+                        PeekModuleKind::Network | PeekModuleKind::DiskIo => 38.0,
+                        PeekModuleKind::Clock => 28.0,
+                        PeekModuleKind::PluginRings => 30.0,
+                    };
+                    if cursor_x + slot_w > limit_r {
+                        break;
                     }
-                    PeekModuleKind::Waveform => {
-                        for (i, amp) in [0.35_f32, 0.72, 0.50, 0.84, 0.44].iter().enumerate() {
-                            let bh = (*amp * nh * 0.58).max(3.0);
+                    match item.kind {
+                        PeekModuleKind::MiniMedia => {
+                            let cover = (nh - 8.0).clamp(10.0, 18.0);
                             qrect(
                                 renderer,
-                                cursor_x + i as f32 * 4.8,
-                                top + (nh - bh) / 2.0,
-                                2.4,
-                                bh,
-                                border::radius(999),
+                                cursor_x,
+                                top + (nh - cover) / 2.0,
+                                cover,
+                                cover,
+                                border::radius(4),
                                 Background::Color(col),
                                 Color::TRANSPARENT,
                                 0.0,
                                 Shadow::default(),
                             );
-                        }
-                    }
-                    PeekModuleKind::Microphone | PeekModuleKind::Battery => {
-                        let rs = 13.0;
-                        qrect(
-                            renderer,
-                            cursor_x + 2.0,
-                            top + (nh - rs) / 2.0,
-                            rs,
-                            rs,
-                            border::radius(999),
-                            Background::Color(Color::TRANSPARENT),
-                            col,
-                            1.8,
-                            Shadow::default(),
-                        );
-                    }
-                    PeekModuleKind::Cpu | PeekModuleKind::Gpu | PeekModuleKind::Memory => {
-                        let rs = 14.0;
-                        let ry = top + (nh - rs) / 2.0;
-                        qrect(
-                            renderer,
-                            cursor_x,
-                            ry,
-                            rs,
-                            rs,
-                            border::radius(999),
-                            Background::Color(Color::TRANSPARENT),
-                            col,
-                            1.9,
-                            Shadow::default(),
-                        );
-                        qrect(
-                            renderer,
-                            cursor_x + 17.0,
-                            ry + 2.0,
-                            13.0,
-                            3.5,
-                            border::radius(2),
-                            Background::Color(Color { a: 0.80, ..ink }),
-                            Color::TRANSPARENT,
-                            0.0,
-                            Shadow::default(),
-                        );
-                        qrect(
-                            renderer,
-                            cursor_x + 17.0,
-                            ry + 8.5,
-                            11.0,
-                            3.0,
-                            border::radius(2),
-                            Background::Color(Color { a: 0.55, ..col }),
-                            Color::TRANSPARENT,
-                            0.0,
-                            Shadow::default(),
-                        );
-                    }
-                    PeekModuleKind::Network | PeekModuleKind::DiskIo => {
-                        let ry = top + nh * 0.28;
-                        qrect(
-                            renderer,
-                            cursor_x + 2.0,
-                            ry,
-                            slot_w - 6.0,
-                            3.2,
-                            border::radius(2),
-                            Background::Color(col),
-                            Color::TRANSPARENT,
-                            0.0,
-                            Shadow::default(),
-                        );
-                        qrect(
-                            renderer,
-                            cursor_x + 2.0,
-                            ry + 6.8,
-                            slot_w - 10.0,
-                            3.2,
-                            border::radius(2),
-                            Background::Color(Color { a: 0.68, ..ink }),
-                            Color::TRANSPARENT,
-                            0.0,
-                            Shadow::default(),
-                        );
-                    }
-                    PeekModuleKind::Clock => {
-                        qrect(
-                            renderer,
-                            cursor_x + 2.0,
-                            top + (nh - 7.0) * 0.5,
-                            slot_w - 4.0,
-                            7.0,
-                            border::radius(3),
-                            Background::Color(Color { a: 0.78, ..ink }),
-                            Color::TRANSPARENT,
-                            0.0,
-                            Shadow::default(),
-                        );
-                    }
-                    PeekModuleKind::PluginRings => {
-                        for ri in 0..3 {
-                            let c = [
-                                Color::from_rgb8(129, 140, 248),
-                                Color::from_rgb8(52, 211, 153),
-                                Color::from_rgb8(56, 189, 248),
-                            ][ri];
                             qrect(
                                 renderer,
-                                cursor_x + ri as f32 * 9.5,
-                                top + (nh - 9.0) * 0.5,
-                                8.0,
-                                8.0,
-                                border::radius(999),
-                                Background::Color(Color::TRANSPARENT),
-                                c,
-                                1.6,
+                                cursor_x + cover + 5.0,
+                                top + nh * 0.40,
+                                (slot_w - cover - 9.0).max(14.0),
+                                (nh * 0.22).max(3.5),
+                                border::radius(2),
+                                Background::Color(Color { a: 0.72, ..ink }),
+                                Color::TRANSPARENT,
+                                0.0,
                                 Shadow::default(),
                             );
                         }
-                    }
-                }
-                cursor_x += slot_w + 5.0;
-            }
-        } else if nh > 52.0 {
-            let nav_colors = [
-                Color::from_rgb8(79, 139, 255),
-                Color::from_rgb8(251, 113, 133),
-                Color::from_rgb8(56, 189, 248),
-                Color::from_rgb8(251, 191, 36),
-                Color::from_rgb8(129, 140, 248),
-            ];
-            for (i, c) in nav_colors.into_iter().enumerate() {
-                let x = l + 12.0 + i as f32 * 22.0;
-                qrect(
-                    renderer,
-                    x,
-                    top + 7.0,
-                    17.0,
-                    14.0,
-                    border::radius(5),
-                    Background::Color(if i == 0 { Color { a: 0.28, ..c } } else { card }),
-                    if i == 0 {
-                        Color { a: 0.65, ..c }
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    if i == 0 { 0.8 } else { 0.0 },
-                    Shadow::default(),
-                );
-                qrect(
-                    renderer,
-                    x + 5.0,
-                    top + 10.5,
-                    7.0,
-                    7.0,
-                    border::radius(999),
-                    Background::Color(c),
-                    Color::TRANSPARENT,
-                    0.0,
-                    Shadow::default(),
-                );
-            }
-            // Right-side Pin & Settings minimal icon capsules only (Layout button removed)
-            for i in 0..2 {
-                let x = r - 12.0 - 17.0 - i as f32 * 21.0;
-                qrect(
-                    renderer,
-                    x,
-                    top + 7.0,
-                    17.0,
-                    14.0,
-                    border::radius(5),
-                    Background::Color(card),
-                    Color::TRANSPARENT,
-                    0.0,
-                    Shadow::default(),
-                );
-                qrect(
-                    renderer,
-                    x + 5.0,
-                    top + 10.5,
-                    7.0,
-                    7.0,
-                    border::radius(999),
-                    Background::Color(Color::from_rgba(0.85, 0.90, 1.0, 0.75)),
-                    Color::TRANSPARENT,
-                    0.0,
-                    Shadow::default(),
-                );
-            }
-
-            let body_y = top + 26.0;
-            let body_h = (nh - 40.0).max(20.0);
-            let inner_w = nw - 24.0;
-            let gap = 7.0;
-            let col_w = ((inner_w - gap * 2.0) / 3.0).max(16.0);
-            for (slot_idx, kind) in self.layout.columns.iter().enumerate() {
-                let x = l + 12.0 + slot_idx as f32 * (col_w + gap);
-                qrect(
-                    renderer,
-                    x,
-                    body_y,
-                    col_w,
-                    body_h,
-                    border::radius(8),
-                    Background::Color(card),
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.08),
-                    0.8,
-                    Shadow::default(),
-                );
-                match kind {
-                    HomeModuleKind::Media => {
-                        qrect(
-                            renderer,
-                            x + 7.0,
-                            body_y + 7.0,
-                            22.0,
-                            22.0,
-                            border::radius(4),
-                            Background::Color(Color { a: 0.78, ..accent }),
-                            Color::TRANSPARENT,
-                            0.0,
-                            Shadow::default(),
-                        );
-                        qrect(
-                            renderer,
-                            x + 7.0,
-                            body_y + body_h * 0.56,
-                            col_w - 14.0,
-                            3.0,
-                            border::radius(999),
-                            Background::Color(accent),
-                            Color::TRANSPARENT,
-                            0.0,
-                            Shadow::default(),
-                        );
-                        qrect(
-                            renderer,
-                            x + col_w / 2.0 - 8.0,
-                            body_y + body_h - 22.0,
-                            16.0,
-                            16.0,
-                            border::radius(999),
-                            Background::Color(accent),
-                            Color::TRANSPARENT,
-                            0.0,
-                            Shadow::default(),
-                        );
-                    }
-                    HomeModuleKind::ClockTelemetry => {
-                        qrect(
-                            renderer,
-                            x + col_w * 0.22,
-                            body_y + 12.0,
-                            col_w * 0.56,
-                            12.0,
-                            border::radius(4),
-                            Background::Color(Color { a: 0.78, ..ink }),
-                            Color::TRANSPARENT,
-                            0.0,
-                            Shadow::default(),
-                        );
-                        for (ring, rc) in [
-                            Color::from_rgb8(56, 189, 248),
-                            Color::from_rgb8(129, 140, 248),
-                            Color::from_rgb8(96, 165, 250),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
-                            let rx = x + col_w * (0.22 + ring as f32 * 0.28) - 8.5;
-                            let ry = body_y + body_h - 28.0;
+                        PeekModuleKind::Waveform => {
+                            for (i, amp) in [0.35_f32, 0.72, 0.50, 0.84, 0.44].iter().enumerate() {
+                                let bh = (*amp * nh * 0.58).max(3.0);
+                                qrect(
+                                    renderer,
+                                    cursor_x + i as f32 * 4.8,
+                                    top + (nh - bh) / 2.0,
+                                    2.4,
+                                    bh,
+                                    border::radius(999),
+                                    Background::Color(col),
+                                    Color::TRANSPARENT,
+                                    0.0,
+                                    Shadow::default(),
+                                );
+                            }
+                        }
+                        PeekModuleKind::Microphone | PeekModuleKind::Battery => {
+                            let rs = 13.0;
                             qrect(
                                 renderer,
-                                rx,
+                                cursor_x + 2.0,
+                                top + (nh - rs) / 2.0,
+                                rs,
+                                rs,
+                                border::radius(999),
+                                Background::Color(Color::TRANSPARENT),
+                                col,
+                                1.8,
+                                Shadow::default(),
+                            );
+                        }
+                        PeekModuleKind::Cpu | PeekModuleKind::Gpu | PeekModuleKind::Memory => {
+                            let rs = 14.0;
+                            let ry = top + (nh - rs) / 2.0;
+                            qrect(
+                                renderer,
+                                cursor_x,
                                 ry,
-                                17.0,
-                                17.0,
+                                rs,
+                                rs,
                                 border::radius(999),
                                 Background::Color(Color::TRANSPARENT),
-                                rc,
-                                2.0,
+                                col,
+                                1.9,
+                                Shadow::default(),
+                            );
+                            qrect(
+                                renderer,
+                                cursor_x + 17.0,
+                                ry + 2.0,
+                                13.0,
+                                3.5,
+                                border::radius(2),
+                                Background::Color(Color { a: 0.80, ..ink }),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                            qrect(
+                                renderer,
+                                cursor_x + 17.0,
+                                ry + 8.5,
+                                11.0,
+                                3.0,
+                                border::radius(2),
+                                Background::Color(Color { a: 0.55, ..col }),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                        }
+                        PeekModuleKind::Network | PeekModuleKind::DiskIo => {
+                            let ry = top + nh * 0.28;
+                            qrect(
+                                renderer,
+                                cursor_x + 2.0,
+                                ry,
+                                slot_w - 6.0,
+                                3.2,
+                                border::radius(2),
+                                Background::Color(col),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                            qrect(
+                                renderer,
+                                cursor_x + 2.0,
+                                ry + 6.8,
+                                slot_w - 10.0,
+                                3.2,
+                                border::radius(2),
+                                Background::Color(Color { a: 0.68, ..ink }),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                        }
+                        PeekModuleKind::Clock => {
+                            qrect(
+                                renderer,
+                                cursor_x + 2.0,
+                                top + (nh - 7.0) * 0.5,
+                                slot_w - 4.0,
+                                7.0,
+                                border::radius(3),
+                                Background::Color(Color { a: 0.78, ..ink }),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                        }
+                        PeekModuleKind::PluginRings => {
+                            for ri in 0..3 {
+                                let c = [
+                                    Color::from_rgb8(129, 140, 248),
+                                    Color::from_rgb8(52, 211, 153),
+                                    Color::from_rgb8(56, 189, 248),
+                                ][ri];
+                                qrect(
+                                    renderer,
+                                    cursor_x + ri as f32 * 9.5,
+                                    top + (nh - 9.0) * 0.5,
+                                    8.0,
+                                    8.0,
+                                    border::radius(999),
+                                    Background::Color(Color::TRANSPARENT),
+                                    c,
+                                    1.6,
+                                    Shadow::default(),
+                                );
+                            }
+                        }
+                    }
+                    cursor_x += slot_w + 5.0;
+                }
+            } else if nh > 52.0 {
+                let nav_colors = [
+                    Color::from_rgb8(241, 245, 249),
+                    Color::from_rgb8(148, 163, 184),
+                    Color::from_rgb8(148, 163, 184),
+                    Color::from_rgb8(148, 163, 184),
+                    Color::from_rgb8(148, 163, 184),
+                ];
+                let mut nav_x = l + 12.0;
+                for (i, c) in nav_colors.into_iter().enumerate() {
+                    let active = i == 0;
+                    let pill_w = if active { 34.0 } else { 15.0 };
+                    if active {
+                        qrect(
+                            renderer,
+                            nav_x,
+                            top + 7.0,
+                            pill_w,
+                            13.0,
+                            border::radius(999),
+                            Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.16)),
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.24),
+                            0.8,
+                            Shadow::default(),
+                        );
+                        qrect(
+                            renderer,
+                            nav_x + 5.0,
+                            top + 10.5,
+                            6.0,
+                            6.0,
+                            border::radius(2),
+                            Background::Color(Color::TRANSPARENT),
+                            ink,
+                            1.2,
+                            Shadow::default(),
+                        );
+                        qrect(
+                            renderer,
+                            nav_x + 14.0,
+                            top + 12.0,
+                            14.0,
+                            3.0,
+                            border::radius(1.5),
+                            Background::Color(Color { a: 0.90, ..ink }),
+                            Color::TRANSPARENT,
+                            0.0,
+                            Shadow::default(),
+                        );
+                    } else {
+                        qrect(
+                            renderer,
+                            nav_x + 4.0,
+                            top + 10.5,
+                            6.0,
+                            6.0,
+                            border::radius(2),
+                            Background::Color(Color::TRANSPARENT),
+                            c,
+                            1.1,
+                            Shadow::default(),
+                        );
+                        if i == 1 {
+                            qrect(
+                                renderer,
+                                nav_x + 9.0,
+                                top + 8.5,
+                                3.5,
+                                3.5,
+                                border::radius(999),
+                                Background::Color(Color::from_rgb8(255, 77, 79)),
+                                Color::TRANSPARENT,
+                                0.0,
                                 Shadow::default(),
                             );
                         }
                     }
-                    HomeModuleKind::QuickTiles => {
-                        let tw = (col_w - 18.0) / 2.0;
-                        let th = (body_h - 18.0) / 2.0;
-                        let tcols = [
-                            Color::from_rgb8(79, 139, 255),
-                            Color::from_rgb8(45, 212, 191),
-                            Color::from_rgb8(251, 113, 133),
-                            Color::from_rgb8(251, 191, 36),
-                        ];
-                        for (ti, tc) in tcols.into_iter().enumerate() {
-                            let tx = x + 6.0 + (ti % 2) as f32 * (tw + 6.0);
-                            let ty = body_y + 6.0 + (ti / 2) as f32 * (th + 6.0);
-                            let tile_bg = if ti == 0 {
-                                Color { a: 0.30, ..tc }
-                            } else {
-                                Color::from_rgba(1.0, 1.0, 1.0, 0.08)
-                            };
+                    nav_x += pill_w + 4.0;
+                }
+                // Right-side Pin & Settings minimal outline icons
+                for i in 0..2 {
+                    let x = r - 12.0 - 15.0 - i as f32 * 18.0;
+                    qrect(
+                        renderer,
+                        x + 4.0,
+                        top + 10.5,
+                        6.5,
+                        6.5,
+                        border::radius(if i == 0 { 3.5 } else { 2.0 }),
+                        Background::Color(Color::TRANSPARENT),
+                        Color::from_rgba(0.92, 0.95, 1.0, 0.80),
+                        1.1,
+                        Shadow::default(),
+                    );
+                }
+
+                let body_y = top + 26.0;
+                let body_h = (nh - 40.0).max(20.0);
+                let inner_w = nw - 24.0;
+                let gap = 7.0;
+                let col_w = ((inner_w - gap * 2.0) / 3.0).max(16.0);
+                for (slot_idx, kind) in self.layout.columns.iter().enumerate() {
+                    let x = l + 12.0 + slot_idx as f32 * (col_w + gap);
+                    qrect(
+                        renderer,
+                        x,
+                        body_y,
+                        col_w,
+                        body_h,
+                        border::radius(8),
+                        Background::Color(card),
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.08),
+                        0.8,
+                        Shadow::default(),
+                    );
+                    match kind {
+                        HomeModuleKind::Media => {
                             qrect(
                                 renderer,
-                                tx,
-                                ty,
-                                tw,
-                                th,
-                                border::radius(6),
-                                Background::Color(tile_bg),
+                                x + 7.0,
+                                body_y + 7.0,
+                                22.0,
+                                22.0,
+                                border::radius(4),
+                                Background::Color(Color { a: 0.78, ..accent }),
                                 Color::TRANSPARENT,
                                 0.0,
                                 Shadow::default(),
                             );
                             qrect(
                                 renderer,
-                                tx + tw * 0.5 - 4.0,
-                                ty + th * 0.5 - 4.0,
-                                8.0,
-                                8.0,
+                                x + 7.0,
+                                body_y + body_h * 0.56,
+                                col_w - 14.0,
+                                3.0,
                                 border::radius(999),
-                                Background::Color(tc),
+                                Background::Color(accent),
                                 Color::TRANSPARENT,
                                 0.0,
                                 Shadow::default(),
                             );
+                            qrect(
+                                renderer,
+                                x + col_w / 2.0 - 8.0,
+                                body_y + body_h - 22.0,
+                                16.0,
+                                16.0,
+                                border::radius(999),
+                                Background::Color(accent),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                        }
+                        HomeModuleKind::ClockTelemetry => {
+                            qrect(
+                                renderer,
+                                x + col_w * 0.22,
+                                body_y + 12.0,
+                                col_w * 0.56,
+                                12.0,
+                                border::radius(4),
+                                Background::Color(Color { a: 0.78, ..ink }),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                            for (ring, rc) in [
+                                Color::from_rgb8(56, 189, 248),
+                                Color::from_rgb8(129, 140, 248),
+                                Color::from_rgb8(96, 165, 250),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            {
+                                let rx = x + col_w * (0.22 + ring as f32 * 0.28) - 8.5;
+                                let ry = body_y + body_h - 28.0;
+                                qrect(
+                                    renderer,
+                                    rx,
+                                    ry,
+                                    17.0,
+                                    17.0,
+                                    border::radius(999),
+                                    Background::Color(Color::TRANSPARENT),
+                                    rc,
+                                    2.0,
+                                    Shadow::default(),
+                                );
+                            }
+                        }
+                        HomeModuleKind::QuickTiles => {
+                            let tw = (col_w - 18.0) / 2.0;
+                            let th = (body_h - 18.0) / 2.0;
+                            let tcols = [
+                                Color::from_rgb8(79, 139, 255),
+                                Color::from_rgb8(45, 212, 191),
+                                Color::from_rgb8(251, 113, 133),
+                                Color::from_rgb8(251, 191, 36),
+                            ];
+                            for (ti, tc) in tcols.into_iter().enumerate() {
+                                let tx = x + 6.0 + (ti % 2) as f32 * (tw + 6.0);
+                                let ty = body_y + 6.0 + (ti / 2) as f32 * (th + 6.0);
+                                let tile_bg = if ti == 0 {
+                                    Color { a: 0.30, ..tc }
+                                } else {
+                                    Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                                };
+                                qrect(
+                                    renderer,
+                                    tx,
+                                    ty,
+                                    tw,
+                                    th,
+                                    border::radius(6),
+                                    Background::Color(tile_bg),
+                                    Color::TRANSPARENT,
+                                    0.0,
+                                    Shadow::default(),
+                                );
+                                qrect(
+                                    renderer,
+                                    tx + tw * 0.5 - 4.0,
+                                    ty + th * 0.5 - 4.0,
+                                    8.0,
+                                    8.0,
+                                    border::radius(999),
+                                    Background::Color(tc),
+                                    Color::TRANSPARENT,
+                                    0.0,
+                                    Shadow::default(),
+                                );
+                            }
                         }
                     }
                 }
+                qrect(
+                    renderer,
+                    cx - 14.0,
+                    top + nh - 7.0,
+                    28.0,
+                    3.0,
+                    border::radius(999),
+                    Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.28)),
+                    Color::TRANSPARENT,
+                    0.0,
+                    Shadow::default(),
+                );
             }
-            qrect(
-                renderer,
-                cx - 14.0,
-                top + nh - 7.0,
-                28.0,
-                3.0,
-                border::radius(999),
-                Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.28)),
-                Color::TRANSPARENT,
-                0.0,
-                Shadow::default(),
-            );
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CaptionIconKind {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+#[derive(Clone, Copy)]
+struct CaptionIconQuad {
+    kind: CaptionIconKind,
+    color: Color,
+}
+
+impl<M, Renderer> Widget<M, Theme, Renderer> for CaptionIconQuad
+where
+    Renderer: renderer::Renderer,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(12.0), Length::Fixed(12.0))
+    }
+
+    fn layout(
+        &self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fixed(12.0), Length::Fixed(12.0), Size::ZERO))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let b = layout.bounds();
+        let cx = b.x + b.width * 0.5;
+        let cy = b.y + b.height * 0.5;
+        match self.kind {
+            CaptionIconKind::Minimize => {
+                qrect(
+                    renderer,
+                    cx - 5.0,
+                    cy - 0.6,
+                    10.0,
+                    1.3,
+                    border::radius(1),
+                    Background::Color(self.color),
+                    Color::TRANSPARENT,
+                    0.0,
+                    Shadow::default(),
+                );
+            }
+            CaptionIconKind::Maximize => {
+                qrect(
+                    renderer,
+                    cx - 4.75,
+                    cy - 4.75,
+                    9.5,
+                    9.5,
+                    border::radius(1.5),
+                    Background::Color(Color::TRANSPARENT),
+                    self.color,
+                    1.2,
+                    Shadow::default(),
+                );
+            }
+            CaptionIconKind::Restore => {
+                qrect(
+                    renderer,
+                    cx - 2.5,
+                    cy - 4.5,
+                    7.0,
+                    7.0,
+                    border::radius(1.2),
+                    Background::Color(Color::TRANSPARENT),
+                    Color {
+                        a: self.color.a * 0.72,
+                        ..self.color
+                    },
+                    1.1,
+                    Shadow::default(),
+                );
+                qrect(
+                    renderer,
+                    cx - 4.5,
+                    cy - 2.5,
+                    7.0,
+                    7.0,
+                    border::radius(1.2),
+                    Background::Color(Color::TRANSPARENT),
+                    self.color,
+                    1.2,
+                    Shadow::default(),
+                );
+            }
+            CaptionIconKind::Close => {
+                for step in -4..=4 {
+                    let s = step as f32;
+                    qrect(
+                        renderer,
+                        cx + s - 0.7,
+                        cy + s - 0.7,
+                        1.45,
+                        1.45,
+                        border::radius(0.4),
+                        Background::Color(self.color),
+                        Color::TRANSPARENT,
+                        0.0,
+                        Shadow::default(),
+                    );
+                    qrect(
+                        renderer,
+                        cx + s - 0.7,
+                        cy - s - 0.7,
+                        1.45,
+                        1.45,
+                        border::radius(0.4),
+                        Background::Color(self.color),
+                        Color::TRANSPARENT,
+                        0.0,
+                        Shadow::default(),
+                    );
+                }
+            }
         }
     }
+}
+
+pub fn window_caption_button<'a, M: Clone + 'a>(
+    tokens: ThemeTokens,
+    kind: CaptionIconKind,
+    is_close: bool,
+    on_press: M,
+) -> Element<'a, M> {
+    let icon = container(Element::new(CaptionIconQuad {
+        kind,
+        color: tokens.text_primary,
+    }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .center_x(Length::Fill)
+    .center_y(Length::Fill);
+
+    button(icon)
+        .width(Length::Fixed(42.0))
+        .height(Length::Fixed(34.0))
+        .padding(0)
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            let bg = if hovered && is_close {
+                Color::from_rgba(0.91, 0.14, 0.22, 0.90)
+            } else if hovered {
+                tokens.control_hover_bg
+            } else {
+                Color::TRANSPARENT
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: tokens.text_primary,
+                border: Border {
+                    color: Color::TRANSPARENT,
+                    width: 0.0,
+                    radius: border::radius(if is_close { 8.0 } else { 7.0 }),
+                },
+                ..Default::default()
+            }
+        })
+        .on_press(on_press)
+        .into()
 }
 
 #[allow(clippy::too_many_arguments)]
