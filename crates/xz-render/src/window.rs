@@ -2,7 +2,7 @@ use crate::{
     backdrop::{exclude_from_capture, BackdropWorker, LuminanceTracker, ScreenRect},
     dcomp::Graphics,
     geometry::{horizontal_edges, point_in_tilted_notch, Rect},
-    renderer::{self, Action, Frame, Hit, Slot},
+    renderer::{self, center, Action, Frame, Hit, Slot, SlotVisual},
     NotchCallbacks, RenderWakeup, SharedPlugins,
 };
 use std::{
@@ -62,9 +62,10 @@ enum Event {
     Wake(RenderWakeup),
     Display,
     Wheel(i16),
+    Down(i32, i32, Instant),
     Click(i32, i32),
-    Move(i32, i32),
-    Release(i32, i32),
+    Move(i32, i32, Instant),
+    Release(i32, i32, Instant),
     Cancel,
 }
 
@@ -128,17 +129,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
         WM_LBUTTONDOWN => {
             let (x, y) = coords();
             unsafe { SetCapture(hwnd) };
-            queue(Event::Click(x, y));
+            queue(Event::Down(x, y, Instant::now()));
             LRESULT(0)
         }
         WM_MOUSEMOVE if unsafe { GetCapture() } == hwnd => {
             let (x, y) = coords();
-            queue(Event::Move(x, y));
+            queue(Event::Move(x, y, Instant::now()));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let (x, y) = coords();
-            queue(Event::Release(x, y));
+            queue(Event::Release(x, y, Instant::now()));
             if unsafe { GetCapture() } == hwnd {
                 let _ = unsafe { ReleaseCapture() };
             }
@@ -527,6 +528,105 @@ impl Drop for Timer {
     }
 }
 
+const LONG_PRESS: Duration = Duration::from_millis(360);
+const CLICK_SLOP: f32 = 6.;
+
+struct PressTracker {
+    slot: Option<Slot>,
+    origin: (f32, f32),
+    screen_origin: (i32, i32),
+    started_at: Instant,
+    pointer: (f32, f32),
+    grab: (f32, f32),
+    last_swap: Option<(f32, f32)>,
+    sampled_at: Instant,
+    within_slop: bool,
+    dragging: bool,
+    tilt: f32,
+}
+
+impl PressTracker {
+    fn new(slot: Option<Slot>, local: (f32, f32), screen: (i32, i32), now: Instant) -> Self {
+        Self {
+            slot,
+            origin: local,
+            screen_origin: screen,
+            started_at: now,
+            pointer: local,
+            grab: (0., 0.),
+            last_swap: None,
+            sampled_at: now,
+            within_slop: true,
+            dragging: false,
+            tilt: 0.,
+        }
+    }
+
+    fn moved(&mut self, point: (f32, f32), now: Instant) {
+        let dt = now
+            .saturating_duration_since(self.sampled_at)
+            .as_secs_f32()
+            .max(0.001);
+        self.tilt = ((point.0 - self.pointer.0) / dt * 0.00015).clamp(-0.05, 0.05);
+        self.within_slop &= (point.0 - self.origin.0).hypot(point.1 - self.origin.1) < CLICK_SLOP;
+        self.pointer = point;
+        self.sampled_at = now;
+    }
+
+    fn update(&mut self, now: Instant) {
+        self.dragging |= self.slot.is_some()
+            && self.within_slop
+            && now.saturating_duration_since(self.started_at) >= LONG_PRESS;
+    }
+
+    fn clicks(&self, now: Instant) -> bool {
+        self.within_slop
+            && !self.dragging
+            && now.saturating_duration_since(self.started_at) < LONG_PRESS
+    }
+
+    fn scale_target(&self, now: Instant) -> f32 {
+        if self.dragging {
+            104.5
+        } else if self.within_slop {
+            100. - 3.5
+                * (now.saturating_duration_since(self.started_at).as_secs_f32()
+                    / LONG_PRESS.as_secs_f32())
+                .min(1.)
+        } else {
+            100.
+        }
+    }
+}
+
+struct SlotMotion {
+    x: SpringChannel,
+    y: SpringChannel,
+    scale: SpringChannel,
+    tilt: SpringChannel,
+}
+
+impl SlotMotion {
+    fn new() -> Self {
+        Self {
+            x: SpringChannel::new(0.),
+            y: SpringChannel::new(0.),
+            scale: SpringChannel::new(100.),
+            tilt: SpringChannel::new(0.),
+        }
+    }
+
+    fn channels(&mut self) -> [&mut SpringChannel; 4] {
+        [&mut self.x, &mut self.y, &mut self.scale, &mut self.tilt]
+    }
+
+    fn moving(&self) -> bool {
+        [&self.x, &self.y, &self.scale, &self.tilt]
+            .into_iter()
+            .any(SpringChannel::is_moving)
+    }
+}
+
 struct Interaction {
     hover: Option<Instant>,
     leave: Option<Instant>,
@@ -534,32 +634,100 @@ struct Interaction {
     page: usize,
     wheel: i32,
     hits: Vec<Hit>,
-    edit_layout: bool,
-    drag: Option<Slot>,
+    tracker: Option<PressTracker>,
+    slots: [SlotMotion; Slot::COUNT],
+    original_order: Option<(
+        xz_core::config::PeekBarConfig,
+        xz_core::config::HomeLayoutConfig,
+    )>,
     drop_target: Option<Slot>,
-    pressed: Option<usize>,
+    hovered_tip: Option<(&'static str, Rect)>,
     press: [SpringChannel; 7],
 }
 
-fn drop_slot(hits: &[Hit], source: Slot, x: f32, y: f32) -> Option<Slot> {
+fn slot_rect(hits: &[Hit], slot: Slot) -> Option<Rect> {
+    hits.iter()
+        .find_map(|h| matches!(h.action, Action::Slot(s) if s == slot).then_some(h.rect))
+}
+
+fn drop_slot(hits: &[Hit], source: Slot, point: (f32, f32)) -> Option<(Slot, Rect, bool)> {
+    let (sx, sy) = center(slot_rect(hits, source)?);
     hits.iter().find_map(|hit| {
         let Action::Slot(target) = hit.action else {
             return None;
         };
-        if target == source || !hit.rect.contains(x, y) {
+        if target == source
+            || std::mem::discriminant(&target) != std::mem::discriminant(&source)
+            || !hit.rect.contains(point.0, point.1)
+        {
             return None;
         }
-        let eligible = match (source, target) {
-            (Slot::Tile(_), Slot::Tile(_)) => true,
-            (Slot::Column(a), Slot::Column(b)) => {
-                let r = hit.rect;
-                let depth = if a < b { x - r.left } else { r.right - x };
-                depth > 0.35 * (r.right - r.left)
-            }
-            _ => false,
+        let (tx, ty) = center(hit.rect);
+        let (dx, dy) = (tx - sx, ty - sy);
+        let crossed = if dx.abs() >= dy.abs() {
+            (point.0 - tx) * dx >= 0.
+        } else {
+            (point.1 - ty) * dy >= 0.
         };
-        eligible.then_some(target)
+        Some((target, hit.rect, crossed))
     })
+}
+
+fn swap_slots(
+    s: &mut RuntimeSnapshot,
+    slots: &mut [SlotMotion; Slot::COUNT],
+    from: (Slot, Rect),
+    to: (Slot, Rect),
+    hits: &mut [Hit],
+) {
+    let p = &mut s.config.personalization;
+    match (from.0, to.0) {
+        (Slot::Peek(a), Slot::Peek(b)) => p.peek_bar.items.swap(a, b),
+        (Slot::Column(a), Slot::Column(b)) => p.home_layout.columns.swap(a, b),
+        (Slot::Tile(a), Slot::Tile(b)) => p.home_layout.quick_tiles.swap(a, b),
+        _ => return,
+    }
+    let (a, b) = (center(from.1), center(to.1));
+    let (mut next_a, mut next_b) = (b, a);
+    if let (Slot::Peek(source), Slot::Peek(target)) = (from.0, to.0) {
+        let aw = from.1.right - from.1.left;
+        let bw = to.1.right - to.1.left;
+        let delta = bw - aw;
+        next_a.0 += delta * 0.5 * if source < target { 1. } else { -1. };
+        next_b.0 += delta * 0.5 * if source < target { 1. } else { -1. };
+        let (lo, hi) = (source.min(target), source.max(target));
+        for hit in hits.iter_mut() {
+            if let Action::Slot(Slot::Peek(i)) = hit.action {
+                if (lo + 1..hi).contains(&i) {
+                    let shift = if source < target { delta } else { -delta };
+                    hit.rect.left += shift;
+                    hit.rect.right += shift;
+                    slots[Slot::Peek(i).index()].x.value -= shift;
+                }
+            }
+        }
+    }
+    slots.swap(from.0.index(), to.0.index());
+    for (destination, old, new, rect) in [(from.0, b, next_b, to.1), (to.0, a, next_a, from.1)] {
+        let channel = &mut slots[destination.index()];
+        channel.x.value += old.0 - new.0;
+        channel.y.value += old.1 - new.1;
+        if let Some(hit) = hits
+            .iter_mut()
+            .find(|hit| matches!(hit.action, Action::Slot(slot) if slot == destination))
+        {
+            let (dx, dy) = (new.0 - old.0, new.1 - old.1);
+            hit.rect = Rect::xywh(
+                rect.left + dx,
+                rect.top + dy,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+        }
+    }
+    let neighbor = &mut slots[from.0.index()];
+    neighbor.scale.target = 100.;
+    neighbor.tilt.target = 0.;
 }
 
 fn control_index(action: &Action, tiles: &[xz_core::QuickTileKind; 4]) -> Option<usize> {
@@ -578,14 +746,101 @@ fn control_index(action: &Action, tiles: &[xz_core::QuickTileKind; 4]) -> Option
 }
 
 impl Interaction {
+    fn animate_slots(&mut self, now: Instant, dt: f32) {
+        for slot in &mut self.slots {
+            slot.x.target = 0.;
+            slot.y.target = 0.;
+            slot.scale.target = 100.;
+            slot.tilt.target = 0.;
+        }
+        if let Some(tracker) = &self.tracker {
+            if let Some(slot) = tracker.slot {
+                let channel = &mut self.slots[slot.index()];
+                channel.scale.target = tracker.scale_target(now);
+                if tracker.dragging {
+                    if let Some(rect) = slot_rect(&self.hits, slot) {
+                        let at = center(rect);
+                        channel.x.target = tracker.pointer.0 - tracker.grab.0 - at.0;
+                        channel.y.target = tracker.pointer.1 - tracker.grab.1 - at.1;
+                    }
+                    channel.tilt.target = tracker.tilt
+                        * 100.
+                        * (1.
+                            - now
+                                .saturating_duration_since(tracker.sampled_at)
+                                .as_secs_f32()
+                                * 6.)
+                            .max(0.);
+                }
+            }
+        }
+        for channel in self.slots.iter_mut().flat_map(SlotMotion::channels) {
+            channel.step_tuned(dt, 420., 0.78);
+        }
+    }
+
+    fn track_drag(&mut self, now: Instant, s: &mut RuntimeSnapshot) -> bool {
+        let Some(tracker) = &mut self.tracker else {
+            return false;
+        };
+        tracker.update(now);
+        let Some(slot) = tracker.slot.filter(|_| tracker.dragging) else {
+            return false;
+        };
+        let candidate = drop_slot(&self.hits, slot, tracker.pointer);
+        let target = candidate.map(|(target, _, _)| target);
+        let changed = self.drop_target != target;
+        self.drop_target = target;
+        if let (Some((target, rect, true)), Some(old)) = (candidate, slot_rect(&self.hits, slot)) {
+            if tracker.last_swap == Some(tracker.pointer) {
+                return changed;
+            }
+            let p = &s.config.personalization;
+            self.original_order
+                .get_or_insert_with(|| (p.peek_bar.clone(), p.home_layout.clone()));
+            swap_slots(
+                s,
+                &mut self.slots,
+                (slot, old),
+                (target, rect),
+                &mut self.hits,
+            );
+            tracker.slot = Some(target);
+            tracker.last_swap = Some(tracker.pointer);
+            self.drop_target = None;
+            return true;
+        }
+        changed
+    }
+
+    fn finish_press(&mut self, s: &mut RuntimeSnapshot) {
+        self.tracker = None;
+        self.drop_target = None;
+        if let Some((peek, home)) = self.original_order.take() {
+            let p = &s.config.personalization;
+            if peek == p.peek_bar && home == p.home_layout {
+                return;
+            }
+            match xz_core::save_config(&s.config) {
+                Ok(()) => environment::broadcast_reload_config(),
+                Err(error) => {
+                    eprintln!("XzIsland layout save failed: {error}");
+                    let p = &mut s.config.personalization;
+                    p.peek_bar = peek;
+                    p.home_layout = home;
+                }
+            }
+        }
+    }
+
     fn update(&mut self, s: &RuntimeSnapshot, inside: bool, now: Instant) -> NotchState {
         let p = &s.config.personalization;
         let left_down = unsafe { GetAsyncKeyState(1) } < 0;
         let outside_click = !inside && left_down && !self.left_down;
         self.left_down = left_down;
-        if self.edit_layout {
+        if self.tracker.is_some() {
             self.leave = None;
-            return NotchState::ExpandedPanel;
+            return s.state;
         }
         if s.state == NotchState::Dormant {
             self.leave = None;
@@ -621,40 +876,42 @@ impl Interaction {
         cards: &[xz_core::PluginCardSnapshot],
     ) -> Effect {
         match event {
-            Event::Cancel => {
-                self.drag = None;
-                self.drop_target = None;
-                self.pressed = None;
+            Event::Cancel => self.finish_press(s),
+            Event::Down(x, y, now) => {
+                let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
+                // Tile hits are nested inside their column, so give them first refusal.
+                let slot = self
+                    .hits
+                    .iter()
+                    .filter_map(|hit| match hit.action {
+                        Action::Slot(slot) if hit.rect.contains(local.0, local.1) => Some(slot),
+                        _ => None,
+                    })
+                    .min_by_key(|slot| !matches!(slot, Slot::Tile(_)));
+                let slot = slot.filter(|_| s.state != NotchState::Dormant);
+                let mut tracker = PressTracker::new(slot, local, (x + pos.x, y + pos.y), now);
+                if let Some(rect) = slot.and_then(|slot| slot_rect(&self.hits, slot)) {
+                    let at = center(rect);
+                    tracker.grab = (local.0 - at.0, local.1 - at.1);
+                }
+                self.tracker = Some(tracker);
             }
-            Event::Move(x, y) | Event::Release(x, y) => {
-                self.drop_target = self.drag.and_then(|source| {
-                    drop_slot(
-                        &self.hits,
-                        source,
-                        x as f32 / pos.scale(),
-                        y as f32 / pos.scale(),
-                    )
+            Event::Move(x, y, now) => {
+                if let Some(tracker) = &mut self.tracker {
+                    tracker.update(now);
+                    tracker.moved((x as f32 / pos.scale(), y as f32 / pos.scale()), now);
+                }
+            }
+            Event::Release(x, y, now) => {
+                let click = self.tracker.as_mut().and_then(|tracker| {
+                    tracker.update(now);
+                    tracker.moved((x as f32 / pos.scale(), y as f32 / pos.scale()), now);
+                    tracker.clicks(now).then_some(tracker.screen_origin)
                 });
-                if matches!(event, Event::Release(..)) {
-                    self.pressed = None;
-                    if let (Some(source), Some(target)) =
-                        (self.drag.take(), self.drop_target.take())
-                    {
-                        let mut config = s.config.clone();
-                        let layout = &mut config.personalization.home_layout;
-                        match (source, target) {
-                            (Slot::Column(a), Slot::Column(b)) => layout.columns.swap(a, b),
-                            (Slot::Tile(a), Slot::Tile(b)) => layout.quick_tiles.swap(a, b),
-                            _ => return Effect::None,
-                        }
-                        match xz_core::save_config(&config) {
-                            Ok(()) => {
-                                s.config = config;
-                                environment::broadcast_reload_config();
-                            }
-                            Err(error) => eprintln!("XzIsland layout save failed: {error}"),
-                        }
-                    }
+                self.track_drag(now, s);
+                self.finish_press(s);
+                if let Some((x, y)) = click {
+                    return self.event(Event::Click(x - pos.x, y - pos.y), pos, s, cards);
                 }
             }
             Event::Wheel(delta) => {
@@ -683,17 +940,19 @@ impl Interaction {
             }
             Event::Click(x, y) => {
                 let (x, y) = (x as f32 / pos.scale(), y as f32 / pos.scale());
-                if let Some(hit) = self.hits.iter().find(|hit| hit.rect.contains(x, y)) {
-                    self.pressed = control_index(
+                if let Some(hit) = self
+                    .hits
+                    .iter()
+                    .find(|hit| !matches!(hit.action, Action::Slot(_)) && hit.rect.contains(x, y))
+                {
+                    if let Some(i) = control_index(
                         &hit.action,
                         &s.config.personalization.home_layout.quick_tiles,
-                    );
-                    if let Some(i) = self.pressed {
+                    ) {
                         self.press[i].velocity = if i < 3 { -430. } else { -320. };
                     }
                     match &hit.action {
                         Action::Tab(tab) => {
-                            self.edit_layout &= *tab == xz_core::NotchTab::Home;
                             s.active_tab = *tab;
                             self.page = 0;
                             self.hits.clear();
@@ -705,19 +964,11 @@ impl Interaction {
                                 .min(renderer::pages(s, cards) - 1);
                             self.hits.clear();
                         }
-                        Action::Layout => {
-                            self.edit_layout = !self.edit_layout;
-                            s.active_tab = xz_core::NotchTab::Home;
-                            self.page = 0;
-                            self.hits.clear();
-                        }
                         Action::Collapse => {
-                            self.edit_layout = false;
                             self.hover = None;
                             s.state = NotchState::Dormant;
                             self.hits.clear();
                         }
-                        Action::Slot(slot) if self.edit_layout => self.drag = Some(*slot),
                         Action::Slot(_) => {}
                         Action::Pin => s.toggles.pinned = !s.toggles.pinned,
                         Action::Settings => return Effect::Settings,
@@ -792,31 +1043,17 @@ fn pump() -> Option<Vec<Event>> {
 }
 
 fn snapshot_for_render(s: &RuntimeSnapshot, content: NotchState) -> RuntimeSnapshot {
-    use xz_core::{HoverCycleView, NotchTab};
-    let clipboard_count = match (content, s.active_tab, s.hover_view) {
-        (NotchState::ExpandedPanel, NotchTab::Clipboard, _) => s.clipboard.len(),
-        (NotchState::HoverPeek, _, HoverCycleView::Clipboard) => 1,
+    use xz_core::NotchTab;
+    let clipboard_count = match (content, s.active_tab) {
+        (NotchState::ExpandedPanel, NotchTab::Clipboard) => s.clipboard.len(),
         _ => 0,
     };
-    let notifications = match (content, s.active_tab) {
-        (NotchState::ExpandedPanel, NotchTab::Notifications) => s.notifications.clone(),
-        (NotchState::ExpandedPanel, _) => Vec::new(),
-        _ => {
-            // Peek displays the latest title and a single unread indicator.
-            let mut visible = Vec::new();
-            if let Some(first) = s.notifications.first() {
-                visible.push(xz_core::NotificationEntry {
-                    title: first.title.clone(),
-                    read: s.notifications.iter().all(|n| n.read),
-                    id: String::new(),
-                    app_name: String::new(),
-                    body: String::new(),
-                    timestamp_ms: first.timestamp_ms,
-                });
-            }
-            visible
-        }
-    };
+    let notifications =
+        if content == NotchState::ExpandedPanel && s.active_tab == NotchTab::Notifications {
+            s.notifications.clone()
+        } else {
+            Vec::new()
+        };
     RuntimeSnapshot {
         config: s.config.clone(),
         state: s.state,
@@ -888,10 +1125,11 @@ pub(crate) fn run(
         page: 0,
         wheel: 0,
         hits: Vec::new(),
-        edit_layout: false,
-        drag: None,
+        tracker: None,
+        slots: std::array::from_fn(|_| SlotMotion::new()),
+        original_order: None,
         drop_target: None,
-        pressed: None,
+        hovered_tip: None,
         press: std::array::from_fn(|_| SpringChannel::new(100.)),
     };
     let start = Instant::now();
@@ -903,7 +1141,6 @@ pub(crate) fn run(
     let mut waveform: [SpringChannel; 6] = std::array::from_fn(|_| SpringChannel::new(0.));
     let mut trim_pending = false;
     let mut tab_slide = SpringChannel::new(0.);
-    let mut telemetry: [SpringChannel; 2] = std::array::from_fn(|_| SpringChannel::new(0.));
     let mut dirty = true;
     let mut next_frame = start;
 
@@ -915,18 +1152,15 @@ pub(crate) fn run(
         for event in events {
             match event {
                 Event::Wheel(_) if frame_state == NotchState::Dormant => continue,
-                Event::Move(..) if interaction.drag.is_none() => continue,
-                Event::Release(..) | Event::Cancel
-                    if interaction.drag.is_none() && interaction.pressed.is_none() =>
-                {
-                    continue
-                }
+                Event::Move(..) if interaction.tracker.is_none() => continue,
+                Event::Release(..) | Event::Cancel if interaction.tracker.is_none() => continue,
                 Event::Wake(RenderWakeup::Shutdown) => return Ok(()),
                 Event::Wake(RenderWakeup::ReloadConfig | RenderWakeup::ReloadPlugins) => {
                     if matches!(event, Event::Wake(RenderWakeup::ReloadConfig)) {
-                        interaction.drag = None;
-                        interaction.drop_target = None;
-                        runtime_lock(&runtime)?.config = xz_core::load_config();
+                        let mut s = runtime_lock(&runtime)?;
+                        interaction.finish_press(&mut s);
+                        s.config = xz_core::load_config();
+                        drop(s);
                         inspect_display = true;
                         force_geometry = true;
                     }
@@ -954,7 +1188,7 @@ pub(crate) fn run(
                         let previous = (s.active_tab, s.hover_view, interaction.page);
                         let effect = interaction.event(event, placement, &mut s, &cards);
                         if s.config.personalization.enable_liquid_motion {
-                            if matches!(event, Event::Click(..)) {
+                            if matches!(event, Event::Down(..)) {
                                 animator.trigger_press_recoil();
                             }
                             if previous != (s.active_tab, s.hover_view, interaction.page) {
@@ -975,9 +1209,15 @@ pub(crate) fn run(
             let next = {
                 let mut s = runtime_lock(&runtime)?;
                 s.fullscreen_active = fullscreen;
-                Placement::select(&s, mouse, Some(placement), force_geometry)?
+                if interaction.tracker.is_some() && !force_geometry {
+                    placement
+                } else {
+                    Placement::select(&s, mouse, Some(placement), force_geometry)?
+                }
             };
             if next != placement {
+                interaction.finish_press(&mut *runtime_lock(&runtime)?);
+                interaction.hits.clear();
                 let recreate = (next.width, next.height, next.dpi)
                     != (placement.width, placement.height, placement.dpi);
                 host.move_to(next)?;
@@ -995,7 +1235,31 @@ pub(crate) fn run(
             hit.as_ref()
                 .is_some_and(|(pos, shape)| *pos == placement && shape.contains(x, y))
         });
-        let (state, mut budget, hidden, paused, passthrough, theme, downscale, motion, near_strip) = {
+        let tip =
+            (inside && frame_state == NotchState::ExpandedPanel && interaction.tracker.is_none())
+                .then(|| {
+                    interaction.hits.iter().find_map(|h| {
+                        h.rect
+                            .contains(x, y)
+                            .then(|| h.action.tip().map(|tip| (tip, h.rect)))
+                            .flatten()
+                    })
+                })
+                .flatten();
+        dirty |= tip.map(|(label, _)| label) != interaction.hovered_tip.map(|(label, _)| label);
+        interaction.hovered_tip = tip;
+        let (
+            state,
+            mut budget,
+            hidden,
+            paused,
+            passthrough,
+            theme,
+            downscale,
+            motion,
+            near_strip,
+            unread,
+        ) = {
             let mut s = runtime_lock(&runtime)?;
             s.monitor_refresh_hz = placement.refresh;
             let hidden = !s.config.general.island_visible
@@ -1013,16 +1277,36 @@ pub(crate) fn run(
             s.state = if hidden {
                 s.toggles.pinned = false;
                 interaction.hover = None;
-                interaction.edit_layout = false;
-                interaction.drag = None;
-                interaction.drop_target = None;
-                interaction.pressed = None;
+                interaction.finish_press(&mut s);
+                interaction.hits.clear();
                 NotchState::Dormant
             } else if paused {
                 s.state
             } else {
                 interaction.update(&s, inside, now)
             };
+            if paused {
+                interaction.finish_press(&mut s);
+            } else if !hidden {
+                // A non-activating window can miss captured pointer messages outside its region.
+                if let Some(tracker) = interaction
+                    .tracker
+                    .as_mut()
+                    .filter(|p| p.dragging && !inside)
+                {
+                    if unsafe { GetAsyncKeyState(1) } >= 0 {
+                        interaction.finish_press(&mut s);
+                        if unsafe { GetCapture() } == host.hwnd {
+                            let _ = unsafe { ReleaseCapture() };
+                        }
+                        dirty = true;
+                    } else if tracker.pointer != (x, y) {
+                        tracker.moved((x, y), now);
+                        dirty = true;
+                    }
+                }
+                dirty |= interaction.track_drag(now, &mut s);
+            }
             let p = &s.config.personalization;
             animator.set_target(s.state, p);
             let center = placement.width as f32 / placement.scale() * 0.5;
@@ -1052,14 +1336,21 @@ pub(crate) fn run(
                 &s.config.performance,
                 s.state,
                 animator.is_animating()
+                    || interaction
+                        .tracker
+                        .as_ref()
+                        .is_some_and(|p| p.slot.is_some())
+                    || interaction.slots.iter().any(SlotMotion::moving)
                     || (s.state == NotchState::ExpandedPanel
                         && interaction
                             .press
                             .iter()
-                            .chain(&telemetry)
                             .chain(std::iter::once(&tab_slide))
                             .any(SpringChannel::is_moving)),
-                active.0,
+                active.0
+                    || s.state == NotchState::HoverPeek
+                        && s.system.mic_active
+                        && !s.system.mic_muted,
                 placement.refresh,
                 s.fullscreen_active,
                 s.on_battery,
@@ -1067,6 +1358,7 @@ pub(crate) fn run(
             let passthrough = hidden
                 || paused
                 || !inside
+                    && interaction.tracker.is_none()
                     && s.config.display.click_through_when_dormant
                     && s.toggles.click_through;
             (
@@ -1079,6 +1371,7 @@ pub(crate) fn run(
                 p.blur_downscale,
                 p.enable_liquid_motion,
                 near_strip,
+                s.notifications.iter().filter(|n| !n.read).count(),
             )
         };
 
@@ -1189,36 +1482,22 @@ pub(crate) fn run(
             if !animator.is_animating() && state == NotchState::Dormant {
                 content_state = state;
             }
+            interaction.animate_slots(now, dt);
             let hovered = interaction
                 .hits
                 .iter()
-                .find(|h| h.rect.contains(x, y))
+                .find(|h| !matches!(h.action, Action::Slot(_)) && h.rect.contains(x, y))
                 .map(|h| &h.action);
             if content_state == NotchState::ExpandedPanel {
                 let s = runtime_lock(&runtime)?;
                 tab_slide.target = s.active_tab as u8 as f32 * 100.;
-                telemetry[0].target = s.system.cpu_percent;
-                telemetry[1].target = f32::from(s.system.volume_percent);
                 let hover_control = hovered.and_then(|h| {
                     control_index(h, &s.config.personalization.home_layout.quick_tiles)
                 });
                 for (i, channel) in interaction.press.iter_mut().enumerate() {
-                    channel.target = if interaction.pressed == Some(i) {
-                        if i < 3 {
-                            92.
-                        } else {
-                            94.
-                        }
-                    } else if hover_control == Some(i) {
-                        102.
-                    } else {
-                        100.
-                    };
+                    channel.target = if hover_control == Some(i) { 102. } else { 100. };
                 }
-                for ch in std::iter::once(&mut tab_slide)
-                    .chain(telemetry.iter_mut())
-                    .chain(interaction.press.iter_mut())
-                {
+                for ch in std::iter::once(&mut tab_slide).chain(interaction.press.iter_mut()) {
                     if motion {
                         ch.step_tuned(dt, 500., 0.83);
                     } else {
@@ -1228,11 +1507,24 @@ pub(crate) fn run(
                 }
             }
             let frame = Frame {
-                edit_layout: interaction.edit_layout,
+                hovered_tip: interaction.hovered_tip,
+                unread,
+                lifted: interaction
+                    .tracker
+                    .as_ref()
+                    .filter(|p| p.dragging)
+                    .and_then(|p| p.slot),
+                slots: std::array::from_fn(|i| {
+                    let slot = &interaction.slots[i];
+                    SlotVisual {
+                        offset: (slot.x.value, slot.y.value),
+                        scale: slot.scale.value / 100.,
+                        tilt: slot.tilt.value / 100.,
+                    }
+                }),
                 drop_target: interaction.drop_target,
                 handle_hover: matches!(hovered, Some(Action::Collapse)),
                 tab_slide: tab_slide.value / 100.,
-                telemetry: std::array::from_fn(|i| (telemetry[i].value / 100.).clamp(0., 1.)),
                 press: std::array::from_fn(|i| interaction.press[i].value / 100.),
                 state: content_state,
                 bounds: shape.bounds,
@@ -1252,6 +1544,7 @@ pub(crate) fn run(
                 },
                 glow,
                 waveform: std::array::from_fn(|i| waveform[i].value),
+                mic_pulse: 0.5 + 0.5 * ((now - start).as_secs_f32() * 7.).sin(),
                 backdrop: None,
                 page: interaction.page,
             };
@@ -1260,7 +1553,9 @@ pub(crate) fn run(
                 let (snapshot, artwork) = {
                     let s = runtime_lock(&runtime)?;
                     let show_art = (frame.state == NotchState::HoverPeek
-                        && s.hover_view == xz_core::HoverCycleView::Media)
+                        && s.config.personalization.peek_bar.items.iter().any(|item| {
+                            item.enabled && item.kind == xz_core::PeekModuleKind::MiniMedia
+                        }))
                         || (frame.state == NotchState::ExpandedPanel
                             && s.active_tab == xz_core::NotchTab::Home);
                     let artwork = (show_art && g.artwork_changed(&s.media.thumbnail_bytes))
@@ -1398,32 +1693,132 @@ mod tests {
     };
 
     #[test]
-    fn drop_requires_directional_card_depth_and_matching_slot_kind() {
-        let hits = [
+    fn press_clicks_before_deadline_and_lifts_when_held() {
+        let start = Instant::now();
+        let now = start + LONG_PRESS - Duration::from_millis(1);
+        let mut press = PressTracker::new(Some(Slot::Peek(0)), (0., 0.), (10, 10), start);
+        press.moved((3., 4.), now);
+        press.update(now);
+        assert!(press.clicks(now));
+        assert!(!press.dragging);
+        assert!(press.scale_target(now) < 100.);
+        press.update(start + LONG_PRESS);
+        assert!(press.dragging);
+        assert_eq!(press.scale_target(start + LONG_PRESS), 104.5);
+        assert!(!press.clicks(start + LONG_PRESS));
+
+        let mut moved = PressTracker::new(Some(Slot::Tile(0)), (0., 0.), (0, 0), start);
+        moved.moved((6., 0.), now);
+        moved.moved((0., 0.), now);
+        moved.update(start + LONG_PRESS);
+        assert!(!moved.dragging);
+        assert!(!moved.clicks(now));
+    }
+
+    #[test]
+    fn slot_swaps_cross_midpoints_and_displaced_neighbors_settle() {
+        for (source, target) in [
+            (Slot::Peek(0), Slot::Peek(2)),
+            (Slot::Column(0), Slot::Column(2)),
+            (Slot::Tile(0), Slot::Tile(2)),
+        ] {
+            let vertical = matches!(source, Slot::Tile(_));
+            let a = Rect::xywh(0., 0., 40., 40.);
+            let b = if vertical {
+                Rect::xywh(0., 50., 40., 40.)
+            } else {
+                Rect::xywh(50., 0., 40., 40.)
+            };
+            let hits = [
+                Hit {
+                    rect: b,
+                    action: Action::Slot(Slot::Peek(1)),
+                },
+                Hit {
+                    rect: a,
+                    action: Action::Slot(source),
+                },
+                Hit {
+                    rect: b,
+                    action: Action::Slot(target),
+                },
+            ];
+            let compatible_hits = if vertical || matches!(source, Slot::Column(_)) {
+                &hits[..]
+            } else {
+                &hits[1..]
+            };
+            let before = if vertical { (20., 69.) } else { (69., 20.) };
+            let midpoint = center(b);
+            assert!(
+                matches!(drop_slot(compatible_hits, source, before), Some((found, _, false)) if found == target)
+            );
+            assert!(
+                matches!(drop_slot(compatible_hits, source, midpoint), Some((found, _, true)) if found == target)
+            );
+
+            let mut s = RuntimeSnapshot::with_config(xz_core::AppConfig::default());
+            let p = &s.config.personalization;
+            let mut expected = (p.peek_bar.clone(), p.home_layout.clone());
+            match source {
+                Slot::Peek(_) => expected.0.items.swap(0, 2),
+                Slot::Column(_) => expected.1.columns.swap(0, 2),
+                Slot::Tile(_) => expected.1.quick_tiles.swap(0, 2),
+            }
+            let mut slots = std::array::from_fn(|_| SlotMotion::new());
+            swap_slots(&mut s, &mut slots, (source, a), (target, b), &mut []);
+            assert_eq!(s.config.personalization.peek_bar, expected.0);
+            assert_eq!(s.config.personalization.home_layout, expected.1);
+            let motion = &mut slots[source.index()];
+            assert_eq!(
+                (motion.x.value, motion.y.value),
+                if vertical { (0., 50.) } else { (50., 0.) }
+            );
+            for _ in 0..240 {
+                for channel in motion.channels() {
+                    channel.step_tuned(1. / 240., 420., 0.78);
+                }
+            }
+            assert_eq!((motion.x.value, motion.y.value), (0., 0.));
+            assert!(!motion.moving());
+        }
+    }
+
+    #[test]
+    fn peek_swap_preserves_centers_when_module_widths_differ() {
+        let a = Rect::xywh(0., 0., 80., 32.);
+        let middle = Rect::xywh(86., 0., 40., 32.);
+        let b = Rect::xywh(132., 0., 30., 32.);
+        let mut hits = [
             Hit {
-                action: Action::Slot(Slot::Tile(1)),
-                rect: Rect::xywh(125., 30., 40., 40.),
+                rect: a,
+                action: Action::Slot(Slot::Peek(0)),
             },
             Hit {
-                action: Action::Slot(Slot::Column(1)),
-                rect: Rect::xywh(100., 20., 100., 100.),
+                rect: middle,
+                action: Action::Slot(Slot::Peek(1)),
+            },
+            Hit {
+                rect: b,
+                action: Action::Slot(Slot::Peek(2)),
             },
         ];
-        assert_eq!(drop_slot(&hits, Slot::Column(0), 135., 40.), None);
-        assert_eq!(
-            drop_slot(&hits, Slot::Column(0), 136., 40.),
-            Some(Slot::Column(1))
+        let mut s = RuntimeSnapshot::with_config(xz_core::AppConfig::default());
+        let mut motion = std::array::from_fn(|_| SlotMotion::new());
+        swap_slots(
+            &mut s,
+            &mut motion,
+            (Slot::Peek(0), a),
+            (Slot::Peek(2), b),
+            &mut hits,
         );
-        assert_eq!(drop_slot(&hits, Slot::Column(2), 165., 40.), None);
-        assert_eq!(
-            drop_slot(&hits, Slot::Column(2), 164., 40.),
-            Some(Slot::Column(1))
-        );
-        assert_eq!(
-            drop_slot(&hits, Slot::Tile(0), 135., 40.),
-            Some(Slot::Tile(1))
-        );
-        assert_eq!(drop_slot(&hits, Slot::Tile(0), 180., 40.), None);
+        for (i, (hit, old)) in hits.iter().zip([b, middle, a]).enumerate() {
+            let new = center(hit.rect).0;
+            assert_eq!(new + motion[i].x.value, center(old).0);
+        }
+        assert_eq!(hits[0].rect.right + 6., hits[1].rect.left);
+        assert_eq!(hits[1].rect.right + 6., hits[2].rect.left);
+        assert_eq!(hits[2].rect.right, b.right);
     }
 
     #[test]
@@ -1496,12 +1891,9 @@ mod tests {
             let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) };
             let scale = dpi as f32 / 96.;
             let post_click = |x: i32, y: i32| unsafe {
-                PostMessageW(
-                    hwnd,
-                    WM_LBUTTONDOWN,
-                    WPARAM(0),
-                    LPARAM(((y << 16) | x) as isize),
-                )
+                let point = LPARAM(((y << 16) | x) as isize);
+                PostMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), point)?;
+                PostMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), point)
             };
             runtime_lock(&runtime)?.toggles.pinned = true;
             post_click(width / 2, 2)?;
@@ -1510,7 +1902,7 @@ mod tests {
                     .is_ok_and(|s| s.state == NotchState::ExpandedPanel && s.perf.current_fps > 0.)
             })?;
             thread::sleep(Duration::from_millis(500));
-            post_click(width / 2 + (234. * scale) as i32, (22. * scale) as i32)?;
+            post_click(width / 2 + (246. * scale) as i32, (22. * scale) as i32)?;
             await_state("settings callback", &|| settings.load(Ordering::Acquire))?;
             post(RenderWakeup::ToggleVisibility)?;
             await_state("hidden dormancy", &|| {
