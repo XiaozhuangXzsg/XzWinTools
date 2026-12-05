@@ -9,6 +9,7 @@ pub enum ThemeMode {
     PureBlackGlass,
     Dark,
     Light,
+    LiquidGlass,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -17,6 +18,15 @@ pub enum SettingsUiTheme {
     #[default]
     ObsidianGlass,
     FluentMica,
+    LiquidGlass,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LiquidGlassTone {
+    #[default]
+    Dark,
+    Light,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -255,6 +265,14 @@ pub struct PersonalizationConfig {
     pub hover_delay_ms: u32,
     pub collapse_delay_ms: u32,
     pub glass_opacity: f32,
+    #[serde(default = "default_glass_refraction")]
+    pub glass_refraction: f32,
+    #[serde(default = "default_true")]
+    pub glass_specular_glint: bool,
+    #[serde(default)]
+    pub settings_liquid_tone: LiquidGlassTone,
+    #[serde(default = "default_settings_glass_opacity")]
+    pub settings_glass_opacity: f32,
     pub theme_mode: ThemeMode,
     pub accent_hex: String,
     pub enable_wheel_cycle: bool,
@@ -265,6 +283,14 @@ pub struct PersonalizationConfig {
     pub home_layout: HomeLayoutConfig,
     #[serde(default)]
     pub peek_bar: PeekBarConfig,
+}
+
+fn default_glass_refraction() -> f32 {
+    0.75
+}
+
+fn default_settings_glass_opacity() -> f32 {
+    0.68
 }
 
 fn default_island_width() -> f32 {
@@ -302,6 +328,10 @@ impl Default for PersonalizationConfig {
             hover_delay_ms: 120,
             collapse_delay_ms: 380,
             glass_opacity: 0.78,
+            glass_refraction: default_glass_refraction(),
+            glass_specular_glint: default_true(),
+            settings_liquid_tone: LiquidGlassTone::default(),
+            settings_glass_opacity: default_settings_glass_opacity(),
             theme_mode: ThemeMode::Dark,
             accent_hex: "#3B82F6".to_string(),
             enable_wheel_cycle: true,
@@ -456,6 +486,14 @@ impl AppConfig {
         p.hover_delay_ms = p.hover_delay_ms.min(500);
         p.collapse_delay_ms = p.collapse_delay_ms.clamp(120, 2000);
         p.glass_opacity = p.glass_opacity.clamp(0.35, 0.98);
+        p.glass_refraction =
+            clamp_or_default(p.glass_refraction, 0.0, 1.0, default_glass_refraction());
+        p.settings_glass_opacity = clamp_or_default(
+            p.settings_glass_opacity,
+            0.45,
+            0.92,
+            default_settings_glass_opacity(),
+        );
         p.home_layout.sanitize();
         p.peek_bar.sanitize();
 
@@ -638,6 +676,7 @@ mod tests {
             (ThemeMode::PureBlackGlass, "pure-black-glass"),
             (ThemeMode::Dark, "dark"),
             (ThemeMode::Light, "light"),
+            (ThemeMode::LiquidGlass, "liquid-glass"),
         ] {
             let config = PersonalizationConfig {
                 theme_mode: mode,
@@ -662,6 +701,7 @@ mod tests {
         for (theme, name) in [
             (SettingsUiTheme::ObsidianGlass, "obsidian-glass"),
             (SettingsUiTheme::FluentMica, "fluent-mica"),
+            (SettingsUiTheme::LiquidGlass, "liquid-glass"),
         ] {
             let mut config = AppConfig::default();
             config.personalization.settings_ui_theme = theme;
@@ -676,6 +716,39 @@ mod tests {
                 "quick_tiles = [\"focus-mode\", \"mute\", \"hover-expand\", \"click-through\"]"
             ));
             assert_eq!(toml::from_str::<AppConfig>(&raw).unwrap(), config);
+        }
+    }
+
+    #[test]
+    fn liquid_glass_tones_round_trip_as_kebab_case() {
+        for (tone, name) in [
+            (LiquidGlassTone::Dark, "dark"),
+            (LiquidGlassTone::Light, "light"),
+        ] {
+            let p = PersonalizationConfig {
+                settings_liquid_tone: tone,
+                ..Default::default()
+            };
+            let raw = toml::to_string(&p).unwrap();
+            assert!(raw.contains(&format!("settings_liquid_tone = \"{name}\"")));
+            assert_eq!(toml::from_str::<PersonalizationConfig>(&raw).unwrap(), p);
+        }
+    }
+
+    #[test]
+    fn sanitize_clamps_liquid_glass_parameters() {
+        for (value, refraction, opacity) in [
+            (-1.0, 0.0, 0.45),
+            (2.0, 1.0, 0.92),
+            (0.6, 0.6, 0.6),
+            (f32::NAN, 0.75, 0.68),
+        ] {
+            let mut config = AppConfig::default();
+            config.personalization.glass_refraction = value;
+            config.personalization.settings_glass_opacity = value;
+            config.sanitize();
+            assert_eq!(config.personalization.glass_refraction, refraction);
+            assert_eq!(config.personalization.settings_glass_opacity, opacity);
         }
     }
 
@@ -709,6 +782,10 @@ mod tests {
         let p = config.personalization;
         assert_eq!(p.theme_mode, ThemeMode::Light);
         assert_eq!(p.settings_ui_theme, SettingsUiTheme::ObsidianGlass);
+        assert_eq!(p.glass_refraction, 0.75);
+        assert!(p.glass_specular_glint);
+        assert_eq!(p.settings_liquid_tone, LiquidGlassTone::Dark);
+        assert_eq!(p.settings_glass_opacity, 0.68);
         assert_eq!(p.home_layout.columns, [Media, ClockTelemetry, QuickTiles]);
         assert_eq!(p.peek_bar, PeekBarConfig::default());
         assert_eq!(

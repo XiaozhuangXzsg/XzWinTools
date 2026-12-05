@@ -746,7 +746,7 @@ where
                 Color::from_rgb8(22, 40, 68),
                 Color::from_rgba(0.18, 0.56, 0.88, 0.32 + anim_pulse),
             ),
-            (SettingsUiTheme::ObsidianGlass, _) => (
+            (SettingsUiTheme::ObsidianGlass | SettingsUiTheme::LiquidGlass, _) => (
                 Color::from_rgb8(9, 13, 22),
                 Color::from_rgb8(16, 26, 46),
                 Color::from_rgba(0.22, 0.48, 0.96, 0.30 + anim_pulse),
@@ -807,7 +807,7 @@ where
             let fill_color = match self.notch_theme {
                 ThemeMode::PureBlack => Color::BLACK,
                 ThemeMode::PureBlackGlass => Color::from_rgba(0.0, 0.0, 0.0, self.glass_opacity),
-                ThemeMode::Dark | ThemeMode::Auto => Color {
+                ThemeMode::Dark | ThemeMode::Auto | ThemeMode::LiquidGlass => Color {
                     r: 11.0 / 255.0,
                     g: 14.0 / 255.0,
                     b: 21.0 / 255.0,

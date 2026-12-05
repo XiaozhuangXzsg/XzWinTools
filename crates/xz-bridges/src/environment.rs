@@ -107,8 +107,25 @@ pub fn focus_window_by_title(_: &str) -> bool {
     false
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SettingsBackdropKind {
+    Obsidian,
+    Mica,
+    LiquidGlassDark,
+    LiquidGlassLight,
+}
+
+pub fn apply_settings_window_backdrop(title: &str, mica: bool) {
+    let kind = if mica {
+        SettingsBackdropKind::Mica
+    } else {
+        SettingsBackdropKind::Obsidian
+    };
+    apply_settings_window_backdrop_kind(title, kind);
+}
+
 #[cfg(not(windows))]
-pub fn apply_settings_window_backdrop(_: &str, _: bool) {}
+pub fn apply_settings_window_backdrop_kind(_: &str, _: SettingsBackdropKind) {}
 
 #[cfg(not(windows))]
 pub fn trim_working_set() {}
@@ -241,14 +258,20 @@ mod native {
         true
     }
 
-    pub fn apply_settings_window_backdrop(title: &str, mica: bool) {
+    pub fn apply_settings_window_backdrop_kind(title: &str, kind: SettingsBackdropKind) {
         let Some(hwnd) = find_window_by_title(title) else {
             return;
         };
+        let (dark, backdrop, margin) = match kind {
+            SettingsBackdropKind::Obsidian => (1i32, 1i32, 1),
+            SettingsBackdropKind::Mica => (1, 2, 1),
+            SettingsBackdropKind::LiquidGlassDark => (1, 3, -1),
+            SettingsBackdropKind::LiquidGlassLight => (0, 3, -1),
+        };
         for (attribute, value) in [
-            (DWMWA_WINDOW_CORNER_PREFERENCE, 2i32),
-            (DWMWA_USE_IMMERSIVE_DARK_MODE, 1i32),
-            (DWMWA_SYSTEMBACKDROP_TYPE, if mica { 2i32 } else { 1i32 }),
+            (DWMWA_WINDOW_CORNER_PREFERENCE, 2),
+            (DWMWA_USE_IMMERSIVE_DARK_MODE, dark),
+            (DWMWA_SYSTEMBACKDROP_TYPE, backdrop),
         ] {
             let _ = unsafe {
                 DwmSetWindowAttribute(
@@ -263,10 +286,10 @@ mod native {
             DwmExtendFrameIntoClientArea(
                 hwnd,
                 &Margins {
-                    left: 1,
-                    right: 1,
-                    top: 1,
-                    bottom: 1,
+                    left: margin,
+                    right: margin,
+                    top: margin,
+                    bottom: margin,
                 },
             )
         };

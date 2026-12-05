@@ -4,6 +4,13 @@
 
 ---
 
+## v2.5 Step 1：灵动岛 Liquid Glass 核心
+
+- `xz-core` 新增 `liquid-glass` 岛体和设置主题配置、`LiquidGlassTone`、折射、指针反光和设置玻璃不透明度字段。旧配置缺少字段时自动使用默认值。
+- `xz-bridges` 提供 `apply_settings_window_backdrop_kind`，支持深浅色 Acrylic 及原有 Obsidian、Mica。
+- `xz-render` 复用 Auto 亮度滞回判定 Liquid Glass 深浅极性。只在 Liquid Glass 采样启用饱和度提升，Direct2D 绘制放大折射、冰蓝微光、跟随指针的反光和内外双层高光。
+- 设置中心暂沿用 Obsidian 控件和背景。Liquid Glass 设置界面与 Acrylic 接线在 Step 2 完成。
+
 ## 当前里程碑状态：v2.4 无边框无缝设置、双显卡切换、字体清晰度、动态胶囊展开页与浏览器防误触已完成
 
 - **核心升级与交付清单（v2.4）**：

@@ -41,7 +41,7 @@ pub struct ThemeTokens {
 impl ThemeTokens {
     pub fn for_theme(kind: SettingsUiTheme) -> Self {
         match kind {
-            SettingsUiTheme::ObsidianGlass => Self {
+            SettingsUiTheme::ObsidianGlass | SettingsUiTheme::LiquidGlass => Self {
                 kind,
                 sidebar_bg: Color::from_rgb8(9, 11, 16), // #090B10
                 canvas_bg: Color::from_rgb8(12, 15, 22), // #0C0F16

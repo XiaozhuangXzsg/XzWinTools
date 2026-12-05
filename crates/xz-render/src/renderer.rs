@@ -86,6 +86,8 @@ pub(crate) struct Frame {
     pub opacity: f32,
     pub dpi_scale: f32,
     pub theme: ThemeMode,
+    pub liquid_light: bool,
+    pub pointer: Option<(f32, f32)>,
     pub tilt: f32,
     pub reveal_y: f32,
     pub pulse: f32,
@@ -117,7 +119,7 @@ enum Semantic {
 }
 
 impl Semantic {
-    fn colors(self, theme: ThemeMode) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+    fn colors(self, light_surface: bool) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
         let (dark, light, dark_ink, light_ink) = match self {
             Self::Home => (0x4F8BFF, 0x2563EB, 0x91BBFF, 0x1D4ED8),
             Self::Cpu => (0x38BDF8, 0x0284C7, 0x67D0FF, 0x075985),
@@ -128,7 +130,7 @@ impl Semantic {
             Self::Disk => (0x2DD4BF, 0x0D9488, 0x5EEAD4, 0x115E59),
             Self::Notification => (0xFB7185, 0xE11D48, 0xFFA4B1, 0x9F1239),
         };
-        if theme == ThemeMode::Light {
+        if light_surface {
             (color(light, 1.), color(light_ink, 1.))
         } else {
             (color(dark, 1.), color(dark_ink, 1.))
@@ -138,6 +140,7 @@ impl Semantic {
 
 struct Palette {
     glass: GlassStyle,
+    light: bool,
     border: D2D1_COLOR_F,
     well: D2D1_COLOR_F,
     ink: D2D1_COLOR_F,
@@ -146,7 +149,7 @@ struct Palette {
 }
 
 impl Palette {
-    fn new(s: &RuntimeSnapshot, theme: ThemeMode) -> Self {
+    fn new(s: &RuntimeSnapshot, theme: ThemeMode, liquid_light: bool) -> Self {
         let p = &s.config.personalization;
         let accent = p
             .accent_hex
@@ -154,13 +157,62 @@ impl Palette {
             .filter(|s| s.len() == 6)
             .and_then(|s| u32::from_str_radix(s, 16).ok())
             .unwrap_or(0x3B82F6);
-        if theme == ThemeMode::Light {
+        if theme == ThemeMode::LiquidGlass {
+            let (tint, rim_top, rim_bottom, bevel_top, glint, well, ink, secondary) =
+                if liquid_light {
+                    (
+                        color(0xF4F8FF, (p.glass_opacity * 0.62).clamp(0.32, 0.68)),
+                        0.94,
+                        0.45,
+                        color(0x38BDF8, 0.30),
+                        0.32,
+                        0.58,
+                        0x0B1220,
+                        0x334155,
+                    )
+                } else {
+                    (
+                        color(0x0F1522, (p.glass_opacity * 0.58).clamp(0.28, 0.62)),
+                        0.78,
+                        0.24,
+                        color(0xBAE6FD, 0.42),
+                        0.20,
+                        0.11,
+                        0xF8FAFC,
+                        0xCBD5E1,
+                    )
+                };
             Self {
+                glass: GlassStyle {
+                    is_liquid: true,
+                    refraction: p.glass_refraction,
+                    tint,
+                    outline: color(0x101218, if liquid_light { 0.16 } else { 0.28 }),
+                    rim_top: color(0xFFFFFF, rim_top),
+                    rim_bottom: color(0xFFFFFF, rim_bottom),
+                    bevel_top,
+                    bevel_bottom: D2D1_COLOR_F {
+                        a: 0.06,
+                        ..bevel_top
+                    },
+                    glint_color: color(0xFFFFFF, glint),
+                },
+                light: liquid_light,
+                border: color(if liquid_light { 0x0F172A } else { 0xFFFFFF }, 0.12),
+                well: color(0xFFFFFF, well),
+                ink: color(ink, 1.),
+                secondary: color(secondary, 1.),
+                accent: color(accent, 1.),
+            }
+        } else if theme == ThemeMode::Light {
+            Self {
+                light: true,
                 glass: GlassStyle {
                     tint: color(0xEEF0F5, (p.glass_opacity + 0.10).min(0.98)),
                     outline: color(0x101218, 0.16),
                     rim_top: color(0xFFFFFF, 0.78),
                     rim_bottom: color(0xFFFFFF, 0.24),
+                    ..GlassStyle::default()
                 },
                 border: color(0x0F172A, 0.12),
                 well: color(0xFFFFFF, 0.62),
@@ -181,14 +233,16 @@ impl Palette {
                     0.05,
                     color(0xFFFFFF, 0.085),
                 ),
-                ThemeMode::Light => unreachable!(),
+                ThemeMode::Light | ThemeMode::LiquidGlass => unreachable!(),
             };
             Self {
+                light: false,
                 glass: GlassStyle {
                     tint: color(tint, opacity),
                     outline: color(0x101218, 0.28),
                     rim_top: color(0xFFFFFF, rim_top),
                     rim_bottom: color(0xFFFFFF, rim_bottom),
+                    ..GlassStyle::default()
                 },
                 border: color(
                     0xFFFFFF,
@@ -205,6 +259,16 @@ impl Palette {
             }
         }
     }
+
+    fn semantic(&self, role: Semantic) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+        let (tint, ink) = role.colors(self.light);
+        let ink = if self.glass.is_liquid && !self.light && matches!(role, Semantic::Gpu) {
+            color(0xB8BEFF, 1.)
+        } else {
+            ink
+        };
+        (tint, ink)
+    }
 }
 
 pub(crate) fn draw(
@@ -214,15 +278,15 @@ pub(crate) fn draw(
     geom: &NotchGeometry,
     frame: Frame,
 ) -> Result<Vec<Hit>> {
-    let p = Palette::new(s, frame.theme);
+    let p = Palette::new(s, frame.theme, frame.liquid_light);
     let rect = frame.bounds;
     let (path, rim) = graphics.shell_paths(rect, geom, frame.tilt)?;
     let mask: ID2D1Geometry = path.cast()?;
     graphics.glass_layered(
-        &path,
-        &rim,
+        (&path, &rim),
         &p.glass,
-        rect.bottom,
+        rect,
+        frame.pointer,
         frame.dpi_scale,
         frame.backdrop,
     )?;
@@ -353,7 +417,21 @@ impl Canvas<'_> {
     }
 
     fn well(&self, rect: Rect, radius: f32) {
-        self.g.rounded(rect, radius, self.p.well);
+        self.well_fill(rect, radius, self.p.well);
+    }
+
+    fn well_fill(&self, rect: Rect, radius: f32, fill: D2D1_COLOR_F) {
+        if self.p.glass.is_liquid {
+            self.g.liquid_capsule(
+                rect,
+                radius,
+                fill,
+                self.p.glass.rim_top,
+                self.p.glass.rim_bottom,
+            );
+        } else {
+            self.g.rounded(rect, radius, fill);
+        }
     }
 
     fn button(&mut self, label: &str, rect: Rect, active: bool, action: Action) {
@@ -371,7 +449,7 @@ impl Canvas<'_> {
     }
 
     fn semantic(&self, role: Semantic) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
-        role.colors(self.frame.theme)
+        self.p.semantic(role)
     }
 
     fn highlight(&self, rect: Rect, radius: f32, tint: D2D1_COLOR_F) {
@@ -700,7 +778,7 @@ impl Canvas<'_> {
             (NotchTab::Plugins, Icon::Plugins, "插件"),
         ];
         let t = self.frame.tab_slide.clamp(0., 4.);
-        let light = self.frame.theme == ThemeMode::Light;
+        let light = self.p.light;
         let frosted = if light {
             color(0x0F172A, 0.10)
         } else {
@@ -708,8 +786,12 @@ impl Canvas<'_> {
         };
         let rim = color(0xFFFFFF, if light { 0.58 } else { 0.24 });
         let pill = Rect::xywh(16. + t * 40., 10., 84., 30.);
-        self.g.rounded(pill, 15., frosted);
-        self.g.border(outset(pill, -0.7), 14.3, rim, false);
+        if self.p.glass.is_liquid {
+            self.well(pill, 15.);
+        } else {
+            self.g.rounded(pill, 15., frosted);
+            self.g.border(outset(pill, -0.7), 14.3, rim, false);
+        }
         let mut left = 16.;
         for (i, (tab, icon, label)) in tabs.into_iter().enumerate() {
             let weight = (1. - (i as f32 - t).abs()).max(0.);
@@ -1025,7 +1107,12 @@ impl Canvas<'_> {
                     let scale = c.frame.press[i + 3];
                     let surface =
                         Rect::xywh(x - w * scale / 2., y - h * scale / 2., w * scale, h * scale);
-                    if on {
+                    if c.p.glass.is_liquid {
+                        c.well(surface, 14.);
+                        if on {
+                            c.g.rounded(surface, 14., D2D1_COLOR_F { a: 0.18, ..tint });
+                        }
+                    } else if on {
                         c.highlight(surface, 14., tint);
                     } else {
                         c.g.rounded(surface, 14., c.p.border);
@@ -1270,11 +1357,7 @@ impl Canvas<'_> {
             r,
             2.,
             color(
-                if self.frame.theme == ThemeMode::Light {
-                    0x182940
-                } else {
-                    0xFFFFFF
-                },
+                if self.p.light { 0x182940 } else { 0xFFFFFF },
                 if self.frame.handle_hover { 0.65 } else { 0.22 },
             ),
         );
@@ -1496,15 +1579,22 @@ mod tests {
             b: base.b + (tint.b - base.b) * alpha,
             a: 1.,
         };
-        for (theme, base, well, alpha) in [
-            (ThemeMode::Light, 0xEEF0F5, 0xFFFFFF, 0.62),
-            (ThemeMode::Dark, 0x1C1C22, 0xFFFFFF, 0.085),
-            (ThemeMode::Auto, 0x1C1C22, 0xFFFFFF, 0.085),
-            (ThemeMode::PureBlack, 0x000000, 0x161922, 0.72),
-            (ThemeMode::PureBlackGlass, 0x000000, 0x161922, 0.72),
+        let snapshot = RuntimeSnapshot::with_config(Default::default());
+        for (theme, liquid_light, backdrop) in [
+            (ThemeMode::Light, false, None),
+            (ThemeMode::Dark, false, None),
+            (ThemeMode::Auto, false, None),
+            (ThemeMode::PureBlack, false, None),
+            (ThemeMode::PureBlackGlass, false, None),
+            (ThemeMode::LiquidGlass, false, Some(0x232936)),
+            (ThemeMode::LiquidGlass, true, Some(0xDCE5EF)),
         ] {
-            let base = color(base, 1.);
-            let well = blend(base, color(well, 1.), alpha);
+            let palette = Palette::new(&snapshot, theme, liquid_light);
+            let tint = palette.glass.tint;
+            let base = backdrop.map_or(D2D1_COLOR_F { a: 1., ..tint }, |rgb| {
+                blend(color(rgb, 1.), tint, tint.a)
+            });
+            let well = blend(base, palette.well, palette.well.a);
             for role in [
                 Semantic::Home,
                 Semantic::Cpu,
@@ -1515,11 +1605,15 @@ mod tests {
                 Semantic::Disk,
                 Semantic::Notification,
             ] {
-                let (tint, ink) = role.colors(theme);
+                let (tint, ink) = palette.semantic(role);
                 for surface in [base, well, blend(base, tint, 0.18), blend(well, tint, 0.18)] {
                     let (a, b) = (luminance(surface), luminance(ink));
                     let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                    assert!(ratio >= 4.5, "contrast {ratio:.2} in {theme:?}");
+                    assert!(
+                        ratio >= 4.5,
+                        "contrast {ratio:.2} in {theme:?}, light surface = {}",
+                        palette.light
+                    );
                 }
             }
         }

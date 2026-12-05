@@ -42,7 +42,13 @@ pub(crate) enum Font {
     MicroMono,
 }
 
+#[derive(Default)]
 pub(crate) struct GlassStyle {
+    pub is_liquid: bool,
+    pub refraction: f32,
+    pub bevel_top: D2D1_COLOR_F,
+    pub bevel_bottom: D2D1_COLOR_F,
+    pub glint_color: D2D1_COLOR_F,
     pub tint: D2D1_COLOR_F,
     pub outline: D2D1_COLOR_F,
     pub rim_top: D2D1_COLOR_F,
@@ -62,6 +68,9 @@ pub(crate) struct Graphics {
     tile: ID2D1LinearGradientBrush,
     album_mask: std::cell::RefCell<Option<([f32; 5], ID2D1Geometry)>>,
     rim: Option<(D2D1_COLOR_F, D2D1_COLOR_F, ID2D1LinearGradientBrush)>,
+    bevel: Option<(D2D1_COLOR_F, D2D1_COLOR_F, ID2D1LinearGradientBrush)>,
+    sheen: Option<(D2D1_COLOR_F, ID2D1LinearGradientBrush)>,
+    glint: Option<(D2D1_COLOR_F, ID2D1RadialGradientBrush)>,
     album_accent: Option<u32>,
     ambient: Option<ID2D1RadialGradientBrush>,
     formats: [IDWriteTextFormat; 6],
@@ -259,6 +268,9 @@ impl Graphics {
                 tile,
                 album_mask: Default::default(),
                 rim: None,
+                bevel: None,
+                sheen: None,
+                glint: None,
                 album_accent: None,
                 ambient: None,
                 formats,
@@ -501,13 +513,16 @@ impl Graphics {
 
     pub fn glass_layered(
         &mut self,
-        fill_path: &ID2D1PathGeometry,
-        rim_path: &ID2D1PathGeometry,
+        (fill_path, rim_path): (&ID2D1PathGeometry, &ID2D1PathGeometry),
         style: &GlassStyle,
-        bottom: f32,
+        bounds: Rect,
+        pointer: Option<(f32, f32)>,
         dpi_scale: f32,
         backdrop: Option<(u64, ScreenRect)>,
     ) -> Result<()> {
+        if style.is_liquid {
+            self.prepare_liquid_brushes(style, pointer.is_some() && backdrop.is_some())?;
+        }
         let background = backdrop.and_then(|(requested, region)| {
             let (seq, bitmap) = self.backdrop.as_ref()?;
             (*seq == requested).then_some((bitmap, region))
@@ -523,7 +538,7 @@ impl Graphics {
                 self.rim = Some((top, end, linear(&self.ctx, top, end)?));
             }
             let rim = &self.rim.as_ref().unwrap().2;
-            rim.SetEndPoint(point(0., bottom));
+            rim.SetEndPoint(point(0., bounds.bottom));
             self.begin();
             let mut tint = style.tint;
             if let Some((bitmap, region)) = background {
@@ -542,21 +557,142 @@ impl Graphics {
                     None,
                     None,
                 );
+                if style.is_liquid && style.refraction > 0. && bounds.bottom - bounds.top >= 24. {
+                    let cx = (bounds.left + bounds.right) * 0.5;
+                    let cy = (bounds.top + bounds.bottom) * 0.5;
+                    let zoom = |edge, center| center + (edge - center) * 1.045;
+                    self.ctx.DrawBitmap(
+                        bitmap,
+                        Some(&D2D_RECT_F {
+                            left: zoom(dest.left, cx),
+                            top: zoom(dest.top, cy),
+                            right: zoom(dest.right, cx),
+                            bottom: zoom(dest.bottom, cy),
+                        }),
+                        0.22 * style.refraction,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                }
                 self.brush.SetColor(&tint);
                 self.ctx
                     .FillRectangle(&D2D_RECT_F { top: -1.5, ..dest }, &self.brush);
+                if style.is_liquid {
+                    self.liquid_sheen(fill_path, bounds, style.refraction);
+                    if let (Some((x, y)), Some((_, glint))) = (pointer, &self.glint) {
+                        glint.SetCenter(point(x, y));
+                        glint.SetOpacity(style.refraction);
+                        self.ctx.FillRectangle(&d2rect(bounds), glint);
+                    }
+                }
                 self.pop();
             } else {
                 tint.a = 1.;
                 self.brush.SetColor(&tint);
                 self.ctx.FillGeometry(fill_path, &self.brush, None);
+                if style.is_liquid {
+                    self.liquid_sheen(fill_path, bounds, style.refraction);
+                }
             }
             self.brush.SetColor(&style.outline);
             self.ctx
                 .DrawGeometry(rim_path, &self.brush, 1. / dpi_scale, None);
-            self.ctx.DrawGeometry(rim_path, rim, 1. / dpi_scale, None);
+            self.ctx.DrawGeometry(
+                rim_path,
+                rim,
+                if style.is_liquid { 1.25 } else { 1. } / dpi_scale,
+                None,
+            );
+            if let Some((_, _, bevel)) = self.bevel.as_ref().filter(|_| style.is_liquid) {
+                bevel.SetEndPoint(point(0., bounds.bottom));
+                self.mask(&geometric_mask, 1.);
+                self.ctx.SetTransform(&Matrix3x2 {
+                    M32: -1.5 / dpi_scale,
+                    ..identity()
+                });
+                self.ctx
+                    .DrawGeometry(rim_path, bevel, 1.1 / dpi_scale, None);
+                self.ctx.SetTransform(&identity());
+                self.pop();
+            }
         }
         Ok(())
+    }
+
+    fn prepare_liquid_brushes(&mut self, style: &GlassStyle, show_glint: bool) -> Result<()> {
+        let (top, bottom) = (style.bevel_top, style.bevel_bottom);
+        if !self
+            .bevel
+            .as_ref()
+            .is_some_and(|(a, b, _)| (*a, *b) == (top, bottom))
+        {
+            self.bevel = Some((top, bottom, linear(&self.ctx, top, bottom)?));
+        }
+        let ice = color(0xBAE6FD, 0.13);
+        if self.sheen.is_none() {
+            self.sheen = Some((ice, linear(&self.ctx, ice, D2D1_COLOR_F { a: 0., ..ice })?));
+        }
+        let peak = style.glint_color;
+        if show_glint && !self.glint.as_ref().is_some_and(|(c, _)| *c == peak) {
+            let stops = stops(&self.ctx, peak, D2D1_COLOR_F { a: 0., ..peak })?;
+            let brush = unsafe {
+                self.ctx.CreateRadialGradientBrush(
+                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                        radiusX: 128.,
+                        radiusY: 96.,
+                        ..Default::default()
+                    },
+                    None,
+                    &stops,
+                )?
+            };
+            self.glint = Some((peak, brush));
+        }
+        Ok(())
+    }
+
+    fn liquid_sheen(&self, path: &ID2D1PathGeometry, bounds: Rect, refraction: f32) {
+        if let Some((_, sheen)) = &self.sheen {
+            unsafe {
+                sheen.SetStartPoint(point(0., bounds.top));
+                sheen.SetEndPoint(point(0., bounds.top + 0.45 * (bounds.bottom - bounds.top)));
+                sheen.SetOpacity(refraction);
+                self.ctx.FillGeometry(path, sheen, None);
+            }
+        }
+    }
+
+    pub fn liquid_capsule(
+        &self,
+        rect: Rect,
+        radius: f32,
+        fill: D2D1_COLOR_F,
+        rim_top: D2D1_COLOR_F,
+        rim_bottom: D2D1_COLOR_F,
+    ) {
+        if rect.right - rect.left <= 2. || rect.bottom - rect.top <= 2. {
+            return;
+        }
+        self.rounded(rect, radius, fill);
+        self.border(rect, radius, rim_bottom, false);
+        let inset = Rect {
+            left: rect.left + 1.,
+            right: rect.right - 1.,
+            top: rect.top + 1.,
+            bottom: rect.bottom - 1.,
+        };
+        unsafe {
+            self.ctx.PushAxisAlignedClip(
+                &d2rect(Rect {
+                    bottom: (rect.top + rect.bottom) * 0.5,
+                    ..rect
+                }),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+            self.border(inset, (radius - 1.).max(0.), rim_top, false);
+            self.ctx.PopAxisAlignedClip();
+        }
     }
 
     pub fn mask(&self, path: &ID2D1Geometry, opacity: f32) {
