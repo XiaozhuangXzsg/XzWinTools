@@ -4,6 +4,7 @@ use crate::{
     backdrop::{BackdropFrame, ScreenRect},
     geometry::{radii, Rect, KAPPA},
 };
+pub(crate) use panel_icons::Icon;
 use panel_icons::PanelIcons;
 use windows::{
     core::{w, Error, Interface, Result},
@@ -38,6 +39,7 @@ pub(crate) enum Font {
     Title,
     Mono,
     Clock,
+    MicroMono,
 }
 
 pub(crate) struct GlassStyle {
@@ -57,13 +59,11 @@ pub(crate) struct Graphics {
     dash_stroke: ID2D1StrokeStyle,
     progress: ID2D1LinearGradientBrush,
     tile: ID2D1LinearGradientBrush,
-    telemetry: ID2D1LinearGradientBrush,
-    ring_paths: std::cell::RefCell<Vec<([f32; 4], ID2D1PathGeometry)>>,
     album_mask: std::cell::RefCell<Option<([f32; 5], ID2D1Geometry)>>,
     rim: Option<(D2D1_COLOR_F, D2D1_COLOR_F, ID2D1LinearGradientBrush)>,
     album_accent: Option<u32>,
     ambient: Option<ID2D1RadialGradientBrush>,
-    formats: [IDWriteTextFormat; 5],
+    formats: [IDWriteTextFormat; 6],
     wic: Option<IWICImagingFactory>,
     artwork: Option<ID2D1Bitmap1>,
     artwork_bytes: Vec<u8>,
@@ -169,7 +169,6 @@ impl Graphics {
             let dash_stroke = stroke(D2D1_DASH_STYLE_DASH)?;
             let progress = linear(&ctx, color(0x3B82F6, 1.), color(0x60CDFF, 1.))?;
             let tile = linear(&ctx, color(0x2563EB, 1.), color(0x3B82F6, 1.))?;
-            let telemetry = linear(&ctx, color(0x38BDF8, 1.), color(0x60CDFF, 1.))?;
             let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let mut collection: Option<IDWriteFontCollection> = None;
             write.GetSystemFontCollection(&mut collection, false)?;
@@ -181,19 +180,6 @@ impl Graphics {
                 w!("Cascadia Mono")
             } else {
                 w!("Consolas")
-            };
-            let mut variable = BOOL(0);
-            if let Some(collection) = &collection {
-                collection.FindFamilyName(
-                    w!("Segoe UI Variable Display"),
-                    &mut 0,
-                    &mut variable,
-                )?;
-            }
-            let clock = if variable.as_bool() {
-                w!("Segoe UI Variable Display")
-            } else {
-                w!("Segoe UI")
             };
             let ui = w!("Microsoft YaHei UI");
             let format = |family, size, weight| -> Result<IDWriteTextFormat> {
@@ -223,7 +209,8 @@ impl Graphics {
                 format(ui, 12., DWRITE_FONT_WEIGHT_NORMAL)?,
                 format(ui, 15., DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
                 format(mono, 11., DWRITE_FONT_WEIGHT_NORMAL)?,
-                format(clock, 38., DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+                format(mono, 38., DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+                format(mono, 9., DWRITE_FONT_WEIGHT_NORMAL)?,
             ];
             Ok(Self {
                 ctx,
@@ -235,8 +222,6 @@ impl Graphics {
                 dash_stroke,
                 progress,
                 tile,
-                telemetry,
-                ring_paths: std::cell::RefCell::new(Vec::with_capacity(2)),
                 album_mask: Default::default(),
                 rim: None,
                 album_accent: None,
@@ -598,66 +583,33 @@ impl Graphics {
             self.ctx.FillRoundedRectangle(&rounded(rect, radius), brush);
         }
     }
-    pub fn ring(&self, x: f32, y: f32, radius: f32, fraction: f32, track: D2D1_COLOR_F) {
+    pub fn ring(
+        &self,
+        center: (f32, f32),
+        radius: f32,
+        fraction: f32,
+        track: D2D1_COLOR_F,
+        ink: D2D1_COLOR_F,
+    ) {
         let ellipse = D2D1_ELLIPSE {
-            point: point(x, y),
+            point: point(center.0, center.1),
             radiusX: radius,
             radiusY: radius,
         };
         unsafe {
             self.brush.SetColor(&track);
-            self.ctx.DrawEllipse(&ellipse, &self.brush, 4., None);
-            let fraction = fraction.clamp(0., 1.);
-            if fraction <= 0. {
-                return;
+            self.ctx.DrawEllipse(&ellipse, &self.brush, 1.8, None);
+            self.brush.SetColor(&ink);
+            let sweep = fraction.clamp(0., 1.) * std::f32::consts::TAU;
+            let steps = (sweep * 5.).ceil() as usize;
+            let mut start = point(center.0, center.1 - radius);
+            for i in 1..=steps {
+                let (sin, cos) = (sweep * i as f32 / steps as f32).sin_cos();
+                let end = point(center.0 + radius * sin, center.1 - radius * cos);
+                self.ctx
+                    .DrawLine(start, end, &self.brush, 1.8, &self.round_stroke);
+                start = end;
             }
-            self.telemetry.SetStartPoint(point(x - radius, y));
-            self.telemetry.SetEndPoint(point(x + radius, y));
-            let key = [x, y, radius, fraction];
-            let mut cached = self.ring_paths.borrow_mut();
-            let index = if let Some(index) = cached.iter().position(|(old, _)| *old == key) {
-                index
-            } else {
-                let Ok(path) = self.factory.CreatePathGeometry() else {
-                    return;
-                };
-                let Ok(sink) = path.Open() else { return };
-                sink.BeginFigure(point(x, y - radius), D2D1_FIGURE_BEGIN_HOLLOW);
-                for part in 1..=2 {
-                    let angle = fraction * std::f32::consts::PI * part as f32;
-                    sink.AddArc(&D2D1_ARC_SEGMENT {
-                        point: point(x + radius * angle.sin(), y - radius * angle.cos()),
-                        size: D2D_SIZE_F {
-                            width: radius,
-                            height: radius,
-                        },
-                        sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
-                        arcSize: D2D1_ARC_SIZE_SMALL,
-                        rotationAngle: 0.,
-                    });
-                }
-                sink.EndFigure(D2D1_FIGURE_END_OPEN);
-                if sink.Close().is_err() {
-                    return;
-                }
-                if let Some(index) = cached.iter().position(|(old, _)| old[..2] == key[..2]) {
-                    cached[index] = (key, path);
-                    index
-                } else {
-                    if cached.len() == 2 {
-                        cached.remove(0);
-                    }
-                    cached.push((key, path));
-                    cached.len() - 1
-                }
-            };
-            let path = &cached[index].1;
-            self.telemetry.SetOpacity(0.18);
-            self.ctx
-                .DrawGeometry(path, &self.telemetry, 8., &self.round_stroke);
-            self.telemetry.SetOpacity(1.);
-            self.ctx
-                .DrawGeometry(path, &self.telemetry, 4., &self.round_stroke);
         }
     }
     pub fn artwork_changed(&self, bytes: &[u8]) -> bool {

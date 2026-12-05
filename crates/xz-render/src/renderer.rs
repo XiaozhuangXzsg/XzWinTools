@@ -1,6 +1,6 @@
 use crate::{
     backdrop::ScreenRect,
-    dcomp::{color, Font, GlassStyle, Graphics},
+    dcomp::{color, Font, GlassStyle, Graphics, Icon},
     geometry::Rect,
 };
 use windows::{
@@ -10,19 +10,38 @@ use windows::{
         System::SystemInformation::GetLocalTime,
     },
 };
-use xz_bridges::MediaCommand;
+use xz_bridges::{system::format_rate_bps, MediaCommand};
 use xz_core::{
-    HomeModuleKind, HoverCycleView, NotchGeometry, NotchState, NotchTab, PluginCardSnapshot,
+    HomeModuleKind, NotchGeometry, NotchState, NotchTab, PeekModuleKind, PluginCardSnapshot,
     QuickTileKind, RuntimeSnapshot, TextRole, ThemeMode, UiNode,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Slot {
+    Peek(usize),
     Column(usize),
     Tile(usize),
 }
+impl Slot {
+    pub const COUNT: usize = PeekModuleKind::ALL.len() + 7;
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Peek(i) => i,
+            Self::Column(i) => PeekModuleKind::ALL.len() + i,
+            Self::Tile(i) => PeekModuleKind::ALL.len() + 3 + i,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SlotVisual {
+    pub offset: (f32, f32),
+    pub scale: f32,
+    pub tilt: f32,
+}
+
 pub(crate) enum Action {
-    Layout,
     Collapse,
     Slot(Slot),
     Tab(NotchTab),
@@ -36,6 +55,21 @@ pub(crate) enum Action {
     Focus,
     Copy(String),
     Page(isize),
+}
+
+impl Action {
+    pub fn tip(&self) -> Option<&'static str> {
+        match self {
+            Self::Tab(NotchTab::Home) => Some("主页"),
+            Self::Tab(NotchTab::Notifications) => Some("通知中心"),
+            Self::Tab(NotchTab::System) => Some("系统监控"),
+            Self::Tab(NotchTab::Clipboard) => Some("剪贴板"),
+            Self::Tab(NotchTab::Plugins) => Some("扩展插件"),
+            Self::Pin => Some("置顶固定"),
+            Self::Settings => Some("打开设置"),
+            _ => None,
+        }
+    }
 }
 
 pub(crate) struct Hit {
@@ -55,14 +89,49 @@ pub(crate) struct Frame {
     pub pulse: f32,
     pub glow: f32,
     pub waveform: [f32; 6],
+    pub mic_pulse: f32,
     pub backdrop: Option<(u64, ScreenRect)>,
     pub page: usize,
-    pub edit_layout: bool,
+    pub slots: [SlotVisual; Slot::COUNT],
+    pub lifted: Option<Slot>,
+    pub hovered_tip: Option<(&'static str, Rect)>,
+    pub unread: usize,
     pub drop_target: Option<Slot>,
     pub tab_slide: f32,
-    pub telemetry: [f32; 2],
     pub press: [f32; 7],
     pub handle_hover: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Semantic {
+    Home,
+    Cpu,
+    Gpu,
+    Memory,
+    Battery,
+    Network,
+    Disk,
+    Notification,
+}
+
+impl Semantic {
+    fn colors(self, theme: ThemeMode) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+        let (dark, light, dark_ink, light_ink) = match self {
+            Self::Home => (0x4F8BFF, 0x2563EB, 0x91BBFF, 0x1D4ED8),
+            Self::Cpu => (0x38BDF8, 0x0284C7, 0x67D0FF, 0x075985),
+            Self::Gpu => (0x818CF8, 0x4F46E5, 0xAAB1FF, 0x4338CA),
+            Self::Memory => (0x60A5FA, 0x2563EB, 0x99C7FF, 0x1D4ED8),
+            Self::Battery => (0x34D399, 0x059669, 0x56E0AD, 0x065F46),
+            Self::Network => (0xFBBF24, 0xD97706, 0xFBBF24, 0x854D0E),
+            Self::Disk => (0x2DD4BF, 0x0D9488, 0x5EEAD4, 0x115E59),
+            Self::Notification => (0xFB7185, 0xE11D48, 0xFFA4B1, 0x9F1239),
+        };
+        if theme == ThemeMode::Light {
+            (color(light, 1.), color(light_ink, 1.))
+        } else {
+            (color(dark, 1.), color(dark_ink, 1.))
+        }
+    }
 }
 
 struct Palette {
@@ -104,11 +173,11 @@ impl Palette {
                     (0x000000, p.glass_opacity, 0.18, 0.04, color(0x161922, 0.72))
                 }
                 ThemeMode::Auto | ThemeMode::Dark => (
-                    0x0B0E15,
+                    0x1C1C22,
                     (p.glass_opacity + 0.10).min(0.98),
-                    0.14,
-                    0.04,
-                    color(0xFFFFFF, 0.045),
+                    0.24,
+                    0.05,
+                    color(0xFFFFFF, 0.10),
                 ),
                 ThemeMode::Light => unreachable!(),
             };
@@ -150,7 +219,7 @@ pub(crate) fn draw(
     )?;
     let mut hits = Vec::new();
     if frame.state == NotchState::Dormant {
-        if s.media.is_playing || s.notifications.iter().any(|entry| !entry.read) {
+        if s.media.is_playing || frame.unread > 0 {
             let rgb = if s.media.is_playing {
                 0x3B82F6
             } else {
@@ -171,7 +240,7 @@ pub(crate) fn draw(
         }
     } else {
         let (canvas_w, canvas_h) = if frame.state == NotchState::HoverPeek {
-            (560., 42.)
+            (geom.width, 42.)
         } else {
             (s.config.personalization.island_width.max(520.), 276.)
         };
@@ -204,10 +273,24 @@ pub(crate) fn draw(
             hits: &mut hits,
             width: canvas_w,
             height: (geom.height / scale.max(0.001)).max(canvas_h),
-            frame,
+            frame: Frame {
+                hovered_tip: frame.hovered_tip.map(|(tip, rect)| {
+                    (
+                        tip,
+                        Rect::xywh(
+                            (rect.left - origin.left) / scale,
+                            (rect.top - origin.top) / scale,
+                            (rect.right - rect.left) / scale,
+                            (rect.bottom - rect.top) / scale,
+                        ),
+                    )
+                }),
+                ..frame
+            },
+            scale,
         };
         if frame.state == NotchState::HoverPeek {
-            canvas.peek(s, frame.waveform);
+            canvas.peek(s, plugins);
         } else {
             canvas.panel(s, plugins, frame.page);
         }
@@ -248,6 +331,7 @@ struct Canvas<'a> {
     width: f32,
     height: f32,
     frame: Frame,
+    scale: f32,
 }
 
 impl Canvas<'_> {
@@ -277,135 +361,371 @@ impl Canvas<'_> {
         self.hits.push(Hit { rect, action });
     }
 
-    fn peek(&self, s: &RuntimeSnapshot, waveform: [f32; 6]) {
-        let unread = s.notifications.iter().filter(|item| !item.read).count();
-        let badge = Rect::xywh(16., 7., 28., 28.);
-        let (label, font, symbol) = match s.hover_view {
-            HoverCycleView::Media => {
-                self.g.album(
-                    badge,
-                    6.,
-                    D2D1_COLOR_F {
-                        a: 0.5,
-                        ..self.p.accent
-                    },
-                );
-                let label = if s.media.title.is_empty() {
-                    "等待媒体播放".into()
-                } else if s.media.artist.is_empty() {
-                    s.media.title.clone()
-                } else {
-                    format!("{} · {}", s.media.title, s.media.artist)
-                };
-                (label, Font::Ui, "")
-            }
-            HoverCycleView::System => (
-                format!(
-                    "CPU {:>3.0}%   RAM {:.1} GB",
-                    s.system.cpu_percent, s.system.memory_used_gb
-                ),
-                Font::Mono,
-                "系",
-            ),
-            HoverCycleView::Clipboard => (
-                s.clipboard
-                    .first()
-                    .map_or_else(|| "剪贴板为空".into(), |c| one_line(&c.text)),
-                Font::Ui,
-                "剪",
-            ),
-            HoverCycleView::Notifications => (
-                s.notifications
-                    .first()
-                    .map_or_else(|| "暂无通知".into(), |n| one_line(&n.title)),
-                Font::Ui,
-                "讯",
-            ),
-        };
-        if !symbol.is_empty() {
-            self.well(badge, 6.);
-            self.text(symbol, badge, Font::Ui, true);
-        }
-        self.text(
-            &one_line(&label),
-            Rect::xywh(55., 0., 391., 42.),
-            font,
-            false,
+    fn semantic(&self, role: Semantic) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
+        role.colors(self.frame.theme)
+    }
+
+    fn highlight(&self, rect: Rect, radius: f32, tint: D2D1_COLOR_F) {
+        self.g.rounded(
+            outset(rect, 2.),
+            radius + 2.,
+            D2D1_COLOR_F { a: 0.09, ..tint },
         );
-        for (i, level) in waveform.into_iter().enumerate() {
-            let h = 3. + 13. * level.clamp(0., 1.);
-            self.g.rounded(
-                Rect::xywh(456. + i as f32 * 6., 21. - h / 2., 3., h),
-                1.5,
-                self.p.accent,
+        self.g
+            .rounded(rect, radius, D2D1_COLOR_F { a: 0.18, ..tint });
+        self.g
+            .border(rect, radius, D2D1_COLOR_F { a: 0.55, ..tint }, false);
+    }
+
+    fn slot(&mut self, rect: Rect, radius: f32, slot: Slot, draw: impl FnOnce(&mut Self)) {
+        if self.frame.drop_target == Some(slot) {
+            self.highlight(rect, radius, self.semantic(Semantic::Home).0);
+        }
+        let v = self.frame.slots[slot.index()];
+        // Offsets use window dp so they survive changes in the panel's content scale.
+        let old = self.g.slot_transform(
+            center(rect),
+            (v.offset.0 / self.scale, v.offset.1 / self.scale),
+            v.scale,
+            v.tilt,
+        );
+        if self.frame.lifted == Some(slot) {
+            let shadow = Rect::xywh(
+                rect.left,
+                rect.top + 3.,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+            );
+            self.g
+                .rounded(outset(shadow, 2.), radius + 2., color(0x101218, 0.42));
+            self.highlight(rect, radius, self.semantic(Semantic::Home).0);
+        }
+        draw(self);
+        unsafe { self.g.ctx.SetTransform(&old) };
+        self.hits.push(Hit {
+            rect,
+            action: Action::Slot(slot),
+        });
+    }
+
+    fn peek(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) {
+        use PeekModuleKind::*;
+        let mut used = 0.;
+        let mut slots = [(0, MiniMedia, 0.); PeekModuleKind::ALL.len()];
+        let mut count = 0;
+        let available = (self.width - 40.).max(0.);
+        for (i, item) in s
+            .config
+            .personalization
+            .peek_bar
+            .items
+            .iter()
+            .enumerate()
+            .take(Slot::COUNT - 7)
+        {
+            if !item.enabled || item.kind == Battery && s.system.battery_percent.is_none() {
+                continue;
+            }
+            let w = match item.kind {
+                MiniMedia => 96.,
+                Waveform => 33.,
+                Microphone => 22.,
+                Battery => 38.,
+                Cpu | Gpu | Memory => 68.,
+                Network | DiskIo => 86.,
+                Clock => 40.,
+                PluginRings => 45.,
+            };
+            if used + w > available {
+                break;
+            }
+            slots[count] = (i, item.kind, w);
+            count += 1;
+            used += w + 6.;
+        }
+        let slots = &mut slots[..count];
+        if let Some((_, _, width)) = slots.iter_mut().find(|(_, kind, _)| *kind == MiniMedia) {
+            *width += (available - used + 6.).clamp(0., 112.);
+        }
+        // Render the lifted module last so it stays above its neighbors.
+        let mut lifted = None;
+        let mut x = 20.;
+        for &(i, kind, w) in slots.iter() {
+            let r = Rect::xywh(x, 5., w, 32.);
+            if self.frame.lifted == Some(Slot::Peek(i)) {
+                lifted = Some((i, kind, r));
+            } else {
+                self.slot(r, 10., Slot::Peek(i), |c| c.peek_module(s, cards, kind, r));
+            }
+            x += w + 6.;
+        }
+        if let Some((i, kind, r)) = lifted {
+            self.slot(r, 10., Slot::Peek(i), |c| c.peek_module(s, cards, kind, r));
+        }
+    }
+
+    fn peek_module(
+        &self,
+        s: &RuntimeSnapshot,
+        cards: &[PluginCardSnapshot],
+        kind: PeekModuleKind,
+        r: Rect,
+    ) {
+        use PeekModuleKind::*;
+        let sys = &s.system;
+        let (cx, cy) = center(r);
+        let x = r.left;
+        match kind {
+            MiniMedia => {
+                self.g.album(
+                    Rect::xywh(x, 8., 26., 26.),
+                    6.,
+                    self.semantic(Semantic::Home).0,
+                );
+                let title = s
+                    .media
+                    .title
+                    .lines()
+                    .next()
+                    .filter(|line| !line.is_empty())
+                    .unwrap_or("等待播放");
+                self.text(
+                    title,
+                    Rect::xywh(x + 32., 8., r.right - x - 32., 26.),
+                    Font::Ui,
+                    false,
+                );
+            }
+            Waveform => {
+                for (i, level) in self.frame.waveform.into_iter().enumerate() {
+                    let h = 3. + 14. * level.clamp(0., 1.);
+                    self.g.rounded(
+                        Rect::xywh(x + 2. + i as f32 * 5.5, cy - h / 2., 2.5, h),
+                        1.25,
+                        self.semantic(Semantic::Home).1,
+                    );
+                }
+            }
+            Microphone => {
+                let (icon, ink) = if sys.mic_muted {
+                    (Icon::MicMuted, self.semantic(Semantic::Notification).1)
+                } else if sys.mic_active {
+                    let (tint, ink) = self.semantic(Semantic::Network);
+                    let alpha = 0.1 + 0.15 * self.frame.mic_pulse;
+                    self.g.rounded(
+                        Rect::xywh(cx - 10., cy - 10., 20., 20.),
+                        10.,
+                        D2D1_COLOR_F { a: alpha, ..tint },
+                    );
+                    (Icon::Microphone, ink)
+                } else {
+                    (Icon::Microphone, self.p.secondary)
+                };
+                self.g.symbol(icon, cx, cy, 0.9, ink);
+            }
+            Battery => {
+                let pct = sys.battery_percent.unwrap_or_default();
+                self.hardware_ring(
+                    (x + 14., cy),
+                    12.,
+                    Some(f32::from(pct)),
+                    &format!("{pct}%"),
+                    Semantic::Battery,
+                );
+                if sys.battery_charging {
+                    self.g.symbol(
+                        Icon::BatteryBolt,
+                        r.right - 5.,
+                        cy,
+                        0.56,
+                        self.semantic(Semantic::Battery).1,
+                    );
+                }
+            }
+            Cpu | Gpu | Memory => {
+                let (label, pct, detail, role) = match kind {
+                    Cpu => (
+                        "C",
+                        Some(sys.cpu_percent),
+                        format!("{:.1}GHz", sys.cpu_freq_ghz),
+                        Semantic::Cpu,
+                    ),
+                    Gpu => (
+                        "G",
+                        sys.gpu_percent,
+                        format!("{:.1}G", sys.gpu_vram_used_gb),
+                        Semantic::Gpu,
+                    ),
+                    _ => (
+                        "M",
+                        Some(sys.memory_percent),
+                        format!("{:.1}G", sys.memory_used_gb),
+                        Semantic::Memory,
+                    ),
+                };
+                self.hardware_ring((x + 12., cy), 10., pct, label, role);
+                let value = percent(pct);
+                self.metric_pair(
+                    Rect::xywh(x + 27., cy - 14., r.right - x - 27., 28.),
+                    [&value, &detail],
+                );
+            }
+            Network | DiskIo => self.rates(s, r, kind == Network),
+            Clock => {
+                let t = unsafe { GetLocalTime() };
+                self.text(
+                    &format!("{:02}:{:02}", t.wHour, t.wMinute),
+                    r,
+                    Font::Mono,
+                    true,
+                );
+            }
+            PluginRings => {
+                for (i, card) in cards.iter().take(3).enumerate() {
+                    let (fraction, ink) = if card.enabled {
+                        (
+                            1.,
+                            self.semantic([Semantic::Gpu, Semantic::Cpu, Semantic::Battery][i])
+                                .1,
+                        )
+                    } else {
+                        (0., self.p.secondary)
+                    };
+                    self.g.ring(
+                        (x + 7. + i as f32 * 14., cy),
+                        4.4,
+                        fraction,
+                        self.p.secondary,
+                        ink,
+                    );
+                }
+            }
+        }
+    }
+
+    fn hardware_ring(
+        &self,
+        at: (f32, f32),
+        radius: f32,
+        pct: Option<f32>,
+        label: &str,
+        role: Semantic,
+    ) {
+        let ink = self.semantic(role).1;
+        self.g.ring(
+            at,
+            radius,
+            pct.unwrap_or(0.) / 100.,
+            D2D1_COLOR_F { a: 0.25, ..ink },
+            ink,
+        );
+        self.g.text(
+            label,
+            Rect::xywh(at.0 - radius - 1., at.1 - 9., 2. * radius + 2., 18.),
+            if radius <= 12. {
+                Font::MicroMono
+            } else {
+                Font::Mono
+            },
+            ink,
+            true,
+        );
+    }
+
+    fn metric_pair(&self, r: Rect, values: [&str; 2]) {
+        let cy = center(r).1;
+        for (i, value) in values.into_iter().enumerate() {
+            self.text(
+                value,
+                Rect::xywh(r.left, cy - 14. + i as f32 * 14., r.right - r.left, 14.),
+                if r.right - r.left < 66. {
+                    Font::MicroMono
+                } else {
+                    Font::Mono
+                },
+                false,
             );
         }
-        for (i, (rgb, on)) in [
-            (0x38BDF8, s.media.is_playing),
-            (0x22C55E, unread > 0),
-            (0xF59E0B, s.on_battery),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            self.g.rounded(
-                Rect::xywh(508. + i as f32 * 11., 19., 4., 4.),
-                2.,
-                color(rgb, if on { 1. } else { 0.23 }),
-            );
+    }
+
+    fn rates(&self, s: &RuntimeSnapshot, r: Rect, network: bool) {
+        let sys = &s.system;
+        let (first, second, role) = if network {
+            (sys.upload_bps, sys.download_bps, Semantic::Network)
+        } else {
+            (sys.disk_read_bps, sys.disk_write_bps, Semantic::Disk)
+        };
+        let ink = self.semantic(role).1;
+        let cy = center(r).1;
+        self.metric_pair(
+            Rect {
+                left: r.left + 18.,
+                ..r
+            },
+            [&format_rate_bps(first), &format_rate_bps(second)],
+        );
+        if network {
+            self.g.symbol(Icon::NetUp, r.left + 8., cy - 7., 0.65, ink);
+            self.g
+                .symbol(Icon::NetDown, r.left + 8., cy + 7., 0.65, ink);
+        } else {
+            self.g.symbol(Icon::DiskDrive, r.left + 4., cy, 0.44, ink);
+            for (i, label) in ["R", "W"].into_iter().enumerate() {
+                self.g.text(
+                    label,
+                    Rect::xywh(r.left + 9., cy - 14. + i as f32 * 14., 8., 14.),
+                    Font::Mono,
+                    ink,
+                    true,
+                );
+            }
         }
     }
 
     fn panel(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot], page: usize) {
         let tabs = [
-            (NotchTab::Home, "主页"),
-            (NotchTab::Notifications, "通知"),
-            (NotchTab::System, "系统"),
-            (NotchTab::Clipboard, "剪贴板"),
-            (NotchTab::Plugins, "插件"),
+            (NotchTab::Home, Icon::Home, Semantic::Home),
+            (
+                NotchTab::Notifications,
+                Icon::Notifications,
+                Semantic::Notification,
+            ),
+            (NotchTab::System, Icon::System, Semantic::Cpu),
+            (NotchTab::Clipboard, Icon::Clipboard, Semantic::Network),
+            (NotchTab::Plugins, Icon::Plugins, Semantic::Gpu),
         ];
-        let unit = (self.width - 28. - 35. - 12.) / 8.25;
-        let nav = |i: usize| {
-            Rect::xywh(
-                14. + i as f32 * (unit + 5.)
-                    + if i > 3 { unit * 0.25 } else { 0. }
-                    + if i >= 5 { 12. } else { 0. },
-                10.,
-                unit * if i == 3 { 1.25 } else { 1. },
-                30.,
-            )
-        };
-        for i in 0..5 {
-            self.well(nav(i), 10.);
-        }
+        let nav = |i: f32| Rect::xywh(16. + i * 43., 10., 38., 30.);
         let t = self.frame.tab_slide.clamp(0., 4.);
-        let a = nav(t.floor() as usize);
-        let b = nav(t.ceil() as usize);
-        let pill = Rect {
-            left: a.left + (b.left - a.left) * t.fract(),
-            right: a.right + (b.right - a.right) * t.fract(),
-            ..a
-        };
-        self.g.rounded(outset(pill, 2.), 12., color(0x4F8BFF, 0.08));
-        self.g.rounded(pill, 10., color(0x4F8BFF, 0.24));
-        self.g.border(pill, 10., color(0x78AFFF, 0.55), false);
-        for (i, (tab, label)) in tabs.into_iter().enumerate() {
-            let rect = nav(i);
-            self.text(label, rect, Font::Ui, true);
+        let active_color = self.semantic(tabs[s.active_tab as usize].2).0;
+        self.highlight(nav(t), 10., active_color);
+        for (i, (tab, icon, role)) in tabs.into_iter().enumerate() {
+            let rect = nav(i as f32);
+            let (x, y) = center(rect);
+            self.g.symbol(icon, x, y, 1., self.semantic(role).1);
+            if tab == NotchTab::Notifications && self.frame.unread > 0 {
+                let badge = Rect::xywh(x + 8., y - 13., 6., 6.);
+                self.g.rounded(outset(badge, 1.), 4., self.p.ink);
+                self.g.rounded(badge, 3., self.semantic(role).1);
+            }
             self.hits.push(Hit {
                 rect,
                 action: Action::Tab(tab),
             });
         }
-        for (i, (label, on, action)) in [
-            ("布局", self.frame.edit_layout, Action::Layout),
-            ("固定", s.toggles.pinned, Action::Pin),
-            ("设置", false, Action::Settings),
+        for (i, (icon, role, action)) in [
+            (Icon::Pin, Semantic::Disk, Action::Pin),
+            (Icon::Settings, Semantic::Home, Action::Settings),
         ]
         .into_iter()
         .enumerate()
         {
-            self.button(label, nav(i + 5), on, action);
+            let rect = Rect::xywh(self.width - 97. + i as f32 * 43., 10., 38., 30.);
+            if i == 0 && s.toggles.pinned {
+                self.highlight(rect, 10., self.semantic(role).0);
+            }
+            let (x, y) = center(rect);
+            self.g.symbol(icon, x, y, 1., self.semantic(role).1);
+            self.hits.push(Hit { rect, action });
         }
         match s.active_tab {
             NotchTab::Home => self.home(s),
@@ -415,47 +735,43 @@ impl Canvas<'_> {
             NotchTab::Plugins => self.plugins(cards, page),
         }
         self.footer(s, cards, page);
+        if let Some((tip, rect)) = self.frame.hovered_tip {
+            let w = tip.chars().count() as f32 * 14. + 16.;
+            let x = (center(rect).0 - w * 0.5).clamp(8., self.width - w - 8.);
+            let r = Rect::xywh(x, rect.bottom + 4., w, 24.);
+            self.g.rounded(outset(r, 2.), 10., color(0x101218, 0.28));
+            self.g.rounded(r, 8., color(0x232631, 0.98));
+            self.g.border(r, 8., color(0xFFFFFF, 0.18), false);
+            self.g.text(tip, r, Font::Ui, color(0xF4F6FA, 1.), true);
+        }
     }
 
     fn home(&mut self, s: &RuntimeSnapshot) {
         let width = (self.width - 52.) / 3.;
-        for (i, module) in s
-            .config
-            .personalization
-            .home_layout
-            .columns
-            .into_iter()
-            .enumerate()
-        {
-            let r = Rect::xywh(14. + i as f32 * (width + 12.), 52., width, 192.);
-            self.well(r, 16.);
-            self.g.border(r, 16., self.p.border, false);
-            match module {
-                HomeModuleKind::Media => self.media(s, r),
-                HomeModuleKind::ClockTelemetry => self.clock(r),
-                HomeModuleKind::QuickTiles => self.tiles(s, r),
+        for lifted_pass in [false, true] {
+            for (i, module) in s
+                .config
+                .personalization
+                .home_layout
+                .columns
+                .into_iter()
+                .enumerate()
+            {
+                let slot = Slot::Column(i);
+                if (self.frame.lifted == Some(slot)) != lifted_pass {
+                    continue;
+                }
+                let r = Rect::xywh(14. + i as f32 * (width + 12.), 52., width, 192.);
+                self.slot(r, 16., slot, |c| {
+                    c.well(r, 16.);
+                    c.g.border(r, 16., c.p.border, false);
+                    match module {
+                        HomeModuleKind::Media => c.media(s, r),
+                        HomeModuleKind::ClockTelemetry => c.clock(s, r),
+                        HomeModuleKind::QuickTiles => c.tiles(s, r),
+                    }
+                });
             }
-            self.edit_slot(r, 16., Slot::Column(i));
-        }
-    }
-    fn edit_slot(&mut self, rect: Rect, radius: f32, slot: Slot) {
-        if self.frame.edit_layout {
-            let target = self.frame.drop_target == Some(slot);
-            if target {
-                self.g.rounded(rect, radius, color(0x4F8BFF, 0.15));
-                self.g
-                    .border(outset(rect, 2.), radius + 2., color(0x4F8BFF, 0.3), false);
-            }
-            self.g.border(
-                rect,
-                radius,
-                color(0x78AFFF, if target { 0.95 } else { 0.65 }),
-                !target,
-            );
-            self.hits.push(Hit {
-                rect,
-                action: Action::Slot(slot),
-            });
         }
     }
     fn media(&mut self, s: &RuntimeSnapshot, r: Rect) {
@@ -495,7 +811,7 @@ impl Canvas<'_> {
                 0.
             },
         );
-        if d > 0. && !self.frame.edit_layout {
+        if d > 0. {
             self.hits.push(Hit {
                 rect: Rect::xywh(x, 150., width, 15.),
                 action: Action::Seek,
@@ -536,131 +852,158 @@ impl Canvas<'_> {
                     self.p.ink
                 },
             );
-            if !self.frame.edit_layout {
-                self.hits.push(Hit {
-                    rect,
-                    action: Action::Media(cmd),
-                });
-            }
+            self.hits.push(Hit {
+                rect,
+                action: Action::Media(cmd),
+            });
         }
     }
-    fn clock(&self, r: Rect) {
+    fn clock(&self, s: &RuntimeSnapshot, r: Rect) {
         let t = unsafe { GetLocalTime() };
         let w = r.right - r.left;
         self.text(
             &format!("{:02}:{:02}", t.wHour, t.wMinute),
-            Rect::xywh(r.left, 62., w, 52.),
+            Rect::xywh(r.left, 61., w, 51.),
             Font::Clock,
             true,
         );
         self.g.text(
             &format!("{:04}.{:02}.{:02}", t.wYear, t.wMonth, t.wDay),
-            Rect::xywh(r.left, 111., w, 20.),
+            Rect::xywh(r.left, 110., w, 18.),
             Font::Mono,
-            if self.frame.theme == ThemeMode::Light {
-                self.p.secondary
-            } else {
-                color(0x8A94A6, 1.)
-            },
+            self.p.secondary,
             true,
         );
-        for (i, label) in ["CPU", "VOL"].into_iter().enumerate() {
-            let x = r.left + w * [0.285, 0.715][i];
-            let fraction = self.frame.telemetry[i].clamp(0., 1.);
-            let track = if self.frame.theme == ThemeMode::Light {
-                color(0x152D4F, 0.14)
+        self.hardware(s, Rect::xywh(r.left + 6., 134., w - 12., 63.), false);
+        let half = w * 0.5;
+        self.rates(s, Rect::xywh(r.left + 5., 204., half - 6., 28.), true);
+        self.rates(s, Rect::xywh(r.left + half, 204., half - 5., 28.), false);
+    }
+
+    fn hardware(&self, s: &RuntimeSnapshot, r: Rect, large: bool) {
+        let stats = &s.system;
+        let count = if stats.battery_percent.is_some() {
+            4
+        } else {
+            3
+        };
+        let w = (r.right - r.left) / count as f32;
+        let radius = if large { 23. } else { 11. };
+        for (i, (label, pct, detail, role)) in [
+            (
+                "CPU",
+                Some(stats.cpu_percent),
+                format!("{:.1} GHz", stats.cpu_freq_ghz),
+                Semantic::Cpu,
+            ),
+            (
+                "GPU",
+                stats.gpu_percent,
+                format!("{:.1} GB", stats.gpu_vram_used_gb),
+                Semantic::Gpu,
+            ),
+            (
+                "RAM",
+                Some(stats.memory_percent),
+                format!("{:.1} GB", stats.memory_used_gb),
+                Semantic::Memory,
+            ),
+            (
+                "BAT",
+                stats.battery_percent.map(f32::from),
+                if stats.battery_charging {
+                    "充电中".into()
+                } else {
+                    String::new()
+                },
+                Semantic::Battery,
+            ),
+        ]
+        .into_iter()
+        .take(count)
+        .enumerate()
+        {
+            let x = r.left + w * (i as f32 + 0.5);
+            let cy = r.top + radius + 5.;
+            let value = percent(pct);
+            self.hardware_ring(
+                (x, cy),
+                radius,
+                pct,
+                if large { &value } else { label },
+                role,
+            );
+            let rect = Rect::xywh(x - w / 2., cy + radius + 4., w, 16.);
+            if large {
+                self.text(label, rect, Font::Mono, true);
+                self.text(
+                    &detail,
+                    Rect::xywh(rect.left, rect.bottom + 2., w, 16.),
+                    Font::Mono,
+                    true,
+                );
             } else {
-                color(0xFFFFFF, 0.10)
-            };
-            self.g.ring(x, 177., 24., fraction, track);
-            self.text(
-                &format!("{:.0}%", fraction * 100.),
-                Rect::xywh(x - 23., 166., 46., 22.),
-                Font::Mono,
-                true,
-            );
-            self.g.text(
-                label,
-                Rect::xywh(x - 26., 207., 52., 18.),
-                Font::Mono,
-                self.p.secondary,
-                true,
-            );
+                self.text(&value, rect, Font::MicroMono, true);
+            }
         }
     }
+
     fn tiles(&mut self, s: &RuntimeSnapshot, card: Rect) {
         let w = (card.right - card.left - 30.) / 2.;
         let h = 81.;
-        for (i, kind) in s
-            .config
-            .personalization
-            .home_layout
-            .quick_tiles
-            .into_iter()
-            .enumerate()
-        {
-            let (label, on, action) = match kind {
-                QuickTileKind::HoverExpand => {
-                    ("悬停展开", s.toggles.hover_expand, Action::ToggleHover)
+        for lifted_pass in [false, true] {
+            for (i, kind) in s
+                .config
+                .personalization
+                .home_layout
+                .quick_tiles
+                .into_iter()
+                .enumerate()
+            {
+                let slot = Slot::Tile(i);
+                if (self.frame.lifted == Some(slot)) != lifted_pass {
+                    continue;
                 }
-                QuickTileKind::ClickThrough => (
-                    "可穿透",
-                    s.toggles.click_through,
-                    Action::ToggleClickThrough,
-                ),
-                QuickTileKind::Mute => ("静音", s.toggles.muted, Action::Mute),
-                QuickTileKind::FocusMode => ("专注模式", s.toggles.focus_mode, Action::Focus),
-            };
-            let rect = Rect::xywh(
-                card.left + 10. + (i % 2) as f32 * (w + 10.),
-                62. + (i / 2) as f32 * (h + 10.),
-                w,
-                h,
-            );
-            let scale = self.frame.press[i + 3];
-            let cx = (rect.left + rect.right) * 0.5;
-            let cy = (rect.top + rect.bottom) * 0.5;
-            let surface = Rect::xywh(
-                cx - w * scale / 2.,
-                cy - h * scale / 2.,
-                w * scale,
-                h * scale,
-            );
-            if on {
-                self.g
-                    .rounded(outset(surface, 2.), 16., color(0x3B82F6, 0.12));
-                self.g.gradient(surface, 14., true);
-                self.g.line(
-                    (surface.left + 13., surface.top + 0.6),
-                    (surface.right - 13., surface.top + 0.6),
-                    1.,
-                    color(0x93C5FD, 0.60),
+                let (on, role, action) = match kind {
+                    QuickTileKind::HoverExpand => {
+                        (s.toggles.hover_expand, Semantic::Home, Action::ToggleHover)
+                    }
+                    QuickTileKind::ClickThrough => (
+                        s.toggles.click_through,
+                        Semantic::Disk,
+                        Action::ToggleClickThrough,
+                    ),
+                    QuickTileKind::Mute => (s.toggles.muted, Semantic::Notification, Action::Mute),
+                    QuickTileKind::FocusMode => {
+                        (s.toggles.focus_mode, Semantic::Gpu, Action::Focus)
+                    }
+                };
+                let rect = Rect::xywh(
+                    card.left + 10. + (i % 2) as f32 * (w + 10.),
+                    62. + (i / 2) as f32 * (h + 10.),
+                    w,
+                    h,
                 );
-            } else {
-                self.g.rounded(
-                    surface,
-                    14.,
-                    if self.frame.theme == ThemeMode::Light {
-                        color(0x152D4F, 0.06)
-                    } else {
-                        color(0xFFFFFF, 0.06)
-                    },
-                );
-                self.g.border(surface, 14., self.p.border, false);
-            }
-            let ink = if on { color(0xFFFFFF, 1.) } else { self.p.ink };
-            self.g.tile_icon(kind, cx, cy - 9. * scale, scale, ink);
-            self.g.text(
-                label,
-                Rect::xywh(surface.left, cy + 6. * scale, w * scale, 22.),
-                Font::Ui,
-                ink,
-                true,
-            );
-            if self.frame.edit_layout {
-                self.edit_slot(rect, 14., Slot::Tile(i));
-            } else {
                 self.hits.push(Hit { rect, action });
+                self.slot(rect, 14., slot, |c| {
+                    let (x, y) = center(rect);
+                    let (tint, ink) = c.semantic(role);
+                    let scale = c.frame.press[i + 3];
+                    let surface =
+                        Rect::xywh(x - w * scale / 2., y - h * scale / 2., w * scale, h * scale);
+                    if on {
+                        c.highlight(surface, 14., tint);
+                    } else {
+                        c.g.rounded(surface, 14., c.p.border);
+                        c.g.border(surface, 14., c.p.border, false);
+                    }
+                    c.g.tile_icon(kind, x, y - 5., 1.65 * scale, ink);
+                    c.g.rounded(
+                        Rect::xywh(x - 2.5, y + 23., 5., 5.),
+                        2.5,
+                        if on { ink } else { c.p.secondary },
+                    );
+                });
             }
         }
     }
@@ -712,38 +1055,15 @@ impl Canvas<'_> {
     }
 
     fn system(&self, s: &RuntimeSnapshot) {
-        let stats = &s.system;
-        for (i, (label, value)) in [
-            ("处理器", format!("{:.1} %", stats.cpu_percent)),
-            (
-                "内存",
-                format!(
-                    "{:.1} / {:.1} GB",
-                    stats.memory_used_gb, stats.memory_total_gb
-                ),
-            ),
-            ("下载", format!("{:.2} Mbps", stats.download_mbps)),
-            ("上传", format!("{:.2} Mbps", stats.upload_mbps)),
-            ("输出音量", format!("{} %", stats.volume_percent)),
-            ("显示刷新率", format!("{} Hz", s.monitor_refresh_hz)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let x = 18. + (i % 3) as f32 * 206.;
-            let y = 60. + (i / 3) as f32 * 95.;
-            self.well(self.legacy_rect(x, y, 192., 86.), 10.);
-            self.secondary(
-                label,
-                self.legacy_rect(x + 13., y + 12., 165., 22.),
-                Font::Ui,
-            );
-            self.text(
-                &value,
-                self.legacy_rect(x + 13., y + 39., 165., 29.),
-                Font::Mono,
-                false,
-            );
+        let hardware = Rect::xywh(17., 55., self.width - 34., 111.);
+        self.well(hardware, 14.);
+        self.hardware(s, Rect::xywh(25., 65., self.width - 50., 100.), true);
+        let width = (self.width - 46.) / 2.;
+        for (i, (label, network)) in [("网络", true), ("磁盘", false)].into_iter().enumerate() {
+            let x = 17. + i as f32 * (width + 12.);
+            self.well(Rect::xywh(x, 176., width, 66.), 12.);
+            self.secondary(label, Rect::xywh(x + 12., 183., width - 24., 19.), Font::Ui);
+            self.rates(s, Rect::xywh(x + 12., 205., width - 24., 28.), network);
         }
     }
 
@@ -899,6 +1219,14 @@ impl Canvas<'_> {
     }
 }
 
+pub(crate) fn center(r: Rect) -> (f32, f32) {
+    ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)
+}
+
+fn percent(pct: Option<f32>) -> String {
+    pct.map_or_else(|| "--".into(), |value| format!("{value:.0}%"))
+}
+
 fn outset(r: Rect, d: f32) -> Rect {
     Rect {
         left: r.left - d,
@@ -917,4 +1245,59 @@ fn one_line(text: &str) -> String {
         .take(300)
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semantic_ink_meets_contrast_on_reference_glass_and_active_wells() {
+        let luminance = |c: D2D1_COLOR_F| {
+            [c.r, c.g, c.b]
+                .into_iter()
+                .zip([0.2126, 0.7152, 0.0722])
+                .map(|(v, weight)| {
+                    weight
+                        * if v <= 0.04045 {
+                            v / 12.92
+                        } else {
+                            ((v + 0.055) / 1.055).powf(2.4)
+                        }
+                })
+                .sum::<f32>()
+        };
+        let blend = |base: D2D1_COLOR_F, tint: D2D1_COLOR_F, alpha: f32| D2D1_COLOR_F {
+            r: base.r + (tint.r - base.r) * alpha,
+            g: base.g + (tint.g - base.g) * alpha,
+            b: base.b + (tint.b - base.b) * alpha,
+            a: 1.,
+        };
+        for (theme, base, well, alpha) in [
+            (ThemeMode::Light, 0xEEF0F5, 0xFFFFFF, 0.62),
+            (ThemeMode::Dark, 0x1C1C22, 0xFFFFFF, 0.10),
+            (ThemeMode::PureBlack, 0x000000, 0x161922, 0.72),
+            (ThemeMode::PureBlackGlass, 0x000000, 0x161922, 0.72),
+        ] {
+            let base = color(base, 1.);
+            let well = blend(base, color(well, 1.), alpha);
+            for role in [
+                Semantic::Home,
+                Semantic::Cpu,
+                Semantic::Gpu,
+                Semantic::Memory,
+                Semantic::Battery,
+                Semantic::Network,
+                Semantic::Disk,
+                Semantic::Notification,
+            ] {
+                let (tint, ink) = role.colors(theme);
+                for surface in [base, well, blend(base, tint, 0.18), blend(well, tint, 0.18)] {
+                    let (a, b) = (luminance(surface), luminance(ink));
+                    let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                    assert!(ratio >= 4.5, "contrast {ratio:.2} in {theme:?}");
+                }
+            }
+        }
+    }
 }
