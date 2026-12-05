@@ -6,14 +6,15 @@ use crate::{
 use windows::{
     core::{Interface, Result},
     Win32::{
+        Foundation::{BOOL, FILETIME, SYSTEMTIME},
         Graphics::Direct2D::{Common::D2D1_COLOR_F, ID2D1Geometry},
         System::SystemInformation::GetLocalTime,
     },
 };
 use xz_bridges::{system::format_rate_bps, MediaCommand};
 use xz_core::{
-    HomeModuleKind, NotchGeometry, NotchState, NotchTab, PeekModuleKind, PluginCardSnapshot,
-    QuickTileKind, RuntimeSnapshot, TextRole, ThemeMode, UiNode,
+    HomeModuleKind, NotchGeometry, NotchState, NotchTab, NotificationEntry, PeekModuleKind,
+    PluginCardSnapshot, QuickTileKind, RuntimeSnapshot, TextRole, ThemeMode, UiNode,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,6 +48,7 @@ pub(crate) enum Action {
     Tab(NotchTab),
     Pin,
     Settings,
+    MarkAllRead,
     Media(MediaCommand),
     Seek,
     ToggleHover,
@@ -177,7 +179,7 @@ impl Palette {
                     (p.glass_opacity + 0.10).min(0.98),
                     0.24,
                     0.05,
-                    color(0xFFFFFF, 0.10),
+                    color(0xFFFFFF, 0.085),
                 ),
                 ThemeMode::Light => unreachable!(),
             };
@@ -188,7 +190,14 @@ impl Palette {
                     rim_top: color(0xFFFFFF, rim_top),
                     rim_bottom: color(0xFFFFFF, rim_bottom),
                 },
-                border: color(0xFFFFFF, 0.07),
+                border: color(
+                    0xFFFFFF,
+                    if matches!(theme, ThemeMode::Auto | ThemeMode::Dark) {
+                        0.12
+                    } else {
+                        0.07
+                    },
+                ),
                 well,
                 ink: color(0xF4F6FA, 1.),
                 secondary: color(0xA1A9B8, 1.),
@@ -451,7 +460,7 @@ impl Canvas<'_> {
         let mut lifted = None;
         let mut x = 20.;
         for &(i, kind, w) in slots.iter() {
-            let r = Rect::xywh(x, 5., w, 32.);
+            let r = Rect::xywh(x, 4., w, 34.);
             if self.frame.lifted == Some(Slot::Peek(i)) {
                 lifted = Some((i, kind, r));
             } else {
@@ -637,7 +646,7 @@ impl Canvas<'_> {
         for (i, value) in values.into_iter().enumerate() {
             self.text(
                 value,
-                Rect::xywh(r.left, cy - 14. + i as f32 * 14., r.right - r.left, 14.),
+                Rect::xywh(r.left, cy - 18. + i as f32 * 18., r.right - r.left, 18.),
                 if r.right - r.left < 66. {
                     Font::MicroMono
                 } else {
@@ -665,16 +674,16 @@ impl Canvas<'_> {
             [&format_rate_bps(first), &format_rate_bps(second)],
         );
         if network {
-            self.g.symbol(Icon::NetUp, r.left + 8., cy - 7., 0.65, ink);
+            self.g.symbol(Icon::NetUp, r.left + 8., cy - 9., 0.65, ink);
             self.g
-                .symbol(Icon::NetDown, r.left + 8., cy + 7., 0.65, ink);
+                .symbol(Icon::NetDown, r.left + 8., cy + 9., 0.65, ink);
         } else {
             self.g.symbol(Icon::DiskDrive, r.left + 4., cy, 0.44, ink);
             for (i, label) in ["R", "W"].into_iter().enumerate() {
                 self.g.text(
                     label,
-                    Rect::xywh(r.left + 9., cy - 14. + i as f32 * 14., 8., 14.),
-                    Font::Mono,
+                    Rect::xywh(r.left + 9., cy - 18. + i as f32 * 18., 9., 18.),
+                    Font::MicroMono,
                     ink,
                     true,
                 );
@@ -684,47 +693,72 @@ impl Canvas<'_> {
 
     fn panel(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot], page: usize) {
         let tabs = [
-            (NotchTab::Home, Icon::Home, Semantic::Home),
-            (
-                NotchTab::Notifications,
-                Icon::Notifications,
-                Semantic::Notification,
-            ),
-            (NotchTab::System, Icon::System, Semantic::Cpu),
-            (NotchTab::Clipboard, Icon::Clipboard, Semantic::Network),
-            (NotchTab::Plugins, Icon::Plugins, Semantic::Gpu),
+            (NotchTab::Home, Icon::Home, "主页"),
+            (NotchTab::Notifications, Icon::Notifications, "消息"),
+            (NotchTab::System, Icon::System, "系统"),
+            (NotchTab::Clipboard, Icon::Clipboard, "剪贴板"),
+            (NotchTab::Plugins, Icon::Plugins, "插件"),
         ];
-        let nav = |i: f32| Rect::xywh(16. + i * 43., 10., 38., 30.);
         let t = self.frame.tab_slide.clamp(0., 4.);
-        let active_color = self.semantic(tabs[s.active_tab as usize].2).0;
-        self.highlight(nav(t), 10., active_color);
-        for (i, (tab, icon, role)) in tabs.into_iter().enumerate() {
-            let rect = nav(i as f32);
-            let (x, y) = center(rect);
-            self.g.symbol(icon, x, y, 1., self.semantic(role).1);
+        let light = self.frame.theme == ThemeMode::Light;
+        let frosted = if light {
+            color(0x0F172A, 0.10)
+        } else {
+            color(0xFFFFFF, 0.16)
+        };
+        let rim = color(0xFFFFFF, if light { 0.58 } else { 0.24 });
+        let pill = Rect::xywh(16. + t * 40., 10., 84., 30.);
+        self.g.rounded(pill, 15., frosted);
+        self.g.border(outset(pill, -0.7), 14.3, rim, false);
+        let mut left = 16.;
+        for (i, (tab, icon, label)) in tabs.into_iter().enumerate() {
+            let weight = (1. - (i as f32 - t).abs()).max(0.);
+            let width = 36. + 48. * weight;
+            let rect = Rect::xywh(left, 10., width, 30.);
+            let label_width =
+                label.chars().count() as f32 * 11.5 * s.config.personalization.font_scale;
+            let (middle, y) = center(rect);
+            let x = middle - weight * (label_width + 6.) * 0.5;
+            self.g.symbol(icon, x, y, 1., self.p.ink);
+            let label_left = x + 14.;
+            if rect.right - label_left >= label_width {
+                let mut ink = self.p.ink;
+                ink.a *= ((weight - 0.5) * 2.).clamp(0., 1.);
+                self.g.text(
+                    label,
+                    Rect::xywh(label_left, 10., label_width + 1., 30.),
+                    Font::Small,
+                    ink,
+                    false,
+                );
+            }
             if tab == NotchTab::Notifications && self.frame.unread > 0 {
-                let badge = Rect::xywh(x + 8., y - 13., 6., 6.);
-                self.g.rounded(outset(badge, 1.), 4., self.p.ink);
-                self.g.rounded(badge, 3., self.semantic(role).1);
+                let badge = Rect::xywh(x + 5., y - 11., 6., 6.);
+                self.g.rounded(badge, 3., color(0xFF4D4F, 1.));
             }
             self.hits.push(Hit {
                 rect,
                 action: Action::Tab(tab),
             });
+            left += width + 4.;
         }
-        for (i, (icon, role, action)) in [
-            (Icon::Pin, Semantic::Disk, Action::Pin),
-            (Icon::Settings, Semantic::Home, Action::Settings),
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, (icon, action)) in [(Icon::Pin, Action::Pin), (Icon::Settings, Action::Settings)]
+            .into_iter()
+            .enumerate()
         {
-            let rect = Rect::xywh(self.width - 97. + i as f32 * 43., 10., 38., 30.);
-            if i == 0 && s.toggles.pinned {
-                self.highlight(rect, 10., self.semantic(role).0);
-            }
+            let rect = Rect::xywh(self.width - 85. + i as f32 * 38., 10., 34., 30.);
             let (x, y) = center(rect);
-            self.g.symbol(icon, x, y, 1., self.semantic(role).1);
+            if (i == 0 && s.toggles.pinned)
+                || self
+                    .frame
+                    .hovered_tip
+                    .is_some_and(|(tip, _)| Some(tip) == action.tip())
+            {
+                let highlight = Rect::xywh(x - 15., y - 15., 30., 30.);
+                self.g.rounded(highlight, 15., frosted);
+                self.g.border(outset(highlight, -0.7), 14.3, rim, false);
+            }
+            self.g.symbol(icon, x, y, 1., self.p.ink);
             self.hits.push(Hit { rect, action });
         }
         match s.active_tab {
@@ -797,14 +831,14 @@ impl Canvas<'_> {
             } else {
                 &s.media.title
             },
-            Rect::xywh(x, 109., width, 21.),
+            Rect::xywh(x, 107., width, 25.),
             Font::Title,
             false,
         );
-        self.secondary(&s.media.artist, Rect::xywh(x, 130., width, 17.), Font::Ui);
+        self.secondary(&s.media.artist, Rect::xywh(x, 132., width, 22.), Font::Ui);
         let d = s.media.duration_sec.max(0.);
         self.progress(
-            Rect::xywh(x, 155., width, 4.),
+            Rect::xywh(x, 157., width, 4.),
             if d > 0. {
                 (s.media.position_sec / d) as f32
             } else {
@@ -817,7 +851,7 @@ impl Canvas<'_> {
                 action: Action::Seek,
             });
         }
-        let times = Rect::xywh(x, 164., width, 17.);
+        let times = Rect::xywh(x, 163., width, 20.);
         self.secondary(&stamp(s.media.position_sec), times, Font::Mono);
         self.g
             .text_right(&stamp(d), times, Font::Mono, self.p.secondary);
@@ -863,21 +897,21 @@ impl Canvas<'_> {
         let w = r.right - r.left;
         self.text(
             &format!("{:02}:{:02}", t.wHour, t.wMinute),
-            Rect::xywh(r.left, 61., w, 51.),
+            Rect::xywh(r.left, 51., w, 62.),
             Font::Clock,
             true,
         );
         self.g.text(
             &format!("{:04}.{:02}.{:02}", t.wYear, t.wMonth, t.wDay),
-            Rect::xywh(r.left, 110., w, 18.),
+            Rect::xywh(r.left, 113., w, 20.),
             Font::Mono,
             self.p.secondary,
             true,
         );
         self.hardware(s, Rect::xywh(r.left + 6., 134., w - 12., 63.), false);
         let half = w * 0.5;
-        self.rates(s, Rect::xywh(r.left + 5., 204., half - 6., 28.), true);
-        self.rates(s, Rect::xywh(r.left + half, 204., half - 5., 28.), false);
+        self.rates(s, Rect::xywh(r.left + 5., 200., half - 6., 36.), true);
+        self.rates(s, Rect::xywh(r.left + half, 200., half - 5., 36.), false);
     }
 
     fn hardware(&self, s: &RuntimeSnapshot, r: Rect, large: bool) {
@@ -1026,30 +1060,97 @@ impl Canvas<'_> {
         Rect::xywh(x * scale, y, w * scale, h)
     }
 
-    fn notifications(&self, s: &RuntimeSnapshot, page: usize) {
+    fn notifications(&mut self, s: &RuntimeSnapshot, page: usize) {
         if s.notifications.is_empty() {
             self.empty("暂无通知");
+            return;
         }
-        for (i, n) in s.notifications.iter().skip(page * 4).take(4).enumerate() {
-            let y = 58. + i as f32 * 48.;
-            self.well(self.legacy_rect(18., y, 604., 43.), 9.);
-            if !n.read {
-                self.g.rounded(
-                    self.legacy_rect(29., y + 11., 5., 5.),
-                    2.5,
-                    color(0x22C55E, 1.),
-                );
-            }
+        let mut recent: Vec<_> = s.notifications.iter().collect();
+        recent.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_ms));
+        let width = (self.width - 52.) / 3.;
+        for (i, (entry, count)) in notification_groups(&recent)
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let x = 18. + i as f32 * (width + 8.);
+            let (badge, semantic, icon) = notification_style(&entry.app_name);
+            self.well(Rect::xywh(x, 52., width, 66.), 14.);
+            self.g
+                .rounded(Rect::xywh(x + 8., 60., 24., 24.), 12., color(badge, 1.));
+            self.g.symbol(icon, x + 20., 72., 0.84, color(0x101218, 1.));
             self.text(
-                &format!("{} · {}", n.app_name, one_line(&n.title)),
-                self.legacy_rect(42., y + 2., 566., 20.),
+                &entry.app_name,
+                Rect::xywh(x + 38., 60., width - 44., 24.),
                 Font::Ui,
                 false,
             );
-            self.secondary(
-                &one_line(&n.body),
-                self.legacy_rect(42., y + 21., 566., 18.),
+            self.g.text(
+                &count.to_string(),
+                Rect::xywh(x + 10., 88., width - 62., 25.),
+                Font::Title,
+                self.semantic(semantic).1,
+                false,
+            );
+            self.g.text_right(
+                &notification_time(entry.timestamp_ms),
+                Rect::xywh(x + width - 58., 88., 48., 25.),
                 Font::Small,
+                self.p.secondary,
+            );
+        }
+        let button = Rect::xywh(self.width - 120., 123., 102., 24.);
+        self.well(button, 12.);
+        self.g
+            .symbol(Icon::Check, button.left + 17., 135., 0.8, self.p.ink);
+        self.text(
+            "全部已读",
+            Rect::xywh(button.left + 30., 123., 66., 24.),
+            Font::Small,
+            false,
+        );
+        self.hits.push(Hit {
+            rect: button,
+            action: Action::MarkAllRead,
+        });
+
+        let app_width = (self.width * 0.22).clamp(68., 140.);
+        for (i, entry) in recent.iter().skip(page * 4).take(4).enumerate() {
+            let y = 153. + i as f32 * 23.;
+            let (badge, _, _) = notification_style(&entry.app_name);
+            self.well(Rect::xywh(18., y, self.width - 36., 22.), 8.);
+            self.g.rounded(
+                Rect::xywh(26., y + 8., 6., 6.),
+                3.,
+                color(badge, if entry.read { 0.42 } else { 1. }),
+            );
+            self.text(
+                &entry.app_name,
+                Rect::xywh(39., y, app_width - 8., 22.),
+                Font::Ui,
+                false,
+            );
+            let summary = if entry.title.trim().is_empty() {
+                &entry.body
+            } else {
+                &entry.title
+            };
+            self.g.text(
+                &one_line(summary),
+                Rect::xywh(39. + app_width, y, self.width - 113. - app_width, 22.),
+                Font::Ui,
+                if entry.read {
+                    self.p.secondary
+                } else {
+                    self.p.ink
+                },
+                false,
+            );
+            self.g.text_right(
+                &notification_time(entry.timestamp_ms),
+                Rect::xywh(self.width - 72., y, 46., 22.),
+                Font::Small,
+                self.p.secondary,
             );
         }
     }
@@ -1063,7 +1164,7 @@ impl Canvas<'_> {
             let x = 17. + i as f32 * (width + 12.);
             self.well(Rect::xywh(x, 176., width, 66.), 12.);
             self.secondary(label, Rect::xywh(x + 12., 183., width - 24., 19.), Font::Ui);
-            self.rates(s, Rect::xywh(x + 12., 205., width - 24., 28.), network);
+            self.rates(s, Rect::xywh(x + 12., 203., width - 24., 36.), network);
         }
     }
 
@@ -1073,20 +1174,20 @@ impl Canvas<'_> {
         }
         for (i, entry) in s.clipboard.iter().enumerate().skip(page * 4).take(4) {
             let y = 58. + (i % 4) as f32 * 48.;
-            let rect = self.legacy_rect(18., y, 604., 43.);
+            let rect = self.legacy_rect(18., y, 604., 45.);
             self.well(rect, 9.);
             self.text(
                 &one_line(&entry.text),
-                self.legacy_rect(30., y + 2., 517., 21.),
+                self.legacy_rect(30., y + 1., 517., 23.),
                 Font::Ui,
                 false,
             );
             self.secondary(
                 &entry.source_app,
-                self.legacy_rect(30., y + 21., 517., 18.),
+                self.legacy_rect(30., y + 24., 517., 19.),
                 Font::Small,
             );
-            self.text("复制", self.legacy_rect(558., y, 52., 43.), Font::Ui, true);
+            self.text("复制", self.legacy_rect(558., y, 52., 45.), Font::Ui, true);
             self.hits.push(Hit {
                 rect,
                 action: Action::Copy(entry.id.clone()),
@@ -1104,16 +1205,16 @@ impl Canvas<'_> {
                 page -= count;
                 continue;
             }
-            self.well(self.legacy_rect(18., 59., 604., 188.), 12.);
+            self.well(self.legacy_rect(18., 56., 604., 190.), 14.);
             self.text(
                 &card.manifest.name,
-                self.legacy_rect(31., 65., 565., 29.),
+                self.legacy_rect(31., 63., 565., 30.),
                 Font::Title,
                 false,
             );
             self.secondary(
                 &card.summary_text,
-                self.legacy_rect(31., 95., 565., 24.),
+                self.legacy_rect(31., 94., 565., 25.),
                 Font::Ui,
             );
             for (i, node) in card.nodes.iter().skip(page * 4).take(4).enumerate() {
@@ -1186,36 +1287,127 @@ impl Canvas<'_> {
             if page > 0 {
                 self.button(
                     "上一页",
-                    Rect::xywh(20., self.height - 28., 56., 23.),
+                    Rect::xywh(20., self.height - 28., 58., 24.),
                     false,
                     Action::Page(-1),
                 );
             }
             self.text(
                 &format!("{} / {}", page + 1, page_count),
-                Rect::xywh(82., self.height - 28., 77., 23.),
+                Rect::xywh(82., self.height - 28., 77., 24.),
                 Font::Mono,
                 true,
             );
             if page + 1 < page_count {
                 self.button(
                     "下一页",
-                    Rect::xywh(166., self.height - 28., 56., 23.),
+                    Rect::xywh(166., self.height - 28., 58., 24.),
                     false,
                     Action::Page(1),
                 );
             }
         }
         if s.config.performance.show_perf_overlay {
-            self.secondary(
+            let x = self.width * 0.5 + 28.;
+            let width = self.width - x - 16.;
+            self.g.text_right(
                 &format!(
                     "{:.0} FPS | {:.1} ms | {:.0} MB",
                     s.perf.current_fps, s.perf.frame_time_ms, s.perf.process_memory_mb
                 ),
-                Rect::xywh(self.width - 197., self.height - 28., 183., 20.),
-                Font::Mono,
+                Rect::xywh(x, self.height - 32., width, 16.),
+                Font::MicroMono,
+                self.p.secondary,
+            );
+            self.g.text_right(
+                &self.g.active_gpu_name,
+                Rect::xywh(x, self.height - 16., width, 16.),
+                Font::MicroMono,
+                self.p.secondary,
             );
         }
+    }
+}
+
+fn notification_groups<'a>(
+    recent: &[&'a NotificationEntry],
+) -> [Option<(&'a NotificationEntry, usize)>; 3] {
+    let mut groups: [Option<(&NotificationEntry, usize)>; 3] = [None; 3];
+    for &entry in recent {
+        for group in &mut groups {
+            match group {
+                Some((latest, count)) if latest.app_name == entry.app_name => {
+                    *count += 1;
+                    break;
+                }
+                None => {
+                    *group = Some((entry, 1));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    groups
+}
+
+fn notification_style(app: &str) -> (u32, Semantic, Icon) {
+    let lowercase = app.to_ascii_lowercase();
+    let styles = [
+        (0x0EA5E9, Semantic::Cpu, Icon::Notifications),
+        (0x22C55E, Semantic::Battery, Icon::Notifications),
+        (0xF59E0B, Semantic::Network, Icon::Mail),
+    ];
+    let index = if lowercase.contains("mail")
+        || app.contains("邮件")
+        || app.contains("邮箱")
+        || lowercase.contains("outlook")
+    {
+        2
+    } else if lowercase.contains("wechat") || app.contains("微信") {
+        1
+    } else if lowercase.contains("qq") {
+        0
+    } else {
+        let index = lowercase
+            .bytes()
+            .fold(0, |index, byte| (index + usize::from(byte)) % styles.len());
+        let (color, semantic, _) = styles[index];
+        return (color, semantic, Icon::Notifications);
+    };
+    styles[index]
+}
+
+fn notification_time(timestamp_ms: u64) -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn FileTimeToSystemTime(time: *const FILETIME, system: *mut SYSTEMTIME) -> BOOL;
+        fn SystemTimeToTzSpecificLocalTime(
+            zone: *const std::ffi::c_void,
+            utc: *const SYSTEMTIME,
+            local: *mut SYSTEMTIME,
+        ) -> BOOL;
+    }
+    let Some(ticks) = timestamp_ms
+        .checked_add(11_644_473_600_000)
+        .and_then(|millis| millis.checked_mul(10_000))
+        .filter(|_| timestamp_ms != 0)
+    else {
+        return "--:--".into();
+    };
+    let filetime = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    if unsafe {
+        FileTimeToSystemTime(&filetime, &mut utc).as_bool()
+            && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local).as_bool()
+    } {
+        format!("{:02}:{:02}", local.wHour, local.wMinute)
+    } else {
+        "--:--".into()
     }
 }
 
@@ -1252,6 +1444,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notification_groups_keep_recent_order_and_count_matching_apps() {
+        let entries = [
+            ("QQ", 6),
+            ("Mail", 5),
+            ("QQ", 4),
+            ("WeChat", 3),
+            ("Other", 2),
+            ("Mail", 1),
+        ]
+        .map(|(app, timestamp_ms)| NotificationEntry {
+            id: timestamp_ms.to_string(),
+            app_name: app.into(),
+            title: String::new(),
+            body: String::new(),
+            timestamp_ms,
+            read: false,
+        });
+        let groups = notification_groups(&entries.each_ref()).map(|group| {
+            group.map(|(entry, count)| (entry.app_name.as_str(), entry.timestamp_ms, count))
+        });
+        assert_eq!(
+            groups,
+            [
+                Some(("QQ", 6, 2)),
+                Some(("Mail", 5, 2)),
+                Some(("WeChat", 3, 1))
+            ]
+        );
+    }
+
+    #[test]
     fn semantic_ink_meets_contrast_on_reference_glass_and_active_wells() {
         let luminance = |c: D2D1_COLOR_F| {
             [c.r, c.g, c.b]
@@ -1275,7 +1498,8 @@ mod tests {
         };
         for (theme, base, well, alpha) in [
             (ThemeMode::Light, 0xEEF0F5, 0xFFFFFF, 0.62),
-            (ThemeMode::Dark, 0x1C1C22, 0xFFFFFF, 0.10),
+            (ThemeMode::Dark, 0x1C1C22, 0xFFFFFF, 0.085),
+            (ThemeMode::Auto, 0x1C1C22, 0xFFFFFF, 0.085),
             (ThemeMode::PureBlack, 0x000000, 0x161922, 0.72),
             (ThemeMode::PureBlackGlass, 0x000000, 0x161922, 0.72),
         ] {

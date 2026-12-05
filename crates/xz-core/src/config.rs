@@ -181,6 +181,36 @@ pub enum FpsMode {
     Manual(u32),
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "mode", content = "luid", rename_all = "kebab-case")]
+pub enum GpuPreference {
+    #[default]
+    Auto,
+    LowPower,
+    HighPerformance,
+    AdapterLuid(#[serde(with = "toml_luid")] u64),
+}
+
+mod toml_luid {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(luid: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i64(*luid as i64)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        i64::deserialize(deserializer).map(|luid| luid as u64)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SettingsRendererMode {
+    #[default]
+    AutoGpu,
+    SoftwareLight,
+}
+
 pub const MANUAL_FPS_PRESETS: [u32; 7] = [30, 60, 90, 120, 144, 165, 240];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -204,6 +234,10 @@ impl Default for GeneralConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct PersonalizationConfig {
+    #[serde(default = "default_font_scale")]
+    pub font_scale: f32,
+    #[serde(default = "default_true")]
+    pub bold_text: bool,
     #[serde(default = "default_island_width")]
     pub island_width: f32,
     #[serde(default = "default_blur_downscale")]
@@ -236,6 +270,12 @@ pub struct PersonalizationConfig {
 fn default_island_width() -> f32 {
     560.0
 }
+fn default_font_scale() -> f32 {
+    1.0
+}
+fn default_true() -> bool {
+    true
+}
 fn default_blur_downscale() -> u32 {
     12
 }
@@ -246,6 +286,8 @@ fn default_liquid_motion() -> bool {
 impl Default for PersonalizationConfig {
     fn default() -> Self {
         Self {
+            font_scale: default_font_scale(),
+            bold_text: default_true(),
             island_width: default_island_width(),
             blur_downscale: default_blur_downscale(),
             enable_liquid_motion: default_liquid_motion(),
@@ -274,6 +316,10 @@ impl Default for PersonalizationConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct PerformanceConfig {
+    #[serde(default)]
+    pub gpu_preference: GpuPreference,
+    #[serde(default)]
+    pub settings_renderer: SettingsRendererMode,
     pub fps_mode: FpsMode,
     pub dormant_zero_fps_sleep: bool,
     pub battery_saver_throttle: bool,
@@ -284,6 +330,8 @@ pub struct PerformanceConfig {
 impl Default for PerformanceConfig {
     fn default() -> Self {
         Self {
+            gpu_preference: GpuPreference::default(),
+            settings_renderer: SettingsRendererMode::default(),
             fps_mode: FpsMode::Auto,
             dormant_zero_fps_sleep: true,
             battery_saver_throttle: true,
@@ -296,18 +344,65 @@ impl Default for PerformanceConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct DisplayConfig {
+    #[serde(default = "default_true")]
+    pub browser_smart_guard: bool,
+    #[serde(default = "default_hover_trigger_width_ratio")]
+    pub hover_trigger_width_ratio: f32,
+    #[serde(default = "default_browser_dwell_ms")]
+    pub browser_dwell_ms: u32,
+    #[serde(default = "default_max_trigger_speed_px_s")]
+    pub max_trigger_speed_px_s: f32,
     pub monitor_strategy: MonitorStrategy,
     pub hide_in_fullscreen: bool,
     pub click_through_when_dormant: bool,
 }
 
+#[cfg(test)]
+#[test]
+fn v24_config_defaults() {
+    let config: AppConfig = toml::from_str("[personalization]\n[performance]\n[display]").unwrap();
+    assert_eq!(config.personalization.font_scale, 1.0);
+    assert!(config.personalization.bold_text);
+    assert_eq!(config.performance.gpu_preference, GpuPreference::Auto);
+    assert_eq!(
+        config.performance.settings_renderer,
+        SettingsRendererMode::AutoGpu
+    );
+    assert!(config.display.browser_smart_guard);
+    assert_eq!(config.display.hover_trigger_width_ratio, 0.45);
+    assert_eq!(config.display.browser_dwell_ms, 360);
+    assert_eq!(config.display.max_trigger_speed_px_s, 420.0);
+}
+
 impl Default for DisplayConfig {
     fn default() -> Self {
         Self {
+            browser_smart_guard: default_true(),
+            hover_trigger_width_ratio: default_hover_trigger_width_ratio(),
+            browser_dwell_ms: default_browser_dwell_ms(),
+            max_trigger_speed_px_s: default_max_trigger_speed_px_s(),
             monitor_strategy: MonitorStrategy::Primary,
             hide_in_fullscreen: true,
             click_through_when_dormant: true,
         }
+    }
+}
+
+fn default_hover_trigger_width_ratio() -> f32 {
+    0.45
+}
+fn default_browser_dwell_ms() -> u32 {
+    360
+}
+fn default_max_trigger_speed_px_s() -> f32 {
+    420.0
+}
+
+fn clamp_or_default(value: f32, min: f32, max: f32, default: f32) -> f32 {
+    if value.is_nan() {
+        default
+    } else {
+        value.clamp(min, max)
     }
 }
 
@@ -330,6 +425,21 @@ pub struct AppConfig {
 impl AppConfig {
     pub fn sanitize(&mut self) {
         let p = &mut self.personalization;
+        p.font_scale = clamp_or_default(p.font_scale, 0.90, 1.25, default_font_scale());
+        let display = &mut self.display;
+        display.hover_trigger_width_ratio = clamp_or_default(
+            display.hover_trigger_width_ratio,
+            0.25,
+            1.0,
+            default_hover_trigger_width_ratio(),
+        );
+        display.browser_dwell_ms = display.browser_dwell_ms.clamp(150, 1000);
+        display.max_trigger_speed_px_s = clamp_or_default(
+            display.max_trigger_speed_px_s,
+            100.0,
+            2000.0,
+            default_max_trigger_speed_px_s(),
+        );
         if p.island_width.is_nan() {
             p.island_width = default_island_width();
         }
@@ -352,6 +462,51 @@ impl AppConfig {
         if let FpsMode::Manual(fps) = self.performance.fps_mode {
             self.performance.fps_mode = FpsMode::Manual(fps.clamp(24, 240));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn v24_config_sanitization() {
+    let mut config = AppConfig::default();
+    for (raw, dwell, scale, ratio, speed, expected_dwell) in [
+        (f32::NAN, 360, 1.0, 0.45, 420.0, 360),
+        (-1.0, 0, 0.90, 0.25, 100.0, 150),
+        (3000.0, 5000, 1.25, 1.0, 2000.0, 1000),
+    ] {
+        config.personalization.font_scale = raw;
+        config.display.hover_trigger_width_ratio = raw;
+        config.display.max_trigger_speed_px_s = raw;
+        config.display.browser_dwell_ms = dwell;
+        config.sanitize();
+        assert_eq!(config.personalization.font_scale, scale);
+        assert_eq!(config.display.hover_trigger_width_ratio, ratio);
+        assert_eq!(config.display.max_trigger_speed_px_s, speed);
+        assert_eq!(config.display.browser_dwell_ms, expected_dwell);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn v24_preferences_round_trip_through_toml() {
+    for preference in [
+        GpuPreference::Auto,
+        GpuPreference::LowPower,
+        GpuPreference::HighPerformance,
+        GpuPreference::AdapterLuid(0x0123_4567_89ab_cdef),
+        GpuPreference::AdapterLuid(0xfedc_ba98_7654_3210),
+    ] {
+        let mut config = AppConfig::default();
+        config.personalization.font_scale = 1.2;
+        config.personalization.bold_text = false;
+        config.performance.gpu_preference = preference;
+        config.performance.settings_renderer = SettingsRendererMode::SoftwareLight;
+        config.display.browser_smart_guard = false;
+        config.display.hover_trigger_width_ratio = 0.7;
+        config.display.browser_dwell_ms = 650;
+        config.display.max_trigger_speed_px_s = 730.0;
+        let encoded = toml::to_string(&config).unwrap();
+        assert_eq!(toml::from_str::<AppConfig>(&encoded).unwrap(), config);
     }
 }
 

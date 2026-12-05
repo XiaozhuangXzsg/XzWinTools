@@ -16,10 +16,12 @@ pub(crate) enum Icon {
     NetUp,
     NetDown,
     DiskDrive,
+    Check,
+    Mail,
 }
 
 pub(super) struct PanelIcons {
-    symbols: [ID2D1PathGeometry; 13],
+    symbols: [ID2D1PathGeometry; 15],
     expand: ID2D1PathGeometry,
     pointer: ID2D1PathGeometry,
     mute: ID2D1PathGeometry,
@@ -28,6 +30,77 @@ pub(super) struct PanelIcons {
     next: ID2D1PathGeometry,
     play: ID2D1PathGeometry,
     pause: ID2D1PathGeometry,
+}
+
+fn line(sink: &ID2D1GeometrySink, vertices: &[(f32, f32)], closed: bool) {
+    unsafe {
+        sink.BeginFigure(
+            point(vertices[0].0, vertices[0].1),
+            D2D1_FIGURE_BEGIN_FILLED,
+        );
+        for &(x, y) in &vertices[1..] {
+            sink.AddLine(point(x, y));
+        }
+        finish(sink, closed);
+    }
+}
+
+fn finish(sink: &ID2D1GeometrySink, closed: bool) {
+    unsafe {
+        sink.EndFigure(if closed {
+            D2D1_FIGURE_END_CLOSED
+        } else {
+            D2D1_FIGURE_END_OPEN
+        })
+    }
+}
+
+fn curve(sink: &ID2D1GeometrySink, first: (f32, f32), second: (f32, f32), end: (f32, f32)) {
+    unsafe {
+        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+            point1: point(first.0, first.1),
+            point2: point(second.0, second.1),
+            point3: point(end.0, end.1),
+        });
+    }
+}
+
+fn rounded(sink: &ID2D1GeometrySink, left: f32, top: f32, width: f32, height: f32, radius: f32) {
+    let right = left + width;
+    let bottom = top + height;
+    let tangent = radius * (1. - 0.552_284_8);
+    unsafe {
+        sink.BeginFigure(point(left + radius, top), D2D1_FIGURE_BEGIN_FILLED);
+        sink.AddLine(point(right - radius, top));
+        curve(
+            sink,
+            (right - tangent, top),
+            (right, top + tangent),
+            (right, top + radius),
+        );
+        sink.AddLine(point(right, bottom - radius));
+        curve(
+            sink,
+            (right, bottom - tangent),
+            (right - tangent, bottom),
+            (right - radius, bottom),
+        );
+        sink.AddLine(point(left + radius, bottom));
+        curve(
+            sink,
+            (left + tangent, bottom),
+            (left, bottom - tangent),
+            (left, bottom - radius),
+        );
+        sink.AddLine(point(left, top + radius));
+        curve(
+            sink,
+            (left, top + tangent),
+            (left + tangent, top),
+            (left + radius, top),
+        );
+        finish(sink, true);
+    }
 }
 
 impl PanelIcons {
@@ -39,189 +112,141 @@ impl PanelIcons {
             sink.Close()?;
             Ok::<_, Error>(geometry)
         };
-        let figure = |sink: &ID2D1GeometrySink, vertices: &[(f32, f32)], closed: bool| unsafe {
-            let (x, y) = vertices[0];
-            sink.BeginFigure(point(x, y), D2D1_FIGURE_BEGIN_FILLED);
-            for &(x, y) in &vertices[1..] {
-                sink.AddLine(point(x, y));
-            }
-            sink.EndFigure(if closed {
-                D2D1_FIGURE_END_CLOSED
-            } else {
-                D2D1_FIGURE_END_OPEN
-            });
-        };
-        let skip = |direction: f32| {
-            path(&|s| {
-                figure(
-                    s,
-                    &[
-                        (-6. * direction, -6.),
-                        (3. * direction, 0.),
-                        (-6. * direction, 6.),
-                    ],
-                    true,
-                );
-                figure(
-                    s,
-                    &[
-                        (4. * direction, -6.),
-                        (6. * direction, -6.),
-                        (6. * direction, 6.),
-                        (4. * direction, 6.),
-                    ],
-                    true,
-                );
-            })
-        };
         let outline = |lines: &[&[(f32, f32)]]| {
-            path(&|s| {
+            path(&|sink| {
                 for vertices in lines {
-                    figure(s, vertices, false);
+                    line(sink, vertices, false);
                 }
             })
         };
-        let arrow = |d: f32| {
+        let arrow = |direction: f32| {
             outline(&[
-                &[(0., 7. * d), (0., -7. * d)],
-                &[(-5., -2. * d), (0., -7. * d), (5., -2. * d)],
+                &[(0., 7. * direction), (0., -7. * direction)],
+                &[
+                    (-5., -2. * direction),
+                    (0., -7. * direction),
+                    (5., -2. * direction),
+                ],
             ])
         };
+        let triangle = |sink: &ID2D1GeometrySink, direction: f32, tip: f32| {
+            line(
+                sink,
+                &[
+                    (-5. * direction, -6.),
+                    (tip * direction, 0.),
+                    (-5. * direction, 6.),
+                ],
+                true,
+            );
+        };
+        let skip = |direction: f32| {
+            path(&|sink| {
+                triangle(sink, direction, 3.);
+                line(sink, &[(6. * direction, -6.), (6. * direction, 6.)], false);
+            })
+        };
         let mic = |muted| {
-            path(&|s| {
-                figure(
-                    s,
-                    &[
-                        (-3., -6.),
-                        (-2., -8.),
-                        (2., -8.),
-                        (3., -6.),
-                        (3., 0.),
-                        (2., 2.),
-                        (-2., 2.),
-                        (-3., 0.),
-                    ],
-                    true,
-                );
-                figure(
-                    s,
-                    &[
-                        (-6., -1.),
-                        (-6., 2.),
-                        (-3., 5.),
-                        (3., 5.),
-                        (6., 2.),
-                        (6., -1.),
-                    ],
-                    false,
-                );
-                figure(s, &[(0., 5.), (0., 8.)], false);
-                figure(s, &[(-3., 8.), (3., 8.)], false);
+            path(&|sink| unsafe {
+                rounded(sink, -3., -8., 6., 10., 3.);
+                sink.BeginFigure(point(-6., -1.), D2D1_FIGURE_BEGIN_FILLED);
+                curve(sink, (-6., 7.), (6., 7.), (6., -1.));
+                finish(sink, false);
+                line(sink, &[(0., 5.), (0., 8.)], false);
+                line(sink, &[(-3., 8.), (3., 8.)], false);
                 if muted {
-                    figure(s, &[(-8., -9.), (8., 8.)], false);
+                    line(sink, &[(-8., -9.), (8., 8.)], false);
                 }
             })
         };
         Ok(Self {
             symbols: [
-                outline(&[
-                    &[(-9., -1.), (0., -9.), (9., -1.)],
-                    &[
-                        (-7., -2.),
-                        (-7., 8.),
-                        (-2., 8.),
-                        (-2., 2.),
-                        (2., 2.),
-                        (2., 8.),
-                        (7., 8.),
-                        (7., -2.),
-                    ],
-                ])?,
-                outline(&[
-                    &[
-                        (-8., 4.),
-                        (-6., 1.),
-                        (-6., -3.),
-                        (-4., -7.),
-                        (0., -8.),
-                        (4., -7.),
-                        (6., -3.),
-                        (6., 1.),
-                        (8., 4.),
-                        (-8., 4.),
-                    ],
-                    &[(-2., 7.), (0., 8.), (2., 7.)],
-                ])?,
-                path(&|s| {
-                    figure(s, &[(-6., -6.), (6., -6.), (6., 6.), (-6., 6.)], true);
-                    figure(
-                        s,
-                        &[(-3., 0.), (-1., 0.), (0., -3.), (2., 3.), (3., 0.)],
-                        false,
-                    );
-                    for d in [-1., 1.] {
-                        for p in [-3., 3.] {
-                            figure(s, &[(p, 6. * d), (p, 9. * d)], false);
-                            figure(s, &[(6. * d, p), (9. * d, p)], false);
+                path(&|sink| unsafe {
+                    sink.BeginFigure(point(-8., -1.), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLine(point(-1.3, -7.));
+                    curve(sink, (-0.5, -7.7), (0.5, -7.7), (1.3, -7.));
+                    sink.AddLine(point(8., -1.));
+                    finish(sink, false);
+                    sink.BeginFigure(point(-6., -2.5), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLine(point(-6., 5.));
+                    curve(sink, (-6., 6.4), (-5.4, 7.), (-4., 7.));
+                    sink.AddLine(point(-2., 7.));
+                    sink.AddLine(point(-2., 3.));
+                    curve(sink, (-2., 0.4), (2., 0.4), (2., 3.));
+                    sink.AddLine(point(2., 7.));
+                    sink.AddLine(point(4., 7.));
+                    curve(sink, (5.4, 7.), (6., 6.4), (6., 5.));
+                    sink.AddLine(point(6., -2.5));
+                    finish(sink, false);
+                })?,
+                path(&|sink| unsafe {
+                    sink.BeginFigure(point(-7., 7.), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLine(point(-6., 3.5));
+                    curve(sink, (-7.2, 2.3), (-8., 0.8), (-8., -1.));
+                    curve(sink, (-8., -8.9), (8., -8.9), (8., -1.));
+                    curve(sink, (8., 4.), (3., 6.8), (-2.6, 5.));
+                    finish(sink, true);
+                })?,
+                outline(&[&[(-8., 4.), (-2., -2.), (2., 2.), (8., -4.)]])?,
+                path(&|sink| unsafe {
+                    rounded(sink, -3.5, -8.5, 7., 4., 1.5);
+                    sink.BeginFigure(point(3.5, -6.5), D2D1_FIGURE_BEGIN_FILLED);
+                    curve(sink, (6., -6.5), (6.5, -6.), (6.5, -4.5));
+                    sink.AddLine(point(6.5, 5.));
+                    curve(sink, (6.5, 6.5), (6., 7.), (4.5, 7.));
+                    sink.AddLine(point(-4.5, 7.));
+                    curve(sink, (-6., 7.), (-6.5, 6.5), (-6.5, 5.));
+                    sink.AddLine(point(-6.5, -4.5));
+                    curve(sink, (-6.5, -6.), (-6., -6.5), (-3.5, -6.5));
+                    finish(sink, false);
+                    line(sink, &[(-2.5, -0.5), (2.5, -0.5)], false);
+                    line(sink, &[(-2.5, 3.), (1., 3.)], false);
+                })?,
+                path(&|sink| {
+                    for left in [-7.5, 1.5] {
+                        for top in [-7.5, 1.5] {
+                            rounded(sink, left, top, 6., 6., 1.3);
                         }
                     }
                 })?,
-                outline(&[
-                    &[
-                        (-4., -6.),
-                        (-7., -6.),
-                        (-7., 8.),
-                        (7., 8.),
-                        (7., -6.),
-                        (4., -6.),
-                    ],
-                    &[(-4., -8.), (4., -8.), (4., -4.), (-4., -4.), (-4., -8.)],
-                    &[(-3., 0.), (3., 0.)],
-                    &[(-3., 4.), (2., 4.)],
-                ])?,
-                path(&|s| {
-                    for x in [-8., 2.] {
-                        for y in [-8., 2.] {
-                            figure(
-                                s,
-                                &[(x, y), (x + 6., y), (x + 6., y + 6.), (x, y + 6.)],
-                                true,
-                            );
-                        }
-                    }
+                path(&|sink| unsafe {
+                    sink.BeginFigure(point(1.5, -8.), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLine(point(8., -1.5));
+                    sink.AddLine(point(5., -1.));
+                    sink.AddLine(point(2., 2.));
+                    curve(sink, (2.5, 3.8), (2., 5.1), (1., 6.));
+                    sink.AddLine(point(-6., -1.));
+                    curve(sink, (-5.1, -2.), (-3.8, -2.5), (-2., -2.));
+                    sink.AddLine(point(1., -5.));
+                    finish(sink, true);
+                    line(sink, &[(-2.5, 2.5), (-8., 8.)], false);
                 })?,
-                outline(&[
-                    &[
-                        (-2., -9.),
-                        (7., 0.),
-                        (4., 1.),
-                        (1., 0.),
-                        (-1., 5.),
-                        (-7., -1.),
-                        (-2., -3.),
-                        (-3., -6.),
-                        (-2., -9.),
-                    ],
-                    &[(-4., 2.), (-9., 8.)],
-                ])?,
-                path(&|s| {
-                    let teeth: [(f32, f32); 32] = std::array::from_fn(|i| {
-                        let angle = i as f32 * std::f32::consts::TAU / 32.;
-                        let r = if matches!(i % 4, 1 | 2) { 8.5 } else { 6.6 };
-                        (r * angle.cos(), r * angle.sin())
-                    });
-                    figure(s, &teeth, true);
-                    let center: [(f32, f32); 12] = std::array::from_fn(|i| {
-                        let a = i as f32 * std::f32::consts::TAU / 12.;
-                        (2.7 * a.cos(), 2.7 * a.sin())
-                    });
-                    figure(s, &center, true);
+                path(&|sink| unsafe {
+                    let step = std::f32::consts::TAU / 16.;
+                    let position = |index: usize| {
+                        let (sin, cos) = (index as f32 * step).sin_cos();
+                        let radius = if index.is_multiple_of(2) { 8.2 } else { 6.5 };
+                        (radius * cos, radius * sin, sin, cos)
+                    };
+                    sink.BeginFigure(point(8.2, 0.), D2D1_FIGURE_BEGIN_FILLED);
+                    for index in 0..16 {
+                        let (x, y, sin, cos) = position(index);
+                        let (next_x, next_y, next_sin, next_cos) = position(index + 1);
+                        curve(
+                            sink,
+                            (x - sin * 1.1, y + cos * 1.1),
+                            (next_x + next_sin * 1.1, next_y - next_cos * 1.1),
+                            (next_x, next_y),
+                        );
+                    }
+                    finish(sink, true);
+                    rounded(sink, -2.6, -2.6, 5.2, 5.2, 2.6);
                 })?,
                 mic(false)?,
                 mic(true)?,
-                path(&|s| {
-                    figure(
-                        s,
+                path(&|sink| {
+                    line(
+                        sink,
                         &[
                             (1., -9.),
                             (-6., 1.),
@@ -235,48 +260,44 @@ impl PanelIcons {
                 })?,
                 arrow(1.)?,
                 arrow(-1.)?,
-                outline(&[
-                    &[
-                        (-8., 0.),
-                        (-5., -5.),
-                        (5., -5.),
-                        (8., 0.),
-                        (8., 5.),
-                        (-8., 5.),
-                        (-8., 0.),
-                        (8., 0.),
-                    ],
-                    &[(3., 2.5), (5., 2.5)],
-                ])?,
+                path(&|sink| {
+                    rounded(sink, -8., -1., 16., 6., 1.7);
+                    line(sink, &[(-7.7, 0.), (-5., -5.), (5., -5.), (7.7, 0.)], false);
+                    line(sink, &[(3., 2.), (5., 2.)], false);
+                })?,
+                outline(&[&[(-7., 0.), (-2., 5.), (7., -5.)]])?,
+                path(&|sink| {
+                    rounded(sink, -8., -6., 16., 12., 2.);
+                    line(sink, &[(-7.5, -4.), (0., 1.), (7.5, -4.)], false);
+                })?,
             ],
-            expand: path(&|s| {
+            expand: path(&|sink| {
                 for (x, y) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
-                    figure(
-                        s,
+                    line(
+                        sink,
                         &[(3. * x, 8. * y), (8. * x, 8. * y), (8. * x, 3. * y)],
                         false,
                     );
-                    figure(s, &[(8. * x, 8. * y), (3. * x, 3. * y)], false);
                 }
             })?,
-            pointer: path(&|s| {
-                figure(
-                    s,
+            pointer: path(&|sink| {
+                line(
+                    sink,
                     &[
-                        (-6., -9.),
-                        (8., 1.),
+                        (-6., -8.),
+                        (7., 1.),
                         (2., 2.),
-                        (5., 8.),
-                        (2., 9.),
+                        (4., 7.),
+                        (1., 8.),
                         (-1., 3.),
-                        (-5., 7.),
+                        (-5., 6.),
                     ],
                     true,
                 )
             })?,
-            mute: path(&|s| {
-                figure(
-                    s,
+            mute: path(&|sink| {
+                line(
+                    sink,
                     &[
                         (-8., -3.),
                         (-5., -3.),
@@ -287,32 +308,20 @@ impl PanelIcons {
                     ],
                     true,
                 );
-                figure(s, &[(4., -3.), (6., 0.), (5., 2.)], false);
-                figure(s, &[(-7., -9.), (8., 8.)], false);
+                line(sink, &[(3.5, -2.5), (8.5, 2.5)], false);
+                line(sink, &[(8.5, -2.5), (3.5, 2.5)], false);
             })?,
-            moon: path(&|s| unsafe {
-                s.BeginFigure(point(0., -9.), D2D1_FIGURE_BEGIN_FILLED);
-                for (a, b, c) in [
-                    ((-12., -7.), (-11., 9.), (1., 9.)),
-                    ((5., 9.), (8., 7.), (9., 4.)),
-                    ((0., 7.), (-6., -2.), (0., -9.)),
-                ] {
-                    s.AddBezier(&D2D1_BEZIER_SEGMENT {
-                        point1: point(a.0, a.1),
-                        point2: point(b.0, b.1),
-                        point3: point(c.0, c.1),
-                    });
-                }
-                s.EndFigure(D2D1_FIGURE_END_CLOSED);
+            moon: path(&|sink| unsafe {
+                sink.BeginFigure(point(0., -8.), D2D1_FIGURE_BEGIN_FILLED);
+                curve(sink, (-10., -7.), (-10., 8.), (1., 8.));
+                curve(sink, (4., 8.), (7., 6.), (8., 3.));
+                curve(sink, (0., 6.), (-5., -2.), (0., -8.));
+                finish(sink, true);
             })?,
             previous: skip(-1.)?,
             next: skip(1.)?,
-            play: path(&|s| figure(s, &[(-5., -8.), (8., 0.), (-5., 8.)], true))?,
-            pause: path(&|s| {
-                for x in [-6., 2.] {
-                    figure(s, &[(x, -7.), (x + 4., -7.), (x + 4., 7.), (x, 7.)], true);
-                }
-            })?,
+            play: path(&|sink| triangle(sink, 1., 7.))?,
+            pause: outline(&[&[(-3., -6.), (-3., 6.)], &[(3., -6.), (3., 6.)]])?,
         })
     }
 }
@@ -325,7 +334,7 @@ impl Graphics {
             QuickTileKind::Mute => &self.icons.mute,
             QuickTileKind::FocusMode => &self.icons.moon,
         };
-        self.draw_icon(path, (x, y), scale, ink, kind == QuickTileKind::FocusMode);
+        self.draw_icon(path, (x, y), scale, ink, false);
     }
 
     pub fn playback_icon(
@@ -343,7 +352,7 @@ impl Graphics {
             _ if playing => &self.icons.pause,
             _ => &self.icons.play,
         };
-        self.draw_icon(path, (x, y), scale, ink, true);
+        self.draw_icon(path, (x, y), scale, ink, false);
     }
 
     pub(crate) fn symbol(&self, icon: Icon, x: f32, y: f32, scale: f32, ink: D2D1_COLOR_F) {
@@ -405,7 +414,8 @@ impl Graphics {
             if filled {
                 self.ctx.FillGeometry(path, &self.brush, None);
             } else {
-                self.ctx.DrawGeometry(path, &self.brush, 1.65, None);
+                self.ctx
+                    .DrawGeometry(path, &self.brush, 1.55, Some(&self.round_stroke));
             }
             self.ctx.SetTransform(&prev);
         }

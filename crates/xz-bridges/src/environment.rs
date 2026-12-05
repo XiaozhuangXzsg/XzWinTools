@@ -1,6 +1,63 @@
 #[cfg(windows)]
 pub use native::*;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GpuAdapterInfo {
+    pub name: String,
+    pub luid: u64,
+    pub dedicated_vram_mb: u64,
+    pub vendor_id: u32,
+    pub is_integrated: bool,
+}
+
+#[cfg(not(windows))]
+pub fn enumerate_gpu_adapters() -> Vec<GpuAdapterInfo> {
+    Vec::new()
+}
+
+#[cfg(not(windows))]
+pub fn is_foreground_maximized_browser() -> bool {
+    false
+}
+
+#[cfg(any(windows, test))]
+fn pack_luid(high: i32, low: u32) -> u64 {
+    (u64::from(high as u32) << 32) | u64::from(low)
+}
+
+#[cfg(any(windows, test))]
+fn is_integrated_heuristic(
+    luid: u64,
+    min_power_luid: Option<u64>,
+    vram_mb: u64,
+    vendor_id: u32,
+) -> bool {
+    Some(luid) == min_power_luid || (vram_mb <= 1024 && matches!(vendor_id, 0x1002 | 0x8086))
+}
+
+#[cfg(any(windows, test))]
+fn is_known_browser_exe(path_or_name: &str) -> bool {
+    let name = path_or_name.rsplit(['\\', '/']).next().unwrap_or_default();
+    [
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "arc.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "zen.exe",
+        "floorp.exe",
+        "waterfox.exe",
+        "360chrome.exe",
+        "360se.exe",
+        "qqbrowser.exe",
+        "sogouexplorer.exe",
+    ]
+    .iter()
+    .any(|browser| name.eq_ignore_ascii_case(browser))
+}
+
 #[cfg(not(windows))]
 pub fn is_fullscreen_active() -> bool {
     false
@@ -75,7 +132,7 @@ mod native {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use windows::{
-        core::{w, PCWSTR},
+        core::{w, Interface, PCWSTR, PWSTR},
         Win32::{
             Foundation::{
                 CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
@@ -85,6 +142,11 @@ mod native {
                 Dwm::{
                     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS,
                     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                },
+                Dxgi::{
+                    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIFactory6,
+                    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
                 },
                 Gdi::{
                     EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW,
@@ -98,13 +160,17 @@ mod native {
                     RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
                     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ,
                 },
-                Threading::{GetCurrentProcess, GetCurrentProcessId},
+                Threading::{
+                    GetCurrentProcess, GetCurrentProcessId, OpenProcess,
+                    QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                },
             },
             UI::{
                 Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN},
                 WindowsAndMessaging::{
                     FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect,
-                    GetWindowThreadProcessId, PostMessageW, RegisterWindowMessageW,
+                    GetWindowThreadProcessId, IsZoomed, PostMessageW, RegisterWindowMessageW,
                     SetForegroundWindow, ShowWindow, HWND_BROADCAST, SW_RESTORE,
                 },
             },
@@ -119,6 +185,22 @@ mod native {
             initial_owner: BOOL,
             name: PCWSTR,
         ) -> HANDLE;
+    }
+
+    #[repr(C)]
+    struct Margins {
+        left: i32,
+        right: i32,
+        top: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmExtendFrameIntoClientArea(
+            window: HWND,
+            margins: *const Margins,
+        ) -> windows::core::HRESULT;
     }
 
     pub struct SingleInstanceGuard {
@@ -164,6 +246,7 @@ mod native {
             return;
         };
         for (attribute, value) in [
+            (DWMWA_WINDOW_CORNER_PREFERENCE, 2i32),
             (DWMWA_USE_IMMERSIVE_DARK_MODE, 1i32),
             (DWMWA_SYSTEMBACKDROP_TYPE, if mica { 2i32 } else { 1i32 }),
         ] {
@@ -175,6 +258,131 @@ mod native {
                     size_of::<i32>() as u32,
                 )
             };
+        }
+        let _ = unsafe {
+            DwmExtendFrameIntoClientArea(
+                hwnd,
+                &Margins {
+                    left: 1,
+                    right: 1,
+                    top: 1,
+                    bottom: 1,
+                },
+            )
+        };
+    }
+
+    pub fn enumerate_gpu_adapters() -> Vec<GpuAdapterInfo> {
+        unsafe {
+            let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+                return Vec::new();
+            };
+            let min_power_luid = factory
+                .cast::<IDXGIFactory6>()
+                .ok()
+                .and_then(|factory| {
+                    factory
+                        .EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                            0,
+                            DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                        )
+                        .ok()
+                })
+                .and_then(|adapter| adapter.GetDesc1().ok())
+                .map(|desc| pack_luid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart));
+            let mut adapters = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for adapter in (0..).map_while(|index| factory.EnumAdapters1(index).ok()) {
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+                let name = String::from_utf16_lossy(
+                    desc.Description
+                        .split(|&unit| unit == 0)
+                        .next()
+                        .unwrap_or_default(),
+                );
+                let name = name.trim();
+                let luid = pack_luid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
+                if name.is_empty() || !seen.insert(luid) {
+                    continue;
+                }
+                let dedicated_vram_mb = (desc.DedicatedVideoMemory / (1024 * 1024)) as u64;
+                adapters.push(GpuAdapterInfo {
+                    name: name.to_owned(),
+                    luid,
+                    dedicated_vram_mb,
+                    vendor_id: desc.VendorId,
+                    is_integrated: is_integrated_heuristic(
+                        luid,
+                        min_power_luid,
+                        dedicated_vram_mb,
+                        desc.VendorId,
+                    ),
+                });
+            }
+            adapters.sort_by_key(|adapter| {
+                (
+                    !adapter.is_integrated,
+                    std::cmp::Reverse(adapter.dedicated_vram_mb),
+                    adapter.luid,
+                )
+            });
+            adapters
+        }
+    }
+
+    pub fn is_foreground_maximized_browser() -> bool {
+        unsafe {
+            let window = GetForegroundWindow();
+            if window.is_invalid() {
+                return false;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            if pid == 0 || pid == GetCurrentProcessId() {
+                return false;
+            }
+            if !IsZoomed(window).as_bool() {
+                let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                let mut rect = RECT::default();
+                if !GetMonitorInfoW(monitor, &mut info).as_bool()
+                    || (DwmGetWindowAttribute(
+                        window,
+                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                        (&raw mut rect).cast(),
+                        size_of::<RECT>() as u32,
+                    )
+                    .is_err()
+                        && GetWindowRect(window, &mut rect).is_err())
+                    || rect.top > info.rcMonitor.top + 4
+                    || rect.right - rect.left
+                        < (info.rcMonitor.right - info.rcMonitor.left) * 9 / 10
+                {
+                    return false;
+                }
+            }
+            let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return false;
+            };
+            let mut path = vec![0u16; 32768];
+            let mut length = path.len() as u32;
+            let result = QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(path.as_mut_ptr()),
+                &mut length,
+            );
+            let _ = CloseHandle(process);
+            result.is_ok()
+                && is_known_browser_exe(&String::from_utf16_lossy(&path[..length as usize]))
         }
     }
 
@@ -330,6 +538,55 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_known_browser_filenames_only() {
+        for name in [
+            "chrome",
+            "msedge",
+            "firefox",
+            "brave",
+            "arc",
+            "opera",
+            "vivaldi",
+            "zen",
+            "floorp",
+            "waterfox",
+            "360chrome",
+            "360se",
+            "qqbrowser",
+            "sogouexplorer",
+        ] {
+            assert!(is_known_browser_exe(&format!("{name}.exe")));
+        }
+        assert!(is_known_browser_exe(r"C:\Program Files\Browser\CHROME.EXE"));
+        assert!(is_known_browser_exe("C:/Browser/MSedge.EXE"));
+        for name in [
+            "",
+            "chrome",
+            "notchrome.exe",
+            "chrome.exe.bak",
+            "chrome.exe/helper.exe",
+        ] {
+            assert!(!is_known_browser_exe(name));
+        }
+    }
+
+    #[test]
+    fn packs_luid_parts_without_losing_bits() {
+        assert_eq!(pack_luid(0, 9), 9);
+        assert_eq!(pack_luid(0x1234_5678, 0x90ab_cdef), 0x1234_5678_90ab_cdef);
+        assert_eq!(pack_luid(-1, 0x1234), 0xffff_ffff_0000_1234);
+    }
+
+    #[test]
+    fn integrated_heuristic_prefers_dxgi_then_checks_vendor_and_vram() {
+        assert!(is_integrated_heuristic(1, Some(1), 8192, 0x10de));
+        assert!(is_integrated_heuristic(1, None, 1024, 0x8086));
+        assert!(is_integrated_heuristic(1, Some(2), 512, 0x1002));
+        assert!(!is_integrated_heuristic(1, None, 1025, 0x1002));
+        assert!(!is_integrated_heuristic(1, Some(2), 512, 0x10de));
+    }
 
     #[test]
     fn parses_battery_presence_percentage_and_charging() {
