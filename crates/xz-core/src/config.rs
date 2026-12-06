@@ -1,3 +1,4 @@
+use crate::clock::ClockModuleConfig;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -64,6 +65,38 @@ pub enum HomeModuleKind {
     Media,
     ClockTelemetry,
     QuickTiles,
+    SystemRings,
+    Pomodoro,
+    Notes,
+}
+
+impl HomeModuleKind {
+    pub const ALL: [Self; 6] = [
+        Self::Media,
+        Self::ClockTelemetry,
+        Self::QuickTiles,
+        Self::SystemRings,
+        Self::Pomodoro,
+        Self::Notes,
+    ];
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModuleSizeTier {
+    #[default]
+    Auto,
+    Compact,
+    Standard,
+    Wide,
+}
+
+fn default_module_weight() -> f32 {
+    1.
+}
+
+pub fn clamp_module_weight(weight: f32) -> f32 {
+    clamp_or_default(weight, 0.6, 2.8, default_module_weight())
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -115,17 +148,23 @@ impl PeekModuleKind {
                     | Self::Memory
                     | Self::Network
             ),
+            size_tier: ModuleSizeTier::Auto,
+            width_weight: default_module_weight(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PeekModuleItem {
     pub kind: PeekModuleKind,
     pub enabled: bool,
+    #[serde(default)]
+    pub size_tier: ModuleSizeTier,
+    #[serde(default = "default_module_weight")]
+    pub width_weight: f32,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct PeekBarConfig {
     pub items: Vec<PeekModuleItem>,
@@ -144,19 +183,19 @@ impl Default for PeekBarConfig {
 impl PeekBarConfig {
     pub fn sanitize(&mut self) {
         let mut missing = PeekModuleKind::ALL.map(Some);
-        self.items.retain(|item| {
+        self.items.retain_mut(|item| {
             let Some(slot) = missing.iter_mut().find(|slot| **slot == Some(item.kind)) else {
                 return false;
             };
             *slot = None;
+            item.width_weight = clamp_module_weight(item.width_weight);
             true
         });
-        self.items.extend(
-            missing
-                .into_iter()
-                .flatten()
-                .map(PeekModuleKind::default_item),
-        );
+        self.items
+            .extend(missing.into_iter().flatten().map(|kind| PeekModuleItem {
+                enabled: false,
+                ..kind.default_item()
+            }));
     }
 }
 
@@ -169,21 +208,42 @@ pub enum QuickTileKind {
     FocusMode,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct HomeModuleItem {
+    pub kind: HomeModuleKind,
+    pub enabled: bool,
+    #[serde(default)]
+    pub size_tier: ModuleSizeTier,
+    #[serde(default = "default_module_weight")]
+    pub width_weight: f32,
+}
+
+impl HomeModuleItem {
+    fn new(kind: HomeModuleKind, enabled: bool) -> Self {
+        Self {
+            kind,
+            enabled,
+            size_tier: ModuleSizeTier::Auto,
+            width_weight: default_module_weight(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct HomeLayoutConfig {
+    #[serde(default = "default_home_columns")]
     pub columns: [HomeModuleKind; 3],
+    #[serde(default)]
+    pub modules: Vec<HomeModuleItem>,
     pub quick_tiles: [QuickTileKind; 4],
 }
 
 impl Default for HomeLayoutConfig {
     fn default() -> Self {
         Self {
-            columns: [
-                HomeModuleKind::Media,
-                HomeModuleKind::ClockTelemetry,
-                HomeModuleKind::QuickTiles,
-            ],
+            columns: default_home_columns(),
+            modules: Vec::new(),
             quick_tiles: [
                 QuickTileKind::HoverExpand,
                 QuickTileKind::ClickThrough,
@@ -194,11 +254,48 @@ impl Default for HomeLayoutConfig {
     }
 }
 
+fn default_home_columns() -> [HomeModuleKind; 3] {
+    [
+        HomeModuleKind::Media,
+        HomeModuleKind::ClockTelemetry,
+        HomeModuleKind::QuickTiles,
+    ]
+}
+
 impl HomeLayoutConfig {
     pub fn sanitize(&mut self) {
         let defaults = Self::default();
         fill_duplicate_slots(&mut self.columns, defaults.columns);
         fill_duplicate_slots(&mut self.quick_tiles, defaults.quick_tiles);
+        if self.modules.is_empty() {
+            self.modules
+                .extend(self.columns.map(|kind| HomeModuleItem::new(kind, true)));
+        }
+
+        let mut missing = HomeModuleKind::ALL.map(Some);
+        self.modules.retain_mut(|item| {
+            let Some(slot) = missing.iter_mut().find(|slot| **slot == Some(item.kind)) else {
+                return false;
+            };
+            *slot = None;
+            item.width_weight = clamp_module_weight(item.width_weight);
+            true
+        });
+        self.modules.extend(
+            missing
+                .into_iter()
+                .flatten()
+                .map(|kind| HomeModuleItem::new(kind, false)),
+        );
+        if !self.modules.iter().any(|item| item.enabled) {
+            if let Some(media) = self
+                .modules
+                .iter_mut()
+                .find(|item| item.kind == HomeModuleKind::Media)
+            {
+                media.enabled = true;
+            }
+        }
     }
 }
 
@@ -336,6 +433,8 @@ pub struct PersonalizationConfig {
     pub home_layout: HomeLayoutConfig,
     #[serde(default)]
     pub peek_bar: PeekBarConfig,
+    #[serde(default)]
+    pub clock: ClockModuleConfig,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -425,6 +524,7 @@ impl Default for PersonalizationConfig {
             settings_ui_theme: SettingsUiTheme::default(),
             home_layout: HomeLayoutConfig::default(),
             peek_bar: PeekBarConfig::default(),
+            clock: ClockModuleConfig::default(),
         }
     }
 }
@@ -574,6 +674,15 @@ impl WidgetTheme {
     }
 }
 
+pub const DEFAULT_IDLE_CLEANER: (f32, f32) = (116., 46.);
+
+pub fn clamp_widget_size(width: f32, height: f32) -> (f32, f32) {
+    (
+        clamp_or_default(width, 76., 360., DEFAULT_IDLE_CLEANER.0),
+        clamp_or_default(height, 38., 220., DEFAULT_IDLE_CLEANER.1),
+    )
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct WidgetInstanceConfig {
@@ -584,6 +693,10 @@ pub struct WidgetInstanceConfig {
     pub always_on_top: bool,
     pub theme: WidgetTheme,
     pub opacity: f32,
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
 }
 
 impl Default for WidgetInstanceConfig {
@@ -596,6 +709,8 @@ impl Default for WidgetInstanceConfig {
             always_on_top: true,
             theme: WidgetTheme::default(),
             opacity: 0.84,
+            width: None,
+            height: None,
         }
     }
 }
@@ -603,6 +718,12 @@ impl Default for WidgetInstanceConfig {
 impl WidgetInstanceConfig {
     pub fn sanitize(&mut self) {
         self.opacity = clamp_or_default(self.opacity, 0.45, 0.98, 0.84);
+        self.width = self
+            .width
+            .map(|w| clamp_widget_size(w, DEFAULT_IDLE_CLEANER.1).0);
+        self.height = self
+            .height
+            .map(|h| clamp_widget_size(DEFAULT_IDLE_CLEANER.0, h).1);
     }
 }
 
@@ -711,6 +832,7 @@ impl AppConfig {
         );
         p.home_layout.sanitize();
         p.peek_bar.sanitize();
+        p.clock.sanitize();
 
         if let FpsMode::Manual(fps) = self.performance.fps_mode {
             self.performance.fps_mode = FpsMode::Manual(fps.clamp(24, 240));
@@ -1623,10 +1745,12 @@ mod tests {
         let clock = PeekModuleItem {
             kind: Clock,
             enabled: true,
+            ..Clock.default_item()
         };
         let cpu = PeekModuleItem {
             kind: Cpu,
             enabled: false,
+            ..Cpu.default_item()
         };
         let mut config = AppConfig::default();
         config.personalization.peek_bar.items = vec![clock, cpu, Cpu.default_item()];
@@ -1636,7 +1760,11 @@ mod tests {
             PeekBarConfig::default()
                 .items
                 .into_iter()
-                .filter(|item| !matches!(item.kind, Clock | Cpu)),
+                .filter(|item| !matches!(item.kind, Clock | Cpu))
+                .map(|item| PeekModuleItem {
+                    enabled: false,
+                    ..item
+                }),
         );
         assert_eq!(config.personalization.peek_bar.items, expected);
         config.sanitize();
@@ -1683,6 +1811,7 @@ mod tests {
             config.personalization.home_layout = HomeLayoutConfig {
                 columns,
                 quick_tiles,
+                ..Default::default()
             };
             let raw = toml::to_string(&config).unwrap();
             assert!(raw.contains(&format!("settings_ui_theme = \"{name}\"")));
@@ -1736,12 +1865,15 @@ mod tests {
         config.personalization.home_layout = HomeLayoutConfig {
             columns: [ClockTelemetry, ClockTelemetry, Media],
             quick_tiles: [FocusMode, FocusMode, FocusMode, HoverExpand],
+            ..Default::default()
         };
         config.sanitize();
-        let expected = HomeLayoutConfig {
+        let mut expected = HomeLayoutConfig {
             columns: [ClockTelemetry, QuickTiles, Media],
             quick_tiles: [FocusMode, ClickThrough, Mute, HoverExpand],
+            ..Default::default()
         };
+        expected.sanitize();
         assert_eq!(config.personalization.home_layout, expected);
         config.personalization.home_layout.sanitize();
         assert_eq!(config.personalization.home_layout, expected);
@@ -1786,5 +1918,91 @@ mod tests {
             [p.dormant_width, p.hover_width, p.expanded_width],
             [560.0; 3]
         );
+    }
+}
+
+#[cfg(test)]
+mod v31_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_layout_migrates_with_the_original_enabled_order() {
+        let mut cfg: AppConfig = toml::from_str(
+            r#"
+[personalization.home_layout]
+columns = ["quick-tiles", "media", "clock-telemetry"]
+[[personalization.peek_bar.items]]
+kind = "clock"
+enabled = true
+"#,
+        )
+        .unwrap();
+        cfg.sanitize();
+        let p = &cfg.personalization;
+        assert_eq!(p.clock, crate::ClockModuleConfig::default());
+        assert_eq!(
+            p.home_layout
+                .modules
+                .iter()
+                .filter(|item| item.enabled)
+                .map(|item| item.kind)
+                .collect::<Vec<_>>(),
+            [
+                HomeModuleKind::QuickTiles,
+                HomeModuleKind::Media,
+                HomeModuleKind::ClockTelemetry
+            ]
+        );
+        assert_eq!(
+            p.peek_bar.items.iter().filter(|item| item.enabled).count(),
+            1
+        );
+        assert_eq!(p.peek_bar.items[0].size_tier, ModuleSizeTier::Auto);
+        assert_eq!(p.peek_bar.items[0].width_weight, 1.);
+        assert_eq!(
+            toml::from_str::<AppConfig>(&toml::to_string(&cfg).unwrap()).unwrap(),
+            cfg
+        );
+    }
+
+    #[test]
+    fn sanitization_recovers_disabled_drawer_entries_and_clamps_sizes() {
+        let mut cfg: AppConfig = toml::from_str(
+            r#"
+[[personalization.home_layout.modules]]
+kind = "notes"
+enabled = false
+width_weight = 10.0
+[[personalization.home_layout.modules]]
+kind = "notes"
+enabled = true
+[[personalization.peek_bar.items]]
+kind = "cpu"
+enabled = false
+width_weight = -2.0
+"#,
+        )
+        .unwrap();
+        cfg.sanitize();
+        let p = &cfg.personalization;
+        assert_eq!(p.home_layout.modules.len(), 6);
+        assert_eq!(p.home_layout.modules[0].width_weight, 2.8);
+        assert_eq!(
+            p.home_layout
+                .modules
+                .iter()
+                .filter(|item| item.enabled)
+                .map(|item| item.kind)
+                .collect::<Vec<_>>(),
+            [HomeModuleKind::Media]
+        );
+        assert_eq!(p.peek_bar.items.len(), 14);
+        assert_eq!(p.peek_bar.items[0].width_weight, 0.6);
+        let mut legacy: WidgetInstanceConfig = toml::from_str("plugin_id = 'cleaner'").unwrap();
+        assert_eq!((legacy.width, legacy.height), (None, None));
+        legacy.width = Some(900.);
+        legacy.height = Some(12.);
+        legacy.sanitize();
+        assert_eq!((legacy.width, legacy.height), (Some(360.), Some(38.)));
     }
 }

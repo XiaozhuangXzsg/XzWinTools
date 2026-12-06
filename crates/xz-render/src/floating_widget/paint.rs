@@ -1,4 +1,4 @@
-use super::{Action, Hit, Widget, HEADER, ROW};
+use super::{Action, Hit, Widget, HEADER, MENU_RADIUS, ROW};
 use crate::{
     dcomp::{color, d2rect, linear, point, rounded, stops, Font, Graphics, Icon},
     geometry::Rect,
@@ -8,7 +8,7 @@ use windows::{
     core::{Interface, Result},
     Win32::Graphics::Direct2D::{Common::*, *},
 };
-use xz_core::{TextRole, UiNode, WidgetTheme};
+use xz_core::{TextRole, UiNode, WidgetInstanceConfig, WidgetTheme};
 
 use super::cleaner::{Cleaner, Operation};
 
@@ -34,7 +34,7 @@ fn fade(color: D2D1_COLOR_F, alpha: f32) -> D2D1_COLOR_F {
 }
 
 impl ThemeColors {
-    pub(super) fn from_theme(theme: WidgetTheme) -> Self {
+    fn from_theme(theme: WidgetTheme) -> Self {
         let (surface, upper, ink, muted, accent, chip, chip_ink, warn, split) = match theme {
             WidgetTheme::LiquidGlassDark => (
                 0x11202A, 0x334855, 0xF1F8F8, 0xAEC2CC, 0x95E2CB, 0xA3E5CB, 0x122D27, 0xFFCD84, 0.,
@@ -71,6 +71,25 @@ impl ThemeColors {
             warn: color(warn, 1.),
             split,
         }
+    }
+
+    pub(super) fn for_widget(theme: WidgetTheme, cleaner: bool) -> Self {
+        let mut colors = Self::from_theme(theme);
+        if cleaner {
+            let (top, bottom, ink) = match theme {
+                WidgetTheme::LiquidGlassDark => (0x191E2A, 0x10131A, 0xDEE4F9),
+                WidgetTheme::LiquidGlassLight => (0xEBEEF6, 0xC9D1E1, 0x273343),
+                WidgetTheme::ObsidianMinimal => (0x172C3B, 0x101922, 0xDDEDFB),
+                WidgetTheme::PureBlackGlass => (0x10221E, 0x000000, 0xD8F3E9),
+                WidgetTheme::FrostedSplit => (0x2D2518, 0x191610, 0xF5E8D2),
+            };
+            colors.top = color(top, 1.);
+            colors.bottom = color(bottom, 1.);
+            colors.ink = color(ink, 1.);
+            colors.muted = color(ink, 0.64);
+            colors.rim.a = 0.54;
+        }
+        colors
     }
 
     pub(super) fn mix(self, next: Self, t: f32) -> Self {
@@ -132,7 +151,7 @@ impl Painter {
         let ctx = &graphics.ctx;
         let ice = color(0xCEF3F8, 0.13);
         let rim = linear(ctx, color(0xDCEEF5, 0.45), color(0xDCEEF5, 0.))?;
-        let peak = color(0xD0F0FB, 0.21);
+        let peak = color(0x81EAC4, 0.28);
         let nodal_light = unsafe {
             ctx.CreateRadialGradientBrush(
                 &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
@@ -229,10 +248,35 @@ impl Painter {
             rim.SetOpacity(theme.rim.a);
             rim.SetStartPoint(point(0., 0.));
             rim.SetEndPoint(point(0., (layout.height * 0.45).min(44.)));
-            g.ctx.DrawRoundedRectangle(&shell, &*rim, 1.4, None);
+            let inset = Rect::xywh(0.48, 0.48, layout.width - 0.96, layout.height - 0.96);
+            g.ctx.DrawRoundedRectangle(
+                &rounded(inset, (layout.radius - 0.48).max(0.)),
+                &*rim,
+                0.85,
+                None,
+            );
         }
 
         g.mask(&mask, 1.);
+        if let Some(cleaner) = &widget.cleaner {
+            let phase = cleaner.phase(now);
+            if cleaner.showing_readout() && phase < 1. {
+                let x = -100. + (layout.width + 110.) * phase;
+                unsafe {
+                    sweep.SetStartPoint(point(x - 45., 0.));
+                    sweep.SetEndPoint(point(x + 50., layout.height * 0.48));
+                    sweep.SetOpacity(if cleaner.cleaning() || cleaner.success() {
+                        1.
+                    } else {
+                        0.
+                    });
+                    g.ctx.FillRectangle(&d2rect(bounds), &*sweep);
+                }
+            }
+            draw_pill(g, layout, widget, cleaner, theme, now)?;
+            g.pop();
+            return g.present();
+        }
         if theme.split > 0. && layout.height > HEADER {
             g.rounded(
                 Rect::xywh(7., HEADER, layout.width - 14., layout.height - HEADER - 6.),
@@ -245,32 +289,6 @@ impl Painter {
                 nodal_light.SetCenter(point(x, y));
                 nodal_light.SetOpacity(widget.hover.value.clamp(0., 1.));
                 g.ctx.FillRectangle(&d2rect(bounds), &*nodal_light);
-            }
-        }
-        if let Some(cleaner) = &widget.cleaner {
-            if cleaner.cleaning() {
-                let x = -130. + (layout.width + 240.) * cleaner.phase(now);
-                unsafe {
-                    sweep.SetStartPoint(point(x, 0.));
-                    sweep.SetEndPoint(point(x + 95., 72.));
-                    g.ctx.FillRectangle(&d2rect(bounds), &*sweep);
-                }
-            }
-            let pulse = cleaner.pulse(now);
-            if pulse > 0. {
-                for (offset, amount) in [(1., 0.48), (3., 0.25), (6., 0.12), (10., 0.05)] {
-                    g.border(
-                        Rect::xywh(
-                            offset,
-                            offset,
-                            layout.width - 2. * offset,
-                            layout.height - 2. * offset,
-                        ),
-                        (layout.radius - offset).max(4.),
-                        color(0x6DE5B2, pulse * amount),
-                        false,
-                    );
-                }
             }
         }
 
@@ -289,7 +307,6 @@ impl Painter {
                 layout,
                 &widget.plugin.manifest.name,
                 &widget.plugin.badge_text,
-                widget.cleaner.as_ref(),
             );
             g.pop();
         }
@@ -301,16 +318,12 @@ impl Painter {
                 &widget.plugin.manifest.name,
                 widget.config.always_on_top,
             );
-            if let Some(cleaner) = &widget.cleaner {
-                ui.cleaner(layout, cleaner, widget.status.as_deref());
-            } else {
-                ui.plugin(
-                    layout,
-                    &widget.plugin,
-                    widget.scroll,
-                    widget.status.as_deref(),
-                );
-            }
+            ui.plugin(
+                layout,
+                &widget.plugin,
+                widget.scroll,
+                widget.status.as_deref(),
+            );
             g.pop();
         }
         g.pop();
@@ -456,160 +469,31 @@ impl Content<'_> {
         );
     }
 
-    fn compact(&mut self, layout: &Layout, title: &str, badge: &str, cleaner: Option<&Cleaner>) {
+    fn compact(&mut self, layout: &Layout, title: &str, badge: &str) {
         let width = layout.width;
-        if let Some(cleaner) = cleaner {
-            let ink = if cleaner.warning() {
-                self.theme.warn
-            } else {
-                self.theme.accent
-            };
-            self.g.rounded(Rect::xywh(13., 19., 6., 6.), 3., ink);
-            self.g.text(
-                "%TEMP%",
-                Rect::xywh(27., 5., 90., 14.),
-                Font::MicroMono,
-                self.theme.muted,
-                false,
-            );
-            self.g.text(
-                &format!("{} MB", cleaner.volume_text()),
-                Rect::xywh(27., 18., 95., 20.),
-                Font::BoldMono,
-                self.theme.ink,
-                false,
-            );
-            self.button(
-                Rect::xywh(width - 68., 8., 58., 28.),
-                if cleaner.cleaning() {
-                    "清理中"
-                } else {
-                    "清理"
-                },
-                Action::Clean(Operation::Clean),
-                cleaner.can_clean() && !cleaner.busy(),
-                true,
-            );
-        } else {
-            self.g
-                .rounded(Rect::xywh(13., 19., 6., 6.), 3., self.theme.accent);
-            self.g.text(
-                title,
-                Rect::xywh(26., 8., width - 60., 16.),
-                Font::Ui,
-                self.theme.ink,
-                false,
-            );
-            self.g.text(
-                badge,
-                Rect::xywh(26., 24., width - 60., 13.),
-                Font::MicroMono,
-                self.theme.muted,
-                false,
-            );
-            self.button(
-                Rect::xywh(width - 48., 10., 39., 24.),
-                "展开",
-                Action::Fold,
-                true,
-                false,
-            );
-        }
-    }
-
-    fn cleaner(&mut self, layout: &Layout, cleaner: &Cleaner, status: Option<&str>) {
-        let width = layout.width;
-        let y = layout.height - 42.;
-        let g = self.g;
-        let warning = cleaner.warning();
-        g.text(
-            "TEMP 缓存",
-            Rect::xywh(15., 47., 82., 17.),
-            Font::Small,
-            self.theme.muted,
-            false,
-        );
-        if warning {
-            g.rounded(
-                Rect::xywh(width - 89., 49., 74., 17.),
-                6.,
-                fade(self.theme.warn, 0.11),
-            );
-            g.text(
-                if cleaner.over_limit() {
-                    "超过 500 MB"
-                } else {
-                    "需要关注"
-                },
-                Rect::xywh(width - 89., 49., 74., 17.),
-                Font::Small,
-                self.theme.warn,
-                true,
-            );
-        }
-        let volume = cleaner.volume_text();
-        g.text(
-            &volume,
-            Rect::xywh(13., 65., width - 32., 39.),
-            Font::Clock,
+        self.g
+            .rounded(Rect::xywh(13., 19., 6., 6.), 3., self.theme.accent);
+        self.g.text(
+            title,
+            Rect::xywh(26., 8., width - 60., 16.),
+            Font::Ui,
             self.theme.ink,
             false,
         );
-        let unit_x = (15. + volume.chars().count() as f32 * 24.2).min(width - 44.);
-        g.text(
-            "MB",
-            Rect::xywh(unit_x, 78., 34., 23.),
-            Font::BoldMono,
+        self.g.text(
+            badge,
+            Rect::xywh(26., 24., width - 60., 13.),
+            Font::MicroMono,
             self.theme.muted,
             false,
         );
-        let details = format!(
-            "{} · {}",
-            cleaner.count_text(),
-            status.unwrap_or_else(|| cleaner.status())
-        );
-        g.text(
-            &details,
-            Rect::xywh(15., 104., width - 30., 18.),
-            Font::Small,
-            if warning {
-                self.theme.warn
-            } else {
-                self.theme.muted
-            },
+        self.button(
+            Rect::xywh(width - 48., 10., 39., 24.),
+            "展开",
+            Action::Fold,
+            true,
             false,
         );
-        if y > 120. {
-            if cleaner.can_scan() {
-                self.button(
-                    Rect::xywh(14., y + 3., 60., 25.),
-                    "重新扫描",
-                    Action::Clean(Operation::Scan),
-                    !cleaner.busy(),
-                    false,
-                );
-            }
-            if cleaner.can_deep_clean() {
-                self.button(
-                    Rect::xywh(80., y + 3., 86., 25.),
-                    "深度提权清理",
-                    Action::Clean(Operation::Elevated),
-                    !cleaner.busy(),
-                    false,
-                );
-            }
-            self.button(
-                Rect::xywh(width - 110., y, 96., 32.),
-                if cleaner.cleaning() {
-                    "清理中…"
-                } else {
-                    "一键极净"
-                },
-                Action::Clean(Operation::Clean),
-                cleaner.can_clean() && !cleaner.busy(),
-                true,
-            );
-        }
     }
 
     fn plugin(
@@ -769,4 +653,267 @@ impl Content<'_> {
             }
         }
     }
+}
+
+fn draw_pill(
+    g: &Graphics,
+    layout: &Layout,
+    widget: &Widget,
+    cleaner: &Cleaner,
+    theme: ThemeColors,
+    now: Instant,
+) -> Result<()> {
+    let (w, h) = (layout.width, layout.height);
+    let (cx, cy) = (w * 0.5, h * 0.5);
+    let reveal = ((widget.expand_spring.value - 16.) / 79.).clamp(0., 1.);
+    let ring = w.min(h) * 0.42 * (1. - 0.08 * widget.recoil.value.clamp(0., 1.));
+    let ring_radius = ring * 0.5;
+    let status = if cleaner.scanning() {
+        0x77BCEA
+    } else if cleaner.warning() {
+        0xFFC046
+    } else {
+        0x60DDB0
+    };
+
+    if reveal < 1. {
+        let idle_alpha = 1. - reveal;
+        g.ring(
+            (cx, cy),
+            ring_radius,
+            cleaner.storage_fraction(),
+            fade(theme.ink, 0.16 * idle_alpha),
+            fade(theme.ink, 0.72 * idle_alpha),
+        );
+        draw_drop(g, cx, cy, ring * 0.28, fade(theme.ink, idle_alpha))?;
+
+        let pulse = if cleaner.scanning() {
+            0.7 + 0.3 * (cleaner.phase(now) * std::f32::consts::TAU).cos()
+        } else {
+            0.86 + 0.14 * widget.hover.value.clamp(0., 1.)
+        };
+        let mark = (ring * 0.19).clamp(3.5, 6.);
+        let x = w - layout.radius * 0.86;
+        let y = (h * 0.30).min(layout.radius * 0.64);
+        for (spread, alpha) in [(3.5, 0.055), (1.8, 0.115), (0., 1.)] {
+            let radius = mark * 0.5 + spread;
+            g.rounded(
+                Rect::xywh(x - radius, y - radius, radius * 2., radius * 2.),
+                radius,
+                color(status, alpha * idle_alpha * pulse),
+            );
+        }
+    }
+
+    if reveal > 0. {
+        let mark_x = (w * 0.13).clamp(19., 38.);
+        let success = cleaner.success();
+        let mark_color = if success {
+            0x61E4B3
+        } else if cleaner.cleaning() {
+            0x82CAE6
+        } else {
+            0xFFC046
+        };
+        let mark_ink = color(mark_color, reveal);
+        for (radius, alpha) in [(14., 0.04), (11., 0.07), (8., 0.10)] {
+            g.rounded(
+                Rect::xywh(mark_x - radius, cy - radius, radius * 2., radius * 2.),
+                radius,
+                color(mark_color, reveal * alpha),
+            );
+        }
+        g.ring((mark_x, cy), 5.5, 0., mark_ink, mark_ink);
+        if success {
+            g.symbol(Icon::Check, mark_x, cy, 0.49, mark_ink);
+        } else {
+            let fraction = if cleaner.cleaning() {
+                (cleaner.phase(now) * std::f32::consts::TAU).sin() * 0.22 + 0.55
+            } else {
+                0.
+            };
+            g.ring((mark_x, cy), 3., fraction, fade(mark_ink, 0.35), mark_ink);
+        }
+        let text = cleaner.readout();
+        let text_rect = Rect::xywh(mark_x + 13., 0., (w - mark_x - 40.).max(0.), h);
+        let estimate = text
+            .chars()
+            .map(|c| if c.is_ascii() { 8.4 } else { 13. })
+            .sum::<f32>();
+        let scale = ((text_rect.right - text_rect.left) / estimate).clamp(0.55, 1.);
+        let cx = (text_rect.left + text_rect.right) * 0.5;
+        let width = (text_rect.right - text_rect.left) / scale;
+        g.with_clip(text_rect, || {
+            g.text_scaled(
+                &text,
+                Rect::xywh(cx - width * 0.5, 0., width, h),
+                Font::BoldMono,
+                fade(theme.ink, reveal),
+                true,
+                scale,
+            );
+        });
+        if success {
+            let spark_x = w - 21.;
+            for (x, y, radius) in [
+                (spark_x, cy, 3.5),
+                (spark_x + 6., cy - 4.2, 1.6),
+                (spark_x + 6., cy + 4., 1.6),
+            ] {
+                g.line((x - radius, y), (x + radius, y), 0.9, fade(mark_ink, 0.75));
+                g.line((x, y - radius), (x, y + radius), 0.9, fade(mark_ink, 0.75));
+            }
+        }
+    }
+
+    if widget.resize_hover && reveal == 0. {
+        let radius = (layout.radius - 4.).max(0.);
+        let (x, y) = (w - layout.radius, h - layout.radius);
+        let arc = |step: usize| {
+            let angle = 0.54 + step as f32 * 0.062;
+            (x + radius * angle.cos(), y + radius * angle.sin())
+        };
+        for step in 0..8 {
+            g.line(arc(step), arc(step + 1), 1.1, fade(theme.muted, 0.85));
+        }
+    }
+    Ok(())
+}
+
+fn draw_drop(g: &Graphics, x: f32, y: f32, r: f32, ink: D2D1_COLOR_F) -> Result<()> {
+    let at = |dx: f32, dy: f32| point(x + dx * r, y + dy * r);
+    unsafe {
+        let path = g.factory.CreatePathGeometry()?;
+        let sink = path.Open()?;
+        sink.BeginFigure(at(0., -1.), D2D1_FIGURE_BEGIN_HOLLOW);
+        for (a, b, c) in [
+            ((0.25, -0.68), (0.69, -0.16), (0.69, 0.23)),
+            ((0.69, 1.12), (-0.69, 1.12), (-0.69, 0.23)),
+            ((-0.69, -0.16), (-0.25, -0.68), (0., -1.)),
+        ] {
+            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                point1: at(a.0, a.1),
+                point2: at(b.0, b.1),
+                point3: at(c.0, c.1),
+            });
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close()?;
+        let brush = g.ctx.CreateSolidColorBrush(&ink, None)?;
+        g.ctx
+            .DrawGeometry(&path, &brush, (r * 0.22).clamp(1.15, 2.5), None);
+    }
+    g.line(
+        (x - 0.29 * r, y + 0.24 * r),
+        (x - 0.08 * r, y + 0.47 * r),
+        0.9,
+        fade(ink, 0.66),
+    );
+    Ok(())
+}
+
+pub(super) fn draw_menu(
+    g: &Graphics,
+    bounds: Rect,
+    entries: &[Hit],
+    config: &WidgetInstanceConfig,
+    hovered: Option<Action>,
+    acrylic: bool,
+    deep_enabled: bool,
+) -> Result<()> {
+    let (width, height) = (bounds.right, bounds.bottom);
+    let alpha = if acrylic { 0.88 } else { 1. };
+    let fill = linear(&g.ctx, color(0x1A1F2A, alpha), color(0x12151D, alpha))?;
+    let rim = linear(&g.ctx, color(0xDCE6F6, 0.27), color(0xDCE6F6, 0.035))?;
+    let radius = MENU_RADIUS.min(width.min(height) * 0.5);
+    let inset = Rect::xywh(0.5, 0.5, width - 1., height - 1.);
+    let mut swatch_index = 0;
+    g.begin();
+    unsafe {
+        fill.SetStartPoint(point(0., 0.));
+        fill.SetEndPoint(point(0., height));
+        rim.SetStartPoint(point(0., 0.));
+        rim.SetEndPoint(point(0., height * 0.56));
+        g.ctx.FillRoundedRectangle(&rounded(bounds, radius), &fill);
+        g.ctx
+            .DrawRoundedRectangle(&rounded(inset, (radius - 0.5).max(0.)), &rim, 0.9, None);
+    }
+    for y in [height * 0.224, height * 0.774] {
+        g.line(
+            (width * 0.072, y),
+            (width * 0.928, y),
+            0.75,
+            color(0xA2ABC4, 0.15),
+        );
+    }
+    for &Hit(rect, action) in entries {
+        let x = (rect.left + rect.right) * 0.5;
+        let y = (rect.top + rect.bottom) * 0.5;
+        if let Action::SetTheme(theme) = action {
+            let swatch = [0x242F43, 0xCED4DF, 0x31A6CC, 0x2FB794, 0xD9A623][swatch_index];
+            swatch_index += 1;
+            let r = (rect.right - rect.left).min(rect.bottom - rect.top) * 0.26;
+            g.rounded(
+                Rect::xywh(x - r, y - r, r * 2., r * 2.),
+                r,
+                color(swatch, 1.),
+            );
+            if theme == config.theme || hovered == Some(action) {
+                let ink = color(0xDEE4F9, if theme == config.theme { 0.76 } else { 0.35 });
+                g.ring((x, y), r + 2.5, 0., ink, ink);
+            }
+            continue;
+        }
+        if hovered == Some(action) {
+            g.rounded(rect, 8., color(0x9FAAC8, 0.10));
+        }
+        let (label, ink) = match action {
+            Action::Pin => ("置顶窗口", color(0xDEE4F9, 1.)),
+            Action::Clean(Operation::Elevated) => (
+                "深度提权清理",
+                color(0xDEE4F9, if deep_enabled { 1. } else { 0.38 }),
+            ),
+            Action::ResetSize => ("恢复默认尺寸", color(0xDEE4F9, 1.)),
+            Action::Close => ("关闭", color(0xFC8079, 1.)),
+            _ => continue,
+        };
+        g.text(
+            label,
+            Rect::xywh(
+                rect.left + 10.,
+                rect.top,
+                rect.right - rect.left - 36.,
+                rect.bottom - rect.top,
+            ),
+            Font::Ui,
+            ink,
+            false,
+        );
+        let x = rect.right - 16.;
+        match action {
+            Action::Pin if config.always_on_top => g.symbol(Icon::Check, x, y, 0.75, ink),
+            Action::Pin => g.symbol(Icon::Pin, x, y, 0.68, fade(ink, 0.75)),
+            Action::Clean(Operation::Elevated) => {
+                let points = [
+                    (x, y - 5.),
+                    (x + 4., y - 3.5),
+                    (x + 4., y + 2.),
+                    (x, y + 5.),
+                    (x - 4., y + 2.),
+                    (x - 4., y - 3.5),
+                    (x, y - 5.),
+                ];
+                for pair in points.windows(2) {
+                    g.line(pair[0], pair[1], 1.05, fade(ink, 0.75));
+                }
+            }
+            Action::ResetSize => g.symbol(Icon::Loop, x, y, 0.68, fade(ink, 0.75)),
+            Action::Close => {
+                g.line((x - 3.2, y - 3.2), (x + 3.2, y + 3.2), 1.15, ink);
+                g.line((x - 3.2, y + 3.2), (x + 3.2, y - 3.2), 1.15, ink);
+            }
+            _ => {}
+        }
+    }
+    g.present()
 }

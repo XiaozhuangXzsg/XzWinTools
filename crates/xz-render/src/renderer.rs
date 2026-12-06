@@ -1443,6 +1443,9 @@ impl Canvas<'_> {
                     HomeModuleKind::Media => c.media(s, r),
                     HomeModuleKind::ClockTelemetry => c.clock(s, r),
                     HomeModuleKind::QuickTiles => c.tiles(s, r),
+                    HomeModuleKind::SystemRings
+                    | HomeModuleKind::Pomodoro
+                    | HomeModuleKind::Notes => {}
                 });
             }
         }

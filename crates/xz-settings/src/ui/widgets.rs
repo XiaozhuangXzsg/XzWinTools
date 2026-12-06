@@ -1732,6 +1732,9 @@ where
                                 );
                             }
                         }
+                        HomeModuleKind::SystemRings
+                        | HomeModuleKind::Pomodoro
+                        | HomeModuleKind::Notes => {}
                     }
                 }
                 qrect(

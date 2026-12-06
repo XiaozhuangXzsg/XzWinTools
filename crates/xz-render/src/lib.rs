@@ -7,6 +7,7 @@ mod dcomp;
 mod floating_widget;
 pub use floating_widget::{run_floating_widget, WIDGET_TITLE_PREFIX};
 pub mod geometry;
+pub mod island_edit;
 #[cfg(windows)]
 mod renderer;
 #[cfg(windows)]

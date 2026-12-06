@@ -2186,6 +2186,9 @@ impl SettingsApp {
                 HomeModuleKind::Media => "媒体播放卡",
                 HomeModuleKind::ClockTelemetry => "时钟与硬件环",
                 HomeModuleKind::QuickTiles => "2×2 快捷控制中心",
+                HomeModuleKind::SystemRings => "系统遥测",
+                HomeModuleKind::Pomodoro => "番茄钟",
+                HomeModuleKind::Notes => "便笺",
             };
             let slot_name = ["左栏", "中栏", "右栏"][idx];
             col_row = col_row.push(

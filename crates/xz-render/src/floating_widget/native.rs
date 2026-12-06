@@ -5,7 +5,7 @@ use crate::{
     window::{ThreadContext, Timer},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -18,7 +18,8 @@ use windows::{
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
-                ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+                GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+                TRACKMOUSEEVENT, VK_ESCAPE,
             },
             Shell::ShellExecuteW,
             WindowsAndMessaging::*,
@@ -26,8 +27,9 @@ use windows::{
     },
 };
 use xz_core::{
-    load_widget_config, save_widget_config, validate_public_https_url, FontPreset,
-    PluginCardSnapshot, SpringChannel, UiNode, WidgetInstanceConfig, WidgetTheme,
+    clamp_widget_size, load_widget_config, save_widget_config, validate_public_https_url,
+    FontPreset, PluginCardSnapshot, SpringChannel, UiNode, WidgetInstanceConfig, WidgetTheme,
+    DEFAULT_IDLE_CLEANER,
 };
 
 #[path = "cleaner.rs"]
@@ -44,6 +46,8 @@ const RESCAN: usize = 1;
 const SAVE_POSITION: usize = 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WORK_READY: u32 = WM_APP + 1;
+const EXPANSION: f32 = 112.;
+const RESIZE_CORNER: f32 = 18.;
 const COMPACT: (f32, f32) = (188., 44.);
 const HEADER: f32 = 42.;
 const ROW: f32 = 25.;
@@ -67,6 +71,7 @@ enum Action {
     SetTheme(WidgetTheme),
     Pin,
     Fold,
+    ResetSize,
     Close,
     Clean(Operation),
     Node(usize),
@@ -81,7 +86,11 @@ enum Event {
     Down(POINT),
     Up(POINT),
     Double(POINT),
-    Context,
+    Context(Option<POINT>),
+    MenuMove(HWND, POINT),
+    MenuPick(HWND, POINT),
+    MenuPaint(HWND),
+    MenuDismiss(HWND),
     Scroll(i16),
     Rescan,
     Save,
@@ -95,6 +104,7 @@ enum Event {
 
 thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
+    static RESIZE_CURSOR: Cell<bool> = const { Cell::new(false) };
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -104,6 +114,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     };
     let event = match msg {
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_SETCURSOR if lp.0 as u16 == HTCLIENT as u16 && RESIZE_CURSOR.get() => {
+            if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_SIZENWSE) } {
+                unsafe { SetCursor(cursor) };
+                return LRESULT(1);
+            }
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_PAINT => {
             let mut paint = PAINTSTRUCT::default();
@@ -118,7 +135,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => Event::Down(point()),
         WM_LBUTTONUP => Event::Up(point()),
         WM_LBUTTONDBLCLK => Event::Double(point()),
-        WM_CONTEXTMENU => Event::Context,
+        WM_RBUTTONUP => {
+            let mut cursor = point();
+            let mapped = unsafe { ClientToScreen(hwnd, &mut cursor) }.as_bool();
+            Event::Context(mapped.then_some(cursor))
+        }
+        WM_CONTEXTMENU => Event::Context((lp.0 != -1).then(point)),
         WM_MOUSEWHEEL => Event::Scroll((wp.0 >> 16) as i16),
         WM_TIMER if wp.0 == RESCAN => Event::Rescan,
         WM_TIMER if wp.0 == SAVE_POSITION => Event::Save,
@@ -157,6 +179,7 @@ impl Window {
             })
             .clone()?;
         EVENTS.with_borrow_mut(Vec::clear);
+        RESIZE_CURSOR.set(false);
         let mut style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         if pinned {
             style |= WS_EX_TOPMOST;
@@ -225,7 +248,6 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         let _ = unsafe { DestroyWindow(self.0) };
-        EVENTS.with_borrow_mut(Vec::clear);
     }
 }
 
@@ -287,7 +309,23 @@ fn fit(point: POINT, work: RECT, size: (i32, i32), snap: i32) -> POINT {
     }
 }
 
-fn dimensions(plugin: &PluginCardSnapshot, cleaner: bool) -> (f32, f32) {
+fn pill_radius(width: f32, height: f32) -> f32 {
+    (width.min(height) * 0.5).min(42.)
+}
+
+fn expanded_position(anchor: POINT, work: RECT, idle: (i32, i32), size: (i32, i32)) -> POINT {
+    fit(
+        POINT {
+            x: anchor.x + (idle.0 - size.0) / 2,
+            y: anchor.y + (idle.1 - size.1) / 2,
+        },
+        work,
+        size,
+        0,
+    )
+}
+
+fn dimensions(plugin: &PluginCardSnapshot) -> (f32, f32) {
     let surface = &plugin.manifest.surfaces.floating_widget;
     let dimension = |value: f32, default: f32, min: f32| {
         if value.is_finite() {
@@ -296,24 +334,23 @@ fn dimensions(plugin: &PluginCardSnapshot, cleaner: bool) -> (f32, f32) {
             default
         }
     };
-    if cleaner {
-        (300., 176.)
-    } else {
-        (
-            dimension(surface.width, 300., 200.),
-            dimension(surface.height, 176., 132.),
-        )
-    }
+    (
+        dimension(surface.width, 300., 200.),
+        dimension(surface.height, 176., 132.),
+    )
 }
 
 struct Drag {
     offset: POINT,
     from: POINT,
     active: bool,
+    resize_from: Option<(f32, f32)>,
+    click: bool,
 }
 
 struct Widget {
     painter: Option<Painter>,
+    menu: Option<MenuPopup>,
     window: Window,
     plugin: PluginCardSnapshot,
     config: WidgetInstanceConfig,
@@ -321,9 +358,13 @@ struct Widget {
     size: (f32, f32),
     dpi: u32,
     position: POINT,
+    idle_anchor: POINT,
     physical_size: (i32, i32),
     corner_diameter: i32,
     morph: SpringChannel,
+    expand_spring: SpringChannel,
+    idle_width: SpringChannel,
+    idle_height: SpringChannel,
     recoil: SpringChannel,
     hover: SpringChannel,
     theme_blend: SpringChannel,
@@ -331,6 +372,7 @@ struct Widget {
     acrylic: bool,
     dirty: bool,
     tracking: bool,
+    resize_hover: bool,
     position_dirty: bool,
     remember_fold_position: bool,
     pointer: Option<(f32, f32)>,
@@ -345,12 +387,27 @@ impl Widget {
     fn new(plugin: PluginCardSnapshot) -> Result<Self> {
         let config = load_widget_config(&plugin.manifest.id);
         let cleaner = Cleaner::new(&plugin);
-        let size = dimensions(&plugin, cleaner.is_some());
+        let is_cleaner = cleaner.is_some();
+        let size = if is_cleaner {
+            clamp_widget_size(
+                config.width.unwrap_or(DEFAULT_IDLE_CLEANER.0),
+                config.height.unwrap_or(DEFAULT_IDLE_CLEANER.1),
+            )
+        } else {
+            dimensions(&plugin)
+        };
         let (work, dpi) = work_area(POINT {
             x: config.x.unwrap_or(0),
             y: config.y.unwrap_or(0),
         });
-        let physical_size = pixels(if config.collapsed { COMPACT } else { size }, dpi);
+        let physical_size = pixels(
+            if !is_cleaner && config.collapsed {
+                COMPACT
+            } else {
+                size
+            },
+            dpi,
+        );
         let margin = (28. * scale(dpi)).round() as i32;
         let position = fit(
             POINT {
@@ -367,12 +424,13 @@ impl Widget {
         );
         let window = Window::new(&title, position, physical_size, config.always_on_top)?;
         let acrylic = window.backdrop(config.theme);
-        let previous_colors = ThemeColors::from_theme(config.theme);
+        let previous_colors = ThemeColors::for_widget(config.theme, is_cleaner);
         // Opening settles on the saved shape without moving the saved anchor.
         let mut morph = SpringChannel::new(if config.collapsed { -0.12 } else { 0.73 });
         morph.target = if config.collapsed { 0. } else { 1. };
         let mut widget = Self {
             painter: None,
+            menu: None,
             window,
             plugin,
             config,
@@ -380,9 +438,13 @@ impl Widget {
             size,
             dpi,
             position,
+            idle_anchor: position,
             physical_size,
             corner_diameter: 0,
             morph,
+            expand_spring: SpringChannel::new(0.),
+            idle_width: SpringChannel::new(size.0),
+            idle_height: SpringChannel::new(size.1),
             recoil: SpringChannel::new(0.),
             hover: SpringChannel::new(0.),
             theme_blend: SpringChannel::new(1.),
@@ -390,6 +452,7 @@ impl Widget {
             acrylic,
             dirty: true,
             tracking: false,
+            resize_hover: false,
             position_dirty: false,
             remember_fold_position: false,
             pointer: None,
@@ -420,7 +483,12 @@ impl Widget {
         drop(self.painter.take());
         // The composition backbuffer covers the largest spring overshoot. Resizing the
         // HWND clips it without reallocating GPU surfaces on each frame.
-        let capacity = pixels((self.size.0 * 1.15, self.size.1 * 1.15), self.dpi);
+        let capacity = if self.cleaner.is_some() {
+            (360. + EXPANSION * 1.2, 224.)
+        } else {
+            (self.size.0 * 1.15, self.size.1 * 1.15)
+        };
+        let capacity = pixels(capacity, self.dpi);
         let config = xz_core::load_config();
         let graphics = Graphics::new(
             self.window.0,
@@ -439,7 +507,7 @@ impl Widget {
 
     fn colors(&self) -> ThemeColors {
         self.previous_colors.mix(
-            ThemeColors::from_theme(self.config.theme),
+            ThemeColors::for_widget(self.config.theme, self.cleaner.is_some()),
             self.theme_blend.value.clamp(0., 1.),
         )
     }
@@ -456,8 +524,13 @@ impl Widget {
     }
 
     fn remember_position(&mut self) {
-        self.config.x = Some(self.position.x);
-        self.config.y = Some(self.position.y);
+        let anchor = if self.cleaner.is_some() {
+            self.idle_anchor
+        } else {
+            self.position
+        };
+        self.config.x = Some(anchor.x);
+        self.config.y = Some(anchor.y);
         self.position_dirty = true;
         if unsafe { SetTimer(self.window.0, SAVE_POSITION, 280, None) } == 0 {
             self.save();
@@ -466,29 +539,63 @@ impl Widget {
 
     fn resize(&mut self) -> Result<(f32, f32, f32)> {
         let t = self.morph.value.clamp(-0.06, 1.11);
-        let nominal = (
-            COMPACT.0 + (self.size.0 - COMPACT.0) * t,
-            COMPACT.1 + (self.size.1 - COMPACT.1) * t,
-        );
+        let is_cleaner = self.cleaner.is_some();
+        let idle = (self.idle_width.value, self.idle_height.value);
+        let nominal = if is_cleaner {
+            let recoil = self.recoil.value.clamp(-0.25, 1.);
+            (
+                idle.0 + self.expand_spring.value.clamp(-4., EXPANSION * 1.15) - 3. * recoil,
+                idle.1 - 2. * recoil,
+            )
+        } else {
+            (
+                COMPACT.0 + (self.size.0 - COMPACT.0) * t,
+                COMPACT.1 + (self.size.1 - COMPACT.1) * t,
+            )
+        };
         let mut size = pixels(nominal, self.dpi);
-        let (work, _) = work_area(self.position);
+        let anchor = if is_cleaner {
+            self.idle_anchor
+        } else {
+            self.position
+        };
+        let (work, _) = work_area(anchor);
         size.0 = size.0.min((work.right - work.left).max(1));
         size.1 = size.1.min((work.bottom - work.top).max(1));
         let sc = scale(self.dpi);
-        let radius = (20. - 3. * t.clamp(0., 1.)).min(size.1 as f32 / (2. * sc));
+        let radius = if is_cleaner {
+            pill_radius(size.0 as f32 / sc, size.1 as f32 / sc)
+        } else {
+            (20. - 3. * t.clamp(0., 1.)).min(size.1 as f32 / (2. * sc))
+        };
         let diameter = (2. * radius * sc).round() as i32;
-        if size != self.physical_size || diameter != self.corner_diameter {
-            let mut position = self.position;
-            if self.drag.is_none() {
-                // Keep magnetized right and bottom edges anchored while the shape changes.
-                if position.x + self.physical_size.0 == work.right {
-                    position.x = work.right - size.0;
-                }
-                if position.y + self.physical_size.1 == work.bottom {
-                    position.y = work.bottom - size.1;
-                }
+        let mut position = self.position;
+        if is_cleaner {
+            let idle_px = pixels(idle, self.dpi);
+            let pinned = fit(anchor, work, idle_px, 0);
+            if self
+                .drag
+                .as_ref()
+                .is_some_and(|drag| drag.resize_from.is_some())
+            {
+                position = fit(anchor, work, size, 0);
+            } else {
+                position = expanded_position(pinned, work, idle_px, size);
             }
-            position = fit(position, work, size, 0);
+        } else if size != self.physical_size && self.drag.is_none() {
+            // Keep magnetized right and bottom edges anchored while the shape changes.
+            if position.x + self.physical_size.0 == work.right {
+                position.x = work.right - size.0;
+            }
+            if position.y + self.physical_size.1 == work.bottom {
+                position.y = work.bottom - size.1;
+            }
+        }
+        position = fit(position, work, size, 0);
+        if position != self.position
+            || size != self.physical_size
+            || diameter != self.corner_diameter
+        {
             unsafe {
                 SetWindowPos(
                     self.window.0,
@@ -526,20 +633,28 @@ impl Widget {
         result
     }
 
-    fn step(&mut self, dt: f32) {
+    fn step(&mut self, dt: f32, now: Instant) {
+        if let Some(cleaner) = &mut self.cleaner {
+            self.dirty |= cleaner.step(dt, now);
+            self.expand_spring.target = if cleaner.showing_readout() {
+                EXPANSION
+            } else {
+                0.
+            };
+        }
         for (spring, stiffness, damping) in [
             (&mut self.morph, 430., 0.73),
             (&mut self.recoil, 510., 0.58),
             (&mut self.hover, 440., 0.83),
             (&mut self.theme_blend, 265., 0.82),
+            (&mut self.expand_spring, 330., 0.72),
+            (&mut self.idle_width, 340., 0.86),
+            (&mut self.idle_height, 340., 0.86),
         ] {
             if spring.is_moving() {
                 spring.step_tuned(dt, stiffness, damping);
                 self.dirty = true;
             }
-        }
-        if let Some(cleaner) = &mut self.cleaner {
-            self.dirty |= cleaner.step(dt);
         }
     }
 
@@ -548,6 +663,9 @@ impl Widget {
             || self.recoil.is_moving()
             || self.hover.is_moving()
             || self.theme_blend.is_moving()
+            || self.expand_spring.is_moving()
+            || self.idle_width.is_moving()
+            || self.idle_height.is_moving()
             || self.cleaner.as_ref().is_some_and(Cleaner::animated)
     }
 
@@ -565,9 +683,44 @@ impl Widget {
             .find_map(|hit| hit.0.contains(x, y).then_some(hit.1))
     }
 
-    fn move_pointer(&mut self, point: POINT) -> Result<()> {
-        let point = self.point(point);
+    fn resize_corner(&self, (x, y): (f32, f32)) -> bool {
+        let sc = scale(self.dpi);
+        let (width, height) = (
+            self.physical_size.0 as f32 / sc,
+            self.physical_size.1 as f32 / sc,
+        );
+        self.cleaner.is_some()
+            && self.expand_spring.target == 0.
+            && !self.expand_spring.is_moving()
+            && Rect::xywh(
+                width - RESIZE_CORNER,
+                height - RESIZE_CORNER,
+                RESIZE_CORNER,
+                RESIZE_CORNER,
+            )
+            .contains(x, y)
+    }
+
+    fn resize_cursor(&mut self, active: bool) {
+        self.resize_hover = active;
+        RESIZE_CURSOR.set(active);
+        if let Ok(cursor) =
+            unsafe { LoadCursorW(None, if active { IDC_SIZENWSE } else { IDC_ARROW }) }
+        {
+            unsafe { SetCursor(cursor) };
+        }
+    }
+
+    fn move_pointer(&mut self, client: POINT) -> Result<()> {
+        let point = self.point(client);
         self.pointer = Some(point);
+        if self.cleaner.is_some() {
+            let resizing = self
+                .drag
+                .as_ref()
+                .is_some_and(|drag| drag.resize_from.is_some());
+            self.resize_cursor(resizing || self.resize_corner(point));
+        }
         self.hover.target = 1.;
         self.dirty = true;
         if !self.tracking {
@@ -584,14 +737,24 @@ impl Widget {
         let Some(drag) = &mut self.drag else {
             return Ok(());
         };
-        let mut cursor = POINT::default();
-        unsafe {
-            GetCursorPos(&mut cursor)?;
+        let cursor = POINT {
+            x: self.position.x + client.x,
+            y: self.position.y + client.y,
+        };
+        let sc = scale(self.dpi);
+        let dx = (cursor.x - drag.from.x) as f32 / sc;
+        let dy = (cursor.y - drag.from.y) as f32 / sc;
+        if let Some((width, height)) = drag.resize_from {
+            drag.active = true;
+            let work = work_area(self.idle_anchor).0;
+            let (width, height) = clamp_widget_size(width + dx, height + dy);
+            self.idle_width =
+                SpringChannel::new(width.min((work.right - self.idle_anchor.x) as f32 / sc));
+            self.idle_height =
+                SpringChannel::new(height.min((work.bottom - self.idle_anchor.y) as f32 / sc));
+            return Ok(());
         }
-        let travel = (cursor.x - drag.from.x)
-            .abs()
-            .max((cursor.y - drag.from.y).abs());
-        if drag.active || travel as f32 >= 3. * scale(self.dpi) {
+        if drag.active || dx.hypot(dy) > 3. {
             drag.active = true;
             let position = fit(
                 POINT {
@@ -599,11 +762,19 @@ impl Widget {
                     y: cursor.y - drag.offset.y,
                 },
                 work_area(cursor).0,
-                self.physical_size,
-                (16. * scale(self.dpi)).round() as i32,
+                if self.cleaner.is_some() {
+                    pixels((self.idle_width.value, self.idle_height.value), self.dpi)
+                } else {
+                    self.physical_size
+                },
+                (16. * sc).round() as i32,
             );
-            self.move_window(position)?;
-            self.remember_position();
+            if self.cleaner.is_some() {
+                self.idle_anchor = position;
+            } else {
+                self.move_window(position)?;
+                self.remember_position();
+            }
         }
         Ok(())
     }
@@ -626,18 +797,42 @@ impl Widget {
         Ok(())
     }
 
-    fn press(&mut self, point: POINT) -> Result<()> {
-        let point = self.point(point);
+    fn press(&mut self, client: POINT) {
+        let point = self.point(client);
+        let from = POINT {
+            x: self.position.x + client.x,
+            y: self.position.y + client.y,
+        };
+        if self.cleaner.is_some() {
+            let resize_from = self
+                .resize_corner(point)
+                .then_some((self.idle_width.value, self.idle_height.value));
+            self.drag = Some(Drag {
+                offset: POINT {
+                    x: from.x - self.idle_anchor.x,
+                    y: from.y - self.idle_anchor.y,
+                },
+                from,
+                active: false,
+                resize_from,
+                click: resize_from.is_none(),
+            });
+            // Taking foreground lets capture continue after the pointer leaves the pill.
+            unsafe {
+                let _ = SetForegroundWindow(self.window.0);
+                let _ = SetCapture(self.window.0);
+            }
+            if resize_from.is_none() {
+                self.recoil.target = 1.;
+            }
+            return;
+        }
         self.pressed = self.hit(point);
         let hwnd = self.window.0;
         if self.pressed.is_some() {
             self.recoil.target = 1.;
             let _ = unsafe { SetCapture(hwnd) };
         } else if point.1 <= HEADER {
-            let mut from = POINT::default();
-            unsafe {
-                GetCursorPos(&mut from)?;
-            }
             self.drag = Some(Drag {
                 offset: POINT {
                     x: from.x - self.position.x,
@@ -645,6 +840,8 @@ impl Widget {
                 },
                 from,
                 active: false,
+                resize_from: None,
+                click: false,
             });
             // A background window loses capture when the pointer leaves its bounds.
             unsafe {
@@ -652,14 +849,21 @@ impl Widget {
                 let _ = SetCapture(hwnd);
             }
         }
-        Ok(())
     }
 
-    fn release(&mut self) {
-        if self.drag.take().is_some_and(|drag| drag.active) {
-            self.remember_position();
+    fn release(&mut self) -> bool {
+        let drag = self.drag.take();
+        if let Some(drag) = &drag {
+            if drag.active && drag.resize_from.is_some() {
+                self.config.width = Some(self.idle_width.value);
+                self.config.height = Some(self.idle_height.value);
+                self.save();
+            } else if drag.active {
+                self.remember_position();
+            }
         }
         self.recoil.target = 0.;
+        drag.is_some_and(|drag| drag.click && !drag.active)
     }
 
     fn set_theme(&mut self, theme: WidgetTheme) {
@@ -701,6 +905,20 @@ impl Widget {
                 self.remember_fold_position = true;
                 self.save();
             }
+            Action::ResetSize => {
+                (self.idle_width.target, self.idle_height.target) = DEFAULT_IDLE_CLEANER;
+                let (work, _) = work_area(self.idle_anchor);
+                self.idle_anchor = fit(
+                    self.idle_anchor,
+                    work,
+                    pixels(DEFAULT_IDLE_CLEANER, self.dpi),
+                    0,
+                );
+                self.remember_position();
+                (self.config.width, self.config.height) =
+                    (Some(DEFAULT_IDLE_CLEANER.0), Some(DEFAULT_IDLE_CLEANER.1));
+                self.save();
+            }
             Action::Close => return Ok(false),
             Action::Clean(operation) => {
                 if let Some(cleaner) = &mut self.cleaner {
@@ -722,8 +940,25 @@ impl Widget {
         Ok(true)
     }
 
-    fn context_menu(&mut self) -> Result<bool> {
+    fn context_menu(&mut self, cursor: Option<POINT>) -> Result<bool> {
         let hwnd = self.window.0;
+        let cursor = cursor.unwrap_or(POINT {
+            x: self.position.x + self.physical_size.0 / 2,
+            y: self.position.y + self.physical_size.1 / 2,
+        });
+        if let Some(cleaner) = &self.cleaner {
+            self.menu = None;
+            self.menu = Some(MenuPopup::new(
+                hwnd,
+                cursor,
+                &self.config,
+                cleaner.can_deep_clean() && !cleaner.busy(),
+            )?);
+            self.hover.target = 0.;
+            self.resize_cursor(false);
+            self.dirty = true;
+            return Ok(true);
+        }
         let menu = Menu::new()?;
         let mut entries = vec![
             (
@@ -744,21 +979,9 @@ impl Widget {
                 theme == self.config.theme,
             ));
         }
-        if let Some(cleaner) = &self.cleaner {
-            if cleaner.can_scan() {
-                entries.push(("重新扫描", Action::Clean(Operation::Scan), false));
-            }
-            if cleaner.can_deep_clean() {
-                entries.push(("深度提权清理…", Action::Clean(Operation::Elevated), false));
-            }
-        }
         entries.push(("关闭悬浮窗", Action::Close, false));
         for (i, (label, _, checked)) in entries.iter().enumerate() {
             menu.append(i + 1, label, *checked)?;
-        }
-        let mut point = POINT::default();
-        unsafe {
-            GetCursorPos(&mut point)?;
         }
         let selected = unsafe {
             // The menu itself needs foreground input to dismiss on clicks elsewhere.
@@ -766,8 +989,8 @@ impl Widget {
             let item = TrackPopupMenu(
                 menu.0,
                 TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                point.x,
-                point.y,
+                cursor.x,
+                cursor.y,
                 0,
                 hwnd,
                 None,
@@ -790,9 +1013,15 @@ impl Widget {
             Event::Leave => {
                 self.tracking = false;
                 self.hover.target = 0.;
+                if self.cleaner.is_some() && self.drag.is_none() {
+                    self.resize_cursor(false);
+                }
             }
-            Event::Down(point) => self.press(point)?,
+            Event::Down(point) => self.press(point),
             Event::Double(point) => {
+                if self.cleaner.is_some() {
+                    return Ok(true);
+                }
                 let point = self.point(point);
                 if point.1 <= HEADER && self.hit(point).is_none() {
                     return self.invoke(Action::Fold);
@@ -800,14 +1029,49 @@ impl Widget {
                 // The second click on a control is intentionally ignored.
             }
             Event::Up(point) => {
-                self.release();
+                if self.cleaner.is_some() && self.drag.is_some() {
+                    self.move_pointer(point)?;
+                }
+                let click = self.release();
                 let _ = unsafe { ReleaseCapture() };
+                if click {
+                    self.recoil.value = self.recoil.value.max(0.7);
+                    return self.invoke(Action::Clean(Operation::Clean));
+                }
                 let hit = self.hit(self.point(point));
                 if let Some(action) = self.pressed.take().filter(|pressed| Some(*pressed) == hit) {
                     return self.invoke(action);
                 }
             }
-            Event::Context => return self.context_menu(),
+            Event::Context(cursor) => return self.context_menu(cursor),
+            Event::MenuMove(hwnd, point) => {
+                if let Some(menu) = self.menu.as_mut().filter(|menu| menu.window.0 == hwnd) {
+                    let hovered = menu.hit(point);
+                    if hovered != menu.hovered {
+                        menu.hovered = hovered;
+                        menu.draw(&self.config)?;
+                    }
+                }
+            }
+            Event::MenuPaint(hwnd) => {
+                if let Some(menu) = self.menu.as_ref().filter(|menu| menu.window.0 == hwnd) {
+                    menu.draw(&self.config)?;
+                }
+            }
+            Event::MenuPick(hwnd, point) => {
+                if let Some(menu) = self.menu.as_ref().filter(|menu| menu.window.0 == hwnd) {
+                    let action = menu.hit(point);
+                    self.menu = None;
+                    if let Some(action) = action {
+                        return self.invoke(action);
+                    }
+                }
+            }
+            Event::MenuDismiss(hwnd) => {
+                if self.menu.as_ref().is_some_and(|menu| menu.window.0 == hwnd) {
+                    self.menu = None;
+                }
+            }
             Event::Scroll(delta) if self.cleaner.is_none() && !self.config.collapsed => {
                 let visible_height = self.physical_size.1 as f32 / scale(self.dpi);
                 let footer = if self.status.is_some() { 26. } else { 8. };
@@ -822,7 +1086,7 @@ impl Widget {
             Event::Repaint => self.dirty = true,
             Event::Ready => {
                 if let Some(cleaner) = &mut self.cleaner {
-                    self.dirty |= cleaner.receive();
+                    self.dirty |= cleaner.receive(self.window.0);
                 }
             }
             Event::CaptureLost => {
@@ -831,19 +1095,32 @@ impl Widget {
             }
             Event::Dpi(dpi, rect) if dpi != 0 && dpi != self.dpi => {
                 self.dpi = dpi;
-                self.move_window(POINT {
-                    x: rect.left,
-                    y: rect.top,
-                })?;
+                if self.cleaner.is_some() {
+                    let cursor = POINT {
+                        x: rect.left,
+                        y: rect.top,
+                    };
+                    let size = pixels((self.idle_width.value, self.idle_height.value), dpi);
+                    self.idle_anchor = fit(self.idle_anchor, work_area(cursor).0, size, 0);
+                } else {
+                    self.move_window(POINT {
+                        x: rect.left,
+                        y: rect.top,
+                    })?;
+                }
                 if let Some(drag) = &mut self.drag {
                     let mut cursor = POINT::default();
-                    unsafe {
-                        GetCursorPos(&mut cursor)?;
+                    if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+                        let anchor = if self.cleaner.is_some() {
+                            self.idle_anchor
+                        } else {
+                            self.position
+                        };
+                        drag.offset = POINT {
+                            x: cursor.x - anchor.x,
+                            y: cursor.y - anchor.y,
+                        };
                     }
-                    drag.offset = POINT {
-                        x: cursor.x - self.position.x,
-                        y: cursor.y - self.position.y,
-                    };
                 }
                 self.corner_diameter = 0;
                 self.init_graphics()?;
@@ -851,6 +1128,15 @@ impl Widget {
             }
             Event::Dpi(..) => {}
             Event::DisplaysChanged => {
+                self.menu = None;
+                if self.cleaner.is_some() {
+                    self.idle_anchor = fit(
+                        self.idle_anchor,
+                        work_area(self.idle_anchor).0,
+                        pixels((self.idle_width.value, self.idle_height.value), self.dpi),
+                        0,
+                    );
+                }
                 self.corner_diameter = 0;
                 self.dirty = true;
             }
@@ -869,6 +1155,213 @@ impl Drop for Widget {
         }
         if self.position_dirty {
             self.save();
+        }
+    }
+}
+
+const MENU_DP: (f32, f32) = (192., 198.);
+const MENU_RADIUS: f32 = 16.;
+const MENU_CLASS: PCWSTR = w!("XzIsland.Native.Widget.Menu");
+
+fn menu_placement(cursor: POINT, work: RECT, dpi: u32) -> (POINT, (i32, i32)) {
+    let (width, height) = pixels(MENU_DP, dpi);
+    let size = (
+        width.min((work.right - work.left).max(1)),
+        height.min((work.bottom - work.top).max(1)),
+    );
+    let offset = (8. * scale(dpi)).round() as i32;
+    let position = POINT {
+        x: if cursor.x + offset + size.0 <= work.right {
+            cursor.x + offset
+        } else {
+            cursor.x - offset - size.0
+        },
+        y: if cursor.y + offset + size.1 <= work.bottom {
+            cursor.y + offset
+        } else {
+            cursor.y - offset - size.1
+        },
+    };
+    (fit(position, work, size, 0), size)
+}
+
+fn menu_entries(width: f32, height: f32) -> [Hit; 9] {
+    let (sx, sy) = (width / MENU_DP.0, height / MENU_DP.1);
+    std::array::from_fn(|index| {
+        if index < WidgetTheme::ALL.len() {
+            return Hit(
+                Rect::xywh((10. + 35. * index as f32) * sx, 9. * sy, 32. * sx, 30. * sy),
+                Action::SetTheme(WidgetTheme::ALL[index]),
+            );
+        }
+        let (top, action) = [
+            (48., Action::Pin),
+            (82., Action::Clean(Operation::Elevated)),
+            (116., Action::ResetSize),
+            (157., Action::Close),
+        ][index - WidgetTheme::ALL.len()];
+        Hit(Rect::xywh(10. * sx, top * sy, 172. * sx, 33. * sy), action)
+    })
+}
+
+fn menu_hit(entries: &[Hit], point: (f32, f32)) -> Option<Action> {
+    entries
+        .iter()
+        .find_map(|Hit(rect, action)| rect.contains(point.0, point.1).then_some(*action))
+}
+
+unsafe extern "system" fn menu_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let point = POINT {
+        x: lp.0 as i16 as i32,
+        y: (lp.0 >> 16) as i16 as i32,
+    };
+    let event = match msg {
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            unsafe {
+                BeginPaint(hwnd, &mut paint);
+                let _ = EndPaint(hwnd, &paint);
+            }
+            Event::MenuPaint(hwnd)
+        }
+        WM_MOUSEMOVE => Event::MenuMove(hwnd, point),
+        WM_LBUTTONDOWN => {
+            let mut client = RECT::default();
+            if unsafe { GetClientRect(hwnd, &mut client) }.is_ok()
+                && (0..client.right).contains(&point.x)
+                && (0..client.bottom).contains(&point.y)
+            {
+                return LRESULT(0);
+            }
+            Event::MenuDismiss(hwnd)
+        }
+        WM_LBUTTONUP => Event::MenuPick(hwnd, point),
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_CLOSE | WM_CAPTURECHANGED | WM_DPICHANGED => {
+            Event::MenuDismiss(hwnd)
+        }
+        WM_ACTIVATE if wp.0 as u16 == WA_INACTIVE as u16 => Event::MenuDismiss(hwnd),
+        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => Event::MenuDismiss(hwnd),
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    };
+    EVENTS.with_borrow_mut(|events| events.push(event));
+    LRESULT(0)
+}
+
+struct MenuPopup {
+    graphics: Graphics,
+    window: Window,
+    bounds: Rect,
+    entries: [Hit; 9],
+    dpi: u32,
+    acrylic: bool,
+    deep_enabled: bool,
+    hovered: Option<Action>,
+}
+
+impl MenuPopup {
+    fn new(
+        owner: HWND,
+        cursor: POINT,
+        config: &WidgetInstanceConfig,
+        deep_enabled: bool,
+    ) -> Result<Self> {
+        static READY: OnceLock<Result<()>> = OnceLock::new();
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
+        READY
+            .get_or_init(|| {
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(menu_proc),
+                    hInstance: instance,
+                    lpszClassName: MENU_CLASS,
+                    hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?,
+                    ..Default::default()
+                };
+                if unsafe { RegisterClassW(&class) } == 0 {
+                    return Err(Error::from_win32());
+                }
+                Ok(())
+            })
+            .clone()?;
+        let (work, dpi) = work_area(cursor);
+        let (position, size) = menu_placement(cursor, work, dpi);
+        let window = Window(unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                MENU_CLASS,
+                w!("XzClean"),
+                WS_POPUP,
+                position.x,
+                position.y,
+                size.0,
+                size.1,
+                owner,
+                None,
+                instance,
+                None,
+            )?
+        });
+        let acrylic = window.backdrop(WidgetTheme::ObsidianMinimal);
+        window.shape(size, (2. * MENU_RADIUS * scale(dpi)).round() as i32);
+        let graphics = Graphics::new(
+            window.0,
+            size.0 as u32,
+            size.1 as u32,
+            dpi,
+            xz_core::load_config().performance.gpu_preference,
+            1.,
+            false,
+            FontPreset::ModernMix,
+            "",
+        )?;
+        let (width, height) = (size.0 as f32 / scale(dpi), size.1 as f32 / scale(dpi));
+        let popup = Self {
+            graphics,
+            window,
+            bounds: Rect::xywh(0., 0., width, height),
+            entries: menu_entries(width, height),
+            dpi,
+            acrylic,
+            deep_enabled,
+            hovered: None,
+        };
+        popup.draw(config)?;
+        unsafe {
+            let _ = ShowWindow(popup.window.0, SW_SHOW);
+            let _ = SetForegroundWindow(popup.window.0);
+            let _ = SetCapture(popup.window.0);
+        }
+        Ok(popup)
+    }
+
+    fn hit(&self, point: POINT) -> Option<Action> {
+        let point = (
+            point.x as f32 / scale(self.dpi),
+            point.y as f32 / scale(self.dpi),
+        );
+        menu_hit(&self.entries, point)
+            .filter(|action| *action != Action::Clean(Operation::Elevated) || self.deep_enabled)
+    }
+
+    fn draw(&self, config: &WidgetInstanceConfig) -> Result<()> {
+        paint::draw_menu(
+            &self.graphics,
+            self.bounds,
+            &self.entries,
+            config,
+            self.hovered,
+            self.acrylic,
+            self.deep_enabled,
+        )
+    }
+}
+
+impl Drop for MenuPopup {
+    fn drop(&mut self) {
+        unsafe {
+            if GetCapture() == self.window.0 {
+                let _ = ReleaseCapture();
+            }
         }
     }
 }
@@ -959,7 +1452,7 @@ pub(super) fn run(plugin: PluginCardSnapshot) -> Result<()> {
         let now = Instant::now();
         let elapsed = now - last_frame;
         if elapsed >= FRAME && (widget.dirty || widget.animated()) {
-            widget.step(elapsed.as_secs_f32().min(0.025));
+            widget.step(elapsed.as_secs_f32().min(0.025), now);
             widget.render(now)?;
             last_frame = now;
         }
@@ -985,5 +1478,77 @@ mod tests {
         assert_eq!(snap_axis(-112, -400, -100, 16), -100);
         assert_eq!(snap_axis(-117, -400, -100, 16), -117);
         assert_eq!(snap_axis(10, 0, -8, 16), 0);
+    }
+}
+
+#[cfg(test)]
+mod pill_tests {
+    use super::*;
+
+    #[test]
+    fn pill_radius_tracks_the_short_side_and_caps_large_sizes() {
+        assert_eq!(pill_radius(116., 46.), 23.);
+        assert_eq!(pill_radius(76., 38.), 19.);
+        assert_eq!(pill_radius(76., 200.), 38.);
+        assert_eq!(pill_radius(210., 96.), 42.);
+    }
+
+    #[test]
+    fn widget_dimensions_clamp_in_both_directions() {
+        assert_eq!(clamp_widget_size(20., 360.), (76., 220.));
+        assert_eq!(clamp_widget_size(800., 12.), (360., 38.));
+        assert_eq!(clamp_widget_size(f32::NAN, f32::NAN), DEFAULT_IDLE_CLEANER);
+    }
+
+    #[test]
+    fn expansion_preserves_center_or_fits_against_monitor_edges() {
+        let work = RECT {
+            left: -600,
+            right: 0,
+            top: 0,
+            bottom: 420,
+        };
+        let idle = (116, 46);
+        let expanded = (228, 46);
+        assert_eq!(
+            expanded_position(POINT { x: -300, y: 80 }, work, idle, expanded),
+            POINT { x: -356, y: 80 }
+        );
+        assert_eq!(
+            expanded_position(POINT { x: -116, y: 380 }, work, idle, expanded),
+            POINT { x: -228, y: 374 }
+        );
+        assert_eq!(
+            expanded_position(POINT { x: -595, y: 15 }, work, idle, expanded),
+            POINT { x: -600, y: 15 }
+        );
+    }
+
+    #[test]
+    fn menu_fits_work_area_and_hit_regions_stay_inside() {
+        let work = RECT {
+            left: -360,
+            right: 0,
+            top: 40,
+            bottom: 300,
+        };
+        let (origin, size) = menu_placement(POINT { x: -1, y: 299 }, work, 144);
+        assert!(origin.x >= work.left && origin.x + size.0 <= work.right);
+        assert!(origin.y >= work.top && origin.y + size.1 <= work.bottom);
+        let (w, h) = (size.0 as f32 / 1.5, size.1 as f32 / 1.5);
+        let entries = menu_entries(w, h);
+        for Hit(rect, action) in entries {
+            assert!(rect.left >= 0. && rect.right <= w && rect.top >= 0. && rect.bottom <= h);
+            assert!(
+                menu_hit(
+                    &entries,
+                    (
+                        (rect.left + rect.right) * 0.5,
+                        (rect.top + rect.bottom) * 0.5
+                    )
+                ) == Some(action)
+            );
+        }
+        assert!(menu_hit(&entries, (-1., -1.)).is_none());
     }
 }

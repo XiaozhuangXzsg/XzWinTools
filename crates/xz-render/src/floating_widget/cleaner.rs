@@ -15,7 +15,7 @@ use xz_bridges::cleaner::{
 use xz_core::{PluginCardSnapshot, PluginPermission, SpringChannel};
 
 const BYTES_IN_MB: f32 = 1_048_576.;
-const PULSE: Duration = Duration::from_millis(1800);
+const HOLD: Duration = Duration::from_millis(3200);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Operation {
@@ -56,9 +56,11 @@ pub(super) struct Cleaner {
     started: Instant,
     done: Option<Instant>,
     volume: SpringChannel,
-    stats: Option<TempScanStats>,
-    status: String,
+    freed: SpringChannel,
+    dns_flushed: bool,
+    clean_failed: bool,
     failed: bool,
+    queued_clean: bool,
 }
 
 impl Cleaner {
@@ -84,14 +86,11 @@ impl Cleaner {
             started: Instant::now(),
             done: None,
             volume: SpringChannel::new(0.),
-            stats: None,
-            status: if may_clean_temp {
-                "DNS 尚未刷新"
-            } else {
-                "缺少 TEMP 清理权限"
-            }
-            .into(),
+            freed: SpringChannel::new(0.),
+            dns_flushed: false,
+            clean_failed: false,
             failed: !may_clean_temp,
+            queued_clean: false,
         })
     }
 
@@ -112,7 +111,7 @@ impl Cleaner {
     }
 
     pub(super) fn cleaning(&self) -> bool {
-        self.pending == Some(Operation::Clean)
+        self.pending == Some(Operation::Clean) || self.queued_clean
     }
 
     pub(super) fn scanning(&self) -> bool {
@@ -120,6 +119,15 @@ impl Cleaner {
     }
 
     pub(super) fn start(&mut self, hwnd: HWND, operation: Operation) {
+        if operation == Operation::Clean && self.scanning() && self.can_clean() {
+            self.queued_clean = true;
+            return;
+        }
+        if operation == Operation::Clean && !self.can_clean() {
+            self.clean_failed = true;
+            self.done = Some(Instant::now());
+            return;
+        }
         if self.busy()
             || !match operation {
                 Operation::Scan => self.can_scan(),
@@ -132,7 +140,7 @@ impl Cleaner {
         let sender = self.sender.clone();
         // Raw HWND values can be posted to from a worker. The worker never owns the window.
         let address = hwnd.0.addr();
-        if let Err(error) = thread::Builder::new()
+        if thread::Builder::new()
             .name("widget-cleaner".into())
             .spawn(move || {
                 if sender.send(perform(operation)).is_ok() {
@@ -140,123 +148,114 @@ impl Cleaner {
                     let _ = unsafe { PostMessageW(hwnd, WORK_READY, WPARAM(0), LPARAM(0)) };
                 }
             })
+            .is_err()
         {
-            self.status = format!("无法启动清理任务 · {error}");
             self.failed = true;
+            if operation == Operation::Clean {
+                self.clean_failed = true;
+                self.done = Some(Instant::now());
+            }
             return;
         }
         self.pending = Some(operation);
         self.started = Instant::now();
         if operation == Operation::Clean {
             self.done = None;
-            self.volume.target = 0.;
+            self.freed = SpringChannel::new(0.);
+            self.clean_failed = false;
         }
     }
 
-    pub(super) fn receive(&mut self) -> bool {
+    pub(super) fn receive(&mut self, hwnd: HWND) -> bool {
         let Ok(result) = self.results.try_recv() else {
             return false;
         };
-        self.pending = None;
+        let operation = self.pending.take();
         match result {
-            Ok(Outcome::Scanned(stats)) => self.set_stats(stats),
+            Ok(Outcome::Scanned(stats)) => {
+                self.volume.target = stats.total_bytes as f32 / BYTES_IN_MB
+            }
             Ok(Outcome::Cleaned(report, stats)) => {
                 self.failed = !report.dns_flushed;
-                self.status = format!(
-                    "{} · 释放 {:.1} MB{}",
-                    if report.dns_flushed {
-                        "DNS 已刷新"
-                    } else {
-                        "DNS 刷新失败"
-                    },
-                    report.freed_bytes as f64 / f64::from(BYTES_IN_MB),
-                    if report.skipped_locked > 0 {
-                        format!(" · 跳过 {} 项", report.skipped_locked)
-                    } else {
-                        String::new()
-                    }
-                );
+                self.dns_flushed = report.dns_flushed;
+                self.freed.target = report.freed_bytes as f32 / BYTES_IN_MB;
+                self.volume.target = stats.total_bytes as f32 / BYTES_IN_MB;
                 self.done = Some(Instant::now());
-                self.set_stats(stats);
             }
-            Ok(Outcome::Elevated) => {
-                self.failed = false;
-                self.status = "已启动深度清理 · 可重新扫描查看结果".into();
-            }
-            Err(error) => {
+            Ok(Outcome::Elevated) => self.failed = false,
+            Err(_) => {
                 self.failed = true;
-                self.status = error;
-                let volume = self.stats.as_ref().map_or(0, |stats| stats.total_bytes);
-                self.volume.target = volume as f32 / BYTES_IN_MB;
+                if operation == Some(Operation::Clean) {
+                    self.clean_failed = true;
+                    self.done = Some(Instant::now());
+                }
             }
+        }
+        if std::mem::take(&mut self.queued_clean) {
+            self.start(hwnd, Operation::Clean);
         }
         true
     }
 
-    fn set_stats(&mut self, stats: TempScanStats) {
-        self.volume.target = stats.total_bytes as f32 / BYTES_IN_MB;
-        self.stats = Some(stats);
+    pub(super) fn showing_readout(&self) -> bool {
+        self.cleaning() || self.done.is_some()
     }
 
     pub(super) fn animated(&self) -> bool {
-        self.cleaning() || self.done.is_some() || self.volume.is_moving()
+        self.showing_readout() || self.scanning() || self.volume.is_moving()
     }
 
-    pub(super) fn step(&mut self, dt: f32) -> bool {
-        let moved = self.volume.is_moving();
-        if moved {
+    pub(super) fn step(&mut self, dt: f32, now: Instant) -> bool {
+        let redraw = self.animated();
+        if self.volume.is_moving() {
             self.volume.step_tuned(dt, 185., 0.88);
         }
-        let pulsing = self.done.is_some();
-        if self.done.is_some_and(|when| when.elapsed() >= PULSE) {
+        if self.freed.is_moving() {
+            self.freed.step_tuned(dt, 140., 0.93);
+        }
+        if self
+            .done
+            .is_some_and(|when| now.duration_since(when) >= HOLD)
+        {
             self.done = None;
         }
-        moved || pulsing || self.cleaning()
-    }
-
-    pub(super) fn pulse(&self, now: Instant) -> f32 {
-        self.done.map_or(0., |when| {
-            (1. - now.saturating_duration_since(when).as_secs_f32() / PULSE.as_secs_f32())
-                .clamp(0., 1.)
-                .powf(1.7)
-        })
+        redraw
     }
 
     pub(super) fn phase(&self, now: Instant) -> f32 {
-        (now.saturating_duration_since(self.started).as_secs_f32() / 1.08).fract()
-    }
-
-    pub(super) fn volume_text(&self) -> String {
-        if self.stats.is_some() || self.cleaning() {
-            format!("{:.1}", self.volume.value.max(0.))
+        let elapsed = now
+            .saturating_duration_since(self.done.unwrap_or(self.started))
+            .as_secs_f32();
+        if self.done.is_some() {
+            elapsed / 1.05
         } else {
-            "—".into()
+            (elapsed / 1.08).fract()
         }
     }
 
-    pub(super) fn count_text(&self) -> String {
-        if self.scanning() && self.stats.is_none() {
-            return "正在扫描".into();
+    pub(super) fn readout(&self) -> String {
+        if self.cleaning() {
+            "正在清理".into()
+        } else if self.clean_failed {
+            "清理失败".into()
+        } else if !self.dns_flushed {
+            format!("-{:.1} MB · DNS 失败", self.freed.value.max(0.))
+        } else if self.freed.target < 0.05 {
+            "已清爽 · DNS".into()
+        } else {
+            format!("-{:.1} MB · DNS", self.freed.value.max(0.))
         }
-        self.stats.as_ref().map_or_else(
-            || "文件数未知".into(),
-            |stats| format!("{} 个文件", stats.file_count),
-        )
     }
 
-    pub(super) fn status(&self) -> &str {
-        match self.pending {
-            Some(Operation::Clean) => "正在清理 TEMP 并刷新 DNS",
-            Some(Operation::Elevated) => "正在请求系统授权",
-            _ => &self.status,
-        }
+    pub(super) fn success(&self) -> bool {
+        self.dns_flushed && !self.clean_failed && !self.cleaning()
     }
 
     pub(super) fn warning(&self) -> bool {
-        self.failed || self.over_limit()
+        self.failed || self.volume.target > 500.
     }
 
-    pub(super) fn over_limit(&self) -> bool {
-        self.volume.target > 500. && !self.cleaning()
+    pub(super) fn storage_fraction(&self) -> f32 {
+        (self.volume.value / 500.).clamp(0., 1.)
     }
 }
