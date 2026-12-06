@@ -633,12 +633,12 @@ impl NotchAnimator {
     }
 
     pub fn trigger_press_recoil(&mut self) {
-        self.press_recoil.velocity = 85.0;
+        self.press_recoil.velocity = 92.0;
     }
 
     pub fn trigger_pulse(&mut self) {
         self.pulse.value = 1.0;
-        self.pulse.velocity = 0.0;
+        self.pulse.velocity = 2.4;
     }
 
     pub fn step(&mut self, dt_sec: f32) -> bool {
@@ -660,8 +660,8 @@ impl NotchAnimator {
         }
         moving |= self.pull_y.step_tuned(dt_sec, 260.0, 0.78);
         moving |= self.tilt_x.step_tuned(dt_sec, 240.0, 0.82);
-        moving |= self.press_recoil.step_tuned(dt_sec, 520.0, 0.58);
-        moving |= self.pulse.step_tuned(dt_sec, 360.0, 0.85);
+        moving |= self.press_recoil.step_tuned(dt_sec, 460.0, 0.62);
+        moving |= self.pulse.step_tuned(dt_sec, 340.0, 0.74);
         self.detach.integrate_tuned(dt_sec, 320.0, 0.68);
         moving |= self.detach.settle(0.002, 0.02);
         moving
@@ -1093,6 +1093,32 @@ mod tests {
         assert_eq!(spring.value, 42.0);
         assert_eq!(spring.velocity, 0.0);
         assert!(!spring.is_moving());
+    }
+
+    #[test]
+    fn press_recoil_and_pulse_are_lively_and_settle_within_800_ms() {
+        let mut anim = NotchAnimator::new(&PersonalizationConfig::default());
+        assert!(!anim.is_animating());
+        anim.trigger_press_recoil();
+        anim.trigger_pulse();
+        assert!(anim.is_animating());
+
+        let mut recoil_peak = 0.0_f32;
+        let mut recoil_overshoot = 0.0_f32;
+        let mut pulse_peak = anim.pulse.value;
+        for _ in 0..192 {
+            anim.step(1.0 / 240.0);
+            recoil_peak = recoil_peak.max(anim.press_recoil.value);
+            recoil_overshoot = recoil_overshoot.min(anim.press_recoil.value);
+            pulse_peak = pulse_peak.max(anim.pulse.value);
+        }
+
+        assert!(recoil_peak > 1.8);
+        assert!(recoil_overshoot < -0.1);
+        assert!(pulse_peak > 1.0);
+        assert!(!anim.is_animating());
+        assert_eq!(anim.press_recoil.value, 0.0);
+        assert_eq!(anim.pulse.value, 0.0);
     }
 
     #[test]

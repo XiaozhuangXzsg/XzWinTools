@@ -58,6 +58,7 @@ struct Capture {
     region: ScreenRect,
     downscale: u32,
     blur_passes: u8,
+    blur_radius: usize,
     saturation: f32,
     idle_low_power: bool,
     normal_interval_ms: u64,
@@ -126,6 +127,7 @@ impl BackdropWorker {
             region,
             downscale: downscale.clamp(6, 20),
             blur_passes: 2,
+            blur_radius: 1,
             saturation: if vibrancy { LEGACY_VIBRANCY } else { 1.0 },
             idle_low_power: false,
             normal_interval_ms: 100,
@@ -142,11 +144,12 @@ impl BackdropWorker {
         animated: bool,
         idle_low_power: bool,
     ) {
-        let (downscale, blur_passes) = liuli_blur(blur_strength);
+        let (downscale, blur_passes, blur_radius) = liuli_blur(blur_strength);
         let capture = region.map(|region| Capture {
             region,
             downscale,
             blur_passes,
+            blur_radius,
             saturation: if saturation.is_nan() {
                 1.60
             } else {
@@ -172,14 +175,25 @@ impl BackdropWorker {
     }
 }
 
-fn liuli_blur(strength: f32) -> (u32, u8) {
+fn liuli_blur(strength: f32) -> (u32, u8, usize) {
     let strength = if strength.is_nan() {
         18.0
     } else {
         strength.clamp(4.0, 36.0)
     };
-    let downscale = 4 + ((strength - 4.0) * (10.0 / 32.0)).round() as u32;
-    (downscale, 3)
+    let downscale = if strength <= 10.0 {
+        2
+    } else if strength <= 20.0 {
+        3
+    } else if strength <= 28.0 {
+        4
+    } else {
+        5
+    };
+    let radius = (strength / (downscale as f32 * 1.45))
+        .round()
+        .clamp(1.0, 7.0) as usize;
+    (downscale, 3, radius)
 }
 
 impl Drop for BackdropWorker {
@@ -256,10 +270,14 @@ fn capture_frame(
     }
     let pixels = bgra.as_chunks_mut::<4>().0;
     scratch.resize(pixels.len(), [0; 4]);
-    for pass in 0..capture.blur_passes {
-        // Liuli uses 3-, 5-, and 5-pixel boxes, about an 18 px sigma at the default scale.
-        let radius = 1 + usize::from(capture.blur_passes == 3 && pass > 0);
-        box_blur(pixels, scratch, width as usize, height as usize, radius);
+    for _ in 0..capture.blur_passes {
+        box_blur(
+            pixels,
+            scratch,
+            width as usize,
+            height as usize,
+            capture.blur_radius,
+        );
     }
     apply_saturation(bgra, capture.saturation);
     let luminance = bgra
@@ -394,36 +412,54 @@ fn box_blur(
     height: usize,
     radius: usize,
 ) {
+    debug_assert!((1..=7).contains(&radius));
     let diameter = radius * 2 + 1;
     let area = (diameter * diameter) as u16;
-    let neighbor = |center: usize, offset: usize, length: usize| {
-        (center + offset).saturating_sub(radius).min(length - 1)
+    // Start at the first pixel and count any replicated edge samples in its window.
+    let initial_weight = |index: usize, length: usize| {
+        let left = if index == 0 { radius } else { 0 };
+        let right = if index == length - 1 {
+            (radius + 1).saturating_sub(length)
+        } else {
+            0
+        };
+        (1 + left + right) as u16
     };
     for (row, sums) in pixels
         .chunks_exact(width)
         .zip(horizontal.chunks_exact_mut(width))
     {
-        for (x, sum) in sums.iter_mut().enumerate() {
-            *sum = [0; 4];
-            for offset in 0..diameter {
-                for (total, value) in sum.iter_mut().zip(row[neighbor(x, offset, width)]) {
-                    *total += u16::from(value);
-                }
+        let mut sum = [0; 4];
+        for (x, &pixel) in row.iter().take(radius + 1).enumerate() {
+            let weight = initial_weight(x, width);
+            for (total, value) in sum.iter_mut().zip(pixel) {
+                *total += u16::from(value) * weight;
+            }
+        }
+        for (x, out) in sums.iter_mut().enumerate() {
+            *out = sum;
+            let leaving = row[x.saturating_sub(radius)];
+            let entering = row[(x + radius + 1).min(width - 1)];
+            for ((total, leaving), entering) in sum.iter_mut().zip(leaving).zip(entering) {
+                *total = *total - u16::from(leaving) + u16::from(entering);
             }
         }
     }
     // Delay division to the vertical pass so each pixel rounds only once.
-    for y in 0..height {
-        for (x, pixel) in pixels[y * width..(y + 1) * width].iter_mut().enumerate() {
-            let mut sum = [0; 4];
-            for offset in 0..diameter {
-                let row = neighbor(y, offset, height) * width;
-                for (total, value) in sum.iter_mut().zip(horizontal[row + x]) {
-                    *total += value;
-                }
+    for x in 0..width {
+        let mut sum = [0; 4];
+        for y in 0..height.min(radius + 1) {
+            let weight = initial_weight(y, height);
+            for (total, value) in sum.iter_mut().zip(horizontal[y * width + x]) {
+                *total += value * weight;
             }
-            for (value, total) in pixel.iter_mut().zip(sum) {
-                *value = ((total + area / 2) / area) as u8;
+        }
+        for y in 0..height {
+            pixels[y * width + x] = sum.map(|total| ((total + area / 2) / area) as u8);
+            let leaving = horizontal[y.saturating_sub(radius) * width + x];
+            let entering = horizontal[(y + radius + 1).min(height - 1) * width + x];
+            for ((total, leaving), entering) in sum.iter_mut().zip(leaving).zip(entering) {
+                *total = *total - leaving + entering;
             }
         }
     }
@@ -518,18 +554,29 @@ mod tests {
     }
 
     #[test]
-    fn liuli_blur_mapping_is_bounded_and_monotonic() {
-        assert_eq!(liuli_blur(0.0), (4, 3));
-        assert_eq!(liuli_blur(4.0), (4, 3));
-        assert_eq!(liuli_blur(18.0), (8, 3));
-        assert_eq!(liuli_blur(36.0), (14, 3));
-        assert_eq!(liuli_blur(f32::INFINITY), (14, 3));
+    fn liuli_blur_mapping_is_bounded_and_radius_grows_at_each_scale() {
+        assert_eq!(liuli_blur(0.0), (2, 3, 1));
+        assert_eq!(liuli_blur(10.0), (2, 3, 3));
+        assert_eq!(liuli_blur(10.01), (3, 3, 2));
+        assert_eq!(liuli_blur(18.0), (3, 3, 4));
+        assert_eq!(liuli_blur(20.0), (3, 3, 5));
+        assert_eq!(liuli_blur(20.01), (4, 3, 3));
+        assert_eq!(liuli_blur(28.0), (4, 3, 5));
+        assert_eq!(liuli_blur(28.01), (5, 3, 4));
+        assert_eq!(liuli_blur(36.0), (5, 3, 5));
+        assert_eq!(liuli_blur(f32::INFINITY), liuli_blur(36.0));
         assert_eq!(liuli_blur(f32::NAN), liuli_blur(18.0));
-        for strength in 4..36 {
-            let previous = liuli_blur(strength as f32);
-            let next = liuli_blur((strength + 1) as f32);
-            assert!(next.0 >= previous.0 && next.0 <= previous.0 + 1);
-            assert_eq!(next.1, 3);
+        let mut previous = liuli_blur(4.0);
+        for step in 40..=360 {
+            let (downscale, passes, radius) = liuli_blur(step as f32 / 10.0);
+            assert!((2..=5).contains(&downscale));
+            assert_eq!(passes, 3);
+            assert!((1..=7).contains(&radius));
+            assert!(downscale >= previous.0);
+            if downscale == previous.0 {
+                assert!(radius >= previous.2);
+            }
+            previous = (downscale, passes, radius);
         }
     }
 
@@ -608,6 +655,68 @@ mod tests {
         let mut edge = [[250, 250, 250, 255], [0, 0, 0, 255]];
         box_blur(&mut edge, &mut scratch[..2], 2, 1, 2);
         assert_eq!(edge, [[150, 150, 150, 255], [100, 100, 100, 255]]);
+    }
+
+    #[test]
+    fn box_blur_matches_direct_convolution_at_radii_one_and_three() {
+        for (width, height) in [(5, 4), (1, 4), (4, 1), (2, 2)] {
+            let original: Vec<_> = (0..width * height)
+                .map(|i| [13 * i as u8, 220 - 11 * i as u8, 31, 255])
+                .collect();
+            for radius in [1, 3] {
+                let mut pixels = original.clone();
+                let mut scratch = vec![[0; 4]; pixels.len()];
+                box_blur(&mut pixels, &mut scratch, width, height, radius as usize);
+
+                let area = ((2 * radius + 1) * (2 * radius + 1)) as u32;
+                for (i, pixel) in pixels.into_iter().enumerate() {
+                    let mut sum = [0; 4];
+                    for dy in -radius..=radius {
+                        let y = ((i / width) as isize + dy).clamp(0, height as isize - 1);
+                        for dx in -radius..=radius {
+                            let x = ((i % width) as isize + dx).clamp(0, width as isize - 1);
+                            for (total, value) in sum
+                                .iter_mut()
+                                .zip(original[y as usize * width + x as usize])
+                            {
+                                *total += u32::from(value);
+                            }
+                        }
+                    }
+                    assert_eq!(pixel, sum.map(|total| ((total + area / 2) / area) as u8));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn three_box_passes_preserve_uniform_colors_and_spread_an_impulse() {
+        let color = [17, 83, 241, 255];
+        let mut uniform = [color; 25];
+        let mut scratch = [[0; 4]; 25];
+        for _ in 0..3 {
+            box_blur(&mut uniform, &mut scratch, 5, 5, 7);
+        }
+        assert_eq!(uniform, [color; 25]);
+
+        let mut impulse = [[0, 0, 0, 255]; 25];
+        impulse[12][0] = 255;
+        let mut previous_peak = 255;
+        let mut previous_spread = 1;
+        for _ in 0..3 {
+            box_blur(&mut impulse, &mut scratch, 25, 1, 3);
+            let peak = impulse[12][0];
+            let spread = impulse.iter().filter(|pixel| pixel[0] > 0).count();
+            assert!(peak <= previous_peak);
+            assert!(spread > previous_spread);
+            previous_peak = peak;
+            previous_spread = spread;
+        }
+        assert!(previous_peak < 36);
+        for x in 0..12 {
+            assert_eq!(impulse[x], impulse[24 - x]);
+            assert!(impulse[x][0] <= impulse[x + 1][0]);
+        }
     }
 
     #[test]
