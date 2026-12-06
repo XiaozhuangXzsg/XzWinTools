@@ -2,6 +2,29 @@
 
 本文档遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范，供用户查阅与 GitHub Actions 自动生成 Release 说明使用。
 
+## [4.0.0] - 2026-12-06
+
+### 新增 (Added)
+- **模块化多悬浮窗桌面平台（DeskBox 风格纯 Rust MIT 净室实现）**：基于统一 `WS_EX_NOREDIRECTIONBITMAP` DirectComposition 引擎实现 5 大桌面悬浮模块 + 独立桌面歌词条，支持 16dp 桌面网格吸附、12dp 屏幕边缘磁吸、右下角拖拽缩放、顶栏双态折叠、5 套液态玻璃独立主题与随岛自启恢复：
+  - `builtin.file_box`（含多实例 `builtin.file_box:work`）：真实本地目录文件收纳盒，支持桌面 `WM_DROPFILES` 拖入复制收纳、双击系统打开、右键资源管理器定位/移入回收站；
+  - `builtin.notes_todo`：便签与待办清单（共享 `data/todos.toml`，支持勾选完成与剪贴板一键新建）；
+  - `builtin.sys_monitor`：硬件性能监控卡片（CPU/GPU/RAM 圆环仪表 + 实时网速 + 24 点趋势折线）；
+  - `builtin.mini_media`：极简音乐悬浮卡片（专辑封面 + 简体中文同步歌词 + 三键播控 + 进度条点击拖拽）；
+  - `builtin.desktop_lyrics`：居中实体底板大号加粗简体中文桌面歌词条（支持鼠标穿透锁定）；
+  - `com.xzisland.temp_dns_cleaner`（`XzClean` 液态清理胶囊）。
+- **低延迟高实体感简体中文歌词引擎**：新增网易云音乐 / QQ 音乐中文优先歌词源（`lrclib.net` 自动回退）、内置纯 Rust 繁转简引擎、LRC `[offset:]` 解析、60Hz 单调时钟播放进度插值、`±100ms` 歌词时间轴微调按钮，以及 `15.5px SemiBold` / `19.5px Bold` 实体背板与柔阴影歌词排版。
+- **全岛字体清晰度跃升与 3-Zone 窄态右缘贴边排版**：DirectWrite 升级 `EnhancedContrast = 1.0` + 文本接地阴影 + 更高对比度二级文字色阶；悬停窄态引入 `PeekZone::{Left, Center, Right}` 三区锚定算法，彻底消除右侧大片空白，支持跨区拖拽（例如将网速模块拖至最右）与编辑浮层 `左区 / 居中 / 右区` 快捷切换。
+- **展开页「插件」内联常用设置抽屉**：在灵动岛展开页 `NotchTab::Plugins` 直接展开各插件的常用设置（5 套主题色块、3 档透明度、`置顶`、`自启`、`恢复默认尺寸`、`弹出悬浮窗`）。
+- **三路桌面通知聚合 + 局域网手机短信验证码网关**：
+  - 原生动态加载 `winsqlite3.dll` 只读快照监听 `wpndatabase.db`（覆盖 NTQQ、微信、邮件/浏览器 Toast 与 Windows Phone Link，免 MSIX 签名）；
+  - Win32 UIA 兜底捕获传统桌面版 QQ / 微信独立消息气泡；
+  - 可选本地直连 IMAPS 993（Windows `secur32.dll` Schannel TLS + `crypt32.dll` DPAPI 加密授权码）；
+  - 纯 Rust 局域网 HTTP 短信网关（`POST /v1/sms`，私有网段拦截 + 常量时间随机配对 Token + 纯 Rust 二维码矩阵供 iOS 快捷指令 / Android `SmsForwarder` 扫码配对），精准筛选验证码与公开 HTTPS 验证链接入岛一键复制/直达。
+- **设置中心升级**：新增「桌面悬浮窗」与「通知与短信」两大一级分页，并同步集成 v4.0 歌词设置。
+
+### 修复 (Fixed)
+- **代理 / TUN Fake-IP 环境下插件市场下载报错**：放行官方市场主机（`raw.githubusercontent.com` / `cdn.jsdelivr.net` / `fastly.jsdelivr.net` / `gcore.jsdelivr.net`）及 `198.18.0.0/15` TUN Fake-IP，彻底解决 Clash/Mihomo 等代理环境下提示「市场主机未解析为公网地址」导致无法安装插件的问题。
+
 ## [3.1.0] - 2026-12-06
 
 ### 新增 (Added)

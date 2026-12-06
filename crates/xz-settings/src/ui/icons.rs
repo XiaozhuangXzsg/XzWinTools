@@ -8,6 +8,8 @@ use iced::{
 pub enum NavIcon {
     General,
     Personalization,
+    Widgets,
+    Notifications,
     Performance,
     Plugins,
     Display,
@@ -270,6 +272,85 @@ where
                     s * 0.28,
                     999.0,
                     c,
+                );
+            }
+            NavIcon::Widgets => {
+                stroke_box(
+                    renderer,
+                    x + s * 0.12,
+                    y + s * 0.12,
+                    s * 0.34,
+                    s * 0.34,
+                    2.2,
+                    stroke,
+                    c,
+                );
+                fill_solid(
+                    renderer,
+                    x + s * 0.54,
+                    y + s * 0.12,
+                    s * 0.34,
+                    s * 0.34,
+                    2.2,
+                    muted,
+                );
+                fill_solid(
+                    renderer,
+                    x + s * 0.12,
+                    y + s * 0.54,
+                    s * 0.34,
+                    s * 0.34,
+                    2.2,
+                    muted,
+                );
+                stroke_box(
+                    renderer,
+                    x + s * 0.54,
+                    y + s * 0.54,
+                    s * 0.34,
+                    s * 0.34,
+                    2.2,
+                    stroke,
+                    c,
+                );
+            }
+            NavIcon::Notifications => {
+                stroke_box(
+                    renderer,
+                    x + s * 0.22,
+                    y + s * 0.16,
+                    s * 0.56,
+                    s * 0.52,
+                    4.5,
+                    stroke,
+                    c,
+                );
+                fill_solid(
+                    renderer,
+                    x + s * 0.16,
+                    y + s * 0.64,
+                    s * 0.68,
+                    stroke,
+                    1.0,
+                    c,
+                );
+                fill_solid(
+                    renderer,
+                    x + s * 0.40,
+                    y + s * 0.78,
+                    s * 0.20,
+                    s * 0.12,
+                    999.0,
+                    c,
+                );
+                fill_solid(
+                    renderer,
+                    x + s * 0.66,
+                    y + s * 0.14,
+                    s * 0.18,
+                    s * 0.18,
+                    999.0,
+                    muted,
                 );
             }
             NavIcon::Memory => {

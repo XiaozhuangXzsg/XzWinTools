@@ -80,7 +80,10 @@ pub(crate) fn get(
 fn is_trusted_marketplace_host(host: &str) -> bool {
     matches!(
         host.trim_end_matches('.').to_ascii_lowercase().as_str(),
-        "raw.githubusercontent.com" | "cdn.jsdelivr.net"
+        "raw.githubusercontent.com"
+            | "cdn.jsdelivr.net"
+            | "fastly.jsdelivr.net"
+            | "gcore.jsdelivr.net"
     )
 }
 

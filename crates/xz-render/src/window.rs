@@ -904,6 +904,7 @@ struct Interaction {
     drop_target: Option<Slot>,
     hovered_tip: Option<(&'static str, Rect)>,
     press: [SpringChannel; 7],
+    plugin_settings_card: Option<usize>,
     edit: EditState,
 }
 
@@ -999,7 +1000,13 @@ fn swap_slots(
 ) {
     let p = &mut s.config.personalization;
     match (from.0, to.0) {
-        (Slot::Peek(a), Slot::Peek(b)) => p.peek_bar.items.swap(a, b),
+        (Slot::Peek(a), Slot::Peek(b)) => {
+            let zone_a = p.peek_bar.items[a].zone;
+            let zone_b = p.peek_bar.items[b].zone;
+            p.peek_bar.items.swap(a, b);
+            p.peek_bar.items[a].zone = zone_a;
+            p.peek_bar.items[b].zone = zone_b;
+        }
         (Slot::Column(a), Slot::Column(b)) => {
             if p.home_layout.modules.is_empty() {
                 p.home_layout.columns.swap(a, b);
@@ -1104,6 +1111,7 @@ impl Interaction {
             drop_target: None,
             hovered_tip: None,
             press: std::array::from_fn(|_| SpringChannel::new(100.)),
+            plugin_settings_card: None,
             edit: EditState::default(),
         }
     }
@@ -2089,6 +2097,59 @@ impl Interaction {
                             self.hits.clear();
                         }
                         Action::CopyOtp(code) => return copy_otp(s, code),
+                        Action::OpenVerifyUrl(url) => return Effect::OpenUrl(url.clone()),
+                        Action::LyricOffsetStep(delta) => {
+                            let next = (s.config.personalization.lyric_offset_ms + *delta)
+                                .clamp(-5000, 5000);
+                            s.config.personalization.lyric_offset_ms = next;
+                            persist_personalization(s);
+                            self.hits.clear();
+                        }
+                        Action::ToggleDesktopLyrics => {
+                            let enable = !s.config.personalization.enable_desktop_lyrics;
+                            s.config.personalization.enable_desktop_lyrics = enable;
+                            persist_personalization(s);
+                            self.hits.clear();
+                            if enable {
+                                return Effect::LaunchWidget("builtin.desktop_lyrics".into());
+                            }
+                            return Effect::CloseWidget("builtin.desktop_lyrics".into());
+                        }
+                        Action::PluginToggleSettings(idx) => {
+                            self.plugin_settings_card = if self.plugin_settings_card == Some(*idx) {
+                                None
+                            } else {
+                                Some(*idx)
+                            };
+                            self.hits.clear();
+                        }
+                        Action::PluginLaunchWidget(id) => {
+                            return Effect::LaunchWidget(id.clone());
+                        }
+                        Action::PluginSetTheme(id, theme) => {
+                            return Effect::UpdateWidget(
+                                id.clone(),
+                                WidgetQuickOp::SetTheme(*theme),
+                            );
+                        }
+                        Action::PluginSetOpacity(id, opacity) => {
+                            return Effect::UpdateWidget(
+                                id.clone(),
+                                WidgetQuickOp::SetOpacity(*opacity),
+                            );
+                        }
+                        Action::PluginTogglePin(id) => {
+                            return Effect::UpdateWidget(id.clone(), WidgetQuickOp::TogglePin);
+                        }
+                        Action::PluginToggleAutoStart(id) => {
+                            return Effect::UpdateWidget(
+                                id.clone(),
+                                WidgetQuickOp::ToggleAutoStart,
+                            );
+                        }
+                        Action::PluginResetSize(id) => {
+                            return Effect::UpdateWidget(id.clone(), WidgetQuickOp::ResetSize);
+                        }
                         Action::EditDone
                         | Action::EditOpenAdd
                         | Action::EditAddPeek(_)
@@ -2097,6 +2158,7 @@ impl Interaction {
                         | Action::EditDivider(..)
                         | Action::EditResizeEdge(_)
                         | Action::EditSetTier(..)
+                        | Action::EditSetPeekZone(..)
                         | Action::EditResetWeight(_)
                         | Action::EditSetTimezone(..)
                         | Action::EditStepTimezone(_)
@@ -2215,6 +2277,7 @@ fn is_edit_hit(action: &Action) -> bool {
             | Action::EditDivider(..)
             | Action::EditResizeEdge(_)
             | Action::EditSetTier(..)
+            | Action::EditSetPeekZone(..)
             | Action::EditResetWeight(_)
             | Action::EditSetTimezone(..)
             | Action::EditStepTimezone(_)
@@ -2447,6 +2510,13 @@ impl Interaction {
                     }
                 }
             },
+            Action::EditSetPeekZone(idx, zone) => {
+                let items = &mut s.config.personalization.peek_bar.items;
+                let end = items.iter().filter(|item| item.zone == *zone).count();
+                crate::island_edit::move_peek_item_to_zone(items, *idx, *zone, end);
+                self.edit.selected = None;
+                self.edit.settings_open = false;
+            }
             Action::EditResetWeight(target) => {
                 set_module_weight(s, *target, 1.0);
                 match *target {
@@ -2528,6 +2598,18 @@ enum Effect {
     SetOutputDevice(String),
     Copy(String),
     OpenShelf(String, bool),
+    OpenUrl(String),
+    LaunchWidget(String),
+    CloseWidget(String),
+    UpdateWidget(String, WidgetQuickOp),
+}
+
+enum WidgetQuickOp {
+    SetTheme(xz_core::WidgetTheme),
+    SetOpacity(f32),
+    TogglePin,
+    ToggleAutoStart,
+    ResetSize,
 }
 
 impl Effect {
@@ -2552,7 +2634,63 @@ impl Effect {
                 }
             }
             Self::OpenShelf(path, reveal) => open_shelf_item(&path, reveal),
+            Self::OpenUrl(url) => open_public_https_url(&url),
+            Self::LaunchWidget(id) => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe)
+                        .args(["--widget", id.as_str()])
+                        .spawn();
+                }
+            }
+            Self::CloseWidget(id) => {
+                let suffix = format!("[{id}]");
+                close_widget_by_suffix(&suffix);
+            }
+            Self::UpdateWidget(id, op) => {
+                let mut cfg = xz_core::load_widget_config(&id);
+                match op {
+                    WidgetQuickOp::SetTheme(theme) => cfg.theme = theme,
+                    WidgetQuickOp::SetOpacity(opacity) => cfg.opacity = opacity,
+                    WidgetQuickOp::TogglePin => cfg.always_on_top = !cfg.always_on_top,
+                    WidgetQuickOp::ToggleAutoStart => cfg.auto_start = !cfg.auto_start,
+                    WidgetQuickOp::ResetSize => {
+                        cfg.width = None;
+                        cfg.height = None;
+                    }
+                }
+                if let Err(error) = xz_core::save_widget_config(&cfg) {
+                    eprintln!("XzIsland widget quick setting save failed: {error}");
+                } else {
+                    environment::broadcast_reload_config();
+                }
+            }
         }
+    }
+}
+
+fn open_public_https_url(url: &str) {
+    let Ok(valid) = xz_core::validate_public_https_url(url) else {
+        return;
+    };
+    let wide: Vec<_> = valid.encode_utf16().chain([0]).collect();
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn close_widget_by_suffix(suffix: &str) {
+    let title_prefix = crate::WIDGET_TITLE_PREFIX;
+    if suffix == "[builtin.desktop_lyrics]" {
+        let _ = environment::close_window_by_title(&format!(
+            "{title_prefix}桌面歌词 [builtin.desktop_lyrics]"
+        ));
     }
 }
 
@@ -3577,11 +3715,16 @@ pub(crate) fn run(
                 &mut interaction.seek_preview,
                 &mut interaction.audio_scroll,
                 &mut interaction.clipboard_scroll,
-                &mut interaction.lyric_scroll,
-                &mut interaction.lyric_pop,
             ] {
                 if motion {
                     channel.step_tuned(dt, 210., 0.78);
+                } else {
+                    *channel = SpringChannel::new(channel.target);
+                }
+            }
+            for channel in [&mut interaction.lyric_scroll, &mut interaction.lyric_pop] {
+                if motion {
+                    channel.step_tuned(dt, 320., 0.86);
                 } else {
                     *channel = SpringChannel::new(channel.target);
                 }
@@ -3614,6 +3757,7 @@ pub(crate) fn run(
                 }),
                 drop_target: interaction.drop_target,
                 handle_hover: matches!(hovered, Some(Action::Collapse)),
+                plugin_settings_card: interaction.plugin_settings_card,
                 tab_slide: interaction.tab_slide.value / 100.,
                 lyrics_mode: interaction.lyrics_mode,
                 lyrics_blend: (interaction.lyrics_blend.value / 100.).clamp(0., 1.),
@@ -4271,7 +4415,10 @@ mod tests {
             },
         ]);
         let mut expected = s.config.personalization.peek_bar.clone();
+        let (z0, z1) = (expected.items[0].zone, expected.items[1].zone);
         expected.items.swap(0, 1);
+        expected.items[0].zone = z0;
+        expected.items[1].zone = z1;
         ui.event(Event::Down(40, 33, now), pos, &mut s, &[]);
         let held = now + LONG_PRESS;
         ui.track_drag(held, &mut s);
@@ -4537,7 +4684,12 @@ mod tests {
             let p = &s.config.personalization;
             let mut expected = (p.peek_bar.clone(), p.home_layout.clone());
             match source {
-                Slot::Peek(_) => expected.0.items.swap(0, 2),
+                Slot::Peek(_) => {
+                    let (z0, z2) = (expected.0.items[0].zone, expected.0.items[2].zone);
+                    expected.0.items.swap(0, 2);
+                    expected.0.items[0].zone = z0;
+                    expected.0.items[2].zone = z2;
+                }
                 Slot::Column(_) => expected.1.columns.swap(0, 2),
                 Slot::Tile(_) => expected.1.quick_tiles.swap(0, 2),
             }

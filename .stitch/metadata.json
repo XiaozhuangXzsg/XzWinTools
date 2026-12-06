@@ -56,7 +56,19 @@
       "title": "XzIsland Native v3.1.0 — iOS Edit Mode & Adaptive Modular Dynamic Island",
       "name": "projects/16362539813304980644/screens/c04992f26e8f4260961e676734ee7140",
       "localRef": "docs/design-refs/stitch-v31-island-edit.png"
+    },
+    {
+      "id": "4da194d8a8204452b98f03edb0b8bcee",
+      "title": "XzIsland Native v4.0.0 — Liquid Glass Showcase",
+      "name": "projects/16362539813304980644/screens/4da194d8a8204452b98f03edb0b8bcee",
+      "localRef": "docs/design-refs/stitch-v40-island-redesign.png"
+    },
+    {
+      "id": "33d2152374e6462790dbe026aa091aa5",
+      "title": "XzIsland Native v4.0.0 Phase B — Modular Multi-Widget Showcase",
+      "name": "projects/16362539813304980644/screens/33d2152374e6462790dbe026aa091aa5",
+      "localRef": "docs/design-refs/stitch-v40-deskbox-widgets.png"
     }
   ],
-  "status": "native-v3.1-generated"
+  "status": "native-v4.0-generated"
 }

@@ -1,7 +1,7 @@
 # XzIsland Native（`XzWinTools`）— T3 Code 接手交接单 (`HANDOFF.md`)
 
 > **适用对象**：T3 Code / Codex 接任工程师 & Agent  
-> **当前代码基线**：**`v3.1.0` 全量构建与交互桌面实机视觉验收就绪**（本地三分支待同步至 `feat/ui`；待用户确认后推送 `origin/main` 与 `v3.1.0` Release）  
+> **当前代码基线**：**`v4.0.0` 全量构建与交互桌面实机视觉验收就绪**（本地 `feat/ui` / `main` / `feat/core` 同步就绪；待用户确认后推送 `origin/main` 与 `v4.0.0` Release）  
 > **协同与设计前置文档**：[AGENTS.md](AGENTS.md) · [docs/SPEC.md](docs/SPEC.md) · [docs/DESIGN.md](docs/DESIGN.md) · [docs/AI_ONBOARDING.md](docs/AI_ONBOARDING.md) · [docs/HANDOFF.md](docs/HANDOFF.md)（历史迭代流水）
 
 ---
@@ -9,8 +9,14 @@
 ## 1. 当前目标与尚未完成的具体功能清单
 
 ### 1.1 当前阶段目标
-1. 已完成 **v3.1.0**：官方独立悬浮窗插件升级为 `XzClean` `1.1.0`（待机零文字超圆角胶囊、点击果冻扩展流动播报、右下角拖拽调尺寸 + `WS_EX_NOREDIRECTIONBITMAP` 零残影抗锯齿合成、5 主题右键弹窗），并实现灵动岛双层（`HoverPeek` + `ExpandedPanel` 主页）iOS 长按抖动编辑态、模块增删与比例拖拽、空余空间自动宽态升级、纯 Rust 多时区时钟与设置中心同步；
-2. 离线全量门禁（135 passed, 0 failed, 2 ignored）、离线发版打包与交互桌面 `cua-driver` 视觉验收已通过；待用户确认后推送 `main` 与 `v3.1.0` Tag / Release；
+1. 已完成 **v4.0.0**（Phase A + Phase B 全量落地，100% 纯 Rust / MIT 净室实现 / 零新增外部 Cargo 依赖）：
+   - **低延迟高实体感简体中文歌词与桌面歌词条**：网易云 / QQ 音乐中文优先歌词源 + `lrclib.net` 回退、内置纯 Rust 繁转简、60Hz 单调时钟进度插值、`±100ms` 偏移校准、实体背板与大号加粗字阶，及独立桌面歌词悬浮条 `builtin.desktop_lyrics`（支持鼠标穿透锁定）；
+   - **全岛字体清晰度跃升与 3-Zone 窄态右缘贴边排版**：DirectWrite `EnhancedContrast = 1.0` + 文本接地阴影；`PeekZone::{Left, Center, Right}` 三区锚定与跨区拖拽，彻底消除窄态右侧空白；
+   - **展开页「插件」内联常用设置抽屉**：在灵动岛展开页直接调整 5 主题、3 档透明度、置顶、自启、恢复默认尺寸与弹出悬浮窗；
+   - **三路通知聚合 + 局域网手机短信验证码网关**：`wpndatabase.db`（`winsqlite3.dll`）+ Win32 UIA 兜底 + 可选 DPAPI 加密本地 IMAPS 993（`secur32.dll` Schannel）+ 局域网 HTTP 短信网关（修复 TUN 代理下真实局域网 IP 探测 + 纯 Rust 二维码配对 iOS 快捷指令 / Android `SmsForwarder`）；
+   - **DeskBox 风格模块化多悬浮窗桌面平台**：统一 `WS_EX_NOREDIRECTIONBITMAP` DirectComposition 引擎（16dp 网格吸附 + 12dp 边缘磁吸），内置文件收纳箱（支持多实例 `builtin.file_box:work` 与 `WM_DROPFILES`）、便签待办、硬件性能监控、极简音乐微件、桌面歌词条与 `XzClean` 清理胶囊；
+   - **插件市场代理/Fake-IP 兼容验证**：实机代理网络跑通 `raw.githubusercontent.com`、`cdn.jsdelivr.net` 及 `manifest.toml` 下载，并扩展放行 `fastly.jsdelivr.net` / `gcore.jsdelivr.net`。
+2. 离线全量门禁（**165 passed, 0 failed, 2 ignored** + 实网市场下载单测 passed）、离线发版打包与交互桌面 `cua-driver` 视觉验收已通过；待用户确认后推送 `main` 与 `v4.0.0` Tag / Release；
 3. 后续继续推进 `TomlCard` 定时 HTTPS 轮询、`McpBridge` 外部代理执行与 `Wasm` 沙箱接入。
 
 ### 1.2 尚未完成的具体清单（按优先级 P0–P3）

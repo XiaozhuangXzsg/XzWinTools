@@ -4,24 +4,21 @@
 
 - **底层栈**：Win32 + DirectComposition + Direct2D / DirectWrite（灵动岛主渲染）+ `iced` / `wgpu`（按需启动的独立设置中心）+ TOML / MCP / WASM 插件协议
 - **开源仓库**：`https://github.com/XiaozhuangXzsg/XzWinTools`
-- **当前版本**：`v3.1.0`（MIT License）
+- **当前版本**：`v4.0.0`（MIT License）
 
-![XzClean v3.1 Minimal Pill Widget](docs/design-refs/stitch-v31-xzclean.png)
-![XzIsland v3.1 iOS Edit Mode](docs/design-refs/stitch-v31-island-edit.png)
+![XzIsland v4.0 Redesign](docs/design-refs/stitch-v40-island-redesign.png)
+![XzIsland v4.0 DeskBox Modular Widgets](docs/design-refs/stitch-v40-deskbox-widgets.png)
 
 ---
 
 ## 核心特性
 
 1. **三态双形态灵动岛**：支持「贴顶内凹耳翼刘海 (`Notch`)」与「悬空全圆角胶囊 (`Capsule`)」实时拖拽撕离/吸附变形；空闲贴顶细边维持 **0 FPS 事件阻塞休眠**，交互/律动时动态升频至原生高刷（最高 240Hz）。
-2. **无缝融腔媒体中枢（「声枢」MediaDeck）**：通过 Windows SMTC + CoreAudio 识别 QQ 音乐、网易云音乐、Spotify 等播放器，支持 6 种音乐动效（专辑轮廓光晕、极光波浪、频谱律动、同心声波、丝绸光带、极简纯净）、Apple 风格 7 行弹性同步歌词与沉浸听歌胶囊。
-3. **无感增强与效率工作台（全部可开关定制）**：
-   - 无感增强：音量变化 1.6s 瞬态 HUD、`ConsentStore` 麦摄隐私指示微点、低频蓝牙电量探测、剪贴板 2FA 验证码 5s 识别直达；
-   - 效率工作台（`Workbench`）：专注番茄钟、支持桌面拖入 (`WM_DROPFILES`) 的文件中转架、快捷速记便签；
-   - 连续惯性剪贴板：支持滚轮与鼠标左键拖拽滑动。
-4. **真 · Apple 液态玻璃独立设置中心**：按 iOS 26 / macOS Tahoe 折射光学重塑，彻底去除刺眼亮白硬框，选中胶囊采用银蓝折射渐变与 240Hz 果冻动效；内置 5 套视觉风格（含 **「磨砂分体」**）。
-5. **独立插件悬浮窗 & GitHub 开源插件市场**：已安装插件可一键另起独立液态玻璃悬浮窗（`xz-island.exe --widget <id>`，双态折叠变形、5 主题独立持久化）；支持 GitHub Raw + jsDelivr CDN 双源下载、SHA-256 校验、本地文件夹导入及投稿插件 PR；随包预装首个官方插件 **「极净清道夫」（免手动管理员清理 `%TEMP%` 与刷新 DNS）**。
-6. **全 AI Agent 开放友好的独立目录结构**：不把插件藏在隐蔽的 `%APPDATA%` 目录下，软件文件夹内开箱即带 `plugins/`、`data/`、`ai/` 与 `--ai-context` CLI。
+2. **低延迟高实体感简体中文歌词与桌面歌词条**：优先拉取网易云 / QQ 音乐简体中文歌词（内置纯 Rust 繁转简与 `lrclib.net` 回退），采用 60Hz 单调时钟进度插值 + `±100ms` 微调消除歌词滞后；可选开启独立桌面歌词悬浮条（`builtin.desktop_lyrics`）与鼠标穿透锁定。
+3. **三路桌面通知聚合 & 局域网手机短信验证码网关**：零新增外部依赖，原生整合 Windows 通知中心只读快照（`wpndatabase.db`）、传统 QQ/微信气泡 UIA 兜底、可选 DPAPI 加密本地 IMAPS 邮箱与局域网手机短信 Webhook（纯 Rust 二维码配对 iOS 快捷指令 / Android `SmsForwarder`），精准筛选验证码一键复制与公开 HTTPS 验证链接。
+4. **模块化多悬浮窗桌面平台（DeskBox 风格纯 Rust 实现）**：统一 `WS_EX_NOREDIRECTIONBITMAP` DirectComposition 引擎，支持 16dp 桌面网格吸附与 12dp 边缘磁吸，内置真实文件夹收纳盒（支持多实例 `builtin.file_box:work` 与 `WM_DROPFILES` 拖入）、便签待办、硬件性能环、极简音乐卡片与 `XzClean` 清理胶囊。
+5. **三区贴边窄态 + 双层 iOS 编辑态 + 展开页内联插件设置**：悬停窄态引入 `左 / 中 / 右` 三区锚定（组件可自由拖至最右侧、零右侧空白），展开页插件卡可直接展开调整主题、透明度、置顶、自启与默认尺寸。
+6. **开源插件市场 & 全 AI Agent 开放目录**：支持代理 / TUN Fake-IP 环境下稳定直连 GitHub Raw 与 jsDelivr CDN 下载安装插件，软件目录开箱自带 `plugins/`、`data/`、`ai/` 与 `--ai-context` CLI。
 
 ---
 

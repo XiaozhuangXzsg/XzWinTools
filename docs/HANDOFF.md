@@ -4,7 +4,26 @@
 
 ---
 
-## 当前里程碑状态：v3.1.0 全量交付就绪（本地 feat/ui · main · feat/core 待同步，待确认推送）
+## 当前里程碑状态：v4.0.0 全量交付就绪（本地 feat/ui · main · feat/core 同步，待确认推送）
+
+- **Stitch v4.0 设计定稿**：归档于 `docs/design-refs/stitch-v40-island-redesign.png`、`docs/design-refs/stitch-v40-deskbox-widgets.png` 与 `docs/DESIGN.md` 第 15 节。
+- **Phase A（灵动岛核心重塑、低延迟简体中文歌词、字体清晰度、3-Zone 贴边与三路通知/短信聚合）**：
+  - 网易云 / QQ 音乐中文优先歌词 + `lrclib.net` 回退 + 纯 Rust 繁转简 + LRC `[offset:]` + 60Hz 插值 + `±100ms` 微调 + 实体背板加粗歌词字阶（`Font::LyricPeek` `15.5px` / `Font::LyricHero` `19.5px`）；
+  - DirectWrite `EnhancedContrast = 1.0` + 接地阴影 `text_crisp`；`PeekZone::{Left, Center, Right}` 三区锚定与跨区拖拽，消除窄态右侧空白；展开页 `NotchTab::Plugins` 内联常用设置抽屉；
+  - `wpndatabase.db`（`winsqlite3.dll`）+ Win32 UIA 气泡兜底 + DPAPI 加密本地 IMAPS 993（`secur32.dll` Schannel）+ 局域网 HTTP 短信网关（过滤 TUN `198.18.0.0/15` 准确识别本机局域网 IP + 纯 Rust 二维码配对）。
+- **Phase B（DeskBox 风格纯 Rust MIT 净室模块化多悬浮窗桌面平台）**：
+  - `crates/xz-render/src/desktop_widgets.rs` 统一 `WS_EX_NOREDIRECTIONBITMAP` 引擎实现 `builtin.file_box`（含多实例 `:work` 与 `WM_DROPFILES`）、`builtin.notes_todo`、`builtin.sys_monitor`、`builtin.mini_media`、`builtin.desktop_lyrics`，并与 `XzClean` 一并接入设置中心「桌面悬浮窗」和「通知与短信」两大新分页；
+  - 修复并实机验证 TUN/代理环境插件市场下载（`live_downloads_official_marketplace_sources` 实网通过），补充放行 `fastly.jsdelivr.net` / `gcore.jsdelivr.net`。
+- **实测验证通过（本地全量门禁 + 交互桌面实机视觉验收）**：
+  - `cargo --offline fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 0 警告；
+  - `cargo test --workspace --offline`：**165 passed, 0 failed, 2 ignored**（`xz-bridges` 46+1、`xz-core` 57、`xz-plugins` 11、`xz-render` 47+1、`xz-settings` 4）；另 `live_downloads_official_marketplace_sources` 实网通过（1 passed）；
+  - `.\scripts\build-release.ps1 -Offline`：`dist\XzIsland-Setup-v4.0.0-x64.exe`（`5,752,451 bytes`，SHA-256 `c6bee2ffa1966d2a78223bed4ac23c5b2d9e7f84b1238d5ab85501c8b8f83f4d`）与 `dist\XzIsland-Portable-v4.0.0-x64.zip`（`5,411,786 bytes`，SHA-256 `24c3eeaa3c5e0c41a3cf961acc0ee43829f1f0f2da39390acc0fdd95c21ee521`）；
+  - 交互桌面 `cua-driver` 实机视觉验收（隔离 `scratch\qa_v400`）：验证设置中心「桌面悬浮窗」「通知与短信」（含纯 Rust 二维码 + 真实局域网 IP `192.168.8.3:37921` + IMAPS 993，内存 `27.0 MB`），以及 5 个桌面悬浮窗实时渲染（文件收纳箱列出真实桌面目录、性能监控实时仪表与折线、音乐微件与桌面歌词条实时抓取正在播放的《寄明月》封面与简体中文歌词）。
+- **待确认 / 物理确认项**：`git push` 与 GitHub Release `v4.0.0` 发布（待用户确认后执行）、手机端真机扫码转发局域网短信、QQ/微信/真实邮箱实机弹窗到达体验、主岛顶部 3-Zone 手势拖拽手感。
+
+---
+
+## v3.1.0 里程碑归档（已合并）
 
 - **Stitch v3.1 设计定稿**：完成 `XzClean` 极简胶囊与双层 iOS 编辑态视觉设计，归档于 `docs/design-refs/stitch-v31-xzclean.png`、`docs/design-refs/stitch-v31-island-edit.png` 与 `docs/DESIGN.md` 第 14 节。
 - **插件 `XzClean` 升级（`1.1.0`，`com.xzisland.temp_dns_cleaner`）**：

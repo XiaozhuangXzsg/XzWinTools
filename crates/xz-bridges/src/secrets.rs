@@ -69,20 +69,79 @@ pub fn load_imap_password() -> Option<String> {
     None
 }
 
+fn is_real_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    // 排除 TUN Fake-IP (198.18.0.0/15)、回环、链路本地与未指定地址
+    if ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || (a == 198 && matches!(b, 18 | 19))
+    {
+        return false;
+    }
+    ip.is_private()
+}
+
+fn lan_ipv4_priority(ip: std::net::Ipv4Addr) -> u8 {
+    match ip.octets() {
+        [192, 168, ..] => 3,
+        [10, ..] => 2,
+        [172, 16..=31, ..] => 1,
+        _ => 0,
+    }
+}
+
 pub fn detect_local_lan_ipv4() -> String {
-    UdpSocket::bind("0.0.0.0:0")
-        .and_then(|socket| {
-            socket.connect("8.8.8.8:80")?;
-            socket.local_addr()
-        })
-        .ok()
-        .and_then(|address| match address {
-            SocketAddr::V4(address) if !address.ip().is_unspecified() => {
-                Some(address.ip().to_string())
+    use std::net::ToSocketAddrs;
+
+    // 1. 若默认路由本身是实机局域网地址（未开启全局 TUN 接管），优先采用
+    if let Ok(SocketAddr::V4(addr)) = UdpSocket::bind("0.0.0.0:0").and_then(|socket| {
+        socket.connect("8.8.8.8:80")?;
+        socket.local_addr()
+    }) {
+        if is_real_lan_ipv4(*addr.ip()) {
+            return addr.ip().to_string();
+        }
+    }
+
+    // 2. TUN / 代理开启时 8.8.8.8 会落到 198.18.0.1；遍历本机主机名绑定的网卡地址并优先真实 LAN 段
+    let mut best: Option<(u8, std::net::Ipv4Addr)> = None;
+    if let Ok(host) = std::env::var("COMPUTERNAME") {
+        if let Ok(addrs) = (host.as_str(), 0).to_socket_addrs() {
+            for addr in addrs {
+                if let SocketAddr::V4(v4) = addr {
+                    let ip = *v4.ip();
+                    if is_real_lan_ipv4(ip) {
+                        let prio = lan_ipv4_priority(ip);
+                        if best.is_none_or(|(best_prio, _)| prio > best_prio) {
+                            best = Some((prio, ip));
+                        }
+                    }
+                }
             }
-            _ => None,
-        })
-        .unwrap_or_else(|| "127.0.0.1".into())
+        }
+    }
+    if let Some((_, ip)) = best {
+        return ip.to_string();
+    }
+
+    // 3. 兜底尝试直连私有网段探测网卡出口
+    for probe in [
+        "192.168.255.254:80",
+        "10.255.255.254:80",
+        "172.16.255.254:80",
+    ] {
+        if let Ok(SocketAddr::V4(addr)) = UdpSocket::bind("0.0.0.0:0").and_then(|socket| {
+            socket.connect(probe)?;
+            socket.local_addr()
+        }) {
+            if is_real_lan_ipv4(*addr.ip()) {
+                return addr.ip().to_string();
+            }
+        }
+    }
+
+    "127.0.0.1".into()
 }
 
 #[cfg(windows)]

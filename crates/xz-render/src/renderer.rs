@@ -19,10 +19,11 @@ use xz_bridges::{
     MediaCommand,
 };
 use xz_core::{
-    current_clock_datetime, AudioDeviceKind, CivilDateTime, HomeModuleItem, HomeModuleKind,
-    HudKind, LyricsStatus, MediaVisualEffect, ModuleSizeTier, NotchGeometry, NotchState, NotchTab,
-    NotificationEntry, PeekModuleKind, PluginCardSnapshot, QuickTileKind, RuntimeSnapshot,
-    TextRole, ThemeMode, UiNode, WorkbenchView, TIMEZONE_PRESETS,
+    current_clock_datetime, load_widget_config, AudioDeviceKind, CivilDateTime, HomeModuleItem,
+    HomeModuleKind, HudKind, LyricsStatus, MediaVisualEffect, ModuleSizeTier, NotchGeometry,
+    NotchState, NotchTab, NotificationEntry, PeekModuleKind, PeekZone, PluginCardSnapshot,
+    QuickTileKind, RuntimeSnapshot, TextRole, ThemeMode, UiNode, WidgetTheme, WorkbenchView,
+    TIMEZONE_PRESETS,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -88,6 +89,16 @@ pub(crate) enum Action {
     NoteToggle(usize),
     NoteRemove(usize),
     CopyOtp(String),
+    OpenVerifyUrl(String),
+    LyricOffsetStep(i32),
+    ToggleDesktopLyrics,
+    PluginToggleSettings(usize),
+    PluginLaunchWidget(String),
+    PluginSetTheme(String, WidgetTheme),
+    PluginSetOpacity(String, f32),
+    PluginTogglePin(String),
+    PluginToggleAutoStart(String),
+    PluginResetSize(String),
     EditDone,
     EditOpenAdd,
     EditAddPeek(PeekModuleKind),
@@ -96,6 +107,7 @@ pub(crate) enum Action {
     EditDivider(EditLayer, usize),
     EditResizeEdge(EditTarget),
     EditSetTier(EditTarget, ModuleSizeTier),
+    EditSetPeekZone(usize, PeekZone),
     EditResetWeight(EditTarget),
     EditSetTimezone(Option<i16>, &'static str),
     EditStepTimezone(i16),
@@ -116,6 +128,11 @@ impl Action {
             Self::Pin => Some("置顶固定"),
             Self::Settings => Some("打开设置"),
             Self::CopyOtp(_) => Some("点击复制验证码"),
+            Self::OpenVerifyUrl(_) => Some("安全打开验证链接"),
+            Self::LyricOffsetStep(_) => Some("微调歌词时间偏移"),
+            Self::ToggleDesktopLyrics => Some("独立桌面悬浮歌词条"),
+            Self::PluginToggleSettings(_) => Some("插件常用设置"),
+            Self::PluginLaunchWidget(_) => Some("打开独立悬浮窗"),
             Self::PomodoroStartPause => Some("开始 / 暂停"),
             Self::PomodoroReset => Some("重置计时"),
             _ => None,
@@ -322,6 +339,7 @@ pub(crate) struct Frame {
     pub aurora_phase: f32,
     pub press: [f32; 7],
     pub handle_hover: bool,
+    pub plugin_settings_card: Option<usize>,
     pub edit: EditFrame,
 }
 
@@ -387,7 +405,7 @@ impl Palette {
                         0.32,
                         0.58,
                         0x0B1220,
-                        0x334155,
+                        0x1E293B,
                     )
                 } else {
                     (
@@ -438,7 +456,7 @@ impl Palette {
                 border: color(0x0F172A, 0.12),
                 well: color(0xFFFFFF, 0.62),
                 ink: color(0x101218, 1.),
-                secondary: color(0x4B5565, 1.),
+                secondary: color(0x334155, 1.),
                 accent: color(accent, 1.),
             }
         } else {
@@ -474,8 +492,8 @@ impl Palette {
                     },
                 ),
                 well,
-                ink: color(0xF4F6FA, 1.),
-                secondary: color(0xA1A9B8, 1.),
+                ink: color(0xF6F8FC, 1.),
+                secondary: color(0xC2CBD9, 1.),
                 accent: color(accent, 1.),
             }
         }
@@ -637,7 +655,11 @@ pub(crate) fn pages(s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) -> usize 
         NotchTab::Notifications => s.notifications.len().div_ceil(4),
         NotchTab::Plugins => cards
             .iter()
-            .filter(|c| c.enabled && c.manifest.surfaces.expanded.enabled)
+            .filter(|c| {
+                c.enabled
+                    && (c.manifest.surfaces.expanded.enabled
+                        || c.manifest.surfaces.floating_widget.enabled)
+            })
             .map(|c| c.nodes.len().max(1).div_ceil(4))
             .sum(),
         _ => 1,
@@ -657,11 +679,13 @@ struct Canvas<'a> {
 
 impl Canvas<'_> {
     fn text(&self, label: &str, rect: Rect, font: Font, center: bool) {
-        self.g.text(label, rect, font, self.p.ink, center);
+        self.g
+            .text_crisp(label, rect, font, self.p.ink, center, self.p.light);
     }
 
     fn secondary(&self, label: &str, rect: Rect, font: Font) {
-        self.g.text(label, rect, font, self.p.secondary, false);
+        self.g
+            .text_crisp(label, rect, font, self.p.secondary, false, self.p.light);
     }
 
     fn well(&self, rect: Rect, radius: f32) {
@@ -828,6 +852,14 @@ impl Canvas<'_> {
                 let right_limit = self.width - if show_pin { 36. } else { 18. };
                 match hud.kind {
                     HudKind::Otp => {
+                        let verify_url = s.notifications.iter().rev().find_map(|entry| {
+                            let item = s.notification_item(&entry.id)?;
+                            if item.otp_code.as_deref() == Some(hud.detail.as_str()) {
+                                item.verify_url
+                            } else {
+                                None
+                            }
+                        });
                         self.g.symbol(
                             Icon::Check,
                             26.,
@@ -835,14 +867,21 @@ impl Canvas<'_> {
                             0.85,
                             self.semantic(Semantic::Battery).1,
                         );
-                        let code_rect = Rect::xywh(42., 7., (right_limit - 118.).max(60.), 28.);
+                        let buttons_w = if verify_url.is_some() { 146. } else { 76. };
+                        let code_rect =
+                            Rect::xywh(42., 7., (right_limit - 42. - buttons_w).max(60.), 28.);
                         self.text(
                             &format!("{}  {}", hud.label, hud.detail),
                             code_rect,
-                            Font::Ui,
+                            Font::Mono,
                             false,
                         );
-                        let copy_btn = Rect::xywh(right_limit - 72., 9., 70., 24.);
+                        let copy_x = if verify_url.is_some() {
+                            right_limit - 142.
+                        } else {
+                            right_limit - 72.
+                        };
+                        let copy_btn = Rect::xywh(copy_x, 9., 66., 24.);
                         let hovered = self
                             .frame
                             .pointer
@@ -851,7 +890,7 @@ impl Canvas<'_> {
                             copy_btn,
                             7.,
                             D2D1_COLOR_F {
-                                a: if hovered { 0.16 } else { 0.10 },
+                                a: if hovered { 0.22 } else { 0.14 },
                                 ..self.semantic(Semantic::Home).0
                             },
                         );
@@ -860,6 +899,27 @@ impl Canvas<'_> {
                             rect: copy_btn,
                             action: Action::CopyOtp(hud.detail.clone()),
                         });
+                        if let Some(url) = verify_url {
+                            let link_btn = Rect::xywh(right_limit - 70., 9., 68., 24.);
+                            let link_hover = self
+                                .frame
+                                .pointer
+                                .is_some_and(|(px, py)| link_btn.contains(px, py));
+                            self.g.rounded(
+                                link_btn,
+                                7.,
+                                D2D1_COLOR_F {
+                                    a: if link_hover { 0.24 } else { 0.14 },
+                                    ..self.semantic(Semantic::Battery).0
+                                },
+                            );
+                            self.g
+                                .text("验证链接", link_btn, Font::Small, self.p.ink, true);
+                            self.hits.push(Hit {
+                                rect: link_btn,
+                                action: Action::OpenVerifyUrl(url),
+                            });
+                        }
                     }
                     HudKind::Volume | HudKind::Brightness => {
                         let icon = if hud.kind == HudKind::Volume && s.system.muted {
@@ -922,23 +982,48 @@ impl Canvas<'_> {
             let pop = self.frame.lyric_pop;
             let text_left = 54.;
             let text_w = (controls_left - text_left - 10.).max(40.);
-            self.g.text_scaled(
+            let pill_rect = Rect::xywh(text_left - 6., 6., text_w + 12., 30.);
+            self.g.rounded(
+                pill_rect,
+                11.,
+                color(
+                    if self.p.light { 0xFFFFFF } else { 0x0B101A },
+                    if self.p.light { 0.42 } else { 0.36 },
+                ),
+            );
+            self.g.border(
+                pill_rect,
+                11.,
+                color(
+                    if self.p.light { 0x0F172A } else { 0xFFFFFF },
+                    if self.p.light { 0.10 } else { 0.08 },
+                ),
+                false,
+            );
+            self.g.text_scaled_crisp(
                 label,
-                Rect::xywh(text_left, 6. + (1. - pop) * 1.5, text_w, 30.),
-                Font::Ui,
+                Rect::xywh(text_left, 5. + (1. - pop) * 1.2, text_w, 32.),
+                Font::LyricPeek,
                 D2D1_COLOR_F {
-                    a: 0.88 + 0.12 * pop,
+                    a: (0.95 + 0.05 * pop).clamp(0., 1.),
                     ..self.p.ink
                 },
                 true,
                 1.0 + 0.025 * pop,
+                self.p.light,
             );
             return;
         }
         let edit_peek = self.frame.edit.active && self.frame.edit.layer != Some(EditLayer::Home);
-        let left_pad = if edit_peek { 16. } else { 20. };
-        let right_reserve = if edit_peek { 96. } else { 44. };
-        let available = (self.width - left_pad - right_reserve + 20.).max(0.);
+        let left_pad = 16.;
+        let right_reserve = if edit_peek {
+            92.
+        } else if show_pin {
+            32.
+        } else {
+            16.
+        };
+        let available = (self.width - left_pad - right_reserve).max(0.);
         let solved = solve_peek_slots(
             &s.config.personalization.peek_bar.items,
             available,
@@ -2062,8 +2147,20 @@ impl Canvas<'_> {
             return;
         }
         let (status, lines) = current_lyrics(s);
-        let cy = center(region).1;
-        let r = |y, h| Rect::xywh(region.left, y, region.right - region.left, h);
+        let controls_h = 26.;
+        let lyric_region = Rect {
+            bottom: (region.bottom - controls_h).max(region.top + 36.),
+            ..region
+        };
+        let cy = center(lyric_region).1;
+        let r = |y, h| {
+            Rect::xywh(
+                lyric_region.left,
+                y,
+                lyric_region.right - lyric_region.left,
+                h,
+            )
+        };
         if status == LyricsStatus::Synced && !lines.is_empty() {
             let pos = lyric_position_ms(s);
             let active = active_lyric_index(lines, pos);
@@ -2073,59 +2170,70 @@ impl Canvas<'_> {
                 .lyric_index
                 .map_or(0., |full_idx| self.frame.lyric_scroll - full_idx as f32);
             let smooth_pos = active_slice_idx + smooth_offset;
-            let row = 30.;
-            self.g.with_clip(region, || {
+            let row = 36.;
+            self.g.with_clip(lyric_region, || {
                 for (i, line) in lines.iter().enumerate() {
                     let delta = i as f32 - smooth_pos;
                     let abs_d = delta.abs();
-                    if abs_d > 3.6 {
+                    if abs_d > 3.2 {
                         continue;
                     }
                     let y = cy - row * 0.5 + delta * row;
                     let current = Some(i) == active;
-                    let fade = (1. - (abs_d / 3.4)).clamp(0.06, 1.0).powf(1.45);
+                    let fade = (1. - (abs_d / 3.2)).clamp(0.32, 1.0).powf(1.25);
                     let ink = if current {
                         D2D1_COLOR_F {
-                            a: (0.94 + 0.06 * self.frame.lyric_pop).clamp(0., 1.),
+                            a: 1.0,
                             ..self.p.ink
                         }
                     } else {
-                        let base = self.p.lyric_ink(if abs_d < 1.35 { 0.34 } else { 0.08 });
+                        let base = self.p.lyric_ink(if abs_d < 1.35 { 0.56 } else { 0.28 });
                         D2D1_COLOR_F {
-                            a: (base.a * fade).clamp(0.10, 0.90),
+                            a: (base.a * fade).clamp(0.36, 0.92),
                             ..base
                         }
                     };
                     let row_rect = r(y, row);
                     if current {
+                        let pill = Rect::xywh(
+                            row_rect.left + 6.,
+                            row_rect.top + 1.,
+                            row_rect.right - row_rect.left - 12.,
+                            row - 2.,
+                        );
                         self.g.rounded(
-                            Rect::xywh(
-                                row_rect.left + 8.,
-                                row_rect.top + 1.,
-                                row_rect.right - row_rect.left - 16.,
-                                row - 2.,
-                            ),
-                            10.,
+                            pill,
+                            11.,
                             D2D1_COLOR_F {
-                                a: 0.055 * (0.65 + 0.35 * self.frame.lyric_pop),
+                                a: (0.13 + 0.04 * self.frame.lyric_pop).clamp(0., 0.20),
                                 ..self.p.ink
                             },
                         );
+                        self.g.border(
+                            pill,
+                            11.,
+                            color(
+                                if self.p.light { 0x0F172A } else { 0xFFFFFF },
+                                if self.p.light { 0.12 } else { 0.14 },
+                            ),
+                            false,
+                        );
                     }
                     let scale = if abs_d < 0.75 {
-                        1.0 + 0.095 * (1. - abs_d / 0.75) * (0.72 + 0.28 * self.frame.lyric_pop)
+                        1.0 + 0.08 * (1. - abs_d / 0.75) * (0.76 + 0.24 * self.frame.lyric_pop)
                     } else {
-                        (1.0 - (abs_d - 0.75) * 0.045).clamp(0.86, 1.0)
+                        (1.0 - (abs_d - 0.75) * 0.035).clamp(0.90, 1.0)
                     };
-                    self.g.text_scaled(
+                    self.g.text_scaled_crisp(
                         &line.text,
                         row_rect,
-                        if current { Font::Title } else { Font::Ui },
+                        if current { Font::LyricHero } else { Font::Ui },
                         ink,
                         true,
                         scale,
+                        self.p.light,
                     );
-                    if row_rect.bottom > region.top && row_rect.top < region.bottom {
+                    if row_rect.bottom > lyric_region.top && row_rect.top < lyric_region.bottom {
                         self.hits.push(Hit {
                             rect: row_rect,
                             action: Action::SeekTo(line.time_ms as f64 / 1000.),
@@ -2161,6 +2269,55 @@ impl Canvas<'_> {
                 );
             }
         }
+        // Lyric timing offset & independent desktop lyrics toggle
+        let bar_y = region.bottom - 22.;
+        let offset_ms = s.config.personalization.lyric_offset_ms;
+        let offset_label = if offset_ms == 0 {
+            "同步 0ms".to_owned()
+        } else {
+            format!("偏移 {:+}ms", offset_ms)
+        };
+        let minus_r = Rect::xywh(region.left + 6., bar_y, 44., 20.);
+        let plus_r = Rect::xywh(minus_r.right + 4., bar_y, 44., 20.);
+        let desktop_r = Rect::xywh(region.right - 76., bar_y, 70., 20.);
+        let label_r = Rect::xywh(
+            plus_r.right + 4.,
+            bar_y,
+            (desktop_r.left - plus_r.right - 8.).max(24.),
+            20.,
+        );
+        for (rect, text, action, active) in [
+            (minus_r, "-0.1s", Action::LyricOffsetStep(-100), false),
+            (plus_r, "+0.1s", Action::LyricOffsetStep(100), false),
+            (
+                desktop_r,
+                "桌面歌词",
+                Action::ToggleDesktopLyrics,
+                s.config.personalization.enable_desktop_lyrics,
+            ),
+        ] {
+            self.g.rounded(
+                rect,
+                6.,
+                if active {
+                    D2D1_COLOR_F {
+                        a: 0.28,
+                        ..self.p.accent
+                    }
+                } else {
+                    self.p.well
+                },
+            );
+            self.g.text(text, rect, Font::Small, self.p.ink, true);
+            self.hits.push(Hit { rect, action });
+        }
+        self.g.text(
+            &offset_label,
+            label_r,
+            Font::MicroMono,
+            self.p.secondary,
+            true,
+        );
     }
 
     fn audio_outputs_pane(&mut self, s: &RuntimeSnapshot, region: Rect) {
@@ -3003,6 +3160,40 @@ impl Canvas<'_> {
             });
             x += 58.;
         }
+        if let EditTarget::Peek(idx) = target {
+            if let Some(item) = s.config.personalization.peek_bar.items.get(idx) {
+                let mut zx = (x + 12.).min(r.right - 156.);
+                for (zone, label) in [
+                    (PeekZone::Left, "左区"),
+                    (PeekZone::Center, "居中"),
+                    (PeekZone::Right, "右区"),
+                ] {
+                    if zx + 44. > r.right - 8. {
+                        break;
+                    }
+                    let pill = Rect::xywh(zx, tier_y, 44., 22.);
+                    let active = item.zone == zone;
+                    self.g.rounded(
+                        pill,
+                        7.,
+                        if active {
+                            D2D1_COLOR_F {
+                                a: 0.34,
+                                ..self.p.accent
+                            }
+                        } else {
+                            self.p.well
+                        },
+                    );
+                    self.text(label, pill, Font::Small, true);
+                    self.hits.push(Hit {
+                        rect: pill,
+                        action: Action::EditSetPeekZone(idx, zone),
+                    });
+                    zx += 48.;
+                }
+            }
+        }
 
         if !is_clock || r.bottom - r.top < 94. {
             return;
@@ -3209,6 +3400,9 @@ impl Canvas<'_> {
         for (i, entry) in recent.iter().skip(page * 4).take(4).enumerate() {
             let y = 153. + i as f32 * 23.;
             let (badge, _, _) = notification_style(&entry.app_name);
+            let details = s.notification_item(&entry.id);
+            let otp = details.as_ref().and_then(|d| d.otp_code.clone());
+            let verify_url = details.as_ref().and_then(|d| d.verify_url.clone());
             self.well(Rect::xywh(18., y, self.width - 36., 22.), 8.);
             self.g.rounded(
                 Rect::xywh(26., y + 8., 6., 6.),
@@ -3221,6 +3415,49 @@ impl Canvas<'_> {
                 Font::Ui,
                 false,
             );
+            let mut right_edge = self.width - 74.;
+            if let Some(url) = verify_url {
+                let link_rect = Rect::xywh(right_edge - 52., y + 2., 48., 18.);
+                self.g.rounded(
+                    link_rect,
+                    6.,
+                    D2D1_COLOR_F {
+                        a: 0.22,
+                        ..self.semantic(Semantic::Home).0
+                    },
+                );
+                self.g
+                    .text("链接", link_rect, Font::Small, self.p.ink, true);
+                self.hits.push(Hit {
+                    rect: link_rect,
+                    action: Action::OpenVerifyUrl(url),
+                });
+                right_edge -= 56.;
+            }
+            if let Some(code) = otp {
+                let otp_w = (code.len() as f32 * 8.2 + 16.).clamp(58., 96.);
+                let otp_rect = Rect::xywh(right_edge - otp_w, y + 2., otp_w, 18.);
+                self.g.rounded(
+                    otp_rect,
+                    6.,
+                    D2D1_COLOR_F {
+                        a: 0.22,
+                        ..self.semantic(Semantic::Battery).0
+                    },
+                );
+                self.g.text(
+                    &code,
+                    otp_rect,
+                    Font::MicroMono,
+                    self.semantic(Semantic::Battery).1,
+                    true,
+                );
+                self.hits.push(Hit {
+                    rect: otp_rect,
+                    action: Action::Copy(code),
+                });
+                right_edge -= otp_w + 4.;
+            }
             let summary = if entry.title.trim().is_empty() {
                 &entry.body
             } else {
@@ -3228,7 +3465,12 @@ impl Canvas<'_> {
             };
             self.g.text(
                 &one_line(summary),
-                Rect::xywh(39. + app_width, y, self.width - 113. - app_width, 22.),
+                Rect::xywh(
+                    39. + app_width,
+                    y,
+                    (right_edge - 39. - app_width).max(32.),
+                    22.,
+                ),
                 Font::Ui,
                 if entry.read {
                     self.p.secondary
@@ -3685,28 +3927,148 @@ impl Canvas<'_> {
         }
     }
 
-    fn plugins(&self, cards: &[PluginCardSnapshot], mut page: usize) {
-        for card in cards
+    fn plugins(&mut self, cards: &[PluginCardSnapshot], mut page: usize) {
+        for (card_idx, card) in cards
             .iter()
-            .filter(|card| card.enabled && card.manifest.surfaces.expanded.enabled)
+            .filter(|card| {
+                card.enabled
+                    && (card.manifest.surfaces.expanded.enabled
+                        || card.manifest.surfaces.floating_widget.enabled)
+            })
+            .enumerate()
         {
             let count = card.nodes.len().max(1).div_ceil(4);
             if page >= count {
                 page -= count;
                 continue;
             }
-            self.well(self.legacy_rect(18., 56., 604., 190.), 14.);
+            let panel = self.legacy_rect(18., 56., 604., 190.);
+            self.well(panel, 14.);
+            let has_widget = card.manifest.surfaces.floating_widget.enabled;
+            let settings_open = has_widget && self.frame.plugin_settings_card == Some(card_idx);
+            let title_w = if has_widget { 386. } else { 565. };
             self.text(
                 &card.manifest.name,
-                self.legacy_rect(31., 63., 565., 30.),
+                self.legacy_rect(31., 63., title_w, 28.),
                 Font::Title,
                 false,
             );
             self.secondary(
                 &card.summary_text,
-                self.legacy_rect(31., 94., 565., 25.),
-                Font::Ui,
+                self.legacy_rect(31., 90., title_w, 22.),
+                Font::Small,
             );
+            if has_widget {
+                let id = card.manifest.id.clone();
+                self.button(
+                    "悬浮窗",
+                    self.legacy_rect(438., 66., 76., 26.),
+                    false,
+                    Action::PluginLaunchWidget(id.clone()),
+                );
+                self.button(
+                    if settings_open {
+                        "收起设置"
+                    } else {
+                        "常用设置"
+                    },
+                    self.legacy_rect(522., 66., 84., 26.),
+                    settings_open,
+                    Action::PluginToggleSettings(card_idx),
+                );
+            }
+            if settings_open {
+                let id = card.manifest.id.clone();
+                let cfg = load_widget_config(&id);
+                let drawer = self.legacy_rect(28., 116., 584., 122.);
+                self.g.rounded(
+                    drawer,
+                    12.,
+                    color(
+                        if self.p.light { 0xFFFFFF } else { 0x0B101A },
+                        if self.p.light { 0.44 } else { 0.46 },
+                    ),
+                );
+                self.g.border(drawer, 12., self.p.border, false);
+                // Row 1: 5 independent widget theme swatches
+                self.secondary(
+                    "灵动材质主题",
+                    self.legacy_rect(40., 124., 112., 26.),
+                    Font::Ui,
+                );
+                let swatches = [0x242F43, 0xCED4DF, 0x31A6CC, 0x2FB794, 0xD9A623];
+                for (i, theme) in WidgetTheme::ALL.into_iter().enumerate() {
+                    let slot = self.legacy_rect(164. + i as f32 * 38., 124., 26., 26.);
+                    let (cx, cy) = center(slot);
+                    let r = 9.0;
+                    self.g.rounded(
+                        Rect::xywh(cx - r, cy - r, r * 2., r * 2.),
+                        r,
+                        color(swatches[i], 1.),
+                    );
+                    if cfg.theme == theme {
+                        self.g
+                            .ring((cx, cy), r + 2.8, 0., self.p.accent, self.p.accent);
+                    }
+                    self.hits.push(Hit {
+                        rect: outset(slot, 3.),
+                        action: Action::PluginSetTheme(id.clone(), theme),
+                    });
+                }
+                // Row 2: Opacity presets
+                self.secondary(
+                    &format!("不透明度 {:.0}%", cfg.opacity * 100.),
+                    self.legacy_rect(40., 160., 128., 26.),
+                    Font::Ui,
+                );
+                for (i, (label, val)) in
+                    [("通透 68%", 0.68), ("标准 84%", 0.84), ("沉稳 95%", 0.95)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    let active = (cfg.opacity - val).abs() < 0.05;
+                    self.button(
+                        label,
+                        self.legacy_rect(176. + i as f32 * 96., 160., 88., 26.),
+                        active,
+                        Action::PluginSetOpacity(id.clone(), val),
+                    );
+                }
+                // Row 3: Pin, auto-start, reset size, launch
+                self.button(
+                    if cfg.always_on_top {
+                        "置顶 · 开"
+                    } else {
+                        "置顶 · 关"
+                    },
+                    self.legacy_rect(40., 198., 116., 28.),
+                    cfg.always_on_top,
+                    Action::PluginTogglePin(id.clone()),
+                );
+                self.button(
+                    if cfg.auto_start {
+                        "自启 · 开"
+                    } else {
+                        "自启 · 关"
+                    },
+                    self.legacy_rect(164., 198., 116., 28.),
+                    cfg.auto_start,
+                    Action::PluginToggleAutoStart(id.clone()),
+                );
+                self.button(
+                    "恢复默认尺寸",
+                    self.legacy_rect(288., 198., 124., 28.),
+                    false,
+                    Action::PluginResetSize(id.clone()),
+                );
+                self.button(
+                    "弹出悬浮窗",
+                    self.legacy_rect(420., 198., 112., 28.),
+                    false,
+                    Action::PluginLaunchWidget(id),
+                );
+                return;
+            }
             for (i, node) in card.nodes.iter().skip(page * 4).take(4).enumerate() {
                 let y = 122. + i as f32 * 29.;
                 let r = self.legacy_rect(31., y, 575., 27.);
@@ -3979,7 +4341,10 @@ pub(crate) fn current_lyrics(s: &RuntimeSnapshot) -> (LyricsStatus, &[xz_core::L
 }
 
 pub(crate) fn lyric_position_ms(s: &RuntimeSnapshot) -> u64 {
-    (s.media.position_sec * 1000.) as u64
+    s.interpolated_position_ms(
+        std::time::Instant::now(),
+        s.config.personalization.lyric_offset_ms,
+    )
 }
 
 pub(crate) fn visible_lyric_range(len: usize, active: Option<usize>) -> std::ops::Range<usize> {

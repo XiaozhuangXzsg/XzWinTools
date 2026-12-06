@@ -33,6 +33,10 @@
         "smart_immersive_lyrics": { "type": "boolean" },
         "wheel_resize_island": { "type": "boolean" },
         "enable_online_lyrics": { "type": "boolean" },
+        "lyric_offset_ms": { "type": "integer", "minimum": -5000, "maximum": 5000, "description": "v4.0.0 歌词时间轴微调偏移（毫秒）" },
+        "force_simplified_chinese_lyrics": { "type": "boolean", "description": "v4.0.0 强制简体中文歌词（纯 Rust 繁转简）" },
+        "enable_desktop_lyrics": { "type": "boolean", "description": "v4.0.0 开启独立桌面歌词悬浮条" },
+        "desktop_lyrics_locked": { "type": "boolean", "description": "v4.0.0 桌面歌词鼠标穿透锁定" },
         "clock": {
           "type": "object",
           "description": "v3.1.0 多时区与格式配置",
@@ -45,7 +49,7 @@
         },
         "peek_bar": {
           "type": "object",
-          "description": "悬停胶囊微模块队列（支持 size_tier 与 width_weight）"
+          "description": "悬停胶囊微模块队列（支持 zone: left|center|right 三区锚定、size_tier 与 width_weight）"
         },
         "home_layout": {
           "type": "object",
@@ -90,6 +94,26 @@
       "properties": {
         "disabled_plugin_ids": { "type": "array", "items": { "type": "string" } },
         "marketplace_url": { "type": "string" }
+      }
+    },
+    "notifications": {
+      "type": "object",
+      "description": "v4.0.0 三路通知聚合（WPN DB / UIA / IMAPS）与局域网手机短信验证码网关",
+      "properties": {
+        "enable_wpn_db": { "type": "boolean" },
+        "enable_uia_chat": { "type": "boolean" },
+        "enable_qq": { "type": "boolean" },
+        "enable_wechat": { "type": "boolean" },
+        "enable_email_toast": { "type": "boolean" },
+        "enable_phone_link": { "type": "boolean" },
+        "auto_copy_otp": { "type": "boolean" },
+        "lan_sms_enabled": { "type": "boolean" },
+        "lan_sms_port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
+        "imap_enabled": { "type": "boolean" },
+        "imap_host": { "type": "string" },
+        "imap_port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "imap_user": { "type": "string" },
+        "imap_poll_secs": { "type": "integer", "minimum": 10, "maximum": 300 }
       }
     }
   }

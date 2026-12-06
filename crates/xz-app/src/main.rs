@@ -97,7 +97,32 @@ fn attach_cli_console() {}
 fn open_widget(plugin_id: Option<&str>) -> Result<(), String> {
     let id = plugin_id
         .filter(|id| !id.is_empty() && !id.starts_with("--"))
-        .ok_or("请指定插件 ID。用法：xz-island --widget <插件 ID>")?;
+        .ok_or("请指定插件或内置悬浮窗 ID。用法：xz-island --widget <ID>")?;
+    if id.starts_with("builtin.") {
+        let safe_id: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mutex = format!("Local\\XzIsland.Widget.{safe_id}");
+        let title = xz_render::builtin_window_title(id)
+            .ok_or_else(|| format!("未知内置悬浮窗「{id}」。"))?;
+        let Some(_guard) = acquire_single_instance(&mutex) else {
+            for _ in 0..20 {
+                if focus_window_by_title(&title) {
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            return Err(format!("暂时无法前置悬浮窗「{id}」。"));
+        };
+        return xz_render::run_builtin_widget(id);
+    }
     let plugin = load_external_plugins(&load_config().plugins)
         .into_iter()
         .find(|plugin| plugin.manifest.id == id)
@@ -185,6 +210,7 @@ fn main() {
     };
 
     let cfg = load_config();
+    let auto_desktop_lyrics = cfg.personalization.enable_desktop_lyrics;
     let plugins: SharedPlugins = Arc::new(Mutex::new(load_external_plugins(&cfg.plugins)));
     let runtime = Arc::new(Mutex::new(RuntimeSnapshot::with_config(cfg)));
 
@@ -196,6 +222,20 @@ fn main() {
         runtime.clone(),
         Arc::new(xz_bridges::notifications::wake_notification_render),
     );
+    if let Ok(exe) = std::env::current_exe() {
+        for widget in xz_core::load_widget_configs() {
+            if widget.auto_start && !widget.plugin_id.is_empty() {
+                let _ = std::process::Command::new(&exe)
+                    .args(["--widget", widget.plugin_id.as_str()])
+                    .spawn();
+            }
+        }
+        if auto_desktop_lyrics {
+            let _ = std::process::Command::new(&exe)
+                .args(["--widget", "builtin.desktop_lyrics"])
+                .spawn();
+        }
+    }
 
     let running = Arc::new(AtomicBool::new(true));
     let on_exit: Arc<dyn Fn() + Send + Sync> = {

@@ -1964,3 +1964,85 @@ pub fn preview_stage_view<'a, M: 'a>(
         peek_bar,
     })
 }
+
+/// Renders a crisp quiet-zone QR matrix directly via `iced` quads (zero external dependencies).
+struct QrMatrixQuad {
+    size: usize,
+    modules: Vec<bool>,
+    pixel_size: f32,
+}
+
+impl<M, R: renderer::Renderer> Widget<M, Theme, R> for QrMatrixQuad {
+    fn size(&self) -> Size<Length> {
+        let side = (self.size + 4) as f32 * self.pixel_size;
+        Size::new(Length::Fixed(side), Length::Fixed(side))
+    }
+
+    fn layout(&self, _tree: &mut Tree, _renderer: &R, limits: &layout::Limits) -> layout::Node {
+        let side = (self.size + 4) as f32 * self.pixel_size;
+        layout::Node::new(limits.resolve(Length::Fixed(side), Length::Fixed(side), Size::ZERO))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut R,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                border: Border {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.08),
+                    width: 1.0,
+                    radius: border::radius(10.0),
+                },
+                shadow: Shadow::default(),
+            },
+            Background::Color(Color::WHITE),
+        );
+        if self.size == 0 || self.modules.len() < self.size * self.size {
+            return;
+        }
+        let cell = (bounds.width.min(bounds.height) / (self.size + 4) as f32).max(1.0);
+        let ox = bounds.x + cell * 2.0;
+        let oy = bounds.y + cell * 2.0;
+        let dark = Background::Color(Color::from_rgb8(0x0F, 0x17, 0x2A));
+        for row in 0..self.size {
+            for col in 0..self.size {
+                if self.modules[row * self.size + col] {
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: Rectangle {
+                                x: ox + col as f32 * cell,
+                                y: oy + row as f32 * cell,
+                                width: cell + 0.15,
+                                height: cell + 0.15,
+                            },
+                            border: Border::default(),
+                            shadow: Shadow::default(),
+                        },
+                        dark,
+                    );
+                }
+            }
+        }
+    }
+}
+
+pub fn qr_matrix_view<'a, M: 'a>(
+    size: usize,
+    modules: Vec<bool>,
+    pixel_size: f32,
+) -> Element<'a, M> {
+    Element::new(QrMatrixQuad {
+        size,
+        modules,
+        pixel_size,
+    })
+}

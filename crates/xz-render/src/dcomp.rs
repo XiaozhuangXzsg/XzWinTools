@@ -41,6 +41,8 @@ pub(crate) enum Font {
     Clock,
     MicroMono,
     BoldMono,
+    LyricPeek,
+    LyricHero,
 }
 
 pub(crate) const SHELL_FEATHER_MARGIN: f32 = 9.;
@@ -76,7 +78,7 @@ pub(crate) struct Graphics {
     album_accent: Option<u32>,
     ambient: Option<ID2D1RadialGradientBrush>,
     media_contour: std::cell::RefCell<Option<(u32, ID2D1RadialGradientBrush)>>,
-    formats: [IDWriteTextFormat; 7],
+    formats: [IDWriteTextFormat; 9],
     write: IDWriteFactory,
     font_scale: f32,
     bold_text: bool,
@@ -253,7 +255,7 @@ impl Graphics {
             let baseline = write.CreateRenderingParams()?;
             let params = write.CreateCustomRenderingParams(
                 baseline.GetGamma(),
-                0.85,
+                1.0,
                 baseline.GetClearTypeLevel(),
                 baseline.GetPixelGeometry(),
                 DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
@@ -336,7 +338,7 @@ impl Graphics {
         bold_text: bool,
         preset: FontPreset,
         custom: &str,
-    ) -> Result<[IDWriteTextFormat; 7]> {
+    ) -> Result<[IDWriteTextFormat; 9]> {
         unsafe {
             let mut collection: Option<IDWriteFontCollection> = None;
             let _ = write.GetSystemFontCollection(&mut collection, false);
@@ -437,32 +439,35 @@ impl Graphics {
                 Ok(format)
             };
             let ui_weight = if bold_text {
-                DWRITE_FONT_WEIGHT_MEDIUM
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
             } else {
-                DWRITE_FONT_WEIGHT_NORMAL
+                DWRITE_FONT_WEIGHT_MEDIUM
+            };
+            let small_weight = if bold_text {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_MEDIUM
             };
             let mono_weight = if bold_text {
                 DWRITE_FONT_WEIGHT_BOLD
             } else {
                 DWRITE_FONT_WEIGHT_SEMI_BOLD
             };
+            let lyric_peek_weight = if bold_text {
+                DWRITE_FONT_WEIGHT_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            };
             Ok([
-                format(ui, 11.5, DWRITE_FONT_WEIGHT_NORMAL, ui_fallback.as_ref())?,
-                format(ui, 13.5, ui_weight, ui_fallback.as_ref())?,
-                format(
-                    ui,
-                    16.0,
-                    if bold_text {
-                        DWRITE_FONT_WEIGHT_BOLD
-                    } else {
-                        DWRITE_FONT_WEIGHT_SEMI_BOLD
-                    },
-                    ui_fallback.as_ref(),
-                )?,
-                format(mono, 12.5, mono_weight, mono_fallback.as_ref())?,
+                format(ui, 12.5, small_weight, ui_fallback.as_ref())?,
+                format(ui, 14.0, ui_weight, ui_fallback.as_ref())?,
+                format(ui, 17.0, DWRITE_FONT_WEIGHT_BOLD, ui_fallback.as_ref())?,
+                format(mono, 13.0, mono_weight, mono_fallback.as_ref())?,
                 format(mono, 40.0, DWRITE_FONT_WEIGHT_BOLD, mono_fallback.as_ref())?,
-                format(mono, 10.5, mono_weight, mono_fallback.as_ref())?,
-                format(mono, 16., DWRITE_FONT_WEIGHT_BOLD, mono_fallback.as_ref())?,
+                format(mono, 11.5, mono_weight, mono_fallback.as_ref())?,
+                format(mono, 16.5, DWRITE_FONT_WEIGHT_BOLD, mono_fallback.as_ref())?,
+                format(ui, 15.5, lyric_peek_weight, ui_fallback.as_ref())?,
+                format(ui, 19.5, DWRITE_FONT_WEIGHT_BOLD, ui_fallback.as_ref())?,
             ])
         }
     }
@@ -1163,6 +1168,59 @@ impl Graphics {
                 DWRITE_TEXT_ALIGNMENT_LEADING
             },
         );
+    }
+
+    /// Draws high-clarity text with a subtle grounding shadow for glass legibility.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_crisp(
+        &self,
+        text: &str,
+        rect: Rect,
+        font: Font,
+        fill: D2D1_COLOR_F,
+        center: bool,
+        light_bg: bool,
+    ) {
+        let shadow = if light_bg {
+            color(0xFFFFFF, (fill.a * 0.40).clamp(0., 0.55))
+        } else {
+            color(0x000000, (fill.a * 0.48).clamp(0., 0.65))
+        };
+        let shifted = Rect {
+            left: rect.left,
+            top: rect.top + 0.85,
+            right: rect.right,
+            bottom: rect.bottom + 0.85,
+        };
+        self.text(text, shifted, font, shadow, center);
+        self.text(text, rect, font, fill, center);
+    }
+
+    /// Draws scaled high-clarity text with a soft grounding shadow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_scaled_crisp(
+        &self,
+        text: &str,
+        rect: Rect,
+        font: Font,
+        fill: D2D1_COLOR_F,
+        center: bool,
+        scale: f32,
+        light_bg: bool,
+    ) {
+        let shadow = if light_bg {
+            color(0xFFFFFF, (fill.a * 0.40).clamp(0., 0.55))
+        } else {
+            color(0x000000, (fill.a * 0.50).clamp(0., 0.68))
+        };
+        let shifted = Rect {
+            left: rect.left,
+            top: rect.top + 0.9,
+            right: rect.right,
+            bottom: rect.bottom + 0.9,
+        };
+        self.text_scaled(text, shifted, font, shadow, center, scale);
+        self.text_scaled(text, rect, font, fill, center, scale);
     }
 
     /// Draws text with an optional smooth scale anchored around the rectangle center.

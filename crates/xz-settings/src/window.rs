@@ -15,16 +15,23 @@ use xz_bridges::{
         apply_settings_window_backdrop_kind, broadcast_reload_config, enumerate_gpu_adapters,
         get_autostart, set_autostart, trim_working_set, GpuAdapterInfo, SettingsBackdropKind,
     },
+    imap_mail::test_imap_connection,
+    lan_sms::{build_lan_sms_pairing_payload, send_local_test_sms},
+    secrets::{
+        detect_local_lan_ipv4, load_imap_password, load_or_create_lan_sms_token,
+        rotate_lan_sms_token, save_imap_password,
+    },
     updater::{check_github_release, ReleaseInfo},
 };
 use xz_core::{
     ai_dir, app_data_dir, app_root_dir, config_path, current_clock_datetime, load_config,
-    load_notes, plugins_dir, save_config, save_notes, unix_time_ms, validate_public_https_url,
-    AppConfig, ClockTimezone, FontPreset, FpsMode, GpuPreference, HomeLayoutConfig, HomeModuleKind,
-    IslandStyle, LiquidGlassTone, MediaVisualEffect, ModuleSizeTier, MonitorStrategy, NotchState,
-    PeekBarConfig, PeekModuleKind, PluginCardSnapshot, QuickNote, QuickTileKind,
-    SettingsRendererMode, SettingsUiTheme, ThemeMode, GITHUB_RELEASES_URL, GITHUB_REPO,
-    MANUAL_FPS_PRESETS, NOTES_LIMIT, TIMEZONE_PRESETS,
+    load_notes, load_widget_config, plugins_dir, qr::encode_qr, save_config, save_notes,
+    save_widget_config, unix_time_ms, validate_public_https_url, AppConfig, ClockTimezone,
+    FontPreset, FpsMode, GpuPreference, HomeLayoutConfig, HomeModuleKind, IslandStyle,
+    LiquidGlassTone, MediaVisualEffect, ModuleSizeTier, MonitorStrategy, NotchState, PeekBarConfig,
+    PeekModuleKind, PluginCardSnapshot, QuickNote, QuickTileKind, SettingsRendererMode,
+    SettingsUiTheme, ThemeMode, GITHUB_RELEASES_URL, GITHUB_REPO, MANUAL_FPS_PRESETS, NOTES_LIMIT,
+    TIMEZONE_PRESETS,
 };
 use xz_plugins::{
     fetch_marketplace_index, import_local_plugin_dir, install_marketplace_plugin,
@@ -38,7 +45,7 @@ use crate::ui::{
     theme::ThemeTokens,
     widgets::{
         card_box, compact_icon_button, grouped_well, heading, peek_kind_color, preview_stage_view,
-        primary_button, secondary_button, segmented_control, sidebar_pill_backdrop,
+        primary_button, qr_matrix_view, secondary_button, segmented_control, sidebar_pill_backdrop,
         thin_slider_row, toggle_row, window_caption_button, CaptionIconKind,
     },
 };
@@ -51,6 +58,8 @@ const SETTINGS_TITLE: &str = "XzIsland 设置中心";
 pub enum SettingsTab {
     General,
     Personalization,
+    Widgets,
+    Notifications,
     Performance,
     Plugins,
     Display,
@@ -58,9 +67,11 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::General,
         Self::Personalization,
+        Self::Widgets,
+        Self::Notifications,
         Self::Performance,
         Self::Plugins,
         Self::Display,
@@ -71,6 +82,8 @@ impl SettingsTab {
         match self {
             Self::General => "常规",
             Self::Personalization => "个性化",
+            Self::Widgets => "桌面悬浮窗",
+            Self::Notifications => "通知与短信",
             Self::Performance => "性能与帧率",
             Self::Plugins => "插件中心",
             Self::Display => "多屏与防打扰",
@@ -82,10 +95,12 @@ impl SettingsTab {
         match self {
             Self::General => 0,
             Self::Personalization => 1,
-            Self::Performance => 2,
-            Self::Plugins => 3,
-            Self::Display => 4,
-            Self::About => 5,
+            Self::Widgets => 2,
+            Self::Notifications => 3,
+            Self::Performance => 4,
+            Self::Plugins => 5,
+            Self::Display => 6,
+            Self::About => 7,
         }
     }
 
@@ -93,6 +108,8 @@ impl SettingsTab {
         match self {
             Self::General => NavIcon::General,
             Self::Personalization => NavIcon::Personalization,
+            Self::Widgets => NavIcon::Widgets,
+            Self::Notifications => NavIcon::Notifications,
             Self::Performance => NavIcon::Performance,
             Self::Plugins => NavIcon::Plugins,
             Self::Display => NavIcon::Display,
@@ -148,6 +165,41 @@ pub enum Message {
     ToggleWheelCycle(bool),
     TogglePeekOnActivity(bool),
     ToggleOnlineLyrics(bool),
+    ToggleForceSimplifiedLyrics(bool),
+    StepLyricOffsetMs(i32),
+    ResetLyricOffsetMs,
+    ToggleDesktopLyrics(bool),
+    ToggleDesktopLyricsLocked(bool),
+    // Modular Desktop Widgets (v4.0 DeskBox-style)
+    WidgetCycleTheme(String),
+    WidgetToggleTopmost(String),
+    WidgetToggleAutoStart(String),
+    WidgetToggleGridSnap(String),
+    WidgetResetLayout(String),
+    FileBoxPathChanged(String, String),
+    SaveFileBoxPath(String),
+    // Notification Hub, LAN SMS & Local IMAP (v4.0)
+    ToggleNotifyWpnDb(bool),
+    ToggleNotifyUiaChat(bool),
+    ToggleNotifyQq(bool),
+    ToggleNotifyWechat(bool),
+    ToggleNotifyEmailToast(bool),
+    ToggleNotifyPhoneLink(bool),
+    ToggleNotifyAutoCopyOtp(bool),
+    ToggleLanSmsEnabled(bool),
+    LanSmsPortDraftChanged(String),
+    SaveLanSmsPort,
+    RotateLanSmsToken,
+    CopyLanSmsTemplate(&'static str),
+    SendTestLanSms,
+    ToggleImapEnabled(bool),
+    ApplyImapPreset(&'static str, u16),
+    ImapHostDraftChanged(String),
+    ImapPortDraftChanged(String),
+    ImapUserDraftChanged(String),
+    ImapPassDraftChanged(String),
+    SaveImapSettings,
+    TestImapConnection,
     // Toolbox & Efficiency Workbench
     ToggleWorkbenchTab(bool),
     TogglePomodoro(bool),
@@ -280,6 +332,16 @@ struct SettingsApp {
     local_import_draft: String,
     update_state: UpdateCheckState,
     update_rx: Option<mpsc::Receiver<Result<ReleaseInfo, String>>>,
+    file_box_path_draft: String,
+    work_file_box_path_draft: String,
+    lan_sms_token: String,
+    lan_sms_ip: String,
+    lan_sms_port_draft: String,
+    imap_host_draft: String,
+    imap_port_draft: String,
+    imap_user_draft: String,
+    imap_pass_draft: String,
+    imap_has_saved_password: bool,
 }
 
 impl SettingsApp {
@@ -332,6 +394,19 @@ impl SettingsApp {
         trim_working_set();
         let initial_mem = xz_bridges::system::current_process_memory_mb();
         let marketplace_url_draft = config.plugins.marketplace_url.clone();
+        let file_box_path_draft = load_widget_config("builtin.file_box")
+            .folder_path
+            .unwrap_or_default();
+        let work_file_box_path_draft = load_widget_config("builtin.file_box:work")
+            .folder_path
+            .unwrap_or_default();
+        let lan_sms_token = load_or_create_lan_sms_token();
+        let lan_sms_ip = detect_local_lan_ipv4();
+        let lan_sms_port_draft = config.notifications.lan_sms_port.to_string();
+        let imap_host_draft = config.notifications.imap_host.clone();
+        let imap_port_draft = config.notifications.imap_port.to_string();
+        let imap_user_draft = config.notifications.imap_user.clone();
+        let imap_has_saved_password = load_imap_password().is_some();
         let mut app = Self {
             active_tab: SettingsTab::Personalization,
             preview_state: NotchState::HoverPeek,
@@ -372,6 +447,16 @@ impl SettingsApp {
             local_import_draft: String::new(),
             update_state: UpdateCheckState::Idle,
             update_rx: None,
+            file_box_path_draft,
+            work_file_box_path_draft,
+            lan_sms_token,
+            lan_sms_ip,
+            lan_sms_port_draft,
+            imap_host_draft,
+            imap_port_draft,
+            imap_user_draft,
+            imap_pass_draft: String::new(),
+            imap_has_saved_password,
         };
         app.sync_all_toggles();
         (app, Task::none())
@@ -383,6 +468,7 @@ impl SettingsApp {
         let perf = &self.config.performance;
         let d = &self.config.display;
         let tb = &self.config.toolbox;
+        let notif = &self.config.notifications;
         self.motion.sync_toggle("autostart", self.autostart);
         self.motion.sync_toggle("island_visible", g.island_visible);
         self.motion.sync_toggle("bold_text", p.bold_text);
@@ -399,6 +485,28 @@ impl SettingsApp {
         self.motion.sync_toggle("peek_activity", p.peek_on_activity);
         self.motion
             .sync_toggle("online_lyrics", p.enable_online_lyrics);
+        self.motion
+            .sync_toggle("force_simplified_lyrics", p.force_simplified_chinese_lyrics);
+        self.motion
+            .sync_toggle("desktop_lyrics", p.enable_desktop_lyrics);
+        self.motion
+            .sync_toggle("desktop_lyrics_locked", p.desktop_lyrics_locked);
+        self.motion
+            .sync_toggle("notify_wpn_db", notif.enable_wpn_db);
+        self.motion
+            .sync_toggle("notify_uia_chat", notif.enable_uia_chat);
+        self.motion.sync_toggle("notify_qq", notif.enable_qq);
+        self.motion
+            .sync_toggle("notify_wechat", notif.enable_wechat);
+        self.motion
+            .sync_toggle("notify_email_toast", notif.enable_email_toast);
+        self.motion
+            .sync_toggle("notify_phone_link", notif.enable_phone_link);
+        self.motion
+            .sync_toggle("notify_auto_copy_otp", notif.auto_copy_otp);
+        self.motion
+            .sync_toggle("notify_lan_sms", notif.lan_sms_enabled);
+        self.motion.sync_toggle("notify_imap", notif.imap_enabled);
         self.motion
             .sync_toggle("workbench_tab", tb.enable_workbench_tab);
         self.motion.sync_toggle("pomodoro", tb.enable_pomodoro);
@@ -441,6 +549,18 @@ impl SettingsApp {
             "wheel_cycle",
             "peek_activity",
             "online_lyrics",
+            "force_simplified_lyrics",
+            "desktop_lyrics",
+            "desktop_lyrics_locked",
+            "notify_wpn_db",
+            "notify_uia_chat",
+            "notify_qq",
+            "notify_wechat",
+            "notify_email_toast",
+            "notify_phone_link",
+            "notify_auto_copy_otp",
+            "notify_lan_sms",
+            "notify_imap",
             "workbench_tab",
             "pomodoro",
             "file_shelf",
@@ -883,6 +1003,316 @@ impl SettingsApp {
             Message::ToggleOnlineLyrics(v) => {
                 self.config.personalization.enable_online_lyrics = v;
                 self.persist_and_broadcast();
+            }
+            Message::ToggleForceSimplifiedLyrics(v) => {
+                self.config.personalization.force_simplified_chinese_lyrics = v;
+                self.persist_and_broadcast();
+            }
+            Message::StepLyricOffsetMs(delta) => {
+                let next = (self.config.personalization.lyric_offset_ms + delta).clamp(-5000, 5000);
+                self.config.personalization.lyric_offset_ms = next;
+                self.persist_and_broadcast();
+            }
+            Message::ResetLyricOffsetMs => {
+                self.config.personalization.lyric_offset_ms = 0;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleDesktopLyrics(v) => {
+                self.config.personalization.enable_desktop_lyrics = v;
+                self.persist_and_broadcast();
+                if v {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe)
+                            .args(["--widget", "builtin.desktop_lyrics"])
+                            .spawn();
+                    }
+                }
+            }
+            Message::ToggleDesktopLyricsLocked(v) => {
+                self.config.personalization.desktop_lyrics_locked = v;
+                self.persist_and_broadcast();
+            }
+            Message::WidgetCycleTheme(id) => {
+                let mut cfg = load_widget_config(&id);
+                cfg.theme = cfg.theme.next();
+                match save_widget_config(&cfg) {
+                    Ok(()) => {
+                        broadcast_reload_config();
+                        self.status_banner = Some((
+                            format!("已切换悬浮窗（{id}）主题为 {}", cfg.theme.label()),
+                            true,
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_banner = Some((format!("保存悬浮窗配置失败: {e}"), false))
+                    }
+                }
+            }
+            Message::WidgetToggleTopmost(id) => {
+                let mut cfg = load_widget_config(&id);
+                cfg.always_on_top = !cfg.always_on_top;
+                if let Err(e) = save_widget_config(&cfg) {
+                    self.status_banner = Some((format!("保存悬浮窗配置失败: {e}"), false));
+                } else {
+                    broadcast_reload_config();
+                }
+            }
+            Message::WidgetToggleAutoStart(id) => {
+                let mut cfg = load_widget_config(&id);
+                cfg.auto_start = !cfg.auto_start;
+                if let Err(e) = save_widget_config(&cfg) {
+                    self.status_banner = Some((format!("保存悬浮窗配置失败: {e}"), false));
+                } else {
+                    broadcast_reload_config();
+                    self.status_banner = Some((
+                        if cfg.auto_start {
+                            format!("悬浮窗（{id}）已设为随灵动岛自启")
+                        } else {
+                            format!("悬浮窗（{id}）已取消随岛自启")
+                        },
+                        true,
+                    ));
+                }
+            }
+            Message::WidgetToggleGridSnap(id) => {
+                let mut cfg = load_widget_config(&id);
+                cfg.grid_snap = !cfg.grid_snap;
+                if let Err(e) = save_widget_config(&cfg) {
+                    self.status_banner = Some((format!("保存悬浮窗配置失败: {e}"), false));
+                } else {
+                    broadcast_reload_config();
+                }
+            }
+            Message::WidgetResetLayout(id) => {
+                let mut cfg = load_widget_config(&id);
+                cfg.x = None;
+                cfg.y = None;
+                cfg.width = None;
+                cfg.height = None;
+                cfg.collapsed = false;
+                if let Err(e) = save_widget_config(&cfg) {
+                    self.status_banner = Some((format!("重置悬浮窗失败: {e}"), false));
+                } else {
+                    broadcast_reload_config();
+                    self.status_banner =
+                        Some((format!("已恢复悬浮窗（{id}）默认尺寸与位置"), true));
+                }
+            }
+            Message::FileBoxPathChanged(id, value) => {
+                if id == "builtin.file_box:work" {
+                    self.work_file_box_path_draft = value;
+                } else {
+                    self.file_box_path_draft = value;
+                }
+            }
+            Message::SaveFileBoxPath(id) => {
+                let raw = if id == "builtin.file_box:work" {
+                    self.work_file_box_path_draft.trim().to_string()
+                } else {
+                    self.file_box_path_draft.trim().to_string()
+                };
+                if !raw.is_empty() && !std::path::Path::new(&raw).is_dir() {
+                    self.status_banner = Some((format!("目录不存在或不可访问：{raw}"), false));
+                } else {
+                    let mut cfg = load_widget_config(&id);
+                    cfg.folder_path = if raw.is_empty() { None } else { Some(raw) };
+                    match save_widget_config(&cfg) {
+                        Ok(()) => {
+                            broadcast_reload_config();
+                            self.status_banner = Some((
+                                format!("已更新收纳盒（{id}）绑定目录，新开/刷新后立即生效"),
+                                true,
+                            ));
+                        }
+                        Err(e) => {
+                            self.status_banner = Some((format!("保存目录失败: {e}"), false));
+                        }
+                    }
+                }
+            }
+            Message::ToggleNotifyWpnDb(v) => {
+                self.config.notifications.enable_wpn_db = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleNotifyUiaChat(v) => {
+                self.config.notifications.enable_uia_chat = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleNotifyQq(v) => {
+                self.config.notifications.enable_qq = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleNotifyWechat(v) => {
+                self.config.notifications.enable_wechat = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleNotifyEmailToast(v) => {
+                self.config.notifications.enable_email_toast = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleNotifyPhoneLink(v) => {
+                self.config.notifications.enable_phone_link = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleNotifyAutoCopyOtp(v) => {
+                self.config.notifications.auto_copy_otp = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleLanSmsEnabled(v) => {
+                self.config.notifications.lan_sms_enabled = v;
+                self.lan_sms_ip = detect_local_lan_ipv4();
+                self.persist_and_broadcast();
+            }
+            Message::LanSmsPortDraftChanged(v) => {
+                self.lan_sms_port_draft = v;
+            }
+            Message::SaveLanSmsPort => match self.lan_sms_port_draft.trim().parse::<u16>() {
+                Ok(port) if port >= 1024 => {
+                    self.config.notifications.lan_sms_port = port;
+                    self.lan_sms_port_draft = port.to_string();
+                    self.persist_and_broadcast();
+                    self.status_banner = Some((format!("局域网短信监听端口已更新为 {port}"), true));
+                }
+                _ => {
+                    self.status_banner = Some(("请输入 1024–65535 之间的有效端口号".into(), false));
+                }
+            },
+            Message::RotateLanSmsToken => match rotate_lan_sms_token() {
+                Ok(new_token) => {
+                    self.lan_sms_token = new_token;
+                    broadcast_reload_config();
+                    self.status_banner = Some((
+                        "已轮换局域网短信配对密钥（DPAPI 加密保存），请重新扫码或更新快捷指令"
+                            .into(),
+                        true,
+                    ));
+                }
+                Err(e) => {
+                    self.status_banner = Some((format!("轮换配对密钥失败: {e}"), false));
+                }
+            },
+            Message::CopyLanSmsTemplate(kind) => {
+                let port = self.config.notifications.lan_sms_port;
+                let url = format!("http://{}:{}/v1/sms", self.lan_sms_ip, port);
+                let snippet = match kind {
+                    "url" => url,
+                    "ios" => format!(
+                        "iOS 快捷指令（收到短信自动化）:\nURL: {url}\n方法: POST\n请求头:\n  X-XzIsland-Token: {}\n  Content-Type: application/json\n请求体 (JSON):\n  {{\"sender\": \"短信发件人\", \"body\": \"短信内容\"}}",
+                        self.lan_sms_token
+                    ),
+                    "android" => format!(
+                        "Android SmsForwarder Webhook:\nWebServer: {url}\nHeaders:\n  X-XzIsland-Token: {}\n  Content-Type: application/json\nBody:\n  {{\"sender\": \"[from]\", \"body\": \"[org_content]\"}}",
+                        self.lan_sms_token
+                    ),
+                    _ => build_lan_sms_pairing_payload(&self.lan_sms_ip, port, &self.lan_sms_token),
+                };
+                match write_clipboard_text(snippet) {
+                    Ok(()) => {
+                        self.status_banner =
+                            Some(("已复制局域网短信配对模板到剪贴板".into(), true));
+                    }
+                    Err(e) => {
+                        self.status_banner = Some((format!("写入剪贴板失败: {e}"), false));
+                    }
+                }
+            }
+            Message::SendTestLanSms => {
+                if !self.config.notifications.lan_sms_enabled {
+                    self.status_banner = Some((
+                        "请先开启「局域网手机短信验证码接收」开关，并确保灵动岛主程序正在运行"
+                            .into(),
+                        false,
+                    ));
+                } else {
+                    match send_local_test_sms(
+                        self.config.notifications.lan_sms_port,
+                        &self.lan_sms_token,
+                    ) {
+                        Ok(msg) => {
+                            self.status_banner = Some((format!("测试短信已送达：{msg}"), true));
+                        }
+                        Err(e) => {
+                            self.status_banner = Some((format!("测试短信发送失败: {e}"), false));
+                        }
+                    }
+                }
+            }
+            Message::ToggleImapEnabled(v) => {
+                self.config.notifications.imap_enabled = v;
+                self.persist_and_broadcast();
+            }
+            Message::ApplyImapPreset(host, port) => {
+                self.imap_host_draft = host.to_string();
+                self.imap_port_draft = port.to_string();
+            }
+            Message::ImapHostDraftChanged(v) => {
+                self.imap_host_draft = v;
+            }
+            Message::ImapPortDraftChanged(v) => {
+                self.imap_port_draft = v;
+            }
+            Message::ImapUserDraftChanged(v) => {
+                self.imap_user_draft = v;
+            }
+            Message::ImapPassDraftChanged(v) => {
+                self.imap_pass_draft = v;
+            }
+            Message::SaveImapSettings => {
+                let port = self
+                    .imap_port_draft
+                    .trim()
+                    .parse::<u16>()
+                    .unwrap_or(993)
+                    .clamp(1, 65535);
+                self.config.notifications.imap_host = self.imap_host_draft.trim().to_string();
+                self.config.notifications.imap_port = port;
+                self.config.notifications.imap_user = self.imap_user_draft.trim().to_string();
+                self.imap_port_draft = port.to_string();
+                if !self.imap_pass_draft.trim().is_empty() {
+                    match save_imap_password(self.imap_pass_draft.trim()) {
+                        Ok(()) => {
+                            self.imap_pass_draft.clear();
+                            self.imap_has_saved_password = true;
+                        }
+                        Err(e) => {
+                            self.status_banner =
+                                Some((format!("DPAPI 加密保存邮箱授权码失败: {e}"), false));
+                            return Task::none();
+                        }
+                    }
+                }
+                self.persist_and_broadcast();
+                self.status_banner = Some((
+                    "已保存本地加密邮箱 IMAPS 配置（授权码仅存放于 DPAPI 密文）".into(),
+                    true,
+                ));
+            }
+            Message::TestImapConnection => {
+                let host = self.imap_host_draft.trim();
+                let port = self.imap_port_draft.trim().parse::<u16>().unwrap_or(993);
+                let user = self.imap_user_draft.trim();
+                let pass = if !self.imap_pass_draft.trim().is_empty() {
+                    Some(self.imap_pass_draft.trim().to_string())
+                } else {
+                    load_imap_password()
+                };
+                match pass {
+                    Some(password) if !host.is_empty() && !user.is_empty() => {
+                        match test_imap_connection(host, port, user, &password) {
+                            Ok(info) => {
+                                self.status_banner =
+                                    Some((format!("IMAPS 连接测试成功：{info}"), true));
+                            }
+                            Err(e) => {
+                                self.status_banner = Some((format!("IMAPS 测试失败：{e}"), false));
+                            }
+                        }
+                    }
+                    _ => {
+                        self.status_banner =
+                            Some(("请先填写完整的 IMAPS 主机、账号与邮箱授权码".into(), false));
+                    }
+                }
             }
             Message::ToggleWorkbenchTab(v) => {
                 self.config.toolbox.enable_workbench_tab = v;
@@ -1744,6 +2174,8 @@ impl SettingsApp {
         let body: Element<'_, Message> = match self.active_tab {
             SettingsTab::General => self.view_general(tokens),
             SettingsTab::Personalization => self.view_personalization(tokens),
+            SettingsTab::Widgets => self.view_widgets(tokens),
+            SettingsTab::Notifications => self.view_notifications(tokens),
             SettingsTab::Performance => self.view_performance(tokens),
             SettingsTab::Plugins => self.view_plugins(tokens),
             SettingsTab::Display => self.view_display(tokens),
@@ -2328,7 +2760,7 @@ impl SettingsApp {
             heading(
                 tokens,
                 "个性化与外观",
-                "v3.1.0 灵动岛双层 iOS 编辑态、多时区时钟、宽态自适应与 XzClean 极简胶囊"
+                "v4.0.0 低延迟简体中文歌词、3-Zone 贴边窄态、模块化多悬浮窗与通知短信聚合"
             ),
             style_controls,
             preview_card,
@@ -2661,11 +3093,63 @@ impl SettingsApp {
                             self.toggle_item(
                                 tokens,
                                 "online_lyrics",
-                                "开启在线同步歌词（LRCLIB + 本地缓存）",
-                                "点击灵动岛首页媒体空白区展开全幅歌词；优先读取本地 .lrc 缓存",
+                                "开启在线低延迟同步歌词（网易云 / QQ 音乐 / LRCLIB）",
+                                "中文歌曲优先命中网易云与 QQ 音乐时间轴，本地自动缓存 .lrc 并支持 60Hz 插值",
                                 p.enable_online_lyrics,
                                 Message::ToggleOnlineLyrics,
                             ),
+                            self.toggle_item(
+                                tokens,
+                                "force_simplified_lyrics",
+                                "强制简体中文歌词（内置纯 Rust 繁转简）",
+                                "将繁体歌词自动转为简体中文显示，拒绝乱码与简繁混排",
+                                p.force_simplified_chinese_lyrics,
+                                Message::ToggleForceSimplifiedLyrics,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "desktop_lyrics",
+                                "开启独立桌面歌词悬浮条（居中实体底板）",
+                                "大号加粗简体中文同步歌词，支持拖动与鼠标穿透锁定",
+                                p.enable_desktop_lyrics,
+                                Message::ToggleDesktopLyrics,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "desktop_lyrics_locked",
+                                "桌面歌词鼠标穿透锁定",
+                                "开启后桌面歌词不阻挡点击下方窗口，可随时在此或托盘解除",
+                                p.desktop_lyrics_locked,
+                                Message::ToggleDesktopLyricsLocked,
+                            ),
+                            row![
+                                column![
+                                    text("歌词时间轴校准偏移")
+                                        .size(13)
+                                        .color(tokens.text_primary),
+                                    text(format!(
+                                        "当前偏移：{:+} ms（负值提前显示，正值延后显示）",
+                                        p.lyric_offset_ms
+                                    ))
+                                    .size(11.5)
+                                    .color(tokens.text_muted),
+                                ]
+                                .spacing(2),
+                                horizontal_space(),
+                                row![
+                                    secondary_button(tokens, "-100ms", false, Message::StepLyricOffsetMs(-100)),
+                                    secondary_button(tokens, "归零", false, Message::ResetLyricOffsetMs),
+                                    secondary_button(tokens, "+100ms", false, Message::StepLyricOffsetMs(100)),
+                                    primary_button(
+                                        tokens,
+                                        "启动桌面歌词条",
+                                        Message::LaunchFloatingWidget("builtin.desktop_lyrics".into()),
+                                    ),
+                                ]
+                                .spacing(6),
+                            ]
+                            .align_y(Alignment::Center)
+                            .padding([4, 2]),
                         ]
                         .spacing(6)
                         .into(),
@@ -3930,6 +4414,450 @@ impl SettingsApp {
                         ),
                     ]
                     .spacing(18),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    fn view_widgets(&self, tokens: ThemeTokens) -> Element<'_, Message> {
+        let catalog: [(&str, &str, &str, &str); 6] = [
+            (
+                "builtin.file_box",
+                "桌面文件收纳盒（主实例）",
+                "真实本地文件夹视图，支持拖入文件复制收纳、双击打开、右键定位/移入回收站",
+                "收纳整理",
+            ),
+            (
+                "builtin.file_box:work",
+                "桌面文件收纳盒（工作区实例）",
+                "多实例隔离绑定第二个常用项目目录，与主收纳盒独立主题与尺寸记忆",
+                "多实例",
+            ),
+            (
+                "builtin.notes_todo",
+                "便签与待办清单",
+                "与灵动岛共享 data/todos.toml，支持勾选完成与一键从剪贴板新建待办",
+                "效率便签",
+            ),
+            (
+                "builtin.sys_monitor",
+                "硬件性能监控卡片",
+                "CPU / GPU / 内存圆环仪表、实时上下行网速与 24 点趋势折线",
+                "硬件遥测",
+            ),
+            (
+                "builtin.mini_media",
+                "极简音乐悬浮卡片",
+                "封面缩略图、当前简体中文同步歌词、三键播控与进度条点击拖拽",
+                "音乐卡片",
+            ),
+            (
+                "com.xzisland.temp_dns_cleaner",
+                "XzClean 液态清理胶囊",
+                "极简无字胶囊设计，点击后流动展示释放 MB 与 DNS 清理反馈，右下角自由拉伸",
+                "系统清理",
+            ),
+        ];
+
+        let mut cards = column![].spacing(12);
+        for (id, name, desc, badge) in catalog {
+            let cfg = load_widget_config(id);
+            let id_owned = id.to_string();
+            let top_label = if cfg.always_on_top {
+                "置顶：开"
+            } else {
+                "置顶：关"
+            };
+            let auto_label = if cfg.auto_start {
+                "随岛自启：开"
+            } else {
+                "随岛自启：关"
+            };
+            let snap_label = if cfg.grid_snap {
+                "16dp 网格吸附：开"
+            } else {
+                "16dp 网格吸附：关"
+            };
+
+            let theme_label = match cfg.theme {
+                xz_core::WidgetTheme::LiquidGlassDark => "主题：深邃液态玻璃",
+                xz_core::WidgetTheme::LiquidGlassLight => "主题：冰晶浅色玻璃",
+                xz_core::WidgetTheme::ObsidianMinimal => "主题：黑曜极简",
+                xz_core::WidgetTheme::PureBlackGlass => "主题：极夜纯黑",
+                xz_core::WidgetTheme::FrostedSplit => "主题：磨砂分体",
+            };
+            let mut card_col = column![
+                row![
+                    column![
+                        row![
+                            text(name).size(14).color(tokens.text_primary),
+                            container(text(badge).size(10.5).color(tokens.accent_bright))
+                                .padding([2, 8])
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(tokens.nav_active_bg)),
+                                    border: Border {
+                                        radius: border::radius(999),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        text(desc).size(11.5).color(tokens.text_muted),
+                    ]
+                    .spacing(3),
+                    horizontal_space(),
+                    primary_button(
+                        tokens,
+                        "弹出悬浮窗",
+                        Message::LaunchFloatingWidget(id_owned.clone()),
+                    ),
+                ]
+                .align_y(Alignment::Center)
+                .spacing(12),
+                row![
+                    secondary_button(
+                        tokens,
+                        theme_label,
+                        false,
+                        Message::WidgetCycleTheme(id_owned.clone()),
+                    ),
+                    secondary_button(
+                        tokens,
+                        top_label,
+                        false,
+                        Message::WidgetToggleTopmost(id_owned.clone()),
+                    ),
+                    secondary_button(
+                        tokens,
+                        auto_label,
+                        false,
+                        Message::WidgetToggleAutoStart(id_owned.clone()),
+                    ),
+                    secondary_button(
+                        tokens,
+                        snap_label,
+                        false,
+                        Message::WidgetToggleGridSnap(id_owned.clone()),
+                    ),
+                    secondary_button(
+                        tokens,
+                        "恢复默认尺寸",
+                        false,
+                        Message::WidgetResetLayout(id_owned.clone()),
+                    ),
+                ]
+                .spacing(8),
+            ]
+            .spacing(10);
+
+            if id == "builtin.file_box" || id == "builtin.file_box:work" {
+                let draft = if id == "builtin.file_box:work" {
+                    &self.work_file_box_path_draft
+                } else {
+                    &self.file_box_path_draft
+                };
+                let id_change = id_owned.clone();
+                card_col = card_col.push(
+                    row![
+                        text_input(
+                            "留空默认绑定桌面（Desktop），或输入本地文件夹绝对路径...",
+                            draft,
+                        )
+                        .on_input(move |val| Message::FileBoxPathChanged(id_change.clone(), val))
+                        .padding([8, 12])
+                        .size(12.5)
+                        .width(Length::Fill),
+                        secondary_button(
+                            tokens,
+                            "保存目录",
+                            false,
+                            Message::SaveFileBoxPath(id_owned),
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+
+            cards = cards.push(card_box(tokens, false, card_col.into()));
+        }
+
+        column![
+            heading(
+                tokens,
+                "模块化桌面悬浮窗（v4.0 DeskBox 风格）",
+                "100% 纯 Rust DirectComposition 液态玻璃引擎 · 零残留缩放 · 16dp 桌面网格与 12dp 屏幕磁吸",
+            ),
+            card_box(
+                tokens,
+                false,
+                row![
+                    column![
+                        text("桌面独立歌词悬浮条（builtin.desktop_lyrics）")
+                            .size(14)
+                            .color(tokens.text_primary),
+                        text("屏幕底部居中大号加粗简体中文同步歌词，支持鼠标穿透锁定与 ±100ms 微调")
+                            .size(11.5)
+                            .color(tokens.text_muted),
+                    ]
+                    .spacing(2),
+                    horizontal_space(),
+                    primary_button(
+                        tokens,
+                        "弹出桌面歌词条",
+                        Message::LaunchFloatingWidget("builtin.desktop_lyrics".into()),
+                    ),
+                ]
+                .align_y(Alignment::Center)
+                .into(),
+            ),
+            cards,
+        ]
+        .spacing(14)
+        .into()
+    }
+
+    fn view_notifications(&self, tokens: ThemeTokens) -> Element<'_, Message> {
+        let n = &self.config.notifications;
+        let payload =
+            build_lan_sms_pairing_payload(&self.lan_sms_ip, n.lan_sms_port, &self.lan_sms_token);
+        let qr_widget: Element<'_, Message> = match encode_qr(&payload) {
+            Some(matrix) => qr_matrix_view(matrix.size, matrix.modules, 4.2),
+            None => container(text("二维码生成失败").size(12).color(tokens.text_muted))
+                .padding(16)
+                .into(),
+        };
+        let endpoint_url = format!("http://{}:{}/v1/sms", self.lan_sms_ip, n.lan_sms_port);
+
+        column![
+            heading(
+                tokens,
+                "三路通知聚合与局域网手机短信验证码",
+                "覆盖 NTQQ / 微信 / 邮件 / Phone Link 与局域网手机短信，自动提取验证码与安全验证链接",
+            ),
+            card_box(
+                tokens,
+                false,
+                column![
+                    text("桌面通知监听通道").size(14).color(tokens.text_primary),
+                    grouped_well(
+                        tokens,
+                        column![
+                            self.toggle_item(
+                                tokens,
+                                "notify_wpn_db",
+                                "Windows 通知中心只读快照（wpndatabase.db）",
+                                "原生调用 winsqlite3.dll 零锁定读取系统 Toast，免 MSIX 签名即可监听",
+                                n.enable_wpn_db,
+                                Message::ToggleNotifyWpnDb,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "notify_uia_chat",
+                                "传统桌面版 QQ / 微信独立气泡兜底监听（Win32 UIA）",
+                                "当旧版客户端不走系统通知中心时，自动捕获右下角消息气泡",
+                                n.enable_uia_chat,
+                                Message::ToggleNotifyUiaChat,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "notify_qq",
+                                "聚合 QQ 消息与登录验证提醒",
+                                "提取 QQ 消息摘要、安全验证码与登录验证链接",
+                                n.enable_qq,
+                                Message::ToggleNotifyQq,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "notify_wechat",
+                                "聚合微信消息通知",
+                                "支持 NT 架构微信与经典桌面版微信气泡通知",
+                                n.enable_wechat,
+                                Message::ToggleNotifyWechat,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "notify_email_toast",
+                                "聚合桌面邮件客户端与网页邮箱通知",
+                                "优先筛选验证码与确认/激活验证链接（严格限制公开 HTTPS）",
+                                n.enable_email_toast,
+                                Message::ToggleNotifyEmailToast,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "notify_phone_link",
+                                "聚合 Windows 手机连接（Phone Link）短信通知",
+                                "同步手机连接转发的验证码短信到灵动岛一键复制",
+                                n.enable_phone_link,
+                                Message::ToggleNotifyPhoneLink,
+                            ),
+                            self.toggle_item(
+                                tokens,
+                                "notify_auto_copy_otp",
+                                "识别到验证码时自动写入系统剪贴板",
+                                "默认关闭保护隐私；开启后收到验证码即刻 Ctrl+V 可用",
+                                n.auto_copy_otp,
+                                Message::ToggleNotifyAutoCopyOtp,
+                            ),
+                        ]
+                        .spacing(6)
+                        .into(),
+                    ),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+            card_box(
+                tokens,
+                false,
+                column![
+                    text("局域网手机短信验证码网关（iOS 快捷指令 / Android SmsForwarder）")
+                        .size(14)
+                        .color(tokens.text_primary),
+                    grouped_well(
+                        tokens,
+                        self.toggle_item(
+                            tokens,
+                            "notify_lan_sms",
+                            "启用纯 Rust 局域网短信接收服务（仅限局域网 + 配对密钥校验）",
+                            "仅筛选含验证码或安全验证链接的短信入岛，绝不落盘无关个人短信",
+                            n.lan_sms_enabled,
+                            Message::ToggleLanSmsEnabled,
+                        ),
+                    ),
+                    row![
+                        container(qr_widget)
+                            .padding(8)
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(Color::from_rgba(1.0, 1.0, 1.0, 0.04))),
+                                border: Border {
+                                    radius: border::radius(12),
+                                    color: tokens.border_subtle,
+                                    width: 1.0,
+                                },
+                                ..Default::default()
+                            }),
+                        column![
+                            text(format!("接收地址：{endpoint_url}"))
+                                .size(12.5)
+                                .color(tokens.text_primary),
+                            text(format!("配对密钥（X-XzIsland-Token）：{}", self.lan_sms_token))
+                                .size(11.5)
+                                .color(tokens.text_secondary),
+                            row![
+                                text("监听端口").size(12).color(tokens.text_muted),
+                                text_input("37921", &self.lan_sms_port_draft)
+                                    .on_input(Message::LanSmsPortDraftChanged)
+                                    .padding([6, 10])
+                                    .size(12.5)
+                                    .width(Length::Fixed(96.0)),
+                                secondary_button(tokens, "保存端口", false, Message::SaveLanSmsPort),
+                                secondary_button(tokens, "轮换密钥", false, Message::RotateLanSmsToken),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                            row![
+                                secondary_button(
+                                    tokens,
+                                    "复制 iOS 快捷指令模板",
+                                    false,
+                                    Message::CopyLanSmsTemplate("ios"),
+                                ),
+                                secondary_button(
+                                    tokens,
+                                    "复制 Android 模板",
+                                    false,
+                                    Message::CopyLanSmsTemplate("android"),
+                                ),
+                                primary_button(
+                                    tokens,
+                                    "发送本机测试短信",
+                                    Message::SendTestLanSms,
+                                ),
+                            ]
+                            .spacing(8),
+                        ]
+                        .spacing(10)
+                        .width(Length::Fill),
+                    ]
+                    .spacing(16)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(10)
+                .into(),
+            ),
+            card_box(
+                tokens,
+                false,
+                column![
+                    text("可选本地直连邮箱（IMAPS 993 · Windows DPAPI 本地加密）")
+                        .size(14)
+                        .color(tokens.text_primary),
+                    grouped_well(
+                        tokens,
+                        self.toggle_item(
+                            tokens,
+                            "notify_imap",
+                            "启用后台 IMAPS 验证码邮件轮询（Schannel 原生 TLS）",
+                            "不依赖第三方云中转，仅提取验证码与公开 HTTPS 验证链接入岛",
+                            n.imap_enabled,
+                            Message::ToggleImapEnabled,
+                        ),
+                    ),
+                    row![
+                        text("快捷预设：").size(12).color(tokens.text_muted),
+                        secondary_button(tokens, "QQ 邮箱", false, Message::ApplyImapPreset("imap.qq.com", 993)),
+                        secondary_button(tokens, "163 邮箱", false, Message::ApplyImapPreset("imap.163.com", 993)),
+                        secondary_button(tokens, "Gmail", false, Message::ApplyImapPreset("imap.gmail.com", 993)),
+                        secondary_button(tokens, "Outlook", false, Message::ApplyImapPreset("outlook.office365.com", 993)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    row![
+                        text_input("IMAPS 主机（如 imap.qq.com）", &self.imap_host_draft)
+                            .on_input(Message::ImapHostDraftChanged)
+                            .padding([8, 10])
+                            .size(12.5)
+                            .width(Length::FillPortion(3)),
+                        text_input("993", &self.imap_port_draft)
+                            .on_input(Message::ImapPortDraftChanged)
+                            .padding([8, 10])
+                            .size(12.5)
+                            .width(Length::FillPortion(1)),
+                    ]
+                    .spacing(8),
+                    row![
+                        text_input("邮箱账号（例如 name@qq.com）", &self.imap_user_draft)
+                            .on_input(Message::ImapUserDraftChanged)
+                            .padding([8, 10])
+                            .size(12.5)
+                            .width(Length::FillPortion(2)),
+                        text_input(
+                            if self.imap_has_saved_password {
+                                "已通过 DPAPI 安全保存授权码（留空保持不变）"
+                            } else {
+                                "输入邮箱 IMAP 授权码（非登录密码）"
+                            },
+                            &self.imap_pass_draft,
+                        )
+                        .secure(true)
+                        .on_input(Message::ImapPassDraftChanged)
+                        .padding([8, 10])
+                        .size(12.5)
+                        .width(Length::FillPortion(2)),
+                    ]
+                    .spacing(8),
+                    row![
+                        primary_button(tokens, "保存邮箱配置", Message::SaveImapSettings),
+                        secondary_button(tokens, "测试 IMAPS 连接", false, Message::TestImapConnection),
+                    ]
+                    .spacing(8),
                 ]
                 .spacing(10)
                 .into(),
