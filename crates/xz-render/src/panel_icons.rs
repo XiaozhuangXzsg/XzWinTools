@@ -28,10 +28,13 @@ pub(crate) enum Icon {
     Bluetooth,
     ChevronLeft,
     ChevronRight,
+    Workbench,
+    Folder,
+    Plus,
 }
 
 pub(super) struct PanelIcons {
-    symbols: [ID2D1PathGeometry; 25],
+    symbols: [ID2D1PathGeometry; 28],
     expand: ID2D1PathGeometry,
     pointer: ID2D1PathGeometry,
     mute: ID2D1PathGeometry,
@@ -348,6 +351,31 @@ impl PanelIcons {
                 ]])?,
                 outline(&[&[(2.5, -4.5), (-2.5, 0.), (2.5, 4.5)]])?,
                 outline(&[&[(-2.5, -4.5), (2.5, 0.), (-2.5, 4.5)]])?,
+                // Workbench: layered focus workspace tray + handle stroke.
+                path(&|sink| {
+                    rounded(sink, -7.5, -4.5, 15., 11., 2.2);
+                    line(
+                        sink,
+                        &[(-3.2, -4.5), (-3.2, -7.), (3.2, -7.), (3.2, -4.5)],
+                        false,
+                    );
+                    line(sink, &[(-7.2, 0.), (7.2, 0.)], false);
+                })?,
+                // Folder: clean rounded file shelf contour.
+                path(&|sink| unsafe {
+                    sink.BeginFigure(point(-7.5, -5.5), D2D1_FIGURE_BEGIN_FILLED);
+                    sink.AddLine(point(-1.8, -5.5));
+                    sink.AddLine(point(0.2, -3.5));
+                    sink.AddLine(point(6., -3.5));
+                    curve(sink, (7.2, -3.5), (7.5, -3.), (7.5, -1.8));
+                    sink.AddLine(point(7.5, 4.8));
+                    curve(sink, (7.5, 6.), (7., 6.5), (5.8, 6.5));
+                    sink.AddLine(point(-5.8, 6.5));
+                    curve(sink, (-7., 6.5), (-7.5, 6.), (-7.5, 4.8));
+                    finish(sink, true);
+                })?,
+                // Plus: crisp centered hairline cross.
+                outline(&[&[(-5., 0.), (5., 0.)], &[(0., -5.), (0., 5.)]])?,
             ],
             // Minimalist perception dome arc + center pupil dot (matches Image 3 hover icon).
             expand: path(&|sink| unsafe {

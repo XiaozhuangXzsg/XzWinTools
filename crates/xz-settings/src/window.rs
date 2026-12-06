@@ -5,7 +5,7 @@ use iced::{
     border,
     widget::{
         button, column, container, horizontal_space, mouse_area, row, scrollable, stack, text,
-        vertical_space,
+        text_input, vertical_space,
     },
     Alignment, Background, Border, Color, Element, Font, Length, Padding, Subscription, Task,
 };
@@ -17,10 +17,11 @@ use xz_bridges::{
     },
 };
 use xz_core::{
-    config_path, load_config, plugins_dir, save_config, AppConfig, FpsMode, GpuPreference,
-    HomeLayoutConfig, HomeModuleKind, IslandStyle, LiquidGlassTone, MediaVisualEffect,
-    MonitorStrategy, NotchState, PeekBarConfig, PeekModuleKind, PluginCardSnapshot, QuickTileKind,
-    SettingsRendererMode, SettingsUiTheme, ThemeMode, MANUAL_FPS_PRESETS,
+    config_path, load_config, load_notes, plugins_dir, save_config, save_notes, unix_time_ms,
+    AppConfig, FontPreset, FpsMode, GpuPreference, HomeLayoutConfig, HomeModuleKind, IslandStyle,
+    LiquidGlassTone, MediaVisualEffect, MonitorStrategy, NotchState, PeekBarConfig, PeekModuleKind,
+    PluginCardSnapshot, QuickNote, QuickTileKind, SettingsRendererMode, SettingsUiTheme, ThemeMode,
+    MANUAL_FPS_PRESETS, NOTES_LIMIT,
 };
 use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
 
@@ -115,6 +116,9 @@ pub enum Message {
     // Personalization
     SetFontScale(f32),
     ToggleBoldText(bool),
+    SetFontPreset(FontPreset),
+    CustomFontChanged(String),
+    ApplyCustomFont,
     IslandWidthChanged(f32),
     DormantHeightChanged(f32),
     HoverHeightChanged(f32),
@@ -136,6 +140,19 @@ pub enum Message {
     ToggleWheelCycle(bool),
     TogglePeekOnActivity(bool),
     ToggleOnlineLyrics(bool),
+    // Toolbox & Efficiency Workbench
+    ToggleWorkbenchTab(bool),
+    TogglePomodoro(bool),
+    PomodoroMinutesChanged(u16),
+    ToggleFileShelf(bool),
+    ToggleScratchpad(bool),
+    ToggleTransientHud(bool),
+    TogglePrivacyDots(bool),
+    ToggleOtpDetect(bool),
+    ToggleBluetoothBattery(bool),
+    NoteDraftChanged(String),
+    AddSettingsNote,
+    RemoveSettingsNote(usize),
     TogglePeekModule(PeekModuleKind),
     MovePeekModule(usize, isize),
     ResetPeekBar,
@@ -189,15 +206,19 @@ struct SettingsApp {
     liquid_tone_seg: SpringValue,
     island_style_seg: SpringValue,
     media_fx_seg: SpringValue,
+    font_preset_seg: SpringValue,
     fps_seg_pos: crate::ui::motion::SpringValue,
     preview_seg_pos: crate::ui::motion::SpringValue,
     font_seg_pos: crate::ui::motion::SpringValue,
     renderer_seg_pos: crate::ui::motion::SpringValue,
+    notes: Vec<QuickNote>,
+    note_draft: String,
 }
 
 impl SettingsApp {
     fn boot(config: AppConfig, transparent_backdrop: bool) -> (Self, Task<Message>) {
         let plugins = load_external_plugins(&config.plugins);
+        let notes = load_notes();
         let gpu_adapters = enumerate_gpu_adapters();
         let gpu_adapter_labels = gpu_adapters
             .iter()
@@ -223,6 +244,7 @@ impl SettingsApp {
         let tone_index = liquid_tone_index(p.settings_liquid_tone);
         let island_style_index = island_style_index(p.island_style);
         let media_fx_index = media_fx_index(p.media_visual_effect);
+        let font_preset_idx = font_preset_index(p.font_preset);
         let from_tokens = ThemeTokens::for_theme(p.settings_ui_theme);
         let preview_dims = preview_target(NotchState::HoverPeek, p);
         let fps_idx = fps_preset_index(config.performance.fps_mode) as f32;
@@ -264,10 +286,13 @@ impl SettingsApp {
             liquid_tone_seg: SpringValue::settled(tone_index),
             island_style_seg: SpringValue::settled(island_style_index),
             media_fx_seg: SpringValue::settled(media_fx_index),
+            font_preset_seg: SpringValue::settled(font_preset_idx),
             fps_seg_pos: crate::ui::motion::SpringValue::settled(fps_idx),
             preview_seg_pos: crate::ui::motion::SpringValue::settled(1.0),
             font_seg_pos: crate::ui::motion::SpringValue::settled(font_idx),
             renderer_seg_pos: crate::ui::motion::SpringValue::settled(renderer_idx),
+            notes,
+            note_draft: String::new(),
         };
         app.sync_all_toggles();
         (app, Task::none())
@@ -278,6 +303,7 @@ impl SettingsApp {
         let p = &self.config.personalization;
         let perf = &self.config.performance;
         let d = &self.config.display;
+        let tb = &self.config.toolbox;
         self.motion.sync_toggle("autostart", self.autostart);
         self.motion.sync_toggle("island_visible", g.island_visible);
         self.motion.sync_toggle("bold_text", p.bold_text);
@@ -294,6 +320,18 @@ impl SettingsApp {
         self.motion.sync_toggle("peek_activity", p.peek_on_activity);
         self.motion
             .sync_toggle("online_lyrics", p.enable_online_lyrics);
+        self.motion
+            .sync_toggle("workbench_tab", tb.enable_workbench_tab);
+        self.motion.sync_toggle("pomodoro", tb.enable_pomodoro);
+        self.motion.sync_toggle("file_shelf", tb.enable_file_shelf);
+        self.motion.sync_toggle("scratchpad", tb.enable_scratchpad);
+        self.motion
+            .sync_toggle("transient_hud", tb.enable_transient_hud);
+        self.motion
+            .sync_toggle("privacy_dots", tb.enable_privacy_dots);
+        self.motion.sync_toggle("otp_detect", tb.enable_otp_detect);
+        self.motion
+            .sync_toggle("bluetooth_battery", tb.enable_bluetooth_battery);
         self.motion
             .sync_toggle("zero_fps_sleep", perf.dormant_zero_fps_sleep);
         self.motion
@@ -320,6 +358,14 @@ impl SettingsApp {
             "wheel_cycle",
             "peek_activity",
             "online_lyrics",
+            "workbench_tab",
+            "pomodoro",
+            "file_shelf",
+            "scratchpad",
+            "transient_hud",
+            "privacy_dots",
+            "otp_detect",
+            "bluetooth_battery",
             "zero_fps_sleep",
             "battery_throttle",
             "fullscreen_pause",
@@ -367,7 +413,8 @@ impl SettingsApp {
             (
                 SettingsUiTheme::ObsidianGlass
                 | SettingsUiTheme::PureBlack
-                | SettingsUiTheme::LiquidGlass,
+                | SettingsUiTheme::LiquidGlass
+                | SettingsUiTheme::FrostedSplit,
                 _,
                 false,
             ) => SettingsBackdropKind::Obsidian,
@@ -380,6 +427,12 @@ impl SettingsApp {
             }
             (SettingsUiTheme::LiquidGlass, LiquidGlassTone::Light, true) => {
                 SettingsBackdropKind::LiquidGlassLight
+            }
+            (SettingsUiTheme::FrostedSplit, LiquidGlassTone::Dark, true) => {
+                SettingsBackdropKind::FrostedSplitDark
+            }
+            (SettingsUiTheme::FrostedSplit, LiquidGlassTone::Light, true) => {
+                SettingsBackdropKind::FrostedSplitLight
             }
         };
         apply_settings_window_backdrop_kind(SETTINGS_TITLE, kind);
@@ -412,7 +465,8 @@ impl SettingsApp {
             || self.renderer_seg_pos.is_moving()
             || self.liquid_tone_seg.is_moving()
             || self.island_style_seg.is_moving()
-            || self.media_fx_seg.is_moving();
+            || self.media_fx_seg.is_moving()
+            || self.font_preset_seg.is_moving();
         if animating {
             iced::window::frames().map(Message::Tick)
         } else {
@@ -470,6 +524,7 @@ impl SettingsApp {
                 self.liquid_tone_seg.step(dt, LIQUID_PILL);
                 self.island_style_seg.step(dt, LIQUID_PILL);
                 self.media_fx_seg.step(dt, LIQUID_PILL);
+                self.font_preset_seg.step(dt, LIQUID_PILL);
                 self.fps_seg_pos.step(dt, crate::ui::motion::LIQUID_PILL);
                 self.preview_seg_pos
                     .step(dt, crate::ui::motion::LIQUID_PILL);
@@ -561,6 +616,28 @@ impl SettingsApp {
                 self.config.personalization.bold_text = v;
                 self.persist_and_broadcast();
             }
+            Message::SetFontPreset(preset) => {
+                self.config.personalization.font_preset = preset;
+                self.font_preset_seg.set_target(font_preset_index(preset));
+                self.persist_and_broadcast();
+                self.status_banner = Some((
+                    "主岛字体已实时更新（设置中心字体重启设置窗后生效）".into(),
+                    true,
+                ));
+            }
+            Message::CustomFontChanged(family) => {
+                self.config.personalization.custom_font_family = family;
+            }
+            Message::ApplyCustomFont => {
+                self.config.personalization.font_preset = FontPreset::Custom;
+                self.font_preset_seg
+                    .set_target(font_preset_index(FontPreset::Custom));
+                self.persist_and_broadcast();
+                self.status_banner = Some((
+                    "已保存自定义字体配置（主岛即时生效，设置页重开后应用）".into(),
+                    true,
+                ));
+            }
             Message::IslandWidthChanged(v) => {
                 self.config.personalization.island_width = v.round();
                 self.persist_and_broadcast();
@@ -647,6 +724,77 @@ impl SettingsApp {
                 self.config.personalization.enable_online_lyrics = v;
                 self.persist_and_broadcast();
             }
+            Message::ToggleWorkbenchTab(v) => {
+                self.config.toolbox.enable_workbench_tab = v;
+                self.persist_and_broadcast();
+            }
+            Message::TogglePomodoro(v) => {
+                self.config.toolbox.enable_pomodoro = v;
+                self.persist_and_broadcast();
+            }
+            Message::PomodoroMinutesChanged(mins) => {
+                self.config.toolbox.pomodoro_default_minutes = mins.clamp(1, 180);
+                self.persist_and_broadcast();
+            }
+            Message::ToggleFileShelf(v) => {
+                self.config.toolbox.enable_file_shelf = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleScratchpad(v) => {
+                self.config.toolbox.enable_scratchpad = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleTransientHud(v) => {
+                self.config.toolbox.enable_transient_hud = v;
+                self.persist_and_broadcast();
+            }
+            Message::TogglePrivacyDots(v) => {
+                self.config.toolbox.enable_privacy_dots = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleOtpDetect(v) => {
+                self.config.toolbox.enable_otp_detect = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleBluetoothBattery(v) => {
+                self.config.toolbox.enable_bluetooth_battery = v;
+                self.persist_and_broadcast();
+            }
+            Message::NoteDraftChanged(text) => {
+                self.note_draft = text;
+            }
+            Message::AddSettingsNote => {
+                let text = self.note_draft.trim().to_string();
+                if !text.is_empty() {
+                    let now_ms = unix_time_ms();
+                    self.notes.insert(
+                        0,
+                        QuickNote {
+                            id: format!("note-{now_ms}"),
+                            text,
+                            done: false,
+                            created_ms: now_ms,
+                        },
+                    );
+                    self.notes.truncate(NOTES_LIMIT);
+                    self.note_draft.clear();
+                    if let Err(err) = save_notes(&self.notes) {
+                        self.status_banner = Some((format!("保存速记失败: {err}"), false));
+                    } else {
+                        broadcast_reload_config();
+                    }
+                }
+            }
+            Message::RemoveSettingsNote(idx) => {
+                if idx < self.notes.len() {
+                    self.notes.remove(idx);
+                    if let Err(err) = save_notes(&self.notes) {
+                        self.status_banner = Some((format!("保存速记失败: {err}"), false));
+                    } else {
+                        broadcast_reload_config();
+                    }
+                }
+            }
             Message::TogglePeekModule(kind) => {
                 if let Some(item) = self
                     .config
@@ -714,6 +862,7 @@ impl SettingsApp {
                     ..Default::default()
                 };
                 self.font_seg_pos.set_target(1.0);
+                self.font_preset_seg.set_target(0.0);
                 self.island_style_seg.set_target(0.0);
                 self.media_fx_seg.set_target(0.0);
                 self.persist_and_broadcast();
@@ -972,7 +1121,7 @@ impl SettingsApp {
                         .size(14.0)
                         .color(tokens.text_primary),
                     container(
-                        text("v2.8")
+                        text("v2.9")
                             .size(10.0)
                             .line_height(text::LineHeight::Relative(1.0))
                             .color(tokens.accent_bright),
@@ -1445,19 +1594,24 @@ impl SettingsApp {
                 tokens,
                 vec![
                     (
-                        "液态暗夜玻璃",
+                        "暗夜玻璃",
                         p.settings_ui_theme == SettingsUiTheme::ObsidianGlass,
                         Message::SetUiTheme(SettingsUiTheme::ObsidianGlass),
                     ),
                     (
-                        "Win11 原生云母",
+                        "Win11云母",
                         p.settings_ui_theme == SettingsUiTheme::FluentMica,
                         Message::SetUiTheme(SettingsUiTheme::FluentMica),
                     ),
                     (
-                        "iOS 27 液态玻璃",
+                        "液态玻璃",
                         p.settings_ui_theme == SettingsUiTheme::LiquidGlass,
                         Message::SetUiTheme(SettingsUiTheme::LiquidGlass),
+                    ),
+                    (
+                        "磨砂分体",
+                        p.settings_ui_theme == SettingsUiTheme::FrostedSplit,
+                        Message::SetUiTheme(SettingsUiTheme::FrostedSplit),
                     ),
                     (
                         "极夜纯黑",
@@ -1468,48 +1622,66 @@ impl SettingsApp {
                 self.motion.style_seg.value,
                 self.motion.style_seg.velocity,
             ))
-            .width(Length::Fixed(436.0)),
+            .width(Length::Fill),
         ]
         .spacing(8)
-        .push_maybe((p.settings_ui_theme == SettingsUiTheme::LiquidGlass).then(|| {
-            card_box(
-                tokens,
-                false,
-                column![
-                    row![
-                        text("设置极性色调").size(12.5).color(tokens.text_secondary),
-                        container(segmented_control(
-                            tokens,
-                            vec![
-                                ("深邃液态", p.settings_liquid_tone == LiquidGlassTone::Dark, Message::SetSettingsLiquidTone(LiquidGlassTone::Dark)),
-                                ("澄澈浅色", p.settings_liquid_tone == LiquidGlassTone::Light, Message::SetSettingsLiquidTone(LiquidGlassTone::Light)),
-                            ],
-                            self.liquid_tone_seg.value,
-                            self.liquid_tone_seg.velocity,
-                        ))
-                        .width(Length::Fixed(192.0)),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                    thin_slider_row(
+        .push_maybe(
+            (p.settings_ui_theme == SettingsUiTheme::LiquidGlass
+                || p.settings_ui_theme == SettingsUiTheme::FrostedSplit)
+                .then(|| {
+                    card_box(
                         tokens,
-                        "设置窗口通透度",
-                        format!("{:.0}%", p.settings_glass_opacity * 100.0),
-                        0.45..=0.92,
-                        p.settings_glass_opacity,
-                        0.01,
-                        Message::SettingsGlassOpacityChanged,
-                    ),
-                ]
-                .spacing(8)
-                .push_maybe((!self.transparent_backdrop).then(|| {
-                    text("当前为轻量软件模式，自动采用内景液态玻璃底板；切换 GPU 加速可享 Win11 桌面穿透")
-                        .size(11)
-                        .color(tokens.text_secondary)
-                }))
-                .into(),
-            )
-        }));
+                        false,
+                        column![
+                            row![
+                                text(if p.settings_ui_theme == SettingsUiTheme::FrostedSplit {
+                                    "磨砂分体极性色调（左真磨砂 · 右实体）"
+                                } else {
+                                    "设置极性色调"
+                                })
+                                .size(12.5)
+                                .color(tokens.text_secondary),
+                                container(segmented_control(
+                                    tokens,
+                                    vec![
+                                        (
+                                            "深邃极光",
+                                            p.settings_liquid_tone == LiquidGlassTone::Dark,
+                                            Message::SetSettingsLiquidTone(LiquidGlassTone::Dark),
+                                        ),
+                                        (
+                                            "澄澈瓷白",
+                                            p.settings_liquid_tone == LiquidGlassTone::Light,
+                                            Message::SetSettingsLiquidTone(LiquidGlassTone::Light),
+                                        ),
+                                    ],
+                                    self.liquid_tone_seg.value,
+                                    self.liquid_tone_seg.velocity,
+                                ))
+                                .width(Length::Fixed(192.0)),
+                            ]
+                            .spacing(12)
+                            .align_y(Alignment::Center),
+                            thin_slider_row(
+                                tokens,
+                                "左侧磨砂穿透度",
+                                format!("{:.0}%", p.settings_glass_opacity * 100.0),
+                                0.45..=0.92,
+                                p.settings_glass_opacity,
+                                0.01,
+                                Message::SettingsGlassOpacityChanged,
+                            ),
+                        ]
+                        .spacing(8)
+                        .push_maybe((!self.transparent_backdrop).then(|| {
+                            text("当前为轻量软件模式，自动采用内景磨砂底板；切换 GPU 加速可享 Win11 真桌透底")
+                                .size(11)
+                                .color(tokens.text_secondary)
+                        }))
+                        .into(),
+                    )
+                }),
+        );
 
         let first_theme_row = row![
             self.swatch_card(
@@ -1734,7 +1906,7 @@ impl SettingsApp {
             heading(
                 tokens,
                 "个性化与外观",
-                "v2.8 极简单色交互、可拖动液态控件、MediaDeck 声枢与 QQ 音乐 / 网易云沉浸歌词"
+                "v2.9 无缝融腔声枢、去圆极简播控、现代混排字体、效率工作台与磨砂分体主题"
             ),
             style_controls,
             preview_card,
@@ -1856,9 +2028,27 @@ impl SettingsApp {
                 tokens,
                 false,
                 column![
-                    text("灵动岛字体清晰度与字号缩放")
+                    text("现代字体混排与字号缩放")
                         .size(14)
                         .color(tokens.text_primary),
+                    column![
+                        text("字体体系预设（主岛实时切换；西文 Segoe UI Variable + 思源黑体 + Cascadia Mono）")
+                            .size(12)
+                            .color(tokens.text_secondary),
+                        container(segmented_control(
+                            tokens,
+                            vec![
+                                ("现代混排", p.font_preset == FontPreset::ModernMix, Message::SetFontPreset(FontPreset::ModernMix)),
+                                ("思源黑体", p.font_preset == FontPreset::NotoSans, Message::SetFontPreset(FontPreset::NotoSans)),
+                                ("系统雅黑", p.font_preset == FontPreset::SystemClassic, Message::SetFontPreset(FontPreset::SystemClassic)),
+                                ("自定义", p.font_preset == FontPreset::Custom, Message::SetFontPreset(FontPreset::Custom)),
+                            ],
+                            self.font_preset_seg.value,
+                            self.font_preset_seg.velocity,
+                        ))
+                        .width(Length::Fill),
+                    ]
+                    .spacing(8),
                     row![
                         text("全局字号档位").size(12.5).color(tokens.text_secondary),
                         container(segmented_control(
@@ -1878,13 +2068,31 @@ impl SettingsApp {
                     self.toggle_item(
                         tokens,
                         "bold_text",
-                        "启用清晰加粗字体（微软雅黑真粗体与等宽加粗）",
-                        "搭配 DirectWrite 高对比度增强，解决磨砂层小字偏细不清问题",
+                        "启用清晰加粗字体（高对比字重与等宽数字增强）",
+                        "搭配 DirectWrite 混排回退链，自动防方框同时提高透明磨砂层可读性",
                         p.bold_text,
                         Message::ToggleBoldText,
                     ),
                 ]
                 .spacing(10)
+                .push_maybe((p.font_preset == FontPreset::Custom).then(|| {
+                    Element::from(
+                        row![
+                            text_input(
+                                "输入本机已安装字体名称（如 MiSans / DengXian / Microsoft YaHei UI）",
+                                &p.custom_font_family,
+                            )
+                            .on_input(Message::CustomFontChanged)
+                            .on_submit(Message::ApplyCustomFont)
+                            .padding([7, 10])
+                            .size(12.5)
+                            .width(Length::Fill),
+                            secondary_button(tokens, "应用字体", true, Message::ApplyCustomFont),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                }))
                 .into(),
             ),
             card_box(
@@ -2064,7 +2272,7 @@ impl SettingsApp {
                         .spacing(8),
                     ]
                     .align_y(Alignment::Center),
-                    text("第一层悬停胶囊 & 悬浮胶囊微模块（11 类自由开关换序，同步胶囊态）")
+                    text("第一层悬停胶囊 & 悬浮胶囊微模块（14 类自由开关换序，含番茄钟·蓝牙电量·隐私微灯）")
                         .size(12.5)
                         .color(tokens.text_secondary),
                     peek_rows,
@@ -2078,9 +2286,166 @@ impl SettingsApp {
                 .spacing(10)
                 .into(),
             ),
+            self.toolbox_card(tokens),
         ]
         .spacing(14)
         .into()
+    }
+
+    fn toolbox_card(&self, tokens: ThemeTokens) -> Element<'_, Message> {
+        let tb = &self.config.toolbox;
+        let mut note_rows = column![].spacing(6).width(Length::Fill);
+        for (i, note) in self.notes.iter().take(4).enumerate() {
+            note_rows = note_rows.push(
+                container(
+                    row![
+                        text(&note.text)
+                            .size(12)
+                            .color(if note.done {
+                                tokens.text_muted
+                            } else {
+                                tokens.text_primary
+                            })
+                            .width(Length::Fill),
+                        compact_icon_button(tokens, "删除", false, Message::RemoveSettingsNote(i),),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 10])
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(tokens.nested_bg)),
+                    border: Border {
+                        radius: border::radius(tokens.control_radius),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
+
+        card_box(
+            tokens,
+            false,
+            column![
+                column![
+                    text("效率工作台与无感增强能力（全部支持独立开关与定制）")
+                        .size(14)
+                        .color(tokens.text_primary),
+                    text("融合专注番茄钟、文件中转架（拖入文件暂存）、快捷速记、音量瞬态 HUD、2FA 验证码识别、麦/摄隐私微灯与蓝牙电量")
+                        .size(11.5)
+                        .color(tokens.text_muted),
+                ]
+                .spacing(2),
+                grouped_well(
+                    tokens,
+                    column![
+                        self.toggle_item(
+                            tokens,
+                            "workbench_tab",
+                            "启用顶栏「效率工作台」聚合页",
+                            "集成番茄钟、文件中转架与快捷速记，支持工作台内左右拖动切换",
+                            tb.enable_workbench_tab,
+                            Message::ToggleWorkbenchTab,
+                        ),
+                        self.toggle_item(
+                            tokens,
+                            "pomodoro",
+                            "专注番茄钟 / 倒计时模块",
+                            "支持 5/15/25/45 分钟预设，运行中可在胶囊微模块实时显示倒计时",
+                            tb.enable_pomodoro,
+                            Message::TogglePomodoro,
+                        ),
+                        thin_slider_row(
+                            tokens,
+                            "番茄钟默认聚焦时长",
+                            format!("{} 分钟", tb.pomodoro_default_minutes),
+                            5.0..=90.0,
+                            f32::from(tb.pomodoro_default_minutes),
+                            5.0,
+                            |v| Message::PomodoroMinutesChanged(v.round() as u16),
+                        ),
+                        self.toggle_item(
+                            tokens,
+                            "file_shelf",
+                            "文件中转架（支持从桌面拖入文件到灵动岛暂存）",
+                            "接收桌面拖入文件/文件夹路径并持久化，点击直达打开或定位目录",
+                            tb.enable_file_shelf,
+                            Message::ToggleFileShelf,
+                        ),
+                        self.toggle_item(
+                            tokens,
+                            "scratchpad",
+                            "快捷速记便签",
+                            "一键摘录剪贴板或记录临时待办事项，持久化存储",
+                            tb.enable_scratchpad,
+                            Message::ToggleScratchpad,
+                        ),
+                    ]
+                    .spacing(6)
+                    .into(),
+                ),
+                grouped_well(
+                    tokens,
+                    column![
+                        self.toggle_item(
+                            tokens,
+                            "transient_hud",
+                            "系统音量变化瞬态胶囊 HUD",
+                            "系统音量改变时在灵动岛弹出 1.6 秒极简细进度条，随后自动隐退",
+                            tb.enable_transient_hud,
+                            Message::ToggleTransientHud,
+                        ),
+                        self.toggle_item(
+                            tokens,
+                            "otp_detect",
+                            "剪贴板 2FA 验证码智能识别与一键复制",
+                            "复制到手机/邮箱一次性验证码时在胶囊弹出 5 秒快捷复制条",
+                            tb.enable_otp_detect,
+                            Message::ToggleOtpDetect,
+                        ),
+                        self.toggle_item(
+                            tokens,
+                            "privacy_dots",
+                            "摄像头 / 麦克风调用隐私提示微灯",
+                            "监听系统 ConsentStore 活跃调用，在边角显示极微绿点（摄）与橙点（麦）",
+                            tb.enable_privacy_dots,
+                            Message::TogglePrivacyDots,
+                        ),
+                        self.toggle_item(
+                            tokens,
+                            "bluetooth_battery",
+                            "蓝牙外设电量低频监测",
+                            "低功耗读取支持电量上报的蓝牙音频/外设，可勾选显示在胶囊或系统页",
+                            tb.enable_bluetooth_battery,
+                            Message::ToggleBluetoothBattery,
+                        ),
+                    ]
+                    .spacing(6)
+                    .into(),
+                ),
+                column![
+                    text("速记便签管理（实时同步至灵动岛工作台）")
+                        .size(12.5)
+                        .color(tokens.text_secondary),
+                    row![
+                        text_input("输入临时便签或待办事项...", &self.note_draft)
+                            .on_input(Message::NoteDraftChanged)
+                            .on_submit(Message::AddSettingsNote)
+                            .padding([7, 10])
+                            .size(12.5)
+                            .width(Length::Fill),
+                        secondary_button(tokens, "添加速记", true, Message::AddSettingsNote),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    note_rows,
+                ]
+                .spacing(8),
+            ]
+            .spacing(10)
+            .into(),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2761,6 +3126,9 @@ fn peek_module_label(kind: PeekModuleKind) -> &'static str {
         PeekModuleKind::DiskIo => "磁盘读写 R/W",
         PeekModuleKind::Clock => "数字时钟",
         PeekModuleKind::PluginRings => "插件微环",
+        PeekModuleKind::Pomodoro => "番茄钟计时",
+        PeekModuleKind::BluetoothBattery => "蓝牙电量",
+        PeekModuleKind::Privacy => "麦/摄隐私点",
     }
 }
 
@@ -2786,7 +3154,30 @@ fn settings_style_index(theme: SettingsUiTheme) -> f32 {
         SettingsUiTheme::ObsidianGlass => 0.0,
         SettingsUiTheme::FluentMica => 1.0,
         SettingsUiTheme::LiquidGlass => 2.0,
-        SettingsUiTheme::PureBlack => 3.0,
+        SettingsUiTheme::FrostedSplit => 3.0,
+        SettingsUiTheme::PureBlack => 4.0,
+    }
+}
+
+fn font_preset_index(preset: FontPreset) -> f32 {
+    match preset {
+        FontPreset::ModernMix => 0.0,
+        FontPreset::NotoSans => 1.0,
+        FontPreset::SystemClassic => 2.0,
+        FontPreset::Custom => 3.0,
+    }
+}
+
+fn resolve_settings_font(preset: FontPreset, custom: &str) -> &'static str {
+    let custom = custom.trim();
+    match preset {
+        FontPreset::Custom if !custom.is_empty() => Box::leak(custom.to_owned().into_boxed_str()),
+        FontPreset::NotoSans if std::path::Path::new(r"C:\Windows\Fonts\Deng.ttf").is_file() => {
+            "DengXian"
+        }
+        // iced 0.13 / cosmic-text 对部分 CFF2 可变中文字体存在字形缺位，设置中心稳妥使用等线 / 微软雅黑防方框；
+        // 主岛 DirectWrite 仍完整启用 Segoe UI Variable Text + Noto Sans SC + Cascadia Mono 原生混排。
+        _ => "Microsoft YaHei UI",
     }
 }
 
@@ -2845,6 +3236,11 @@ pub fn run_settings_window() -> Result<(), String> {
         == SettingsRendererMode::AutoGpu
         && std::env::var("ICED_BACKEND").ok().as_deref() != Some("tiny-skia");
 
+    let default_font = resolve_settings_font(
+        config.personalization.font_preset,
+        &config.personalization.custom_font_family,
+    );
+
     iced::application(SETTINGS_TITLE, SettingsApp::update, SettingsApp::view)
         .theme(|_| ThemeTokens::iced_theme())
         .style(|app: &SettingsApp, _| {
@@ -2867,7 +3263,7 @@ pub fn run_settings_window() -> Result<(), String> {
             icon: load_window_icon(),
             ..Default::default()
         })
-        .default_font(Font::with_name("Microsoft YaHei UI"))
+        .default_font(Font::with_name(default_font))
         .run_with(move || SettingsApp::boot(config, transparent_backdrop))
         .map_err(|e| format!("Iced settings window failed: {e}"))
 }

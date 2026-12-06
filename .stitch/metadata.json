@@ -20,7 +20,19 @@
       "title": "XzIsland Native - 个性化与外观 (v2.1)",
       "name": "projects/16362539813304980644/screens/cc15594d176640e0b21c047c1d404375",
       "localRef": "docs/design-refs/stitch-settings-v2.png"
+    },
+    {
+      "id": "4c532123c3614920b6520543b757da1c",
+      "title": "XzIsland Native v2.8 Showcase",
+      "name": "projects/16362539813304980644/screens/4c532123c3614920b6520543b757da1c",
+      "localRef": "docs/design-refs/stitch-v28-showcase.png"
+    },
+    {
+      "id": "36e40607e04847d2a88fe1f89e368111",
+      "title": "XzIsland Native v2.9 Desktop Showcase",
+      "name": "projects/16362539813304980644/screens/36e40607e04847d2a88fe1f89e368111",
+      "localRef": "docs/design-refs/stitch-v29-showcase.png"
     }
   ],
-  "status": "native-v2.1-generated"
+  "status": "native-v2.9-generated"
 }

@@ -319,6 +319,110 @@ impl ThemeTokens {
                     scrollbar_thumb_drag: Color::from_rgb8(2, 132, 199),
                 }
             }
+            SettingsUiTheme::FrostedSplit if liquid_tone == LiquidGlassTone::Dark => {
+                // 磨砂分体·深：左栏半透 Acrylic 真实透出桌面与下层窗口色彩，右侧 100% 实体石墨工作区
+                let shell_bg = if transparent_backdrop {
+                    Color::from_rgba8(10, 15, 28, (glass_opacity * 0.56).clamp(0.24, 0.54))
+                } else {
+                    Color::from_rgb8(11, 16, 28)
+                };
+                Self {
+                    kind,
+                    is_liquid: true,
+                    is_light: false,
+                    shell_bg,
+                    sidebar_bg: Color::TRANSPARENT,
+                    canvas_bg: Color::from_rgb8(17, 21, 31),
+                    canvas_bottom_bg: Color::from_rgb8(13, 16, 24),
+                    card_bg: Color::from_rgb8(24, 29, 42),
+                    card_hover_bg: Color::from_rgb8(31, 38, 54),
+                    nested_bg: Color::from_rgb8(19, 24, 35),
+                    control_bg: Color::from_rgb8(30, 36, 51),
+                    control_hover_bg: Color::from_rgb8(40, 48, 68),
+                    card_radius: 18.0,
+                    control_radius: 11.0,
+                    card_shadow_alpha: 0.28,
+                    border_subtle: Color::from_rgba(1.0, 1.0, 1.0, 0.06),
+                    border_divider: Color::from_rgba(1.0, 1.0, 1.0, 0.03),
+                    glass_top_rim: Color::from_rgba8(255, 255, 255, 0.16),
+                    glass_bottom_rim: Color::from_rgba(1.0, 1.0, 1.0, 0.04),
+                    active_border: Color::from_rgba(0.388, 0.569, 1.0, 0.64),
+                    active_glow: Color::from_rgba(0.231, 0.510, 0.965, 0.22),
+                    nav_active_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                    nav_indicator: Color::from_rgb8(96, 165, 250),
+                    accent: Color::from_rgb8(59, 130, 246),
+                    accent_bright: Color::from_rgb8(147, 197, 253),
+                    primary_btn_bg: Color::from_rgb8(59, 130, 246),
+                    primary_btn_fg: Color::WHITE,
+                    text_primary: Color::from_rgb8(244, 246, 250),
+                    text_secondary: Color::from_rgb8(168, 179, 198),
+                    text_muted: Color::from_rgb8(116, 130, 152),
+                    success: Color::from_rgb8(34, 197, 94),
+                    danger: Color::from_rgb8(239, 68, 68),
+                    toggle_off_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.11),
+                    toggle_off_border: Color::from_rgba(1.0, 1.0, 1.0, 0.09),
+                    toggle_off_knob: Color::from_rgb8(176, 186, 204),
+                    toggle_on_knob: Color::WHITE,
+                    slider_rail: Color::from_rgba(1.0, 1.0, 1.0, 0.14),
+                    slider_knob_outer: Color::WHITE,
+                    slider_knob_inner: Color::WHITE,
+                    scrollbar_thumb: Color::from_rgba(1.0, 1.0, 1.0, 0.18),
+                    scrollbar_thumb_hover: Color::from_rgba(1.0, 1.0, 1.0, 0.36),
+                    scrollbar_thumb_drag: Color::from_rgb8(96, 165, 250),
+                }
+            }
+            SettingsUiTheme::FrostedSplit => {
+                // 磨砂分体·浅：左栏透出浅色冰晶磨砂模糊，右侧 100% 实体纯净瓷白工作区
+                let shell_bg = if transparent_backdrop {
+                    Color::from_rgba8(236, 243, 254, (glass_opacity * 0.62).clamp(0.30, 0.56))
+                } else {
+                    Color::from_rgb8(232, 239, 250)
+                };
+                Self {
+                    kind,
+                    is_liquid: true,
+                    is_light: true,
+                    shell_bg,
+                    sidebar_bg: Color::TRANSPARENT,
+                    canvas_bg: Color::from_rgb8(248, 250, 253),
+                    canvas_bottom_bg: Color::from_rgb8(242, 245, 250),
+                    card_bg: Color::from_rgb8(255, 255, 255),
+                    card_hover_bg: Color::from_rgb8(249, 251, 255),
+                    nested_bg: Color::from_rgb8(239, 243, 249),
+                    control_bg: Color::from_rgb8(236, 241, 248),
+                    control_hover_bg: Color::from_rgb8(226, 233, 244),
+                    card_radius: 18.0,
+                    control_radius: 11.0,
+                    card_shadow_alpha: 0.055,
+                    border_subtle: Color::from_rgba(0.06, 0.09, 0.16, 0.07),
+                    border_divider: Color::from_rgba(0.06, 0.09, 0.16, 0.05),
+                    glass_top_rim: Color::from_rgba8(255, 255, 255, 0.86),
+                    glass_bottom_rim: Color::from_rgba(0.45, 0.66, 0.90, 0.18),
+                    active_border: Color::from_rgba(0.145, 0.388, 0.922, 0.72),
+                    active_glow: Color::from_rgba8(37, 99, 235, 0.16),
+                    nav_active_bg: Color::from_rgba(1.0, 1.0, 1.0, 0.68),
+                    nav_indicator: Color::from_rgb8(37, 99, 235),
+                    accent: Color::from_rgb8(37, 99, 235),
+                    accent_bright: Color::from_rgb8(29, 78, 216),
+                    primary_btn_bg: Color::from_rgb8(37, 99, 235),
+                    primary_btn_fg: Color::WHITE,
+                    text_primary: Color::from_rgb8(15, 23, 42),
+                    text_secondary: Color::from_rgb8(51, 65, 85),
+                    text_muted: Color::from_rgb8(100, 116, 139),
+                    success: Color::from_rgb8(5, 150, 105),
+                    danger: Color::from_rgb8(220, 38, 38),
+                    toggle_off_bg: Color::from_rgba8(15, 23, 42, 0.13),
+                    toggle_off_border: Color::from_rgba8(15, 23, 42, 0.18),
+                    toggle_off_knob: Color::WHITE,
+                    toggle_on_knob: Color::WHITE,
+                    slider_rail: Color::from_rgba8(15, 23, 42, 0.16),
+                    slider_knob_outer: Color::WHITE,
+                    slider_knob_inner: Color::from_rgb8(37, 99, 235),
+                    scrollbar_thumb: Color::from_rgba(0.06, 0.09, 0.16, 0.20),
+                    scrollbar_thumb_hover: Color::from_rgba(0.06, 0.09, 0.16, 0.38),
+                    scrollbar_thumb_drag: Color::from_rgb8(37, 99, 235),
+                }
+            }
         }
     }
 
@@ -441,5 +545,20 @@ mod tests {
         );
         assert_eq!(sw.shell_bg.a, 1.0);
         assert_eq!(sw.canvas_bg, Color::BLACK);
+    }
+
+    #[test]
+    fn frosted_split_keeps_translucent_sidebar_and_opaque_solid_canvas() {
+        for tone in [LiquidGlassTone::Dark, LiquidGlassTone::Light] {
+            let tokens = ThemeTokens::for_settings(SettingsUiTheme::FrostedSplit, tone, 0.68, true);
+            assert!(
+                tokens.shell_bg.a < 0.60,
+                "left frosted sidebar must reveal blurred desktop beneath"
+            );
+            assert_eq!(tokens.sidebar_bg, Color::TRANSPARENT);
+            assert_eq!(tokens.canvas_bg.a, 1.0);
+            assert_eq!(tokens.card_bg.a, 1.0);
+            assert_eq!(tokens.is_light, tone == LiquidGlassTone::Light);
+        }
     }
 }

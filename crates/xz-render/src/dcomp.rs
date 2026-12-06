@@ -75,7 +75,7 @@ pub(crate) struct Graphics {
     glint: Option<(D2D1_COLOR_F, ID2D1RadialGradientBrush)>,
     album_accent: Option<u32>,
     ambient: Option<ID2D1RadialGradientBrush>,
-    media_contour: std::cell::RefCell<Option<(u32, ID2D1LinearGradientBrush)>>,
+    media_contour: std::cell::RefCell<Option<(u32, ID2D1RadialGradientBrush)>>,
     formats: [IDWriteTextFormat; 7],
     write: IDWriteFactory,
     font_scale: f32,
@@ -353,7 +353,7 @@ impl Graphics {
             };
             let yahei = w!("Microsoft YaHei UI");
             let segoe = w!("Segoe UI");
-            let variable = w!("Segoe UI Variable");
+            let variable = w!("Segoe UI Variable Text");
             let noto = w!("Noto Sans SC");
             let custom_wide: Vec<_> = custom.encode_utf16().chain([0]).collect();
             let custom_name = windows::core::PCWSTR(custom_wide.as_ptr());
@@ -913,20 +913,52 @@ impl Graphics {
     }
 
     pub fn media_contour_glow(&self, bounds: Rect, rgb: u32, peak: f32, beat: f32, light: bool) {
-        let strength = (0.11 + 0.16 * peak.clamp(0., 1.) * beat.clamp(0., 3.)).min(0.40);
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        if width <= 4. || height <= 4. {
+            return;
+        }
+        let strength = (0.14 + 0.18 * peak.clamp(0., 1.) * beat.clamp(0., 3.)).min(0.42);
         let mut cached = self.media_contour.borrow_mut();
         if cached.as_ref().is_none_or(|(accent, _)| *accent != rgb) {
-            *cached = linear(&self.ctx, color(rgb, 0.), color(rgb, 1.))
-                .ok()
-                .map(|brush| (rgb, brush));
+            let brush = unsafe {
+                stops(&self.ctx, color(rgb, 1.), color(rgb, 0.))
+                    .ok()
+                    .and_then(|s| {
+                        self.ctx
+                            .CreateRadialGradientBrush(
+                                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                                    radiusX: 180.,
+                                    radiusY: 130.,
+                                    ..Default::default()
+                                },
+                                None,
+                                &s,
+                            )
+                            .ok()
+                    })
+            };
+            *cached = brush.map(|b| (rgb, b));
         }
         if let Some((_, brush)) = &*cached {
-            let glow_top = bounds.bottom - (bounds.bottom - bounds.top) * 0.62;
+            let cx = bounds.left + width * 0.30;
+            let cy = bounds.top + height * 0.46;
+            let rx = width * 0.62;
+            let ry = height * 0.88;
             unsafe {
-                brush.SetOpacity(if light { strength * 0.60 } else { strength });
-                brush.SetStartPoint(point(0., glow_top));
-                brush.SetEndPoint(point(0., bounds.bottom));
-                self.ctx.FillRoundedRectangle(&rounded(bounds, 16.), brush);
+                brush.SetCenter(point(cx, cy));
+                brush.SetGradientOriginOffset(point(0., -ry * 0.12));
+                brush.SetRadiusX(rx);
+                brush.SetRadiusY(ry);
+                brush.SetOpacity(if light { strength * 0.55 } else { strength });
+                self.ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: point(cx, cy),
+                        radiusX: rx,
+                        radiusY: ry,
+                    },
+                    brush,
+                );
             }
         }
     }

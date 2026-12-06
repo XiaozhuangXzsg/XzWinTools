@@ -898,7 +898,7 @@ struct Interaction {
 }
 
 struct TabScrub {
-    slots: [Rect; renderer::TABS.len()],
+    slots: Vec<(NotchTab, Rect)>,
     dragging: bool,
 }
 
@@ -910,39 +910,45 @@ impl TabScrub {
         {
             return None;
         }
-        let mut tabs = hits.iter().filter_map(|hit| match hit.action {
-            Action::Tab(_) => Some(hit.rect),
-            _ => None,
-        });
+        let slots: Vec<_> = hits
+            .iter()
+            .filter_map(|hit| match hit.action {
+                Action::Tab(tab) => Some((tab, hit.rect)),
+                _ => None,
+            })
+            .collect();
+        if slots.is_empty() {
+            return None;
+        }
         Some(Self {
-            slots: [
-                tabs.next()?,
-                tabs.next()?,
-                tabs.next()?,
-                tabs.next()?,
-                tabs.next()?,
-            ],
+            slots,
             dragging: false,
         })
     }
 
     fn position(&self, x: f32) -> f32 {
-        let boundary = |i: usize| (self.slots[i].right + self.slots[i + 1].left) * 0.5;
+        let boundary = |i: usize| (self.slots[i].1.right + self.slots[i + 1].1.left) * 0.5;
         let last = self.slots.len() - 1;
         let i = (0..last).find(|&i| x < boundary(i)).unwrap_or(last);
-        let mid = center(self.slots[i]).0;
+        let mid = center(self.slots[i].1).0;
         let edge = if x < mid {
             if i == 0 {
-                self.slots[i].left
+                self.slots[i].1.left
             } else {
                 boundary(i - 1)
             }
         } else if i == last {
-            self.slots[i].right
+            self.slots[i].1.right
         } else {
             boundary(i)
         };
-        (i as f32 + 0.5 * ((x - mid) / (edge - mid).abs()).clamp(-1., 1.)).clamp(0., last as f32)
+        let span = (edge - mid).abs().max(1.);
+        (i as f32 + 0.5 * ((x - mid) / span).clamp(-1., 1.)).clamp(0., last as f32)
+    }
+
+    fn tab_at(&self, position: f32) -> NotchTab {
+        let idx = (position.round() as usize).min(self.slots.len() - 1);
+        self.slots[idx].0
     }
 }
 
@@ -1250,9 +1256,9 @@ impl Interaction {
             scrub.dragging |= (local.0 - press.origin.0).abs() >= 3.;
             if scrub.dragging {
                 let position = scrub.position(local.0);
+                let tab = scrub.tab_at(position);
                 self.tab_slide.value = position * 100.;
                 self.tab_slide.velocity = 0.;
-                let tab = renderer::TABS[position.round() as usize];
                 if tab != s.active_tab {
                     self.select_tab(s, tab);
                 }
@@ -1758,10 +1764,7 @@ impl Interaction {
                         }
                         Action::TabScrub => {
                             if let Some(scrub) = TabScrub::at(&self.hits, (x, y)) {
-                                self.select_tab(
-                                    s,
-                                    renderer::TABS[scrub.position(x).round() as usize],
-                                );
+                                self.select_tab(s, scrub.tab_at(scrub.position(x)));
                                 self.hits.clear();
                             }
                         }
@@ -3708,15 +3711,16 @@ mod tests {
             ui.lyrics_blend.target = if lyrics { 100. } else { 0. };
             ui.tab_slide = SpringChannel::new(0.);
             ui.hits.clear();
-            let tabs = renderer::tab_rects(560., 0., lyrics);
-            renderer::push_tab_strip(&mut ui.hits, tabs);
+            let tab_list = renderer::visible_tabs(s.config.toolbox.enable_workbench_tab);
+            let tabs = renderer::tab_rects(560., 0., lyrics, tab_list.len());
+            renderer::push_tab_strip(&mut ui.hits, tab_list, &tabs);
             let x = |i: usize| center(tabs[i]).0.round() as i32;
             ui.event(Event::Down(x(0), 25, now), placement, &mut s, &[]);
             assert_eq!(s.active_tab, NotchTab::Home);
             let early = now + Duration::from_millis(17);
-            for i in [1, 2, 3, 4, 3] {
+            for i in [1, 2, 3, 4, 5, 3] {
                 ui.event(Event::Move(x(i), 25, early), placement, &mut s, &[]);
-                assert_eq!(s.active_tab, renderer::TABS[i]);
+                assert_eq!(s.active_tab, tab_list[i]);
                 assert!(!ui.lyrics_mode);
                 assert_eq!(ui.lyrics_blend.target, 0.);
             }
@@ -3734,8 +3738,9 @@ mod tests {
         }
 
         ui.hits.clear();
-        let tabs = renderer::tab_rects(560., 3., false);
-        renderer::push_tab_strip(&mut ui.hits, tabs);
+        let tab_list = renderer::visible_tabs(s.config.toolbox.enable_workbench_tab);
+        let tabs = renderer::tab_rects(560., 3., false, tab_list.len());
+        renderer::push_tab_strip(&mut ui.hits, tab_list, &tabs);
         let x = center(tabs[2]).0.round() as i32;
         ui.event(Event::Down(x, 25, now), placement, &mut s, &[]);
         assert_eq!(s.active_tab, NotchTab::Clipboard);

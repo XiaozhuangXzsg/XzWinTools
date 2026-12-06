@@ -4,6 +4,27 @@
 
 ---
 
+## 当前里程碑状态：v2.9 交付完成（feat/ui / main / feat/core 同步）
+
+- **Batch 0（Stitch 设计定稿）**：完成 v2.9 Desktop Showcase 生成（Screen ID `36e40607e04847d2a88fe1f89e368111`），成果归档于 `docs/design-refs/stitch-v29-showcase.png` 与 `docs/DESIGN.md` 第 12 节。
+- **Batch 2（`xz-render` 主岛渲染与交互）**：
+  - 移除 `home_surface()` 内嵌矩形背景色块，`dcomp.rs` 新增封面径向羽化渐变（`media_contour_glow`）与 1/64 DP 壳路径缓存，主页与媒体区彻底融入同一毛玻璃腔体。
+  - 去圆形化极简交互：播控按钮、快捷瓦片与顶栏微控回归常态无框符号与微圆角矩形（`6–9px`）悬停微光，剪贴板切换为连续惯性滚轮 + 鼠标拖拽滑动与右侧自适应滚动条。
+  - 新增 `panel_icons.rs` 的 `Workbench` / `Folder` / `Plus` 等距线性图标并接入 `NotchTab::Workbench`（专注番茄钟、文件拖入中转架、快捷速记便签）、顶栏麦/摄隐私微点、系统页蓝牙电量与胶囊瞬态音量/验证码 HUD。
+  - 修正 DirectWrite 西文字体族名为 Windows 11 真实注册名 `"Segoe UI Variable Text"` 配合 `IDWriteFactory2` 混排回退链。
+- **Batch 3（`xz-settings` 设置中心）**：
+  - 实现第 5 套主题 `SettingsUiTheme::FrostedSplit`（“磨砂分体”，复用极性色调与穿透度滑块，强制开启 Win11 DWM Acrylic 实现左栏 `214px` 真实半透明磨砂，右栏工作区与卡片 100% 不透明实体）。
+  - 新增 4 项字体体系预设（`现代混排` / `思源黑体` / `系统雅黑` / `自定义`）及自定义字体输入，并在 `iced` 渲染路径规避 CFF2 可变字体 `NotoSansSC-VF.ttf` 防止中文方框乱码。
+  - 新增「效率工作台与无感增强能力」全量可开关/可定制控制组及 3 个新胶囊微模块配置项。
+- **验证结论（最新源码实测通过）**：
+  - `cargo --offline fmt --check` 与 `cargo clippy --offline --workspace --all-targets -- -D warnings` 全仓 0 警告通过；
+  - `cargo test --workspace --offline`：`92 passed, 0 failed, 1 ignored`（`xz-app` 0 / `xz-bridges` 19 / `xz-core` 33 / `xz-plugins` 2 / `xz-render` 34 + 1 ignored / `xz-settings` 4）；
+  - `composition_window_presents_handles_clicks_and_returns_to_idle`：`Notch dormant 0.000% CPU`、`Capsule dormant 0.000% CPU`（100% 事件休眠）；
+  - Release 构建：`target\release\xz-island.exe`（`12,732,416 bytes`），`--check-config` / `--print-prompt mcp` 正常退出；
+  - `cua-driver` 实机设置中心（`WorkingSetMB = 39.17 MB`）完成 4 场景截图目视验收：深色/浅色磨砂分体、工具箱开关组与字体预设栏均无方框乱码。
+
+---
+
 ## v2.9 Batch 1（feat/core）
 
 - 核心新增 `FrostedSplit`、四种 `FontPreset`、`ToolboxConfig` 和三个默认关闭的 Peek 模块。旧 TOML 在加载时补齐。`RuntimeSnapshot` 初始化番茄钟并读取文件架与备忘。`shelf.toml` 和 `notes.toml` 分别保留前 32 和 50 项，同目录临时文件写完后替换目标文件。

@@ -931,6 +931,9 @@ pub fn peek_kind_color(kind: PeekModuleKind) -> Color {
         PeekModuleKind::Memory | PeekModuleKind::Clock => Color::from_rgb8(96, 165, 250),
         PeekModuleKind::Network => Color::from_rgb8(251, 191, 36),
         PeekModuleKind::DiskIo => Color::from_rgb8(45, 212, 191),
+        PeekModuleKind::Pomodoro => Color::from_rgb8(244, 63, 94),
+        PeekModuleKind::BluetoothBattery => Color::from_rgb8(56, 189, 248),
+        PeekModuleKind::Privacy => Color::from_rgb8(34, 197, 94),
     }
 }
 
@@ -982,7 +985,12 @@ where
                 Color::from_rgb8(11, 18, 34),
                 Color::from_rgba(0.18, 0.44, 0.90, 0.24 + anim_pulse),
             ),
-            (SettingsUiTheme::ObsidianGlass | SettingsUiTheme::LiquidGlass, _) => (
+            (
+                SettingsUiTheme::ObsidianGlass
+                | SettingsUiTheme::LiquidGlass
+                | SettingsUiTheme::FrostedSplit,
+                _,
+            ) => (
                 Color::from_rgb8(9, 13, 22),
                 Color::from_rgb8(16, 26, 46),
                 Color::from_rgba(0.22, 0.48, 0.96, 0.30 + anim_pulse),
@@ -1227,6 +1235,9 @@ where
                         PeekModuleKind::Network | PeekModuleKind::DiskIo => 38.0,
                         PeekModuleKind::Clock => 28.0,
                         PeekModuleKind::PluginRings => 30.0,
+                        PeekModuleKind::Pomodoro => 34.0,
+                        PeekModuleKind::BluetoothBattery => 30.0,
+                        PeekModuleKind::Privacy => 16.0,
                     };
                     if cursor_x + slot_w > limit_r {
                         break;
@@ -1392,6 +1403,58 @@ where
                                     Shadow::default(),
                                 );
                             }
+                        }
+                        PeekModuleKind::Pomodoro | PeekModuleKind::BluetoothBattery => {
+                            qrect(
+                                renderer,
+                                cursor_x + 1.0,
+                                top + (nh - 6.0) * 0.5,
+                                6.0,
+                                6.0,
+                                border::radius(999),
+                                Background::Color(col),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                            qrect(
+                                renderer,
+                                cursor_x + 10.0,
+                                top + (nh - 6.0) * 0.5,
+                                (slot_w - 12.0).max(10.0),
+                                6.0,
+                                border::radius(3),
+                                Background::Color(Color { a: 0.72, ..ink }),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                        }
+                        PeekModuleKind::Privacy => {
+                            qrect(
+                                renderer,
+                                cursor_x + 1.0,
+                                top + (nh - 5.5) * 0.5,
+                                5.5,
+                                5.5,
+                                border::radius(999),
+                                Background::Color(Color::from_rgb8(34, 197, 94)),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
+                            qrect(
+                                renderer,
+                                cursor_x + 9.0,
+                                top + (nh - 5.5) * 0.5,
+                                5.5,
+                                5.5,
+                                border::radius(999),
+                                Background::Color(Color::from_rgb8(245, 158, 11)),
+                                Color::TRANSPARENT,
+                                0.0,
+                                Shadow::default(),
+                            );
                         }
                     }
                     cursor_x += slot_w + 5.0;
