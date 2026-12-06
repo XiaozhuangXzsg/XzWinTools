@@ -1,0 +1,389 @@
+use std::net::{SocketAddr, UdpSocket};
+
+#[cfg(windows)]
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
+#[cfg(windows)]
+use std::{
+    collections::BTreeMap,
+    ffi::c_void,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::Path,
+    ptr::{null, null_mut},
+};
+
+#[cfg(windows)]
+const LAN_TOKEN: &str = "lan_sms_token";
+#[cfg(windows)]
+const IMAP_PASSWORD: &str = "imap_password";
+#[cfg(windows)]
+const MAX_STORE_BYTES: usize = 65_536;
+#[cfg(not(windows))]
+const UNAVAILABLE: &str = "Windows DPAPI is unavailable";
+
+/// Returns an empty string when the secure store is unavailable.
+pub fn load_or_create_lan_sms_token() -> String {
+    try_load_or_create_lan_sms_token().unwrap_or_default()
+}
+
+pub fn try_load_or_create_lan_sms_token() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        load_token_at(&xz_core::secrets_path(), false)
+    }
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+pub fn rotate_lan_sms_token() -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        load_token_at(&xz_core::secrets_path(), true)
+    }
+    #[cfg(not(windows))]
+    Err(UNAVAILABLE.into())
+}
+
+pub fn save_imap_password(password: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        update_secret(&xz_core::secrets_path(), IMAP_PASSWORD, password)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = password;
+        Err(UNAVAILABLE.into())
+    }
+}
+
+pub fn load_imap_password() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let secrets = read_secrets(&xz_core::secrets_path()).ok()?;
+        decrypt(secrets.get(IMAP_PASSWORD)?).ok()
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+pub fn detect_local_lan_ipv4() -> String {
+    UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("8.8.8.8:80")?;
+            socket.local_addr()
+        })
+        .ok()
+        .and_then(|address| match address {
+            SocketAddr::V4(address) if !address.ip().is_unspecified() => {
+                Some(address.ip().to_string())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| "127.0.0.1".into())
+}
+
+#[cfg(windows)]
+fn load_token_at(path: &Path, rotate: bool) -> Result<String, String> {
+    // The Settings and tray processes can write independently.
+    let _lock = lock_store(path)?;
+    let mut secrets = read_secrets(path)?;
+    if let Some(blob) = secrets.get(LAN_TOKEN).filter(|_| !rotate) {
+        let token = decrypt(blob)?;
+        return if valid_token(&token) {
+            Ok(token)
+        } else {
+            Err("Stored LAN SMS token is invalid".into())
+        };
+    }
+    let token = random_token()?;
+    secrets.insert(LAN_TOKEN.into(), encrypt(&token)?);
+    write_secrets(path, &secrets)?;
+    Ok(token)
+}
+
+#[cfg(windows)]
+fn valid_token(token: &str) -> bool {
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+#[cfg(windows)]
+fn update_secret(path: &Path, name: &str, value: &str) -> Result<(), String> {
+    if value.len() > 4096 {
+        return Err("Secret exceeds the size limit".into());
+    }
+    let _lock = lock_store(path)?;
+    let mut secrets = read_secrets(path)?;
+    if value.is_empty() {
+        secrets.remove(name);
+    } else {
+        secrets.insert(name.into(), encrypt(value)?);
+    }
+    write_secrets(path, &secrets)
+}
+
+#[cfg(windows)]
+fn lock_store(path: &Path) -> Result<File, String> {
+    let parent = path.parent().ok_or("Missing secrets directory")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+        .map_err(|e| e.to_string())?;
+    lock.lock().map_err(|e| e.to_string())?;
+    Ok(lock)
+}
+
+#[cfg(windows)]
+fn read_secrets(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut text = String::new();
+    file.take(MAX_STORE_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() > MAX_STORE_BYTES {
+        return Err("Secrets store exceeds the size limit".into());
+    }
+    let mut result = BTreeMap::new();
+    // This store writes only TOML bare keys and quoted base64 strings.
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = line.split_once('=').ok_or("Invalid secrets entry")?;
+        let name = name.trim();
+        let value = value
+            .trim()
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .ok_or("Invalid secrets blob")?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            || value.is_empty()
+            || !value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'='))
+            || result.insert(name.into(), value.into()).is_some()
+        {
+            return Err("Invalid secrets entry".into());
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(windows)]
+fn write_secrets(path: &Path, secrets: &BTreeMap<String, String>) -> Result<(), String> {
+    let size: usize = secrets
+        .iter()
+        .map(|(name, value)| name.len() + value.len() + 6)
+        .sum();
+    if size > MAX_STORE_BYTES {
+        return Err("Secrets store exceeds the size limit".into());
+    }
+    let temp = path.with_extension(format!("{}.tmp", random_token()?));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|e| e.to_string())?;
+    let written = (|| {
+        for (name, value) in secrets {
+            writeln!(&mut file, "{name} = \"{value}\"")?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result.map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn random_token() -> Result<String, String> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    let mut bytes = [0; 24];
+    let status = unsafe {
+        BCryptGenRandom(
+            null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(format!("Windows random generator failed (0x{status:08x})"));
+    }
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+#[cfg(windows)]
+fn encrypt(value: &str) -> Result<String, String> {
+    dpapi(value.as_bytes(), true).map(|blob| STANDARD.encode(blob))
+}
+
+#[cfg(windows)]
+fn decrypt(value: &str) -> Result<String, String> {
+    let encrypted = STANDARD
+        .decode(value)
+        .map_err(|_| "Invalid encrypted secret")?;
+    String::from_utf8(dpapi(&encrypted, false)?).map_err(|_| "Invalid secret encoding".into())
+}
+
+#[cfg(windows)]
+fn dpapi(bytes: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 1;
+    let input = Blob {
+        len: bytes
+            .len()
+            .try_into()
+            .map_err(|_| "Secret exceeds the size limit")?,
+        data: bytes.as_ptr().cast_mut(),
+    };
+    let mut output = Blob {
+        len: 0,
+        data: null_mut(),
+    };
+    let success = unsafe {
+        if protect {
+            CryptProtectData(
+                &input,
+                null(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                null(),
+                null(),
+                null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        }
+    };
+    if success == 0 {
+        return Err(format!(
+            "Windows DPAPI failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if output.data.is_null() {
+        return Ok(Vec::new());
+    }
+    // DPAPI allocates this memory with LocalAlloc and transfers ownership.
+    let value = unsafe {
+        let value = std::slice::from_raw_parts(output.data, output.len as usize).to_vec();
+        if !protect {
+            for index in 0..output.len as usize {
+                output.data.add(index).write_volatile(0);
+            }
+        }
+        LocalFree(output.data.cast());
+        value
+    };
+    Ok(value)
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct Blob {
+    len: u32,
+    data: *mut u8,
+}
+
+#[cfg(windows)]
+#[link(name = "crypt32")]
+extern "system" {
+    fn CryptProtectData(
+        input: *const Blob,
+        description: *const u16,
+        entropy: *const Blob,
+        reserved: *const c_void,
+        prompt: *const c_void,
+        flags: u32,
+        output: *mut Blob,
+    ) -> i32;
+    fn CryptUnprotectData(
+        input: *const Blob,
+        description: *mut *mut u16,
+        entropy: *const Blob,
+        reserved: *const c_void,
+        prompt: *const c_void,
+        flags: u32,
+        output: *mut Blob,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(algorithm: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn LocalFree(memory: *mut c_void) -> *mut c_void;
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpapi_round_trips_random_token_and_unicode_password() {
+        let token = random_token().unwrap();
+        assert!(valid_token(&token));
+        assert_ne!(token, random_token().unwrap());
+        let password = "邮件-🔒-test";
+        let encrypted = encrypt(password).unwrap();
+        assert!(!encrypted.contains(password));
+        assert_eq!(decrypt(&encrypted).unwrap(), password);
+        assert!(decrypt("not DPAPI data").is_err());
+    }
+
+    #[test]
+    fn secrets_writes_replace_only_the_requested_value() {
+        let dir = std::env::temp_dir().join(format!("xz-secrets-test-{}", random_token().unwrap()));
+        let path = dir.join("secrets.toml");
+        let token = load_token_at(&path, false).unwrap();
+        assert_eq!(load_token_at(&path, false).unwrap(), token);
+        update_secret(&path, IMAP_PASSWORD, "example-app-password").unwrap();
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("example-app-password"));
+        assert_ne!(load_token_at(&path, true).unwrap(), token);
+        assert_eq!(
+            read_secrets(&path)
+                .unwrap()
+                .get(IMAP_PASSWORD)
+                .map(|blob| decrypt(blob).unwrap())
+                .as_deref(),
+            Some("example-app-password")
+        );
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("lock")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+}

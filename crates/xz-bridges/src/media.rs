@@ -41,6 +41,16 @@ fn remaining_seconds(deadline: Instant, now: Instant) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
+#[cfg(any(test, windows))]
+fn timeline_position(position: f64, duration: f64, sample_age: f64, playback_rate: f64) -> f64 {
+    let position = position + sample_age * playback_rate;
+    if duration > 0.0 {
+        position.clamp(0.0, duration)
+    } else {
+        position.max(0.0)
+    }
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -60,7 +70,7 @@ mod native {
         },
         Storage::Streams::DataReader,
     };
-    use xz_core::{MediaSessionSummary, MediaSnapshot};
+    use xz_core::{MediaPositionSample, MediaSessionSummary, MediaSnapshot};
 
     const TICKS: f64 = 10_000_000.0;
 
@@ -157,7 +167,7 @@ mod native {
             return;
         };
         let mut manager = None;
-        let mut previous = MediaSnapshot::default();
+        let mut previous = (MediaSnapshot::default(), MediaPositionSample::default());
         let mut previous_id = String::new();
         let mut sessions: Vec<TrackedSession> = Vec::new();
         let mut next_id = 1;
@@ -275,7 +285,7 @@ mod native {
                 .or(previous_index)
                 .unwrap_or(0);
             let active = sessions.get(active_index);
-            let next = active.map_or_else(MediaSnapshot::default, |row| {
+            let (next, position_sample) = active.map_or_else(Default::default, |row| {
                 let previous = (row.summary.id == previous_id).then_some(&previous);
                 read_session(row, properties[active_index].as_ref(), previous)
             });
@@ -291,6 +301,7 @@ mod native {
                 if snapshot.media != next {
                     snapshot.media.clone_from(&next);
                 }
+                snapshot.system.media_position = position_sample;
                 snapshot.media_sessions = summaries;
                 snapshot.active_media_session = active_index;
                 snapshot.sleep_timer_remaining_sec = remaining;
@@ -298,7 +309,7 @@ mod native {
                     snapshot.audio_peak = 0.0;
                 }
             }
-            previous = next;
+            previous = (next, position_sample);
             previous_id = active.map_or_else(String::new, |row| row.summary.id.clone());
             let wait = sessions
                 .iter()
@@ -446,8 +457,8 @@ mod native {
     fn read_session(
         row: &TrackedSession,
         properties: Option<&Properties>,
-        previous: Option<&MediaSnapshot>,
-    ) -> MediaSnapshot {
+        previous: Option<&(MediaSnapshot, MediaPositionSample)>,
+    ) -> (MediaSnapshot, MediaPositionSample) {
         let session = &row.session;
         let mut snapshot = MediaSnapshot {
             title: row.summary.title.clone(),
@@ -459,56 +470,77 @@ mod native {
         snapshot.album = properties
             .and_then(|props| props.AlbumTitle().ok())
             .map_or_else(
-                || previous.map_or_else(String::new, |old| old.album.clone()),
+                || previous.map_or_else(String::new, |(old, _)| old.album.clone()),
                 |album| album.to_string_lossy(),
             );
-        snapshot.thumbnail_bytes = previous
-            .filter(|old| {
-                old.title == snapshot.title
-                    && old.artist == snapshot.artist
-                    && old.album == snapshot.album
-                    && old.source_app == snapshot.source_app
-            })
-            .map_or_else(
-                || properties.and_then(read_thumbnail).unwrap_or_default(),
-                |old| old.thumbnail_bytes.clone(),
-            );
-        if let Ok((position, duration)) = read_timeline(session, snapshot.is_playing) {
-            snapshot.position_sec = position;
-            snapshot.duration_sec = duration;
-        } else if let Some(old) = previous {
-            snapshot.position_sec = old.position_sec;
-            snapshot.duration_sec = old.duration_sec;
-        }
-        snapshot
+        let same_track = previous.filter(|(old, _)| {
+            old.title == snapshot.title
+                && old.artist == snapshot.artist
+                && old.album == snapshot.album
+                && old.source_app == snapshot.source_app
+        });
+        snapshot.thumbnail_bytes = same_track.map_or_else(
+            || properties.and_then(read_thumbnail).unwrap_or_default(),
+            |(old, _)| old.thumbnail_bytes.clone(),
+        );
+        let position_sample = match read_timeline(session, snapshot.is_playing) {
+            Ok((position, duration, sample)) => {
+                snapshot.position_sec = position;
+                snapshot.duration_sec = duration;
+                sample
+            }
+            Err(_) => match same_track {
+                Some((old, sample)) if old.is_playing == snapshot.is_playing => {
+                    snapshot.position_sec = old.position_sec;
+                    snapshot.duration_sec = old.duration_sec;
+                    *sample
+                }
+                Some((old, sample)) => {
+                    snapshot.position_sec =
+                        sample.interpolated_position_ms(old, Instant::now(), 0) as f64 / 1000.0;
+                    snapshot.duration_sec = old.duration_sec;
+                    MediaPositionSample::default()
+                }
+                None => MediaPositionSample::default(),
+            },
+        };
+        (snapshot, position_sample)
     }
 
-    fn read_timeline(session: &Session, is_playing: bool) -> Result<(f64, f64)> {
-        let playback = session.GetPlaybackInfo()?;
+    fn read_timeline(
+        session: &Session,
+        is_playing: bool,
+    ) -> Result<(f64, f64, MediaPositionSample)> {
+        let playback_rate = session
+            .GetPlaybackInfo()
+            .and_then(|playback| playback.PlaybackRate())
+            .and_then(|rate| rate.Value())
+            .ok()
+            .filter(|rate| rate.is_finite())
+            .unwrap_or(1.0);
         let timeline = session.GetTimelineProperties()?;
         let start = timeline.StartTime()?.Duration;
         let duration_sec = timeline.EndTime()?.Duration.saturating_sub(start).max(0) as f64 / TICKS;
-        let mut position_sec = timeline.Position()?.Duration.saturating_sub(start) as f64 / TICKS;
+        let position_sec = timeline.Position()?.Duration.saturating_sub(start) as f64 / TICKS;
         let updated = timeline.LastUpdatedTime()?.UniversalTime;
-        if is_playing && updated > 0 {
+        let sample = MediaPositionSample {
+            position_sampled_at: Some(Instant::now()),
+            playback_rate,
+        };
+        let age = if is_playing && updated > 0 {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs_f64();
-            let rate = playback
-                .PlaybackRate()
-                .and_then(|rate| rate.Value())
-                .unwrap_or(1.0);
-            if rate.is_finite() {
-                position_sec += (now + 11_644_473_600.0 - updated as f64 / TICKS).max(0.0) * rate;
-            }
-        }
-        position_sec = if duration_sec > 0.0 {
-            position_sec.clamp(0.0, duration_sec)
+            (now + 11_644_473_600.0 - updated as f64 / TICKS).max(0.0)
         } else {
-            position_sec.max(0.0)
+            0.0
         };
-        Ok((position_sec, duration_sec))
+        Ok((
+            timeline_position(position_sec, duration_sec, age, playback_rate),
+            duration_sec,
+            sample,
+        ))
     }
 
     fn read_thumbnail(properties: &Properties) -> Option<Vec<u8>> {
@@ -550,6 +582,15 @@ mod tests {
         assert_eq!(cycle_session_index(0, -7, 3), Some(2));
         assert_eq!(cycle_session_index(usize::MAX, isize::MIN, 1), Some(0));
         assert_eq!(cycle_session_index(1, isize::MAX, 2), Some(0));
+    }
+
+    #[test]
+    fn timeline_sample_applies_playback_rate_and_duration_bounds() {
+        assert_eq!(timeline_position(25.0, 60.0, 2.0, 1.5), 28.0);
+        assert_eq!(timeline_position(25.0, 60.0, 0.0, 1.5), 25.0);
+        assert_eq!(timeline_position(25.0, 60.0, 100.0, 1.5), 60.0);
+        assert_eq!(timeline_position(25.0, 0.0, 100.0, 1.5), 175.0);
+        assert_eq!(timeline_position(25.0, 60.0, 100.0, -1.0), 0.0);
     }
 
     #[test]

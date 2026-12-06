@@ -192,7 +192,10 @@ fn main() {
     xz_bridges::lyrics::start_lyrics_worker(runtime.clone());
     xz_bridges::system::start_system_worker(runtime.clone());
     xz_bridges::clipboard::start_clipboard_worker(runtime.clone());
-    xz_bridges::notifications::probe_notifications(runtime.clone());
+    xz_bridges::notifications::start_notification_hub(
+        runtime.clone(),
+        Arc::new(xz_bridges::notifications::wake_notification_render),
+    );
 
     let running = Arc::new(AtomicBool::new(true));
     let on_exit: Arc<dyn Fn() + Send + Sync> = {

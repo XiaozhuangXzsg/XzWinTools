@@ -289,6 +289,74 @@ pub struct MediaSnapshot {
     pub thumbnail_bytes: Vec<u8>,
 }
 
+/// Timing data for a live SMTC position sample. Kept alongside the runtime's
+/// platform state so existing renderer snapshot literals remain source-compatible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaPositionSample {
+    pub position_sampled_at: Option<std::time::Instant>,
+    pub playback_rate: f64,
+}
+
+impl Default for MediaPositionSample {
+    fn default() -> Self {
+        Self {
+            position_sampled_at: None,
+            playback_rate: 1.0,
+        }
+    }
+}
+
+impl MediaPositionSample {
+    pub fn interpolated_position_ms(
+        self,
+        media: &MediaSnapshot,
+        now: std::time::Instant,
+        offset_ms: i32,
+    ) -> u64 {
+        let mut position = media.position_sec;
+        if media.is_playing && self.playback_rate.is_finite() {
+            if let Some(sampled_at) = self.position_sampled_at {
+                position +=
+                    now.saturating_duration_since(sampled_at).as_secs_f64() * self.playback_rate;
+            }
+        }
+        let mut milliseconds = (position * 1000.0 + f64::from(offset_ms)).max(0.0);
+        if media.duration_sec.is_finite() && media.duration_sec > 0.0 {
+            milliseconds = milliseconds.min(media.duration_sec * 1000.0);
+        }
+        milliseconds as u64
+    }
+}
+
+#[test]
+fn phase_a_position_interpolates_and_clamps() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let timing = MediaPositionSample {
+        position_sampled_at: Some(now),
+        playback_rate: 1.5,
+    };
+    let mut media = MediaSnapshot {
+        is_playing: true,
+        position_sec: 5.0,
+        duration_sec: 10.0,
+        ..MediaSnapshot::default()
+    };
+    assert_eq!(
+        timing.interpolated_position_ms(&media, now + Duration::from_secs(2), -1000),
+        7000
+    );
+    assert_eq!(
+        timing.interpolated_position_ms(&media, now + Duration::from_secs(10), 0),
+        10000
+    );
+    media.is_playing = false;
+    assert_eq!(
+        timing.interpolated_position_ms(&media, now + Duration::from_secs(2), 0),
+        5000
+    );
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct LyricLine {
     pub time_ms: u64,
@@ -314,6 +382,11 @@ pub struct LyricsSnapshot {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SystemSnapshot {
+    pub media_position: MediaPositionSample,
+    pub lan_sms_status: LanSmsStatus,
+    pub imap_status: ImapStatus,
+    pub notification_details:
+        std::sync::Arc<std::collections::BTreeMap<String, NotificationDetails>>,
     pub cpu_percent: f32,
     pub cpu_freq_ghz: f32,
     pub gpu_percent: Option<f32>,
@@ -344,6 +417,46 @@ pub struct NotificationEntry {
     pub body: String,
     pub timestamp_ms: u64,
     pub read: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum NotificationChannel {
+    SystemToast,
+    UiaPopup,
+    ImapEmail,
+    LanSms,
+    #[default]
+    Internal,
+}
+
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub struct NotificationDetails {
+    pub otp_code: Option<String>,
+    pub verify_url: Option<String>,
+    pub channel: NotificationChannel,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotificationItem {
+    pub entry: NotificationEntry,
+    pub otp_code: Option<String>,
+    pub verify_url: Option<String>,
+    pub channel: NotificationChannel,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LanSmsStatus {
+    pub running: bool,
+    pub bind_url: String,
+    pub received_count: u64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImapStatus {
+    pub connected: bool,
+    pub last_checked: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -645,6 +758,40 @@ pub struct RuntimeSnapshot {
 }
 
 impl RuntimeSnapshot {
+    pub fn lan_sms_status(&self) -> &LanSmsStatus {
+        &self.system.lan_sms_status
+    }
+
+    pub fn imap_status(&self) -> &ImapStatus {
+        &self.system.imap_status
+    }
+
+    pub fn notification_item(&self, id: &str) -> Option<NotificationItem> {
+        let entry = self
+            .notifications
+            .iter()
+            .find(|entry| entry.id == id)?
+            .clone();
+        let details = self
+            .system
+            .notification_details
+            .get(id)
+            .cloned()
+            .unwrap_or_default();
+        Some(NotificationItem {
+            entry,
+            otp_code: details.otp_code,
+            verify_url: details.verify_url,
+            channel: details.channel,
+        })
+    }
+
+    pub fn interpolated_position_ms(&self, now: std::time::Instant, offset_ms: i32) -> u64 {
+        self.system
+            .media_position
+            .interpolated_position_ms(&self.media, now, offset_ms)
+    }
+
     pub fn with_config(config: AppConfig) -> Self {
         let duration = u32::from(config.toolbox.pomodoro_default_minutes.clamp(1, 180)) * 60;
         Self {

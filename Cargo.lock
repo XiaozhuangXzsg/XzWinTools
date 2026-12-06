@@ -4306,7 +4306,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xz-app"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "serde_json",
  "xz-bridges",
@@ -4318,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "xz-bridges"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "base64",
  "serde_json",
@@ -4329,7 +4329,7 @@ dependencies = [
 
 [[package]]
 name = "xz-core"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "dirs",
  "serde",
@@ -4338,7 +4338,7 @@ dependencies = [
 
 [[package]]
 name = "xz-plugins"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4349,7 +4349,7 @@ dependencies = [
 
 [[package]]
 name = "xz-render"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "windows 0.58.0",
  "xz-bridges",
@@ -4358,7 +4358,7 @@ dependencies = [
 
 [[package]]
 name = "xz-settings"
-version = "3.1.0"
+version = "4.0.0"
 dependencies = [
  "iced",
  "image",

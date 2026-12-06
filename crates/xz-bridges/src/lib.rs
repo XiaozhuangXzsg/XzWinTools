@@ -6,12 +6,20 @@ pub mod bluetooth;
 pub mod cleaner;
 pub mod clipboard;
 pub mod environment;
+pub mod folder_box;
+pub mod imap_mail;
+pub mod lan_sms;
 pub mod lyrics;
 pub mod media;
 pub mod notifications;
 pub mod privacy;
+pub mod secrets;
 pub mod system;
+#[cfg(windows)]
+mod uia_notify;
 pub mod updater;
+#[cfg(windows)]
+mod wpn_db;
 
 #[cfg(windows)]
 mod registry;

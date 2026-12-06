@@ -118,6 +118,26 @@ pub enum PeekModuleKind {
     Privacy,
 }
 
+#[test]
+fn phase_a_config_migrates_zones_and_preferences() {
+    let legacy: PeekModuleItem = toml::from_str("kind='network'\nenabled=true").unwrap();
+    assert_eq!(legacy.zone, PeekZone::Right);
+    let explicit: PeekModuleItem =
+        toml::from_str("kind='network'\nenabled=true\nzone='left'").unwrap();
+    assert_eq!(explicit.zone, PeekZone::Left);
+    let mut config: AppConfig = toml::from_str(
+        "[personalization]\nlyric_offset_ms = -6000\n[notifications]\nlan_sms_port=0\nimap_poll_secs=999",
+    ).unwrap();
+    config.sanitize();
+    assert_eq!(config.personalization.lyric_offset_ms, -5000);
+    assert!(config.personalization.force_simplified_chinese_lyrics);
+    assert_eq!(config.notifications.lan_sms_port, 1024);
+    assert_eq!(config.notifications.imap_poll_secs, 300);
+    let widget: WidgetInstanceConfig = toml::from_str("plugin_id='legacy'").unwrap();
+    assert!(widget.grid_snap);
+    assert!(!widget.auto_start);
+}
+
 impl PeekModuleKind {
     pub const ALL: [Self; 14] = [
         Self::MiniMedia,
@@ -136,7 +156,15 @@ impl PeekModuleKind {
         Self::Privacy,
     ];
 
-    fn default_item(self) -> PeekModuleItem {
+    pub const fn default_zone(self) -> PeekZone {
+        match self {
+            Self::Clock | Self::MiniMedia | Self::Pomodoro | Self::Privacy => PeekZone::Left,
+            Self::Waveform | Self::PluginRings => PeekZone::Center,
+            _ => PeekZone::Right,
+        }
+    }
+
+    pub fn default_item(self) -> PeekModuleItem {
         PeekModuleItem {
             kind: self,
             enabled: matches!(
@@ -150,18 +178,51 @@ impl PeekModuleKind {
             ),
             size_tier: ModuleSizeTier::Auto,
             width_weight: default_module_weight(),
+            zone: self.default_zone(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PeekZone {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct PeekModuleItem {
     pub kind: PeekModuleKind,
     pub enabled: bool,
-    #[serde(default)]
     pub size_tier: ModuleSizeTier,
-    #[serde(default = "default_module_weight")]
     pub width_weight: f32,
+    pub zone: PeekZone,
+}
+
+impl<'de> Deserialize<'de> for PeekModuleItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Item {
+            kind: PeekModuleKind,
+            enabled: bool,
+            #[serde(default)]
+            size_tier: ModuleSizeTier,
+            #[serde(default = "default_module_weight")]
+            width_weight: f32,
+            #[serde(default)]
+            zone: Option<PeekZone>,
+        }
+        let item = Item::deserialize(deserializer)?;
+        Ok(Self {
+            kind: item.kind,
+            enabled: item.enabled,
+            size_tier: item.size_tier,
+            width_weight: item.width_weight,
+            zone: item.zone.unwrap_or_else(|| item.kind.default_zone()),
+        })
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -398,6 +459,10 @@ pub struct PersonalizationConfig {
     pub enable_liquid_motion: bool,
     #[serde(default = "default_true")]
     pub enable_online_lyrics: bool,
+    pub lyric_offset_ms: i32,
+    pub force_simplified_chinese_lyrics: bool,
+    pub enable_desktop_lyrics: bool,
+    pub desktop_lyrics_locked: bool,
     #[serde(default)]
     pub peek_pinned: bool,
     #[serde(default = "default_true")]
@@ -499,6 +564,10 @@ impl Default for PersonalizationConfig {
             blur_downscale: default_blur_downscale(),
             enable_liquid_motion: default_liquid_motion(),
             enable_online_lyrics: default_true(),
+            lyric_offset_ms: 0,
+            force_simplified_chinese_lyrics: true,
+            enable_desktop_lyrics: false,
+            desktop_lyrics_locked: false,
             peek_pinned: false,
             smart_immersive_lyrics: true,
             wheel_resize_island: true,
@@ -697,6 +766,21 @@ pub struct WidgetInstanceConfig {
     pub width: Option<f32>,
     #[serde(default)]
     pub height: Option<f32>,
+    pub instance_id: Option<String>,
+    pub widget_kind: Option<String>,
+    pub auto_start: bool,
+    pub grid_snap: bool,
+    pub dock_edge: Option<DockEdge>,
+    pub folder_path: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DockEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
 }
 
 impl Default for WidgetInstanceConfig {
@@ -711,6 +795,12 @@ impl Default for WidgetInstanceConfig {
             opacity: 0.84,
             width: None,
             height: None,
+            instance_id: None,
+            widget_kind: None,
+            auto_start: false,
+            grid_snap: true,
+            dock_edge: None,
+            folder_path: None,
         }
     }
 }
@@ -737,6 +827,48 @@ pub struct AppConfig {
     pub plugins: PluginsConfig,
     #[serde(default)]
     pub toolbox: ToolboxConfig,
+    #[serde(default)]
+    pub notifications: NotificationHubConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct NotificationHubConfig {
+    pub enable_wpn_db: bool,
+    pub enable_uia_chat: bool,
+    pub enable_qq: bool,
+    pub enable_wechat: bool,
+    pub enable_email_toast: bool,
+    pub enable_phone_link: bool,
+    pub auto_copy_otp: bool,
+    pub lan_sms_enabled: bool,
+    pub lan_sms_port: u16,
+    pub imap_enabled: bool,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_user: String,
+    pub imap_poll_secs: u16,
+}
+
+impl Default for NotificationHubConfig {
+    fn default() -> Self {
+        Self {
+            enable_wpn_db: true,
+            enable_uia_chat: true,
+            enable_qq: true,
+            enable_wechat: true,
+            enable_email_toast: true,
+            enable_phone_link: true,
+            auto_copy_otp: false,
+            lan_sms_enabled: false,
+            lan_sms_port: 37921,
+            imap_enabled: false,
+            imap_host: String::new(),
+            imap_port: 993,
+            imap_user: String::new(),
+            imap_poll_secs: 20,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -784,6 +916,9 @@ pub struct NotesStore {
 impl AppConfig {
     pub fn sanitize(&mut self) {
         let p = &mut self.personalization;
+        p.lyric_offset_ms = p.lyric_offset_ms.clamp(-5000, 5000);
+        self.notifications.lan_sms_port = self.notifications.lan_sms_port.max(1024);
+        self.notifications.imap_poll_secs = self.notifications.imap_poll_secs.clamp(10, 300);
         p.custom_font_family = p.custom_font_family.trim().chars().take(64).collect();
         self.toolbox.pomodoro_default_minutes = self.toolbox.pomodoro_default_minutes.clamp(1, 180);
         p.media_beat_intensity = if p.media_beat_intensity.is_finite() {
@@ -1221,6 +1356,39 @@ pub fn widgets_path() -> PathBuf {
     app_data_dir().join("widgets.toml")
 }
 
+pub fn secrets_path() -> PathBuf {
+    app_data_dir().join("secrets.toml")
+}
+
+pub fn todos_path() -> PathBuf {
+    app_data_dir().join("todos.toml")
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TodoItem {
+    pub id: String,
+    pub text: String,
+    pub done: bool,
+    pub created_at: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct TodoStore {
+    todos: Vec<TodoItem>,
+}
+
+pub fn load_todos() -> Vec<TodoItem> {
+    load_store::<TodoStore>(todos_path()).todos
+}
+
+pub fn save_todos(todos: &[TodoItem]) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Store<'a> {
+        todos: &'a [TodoItem],
+    }
+    save_store(todos_path(), &Store { todos })
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct WidgetStore {
@@ -1236,9 +1404,17 @@ pub fn load_widget_configs() -> Vec<WidgetInstanceConfig> {
 }
 
 pub fn load_widget_config(plugin_id: &str) -> WidgetInstanceConfig {
-    load_widget_configs()
-        .into_iter()
-        .find(|config| config.plugin_id == plugin_id)
+    let widgets = load_widget_configs();
+    let index = widgets
+        .iter()
+        .position(|widget| widget.plugin_id == plugin_id && widget.instance_id.is_none())
+        .or_else(|| {
+            widgets
+                .iter()
+                .position(|widget| widget.plugin_id == plugin_id)
+        });
+    index
+        .and_then(|index| widgets.into_iter().nth(index))
         .unwrap_or_else(|| WidgetInstanceConfig {
             plugin_id: plugin_id.to_owned(),
             ..WidgetInstanceConfig::default()
@@ -1250,8 +1426,20 @@ pub fn save_widget_config(cfg: &WidgetInstanceConfig) -> Result<(), String> {
 }
 
 fn save_widget_at(path: PathBuf, cfg: &WidgetInstanceConfig) -> Result<(), String> {
-    if cfg.plugin_id.trim().is_empty() {
-        return Err("Missing widget plugin ID.".into());
+    if cfg.plugin_id.trim().is_empty()
+        && cfg
+            .widget_kind
+            .as_deref()
+            .is_none_or(|kind| kind.trim().is_empty())
+    {
+        return Err("Missing widget plugin ID or built-in kind.".into());
+    }
+    if cfg
+        .instance_id
+        .as_deref()
+        .is_some_and(|id| id.trim().is_empty())
+    {
+        return Err("Widget instance ID is blank.".into());
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -1275,7 +1463,14 @@ fn save_widget_at(path: PathBuf, cfg: &WidgetInstanceConfig) -> Result<(), Strin
     if let Some(existing) = store
         .widgets
         .iter_mut()
-        .find(|entry| entry.plugin_id == cfg.plugin_id)
+        .find(|entry| match &cfg.instance_id {
+            Some(id) => entry.instance_id.as_ref() == Some(id),
+            None => {
+                entry.instance_id.is_none()
+                    && entry.plugin_id == cfg.plugin_id
+                    && entry.widget_kind == cfg.widget_kind
+            }
+        })
     {
         *existing = cfg;
     } else {
@@ -1447,6 +1642,37 @@ mod tests {
     }
 
     #[test]
+    fn widget_store_preserves_explicit_instances_of_the_same_kind() {
+        let dir = migration_test_dir("widget-instances");
+        let path = dir.join("widgets.toml");
+        for (id, edge) in [("first", DockEdge::Left), ("second", DockEdge::Right)] {
+            save_widget_at(
+                path.clone(),
+                &WidgetInstanceConfig {
+                    instance_id: Some(id.into()),
+                    widget_kind: Some("builtin.file_box".into()),
+                    dock_edge: Some(edge),
+                    folder_path: Some("D:/Workspace".into()),
+                    auto_start: true,
+                    ..WidgetInstanceConfig::default()
+                },
+            )
+            .unwrap();
+        }
+        let store: WidgetStore = load_store(path.clone());
+        assert_eq!(store.widgets.len(), 2);
+        assert_eq!(store.widgets[0].dock_edge, Some(DockEdge::Left));
+        assert_eq!(store.widgets[1].dock_edge, Some(DockEdge::Right));
+        assert!(store
+            .widgets
+            .iter()
+            .all(|widget| widget.grid_snap && widget.auto_start));
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn app_root_prefers_override_then_writable_executable_dir() {
         let home = std::path::Path::new("custom");
         let exe = std::path::Path::new("portable/xz-island.exe");
@@ -1485,6 +1711,8 @@ mod tests {
         assert_eq!(config_path(), app_data_dir().join("config.toml"));
         assert_eq!(shelf_path(), app_data_dir().join("shelf.toml"));
         assert_eq!(notes_path(), app_data_dir().join("notes.toml"));
+        assert_eq!(todos_path(), app_data_dir().join("todos.toml"));
+        assert_eq!(secrets_path(), app_data_dir().join("secrets.toml"));
         assert_eq!(lyrics_dir(), app_data_dir().join("lyrics"));
         assert_eq!(ai_dir(), app_root_dir().join("ai"));
         let expected_plugins = std::env::var_os("XZISLAND_PLUGINS_DIR")

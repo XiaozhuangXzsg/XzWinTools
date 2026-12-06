@@ -1,7 +1,7 @@
 use crate::geometry::Rect;
 use xz_core::{
     clamp_module_weight, HomeModuleItem, HomeModuleKind, ModuleSizeTier, PeekModuleItem,
-    PeekModuleKind, ToolboxConfig,
+    PeekModuleKind, PeekZone, ToolboxConfig,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,6 +121,7 @@ pub fn solve_peek_slots(
             (index, item, weight, width)
         })
         .collect();
+    slots.sort_by_key(|(_, item, _, _)| item.zone);
     let (space, gap) = slot_space(available_width, gap, slots.len());
     let natural: f32 = slots.iter().map(|slot| slot.3).sum();
     let spare = space - natural;
@@ -135,22 +136,30 @@ pub fn solve_peek_slots(
             .iter()
             .map(|(_, item, _, width)| (peek_sizes(item.kind).2 - width).max(0.))
             .sum();
-        let weight_sum: f32 = candidates.iter().map(|slot| slot.2).sum();
-        // Grow continuously up to the Wide thresholds, then divide any surplus by weight.
-        let promotion_budget = deficits.max(105.);
-        let progress = (spare / promotion_budget).min(1.);
-        let surplus = (spare - promotion_budget).max(0.);
-        for (_, item, weight, width) in candidates {
+        let progress = (spare / deficits.max(105.)).min(1.);
+        for (_, item, _, width) in candidates {
             let deficit = (peek_sizes(item.kind).2 - *width).max(0.);
-            *width += deficit * progress + surplus * *weight / weight_sum;
+            *width += deficit * progress;
+        }
+        let surplus = (spare - deficits * progress).max(0.);
+        let weight_sum: f32 = slots.iter().map(|slot| slot.2).sum();
+        for (_, _, weight, width) in &mut slots {
+            *width += surplus * *weight / weight_sum;
         }
     }
     let scale = if spare < 0. { space / natural } else { 1. };
+    let last = slots.len().saturating_sub(1);
     let mut x = 0.;
     slots
         .into_iter()
-        .map(|(config_index, item, weight, want)| {
-            let width = want * scale;
+        .enumerate()
+        .map(|(slot_index, (config_index, item, weight, want))| {
+            let right = if slot_index == last {
+                available_width.max(0.)
+            } else {
+                x + want * scale
+            };
+            let width = (right - x).max(0.);
             let (narrow, standard, wide) = peek_sizes(item.kind);
             let auto = if width + 0.001 >= wide {
                 ResolvedTier::Wide
@@ -160,7 +169,8 @@ pub fn solve_peek_slots(
                 ResolvedTier::Standard
             };
             let tier = resolve_tier(item.size_tier, auto, width, narrow, wide);
-            let rect = Rect::xywh(x, y, width, height.max(0.));
+            let mut rect = Rect::xywh(x, y, width, height.max(0.));
+            rect.right = right;
             x = rect.right + gap;
             AdaptiveSlot {
                 config_index,
@@ -171,6 +181,34 @@ pub fn solve_peek_slots(
             }
         })
         .collect()
+}
+
+/// `insert_in_zone` indexes configured items in the zone after removing the moved item.
+pub fn move_peek_item_to_zone(
+    items: &mut Vec<PeekModuleItem>,
+    config_index: usize,
+    target_zone: PeekZone,
+    insert_in_zone: usize,
+) {
+    if config_index >= items.len() {
+        return;
+    }
+    let mut item = items.remove(config_index);
+    item.zone = target_zone;
+    let mut insert_at = items.len();
+    for (zone_index, (index, _)) in items
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.zone == target_zone)
+        .enumerate()
+    {
+        if zone_index == insert_in_zone {
+            insert_at = index;
+            break;
+        }
+        insert_at = index + 1;
+    }
+    items.insert(insert_at, item);
 }
 
 pub fn solve_home_slots(
@@ -271,6 +309,7 @@ mod tests {
             enabled: true,
             size_tier,
             width_weight,
+            zone: kind.default_zone(),
         }
     }
 
@@ -357,6 +396,7 @@ mod tests {
             peek(Privacy, Auto, 1.),
             peek(Clock, Auto, 1.),
         ];
+        items[1].zone = PeekZone::Right;
         items[2].enabled = false;
         let toolbox = ToolboxConfig::default();
         assert!(
@@ -372,5 +412,74 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0, 1]
         );
+    }
+
+    #[test]
+    fn peek_zones_are_anchored_and_network_can_move_to_the_far_right() {
+        use ModuleSizeTier::Standard;
+        use PeekModuleKind::*;
+        let mut items = vec![
+            peek(Cpu, Standard, 1.),
+            peek(Waveform, Standard, 1.),
+            peek(Clock, Standard, 1.),
+            peek(Network, Standard, 1.),
+            peek(Memory, Standard, 1.),
+        ];
+        items[3].zone = PeekZone::Left;
+        move_peek_item_to_zone(&mut items, 3, PeekZone::Right, usize::MAX);
+        let toolbox = ToolboxConfig::default();
+        for width in [100., 740.] {
+            let slots = solve_peek_slots(
+                &items, width, 0., 30., 5., &toolbox, false, false, false, false,
+            );
+            assert_eq!(slots[0].kind, Clock);
+            assert_eq!(slots[0].rect.left, 0.);
+            assert_eq!(slots[1].kind, Waveform);
+            let center = slots[1].rect.left.midpoint(slots[1].rect.right);
+            let gap_center = slots[0].rect.right.midpoint(slots[2].rect.left);
+            assert!((center - gap_center).abs() < 0.001);
+            assert_eq!(slots[4].kind, Network);
+            assert_eq!(slots[4].rect.right, width);
+        }
+        let only_center = solve_peek_slots(
+            &items[1..2],
+            550.,
+            0.,
+            30.,
+            5.,
+            &toolbox,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(only_center[0].rect.left, 0.);
+        assert_eq!(only_center[0].rect.right, 550.);
+
+        move_peek_item_to_zone(&mut items, 1, PeekZone::Right, 1);
+        let right: Vec<_> = items
+            .iter()
+            .filter(|item| item.zone == PeekZone::Right)
+            .map(|item| item.kind)
+            .collect();
+        assert_eq!(right, [Cpu, Waveform, Memory, Network]);
+        let right_only: Vec<_> = items
+            .into_iter()
+            .filter(|item| item.zone == PeekZone::Right)
+            .collect();
+        let slots = solve_peek_slots(
+            &right_only,
+            350.,
+            0.,
+            30.,
+            5.,
+            &toolbox,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(slots[0].rect.left, 0.);
+        assert_eq!(slots.last().unwrap().rect.right, 350.);
     }
 }

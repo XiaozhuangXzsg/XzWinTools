@@ -1,6 +1,8 @@
 pub mod clock;
 pub mod config;
 pub mod frame_pacer;
+pub mod otp_filter;
+pub mod qr;
 pub mod state;
 pub mod ui_ast;
 
