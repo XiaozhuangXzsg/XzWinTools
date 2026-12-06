@@ -1,0 +1,33 @@
+# XzIsland Native 示例插件模板（默认禁用展示，可在设置中心一键开启或复制改写）
+id = "com.example.status_card"
+name = "示例状态卡片"
+description = "XzIsland 自包含插件目录示例，展示标准 metric 与 action 声明式原语"
+version = "0.1.0"
+api_version = "1"
+kind = "toml-card"
+entry = "manifest.toml"
+permissions = []
+
+[surfaces.hover_peek]
+enabled = false
+priority = 20
+
+[surfaces.expanded]
+enabled = true
+priority = 20
+
+[card]
+badge_text = "DEMO"
+summary_text = "示例插件就绪 · 可复制改写为自定义卡片"
+
+[[card.nodes]]
+type = "metric"
+label = "插件延迟"
+value = "0.2"
+unit = "ms"
+
+[[card.nodes]]
+type = "action"
+label = "查看项目仓库"
+command = "open_url"
+payload = "https://github.com/XiaozhuangXzsg/XzWinTools"

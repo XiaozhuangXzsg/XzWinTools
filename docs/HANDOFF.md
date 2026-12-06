@@ -1,6 +1,6 @@
 # XzIsland Native 双 AI 协同交接单 (`docs/HANDOFF.md`)
 
-> 本文档是 **Antigravity (`feat/ui`)** 与 **Codex (`feat/core` via `D:\Project\XzWinTools-core`)** 的单一协同事实来源。
+> 本文档是 **Antigravity (`feat/ui`)** 与 **Codex (`..\XzWinTools-core` · `feat/core`)** 的协同工程迭代日志。
 
 ---
 
@@ -47,7 +47,7 @@
 ## 当前里程碑状态：v2.8 Stitch 美学升级、6 样式 MediaDeck、Apple 弹簧歌词、沉浸听歌胶囊、滚轮缩放与可拖动分段控件已交付
 
 - **Batch 0（Stitch MCP + UI/UX Pro Max 视觉基准）**：
-  - 通过 Stitch MCP 生成 `XzIsland Native v2.8 Showcase`（Project `16362539813304980644` / Design System `assets/6566062164326310017` / Screen `4c532123c3614920b6520543b757da1c`），导出并检视参考图 [stitch-v28-showcase.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/stitch-v28-showcase.png)，规范写入 [docs/DESIGN.md](file:///d:/Project/XzWinTools/docs/DESIGN.md) 第 11 节。
+  - 通过 Stitch MCP 生成 `XzIsland Native v2.8 Showcase`（Screen `4c532123c3614920b6520543b757da1c`），归档于 [stitch-v28-showcase.png](design-refs/stitch-v28-showcase.png)，规范写入 [docs/DESIGN.md](DESIGN.md) 第 11 节。
 - **Batch 1–3 核心与 UI 交付（`crates/xz-core`, `crates/xz-bridges`, `crates/xz-app`, `crates/xz-render`, `crates/xz-settings`）**：
   1. **MediaDeck 左侧自适应宽裕布局 & 6 种音频动效（`dcomp.rs`, `renderer.rs`）**：左侧栏自适应 `split = (width * 0.48).clamp(256., 340.)`，拆分为居中 3 键播控行 + 独立 4 图标工具条；智能识别音乐播放器（仅音乐应用显示歌手，浏览器/视频隐藏歌手前缀）；新增 `media_spectrum_bars`、`media_pulse_rings`、`media_silk_ribbon` 与 6 档 `MediaVisualEffect` 全覆盖；支持进度条按住拖动实时预览 + 精确 Seek（`SeekDrag` / `Action::SeekTo`）。
   2. **胶囊上角裁剪修复、右键/中键/滚轮与微弱固定机制（`window.rs`, `renderer.rs`, `config.rs`, `frame_pacer.rs`）**：`Host::region` 采用邻接扫描线并集 `region_row_span` 消除胶囊左上/右上角缺口；展开态顶栏空白右键返回可见普通态、各子视图空白右键逐层回退；新增右上角微弱图钉（`Action::TogglePeekPin`）+ 中键切换 `peek_pinned`（锁定后底部保留 `12×2px` 微小指示点）；悬停滚轮展开/缩回（`wheel_resize_island`，可滚动子页面内优先滚动内容）；音频设备页支持垂直按住拖拽与滚轮选择。
@@ -59,7 +59,7 @@
   - `cargo test --offline --workspace`：**81 passed, 0 failed, 1 ignored**（`xz-bridges` 17、`xz-core` 29、`xz-plugins` 2、`xz-render` 30 + 1 ignored、`xz-settings` 3、`xz-app` 0）
   - `composition_window_presents_handles_clicks_and_returns_to_idle`：通过（`Notch dormant: 0.000%`、`Capsule dormant: 0.781%` 单逻辑核 / `0.024%` 全核）
   - Release 构建与 CLI 冒烟：`target\release\xz-island.exe` 体积 **`12,358,144 bytes` (`11.79 MB`)**，`--check-config` 与 `--print-prompt mcp` 退出码 `0`
-  - `cua-driver` 真机设置中心验证：[verify-settings-v28-init.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v28-init.png)、[verify-settings-v28-dragged.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v28-dragged.png)、[verify-settings-v28-toggles.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v28-toggles.png)（水平拖动实测切换 `贴顶刘海 -> 悬浮胶囊`、`专辑轮廓 -> 同心声波`、`WASAPI 205%`；内存 `WorkingSet64` `15.6–33.3 MB`；`Alt+F4` 关闭 `"XzIsland 设置中心"` 后进程数归 `0`）。
+  - `cua-driver` 真机设置中心验证（水平拖动实测切换 `贴顶刘海 -> 悬浮胶囊`、`专辑轮廓 -> 同心声波`、`WASAPI 205%`；内存 `WorkingSet64` `15.6–33.3 MB`；`Alt+F4` 关闭 `"XzIsland 设置中心"` 后进程数归 `0`）。
   - *待物理屏幕确认项*：主岛因 `WDA_EXCLUDEFROMCAPTURE` 被截屏屏蔽，真机上的主岛胶囊上角/沉浸歌词视觉、QQ 音乐与网易云实际播放识别、滚轮缩放与右键/中键交互手感及托盘退出实机联动关闭需由用户在物理桌面确认。
 
 ## v2.8 Batch 1（feat/core）
@@ -82,12 +82,12 @@
      - **iOS 27 液态玻璃重设与高对比度打磨**：大幅优化深邃液态与澄澈浅色双色板（调高外框/主面板光学穿透对比并保证深色背景上方浅色冰晶白磨砂与字色的高可辨识度），支持顶部高亮折射边与内散焦描边。
      - **现代 `5px` 胶囊悬浮滚动条 & v2.7 控件/双形态预览**：`view_content` 启用无轨道边框的 `5px` 细长圆角胶囊滚动条；新增默认显示形态（`贴顶刘海 | 悬浮胶囊`）、媒体视觉特效（`专辑轮廓光 | 极光波浪 | 极简纯净`）与 `WASAPI` 律动强度（`0%–300%`）控件，并将 `PreviewStageQuad` 同步升级为双形态与极简 `2×2` 线性预览。
 
-- **v2.7 全仓实测验证记录（最终代码态，`d:\Project\XzWinTools`）**：
+- **v2.7 全仓实测验证记录（最终代码态）**：
   - `cargo --offline fmt --check` 与 `cargo clippy --offline --workspace --all-targets -- -D warnings`：退出码 `0`（0 警告）
   - `cargo test --offline --workspace`：**71 passed, 0 failed, 1 ignored**（`xz-bridges` 16、`xz-core` 26、`xz-plugins` 2、`xz-render` 24 + 1 ignored、`xz-settings` 3、`xz-app` 0）
   - 宿主机 `xz-render` DirectComposition 实机呈现回归：`composition_window_presents_handles_clicks_and_returns_to_idle` 通过（`Notch dormant: 0.781% / 0.024%`、`Capsule dormant: 0.000%` 逻辑核）
   - Release 单文件与 CLI 冒烟：`target\release\xz-island.exe` 体积 **`12,329,472 bytes` (`11.76 MB`)**，`--check-config`（`XzIsland Native config OK | fps=Auto | plugins=0`）与 `--print-prompt mcp` 退出码均为 `0`
-  - 真机截图与内存（`cua-driver` · `wgpu GPU`）：实机检验 [verify-desktop-v27-liquid-dark-real.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-desktop-v27-liquid-dark-real.png)、[verify-desktop-v27-liquid-light-v2.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-desktop-v27-liquid-light-v2.png)、[verify-settings-v27-capsule-expanded.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v27-capsule-expanded.png)、[verify-settings-v27-pureblack.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v27-pureblack.png) 与 [verify-settings-v27-obsidian.png](file:///C:/Users/zhuangzhongao/.gemini/antigravity/brain/aebbfa3d-36f9-4e6c-abb9-cf1c1e5f3d3e/verify-settings-v27-obsidian.png)；`WorkingSet64` 实测 **`19.81–37.5 MB`**（`< 100 MB` 预算）。
+  - 真机截图与内存（`cua-driver` · `wgpu GPU`）：实机检验深浅双色与纯黑设置中心画面，`WorkingSet64` 实测 **`19.81–37.5 MB`**（`< 100 MB` 预算）。
 
 ## v2.7 Batch 2A（feat/core）
 
@@ -127,7 +127,7 @@
      - `ThemeMode::LiquidGlass`（`liquid-glass`）：复用 3 秒亮度滞回在深色/浅色液态玻璃极性间自适应切换；采样阶段启用 `boost_vibrancy`（+25% 整数饱和度增强），Direct2D 叠加 `1.045×` 外缘透镜微折射、双层镜面高光倒角与 `.interactive()` 指针追光 `ID2D1RadialGradientBrush` 折射（待机 Dormant 仍保持 **0.000%** 休眠）；内部胶囊与磁贴启用 `liquid_capsule()` 立体玻璃叠玻璃绘制，双极性 WCAG 对比度均 ≥ 4.5:1。
      - 开放 `glass_refraction`（默认 `75%`）与 `glass_specular_glint`（默认开启），并在系统托盘右键菜单同步加入快切项。
   2. **设置中心独立 iOS 27 液态玻璃皮肤（`xz-bridges`, `crates/xz-settings/{theme, widgets, window}.rs`）**：
-     - `SettingsUiTheme::LiquidGlass` 独立内置 **`LiquidGlassTone::{Dark, Light}`**（深邃液态 / 澄澈浅色）与设置窗通透度（`45%–92%`，默认 `68%`），与灵动岛主题完全解耦；`wgpu` 模式启用透明画布 + Win11 DWM Acrylic（`DWMWA_SYSTEMBACKDROP_TYPE = 3` + `Margins(-1)`），`tiny-skia` 模式回退高反差内景玻璃底板（详见 [DESIGN.md](file:///d:/Project/XzWinTools/docs/DESIGN.md) 第 8 节）。
+     - `SettingsUiTheme::LiquidGlass` 独立内置 **`LiquidGlassTone::{Dark, Light}`**（深邃液态 / 澄澈浅色）与设置窗通透度（`45%–92%`，默认 `68%`），与灵动岛主题完全解耦；`wgpu` 模式启用透明画布 + Win11 DWM Acrylic（`DWMWA_SYSTEMBACKDROP_TYPE = 3` + `Margins(-1)`），`tiny-skia` 模式回退高反差内景玻璃底板（详见 [DESIGN.md](DESIGN.md) 第 8 节）。
 
 - **v2.5 实测验证记录（`d:\Project\XzWinTools`）**：
   - `cargo --offline fmt --check` 与 `cargo clippy --offline --workspace --all-targets -- -D warnings`：退出码 `0`（零警告）
@@ -186,7 +186,7 @@
      - 统一三态宽度上限由 `760px` 放宽至 **`960px`**（默认 `560px`），新增 `PeekBarConfig` 支持 11 类微模块自由开关、排序与溢出优雅省略：`MiniMedia`、`Waveform`、`Microphone`、`Battery`（无电池台式机自动隐藏）、`Cpu`（% + GHz）、`Gpu`（% + VRAM G）、`Memory`（% + used G）、`Network`（↑↓ B/s–MB/s）、`DiskIo`（R/W）、`Clock`、`PluginRings`。
      - `xz-bridges/src/system.rs` 与 `system/pdh.rs` 纯 Rust 离线集成 `sysinfo`、DXGI 显存、动态 `pdh.dll`（GPU 引擎占用 + 磁盘读写）与 CoreAudio 麦克风检测，并在 Dormant 待机态跳过重度采集维持 `0.000%` 功耗。
   3. **第二层 iOS 26/27 Liquid Glass 多彩极简矢量重构（`crates/xz-render/src/{panel_icons.rs, renderer.rs, dcomp.rs}`）**：
-     - 遵循 `ui-ux-pro-max`、`frontend-ui-engineering` 与 Stitch 生成稿（[stitch-v23-island.png](file:///d:/Project/XzWinTools/docs/design-refs/stitch-v23-island.png) / `docs/DESIGN.md` 第 6 章）：顶栏 5 导航 + 右侧固定/设置全面改用预烘焙纯矢量彩色图标与语义发光高亮胶囊，悬停时浮现极简暗玻璃中文微气泡提示；`2×2` 控制磁贴改用居中大号彩色图标 + 状态指示；二级「系统」页与主页时钟卡同步升级硬件圆环视觉（亮/暗对比均经单元测试验证 >= 4.5:1）。
+     - 遵循 `ui-ux-pro-max`、`frontend-ui-engineering` 与 Stitch 生成稿（[stitch-v23-island.png](design-refs/stitch-v23-island.png) / `docs/DESIGN.md` 第 6 章）：顶栏 5 导航 + 右侧固定/设置全面改用预烘焙纯矢量彩色图标与语义发光高亮胶囊，悬停时浮现极简暗玻璃中文微气泡提示；`2×2` 控制磁贴改用居中大号彩色图标 + 状态指示；二级「系统」页与主页时钟卡同步升级硬件圆环视觉（亮/暗对比均经单元测试验证 >= 4.5:1）。
   4. **取消「布局」按键，改为双层仿 iOS 360ms 长按浮起拖动（`crates/xz-render/src/window.rs`）**：
      - 移除 `Action::Layout` 与旧 `edit_layout`；为第一层微模块（`Slot::Peek`）与第二层主页三栏/`2×2` 磁贴（`Slot::Column` / `Slot::Tile`）实现统一 `PressTracker`：360ms 内短按维持原点击逻辑不误触；长按 360ms 蓄力后浮起放大（`1.045×` + 阴影 + 速度微倾斜），拖移越过同类邻位中线时实时换序，其余组件由独立 240Hz `SpringChannel` 丝滑让位，松手果冻落位并立即保存广播同步设置中心。
 
@@ -249,8 +249,8 @@
 
 ## 弹簧物理参数与关键 Gotchas
 
-- **设置中心弹簧调参入口**：[crates/xz-settings/src/ui/motion.rs](file:///d:/Project/XzWinTools/crates/xz-settings/src/ui/motion.rs)（可调 `PRESS_TACTILE`、`LIQUID_PILL`、`TOGGLE_JELLY`、`PAGE_SETTLE` 的 `damping` 与 `response`）。
-- **主灵动岛弹簧调参入口**：[crates/xz-core/src/state.rs](file:///d:/Project/XzWinTools/crates/xz-core/src/state.rs)。
+- **设置中心弹簧调参入口**：[crates/xz-settings/src/ui/motion.rs](crates/xz-settings/src/ui/motion.rs)（可调 `PRESS_TACTILE`、`LIQUID_PILL`、`TOGGLE_JELLY`、`PAGE_SETTLE` 的 `damping` 与 `response`）。
+- **主灵动岛弹簧调参入口**：[crates/xz-core/src/state.rs](crates/xz-core/src/state.rs)。
 - **新增渲染陷阱（`iced_tiny_skia 0.13.0`）**：禁止在设置中心使用 `Canvas` 与 `Svg`（`tiny-skia` 后端在滚动区或 >100% DPI 下会引发裁剪偏移与双重缩放），新增图形或指示器请统一继承 `renderer.fill_quad` 模式。
 
 ---

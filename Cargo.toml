@@ -14,7 +14,6 @@ version = "2.9.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/XiaozhuangXzsg/XzWinTools"
-homepage = "https://github.com/XiaozhuangXzsg/XzWinTools"
 description = "Pure Rust native Windows Dynamic Island and plugin platform"
 
 [workspace.dependencies]

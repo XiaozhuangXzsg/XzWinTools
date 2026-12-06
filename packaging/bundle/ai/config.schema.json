@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "XzIsland Native Config (data/config.toml)",
+  "description": "对应 <app_root>/data/config.toml，由 crates/xz-core/src/config.rs 管理",
+  "type": "object",
+  "properties": {
+    "general": {
+      "type": "object",
+      "properties": {
+        "launch_on_startup": { "type": "boolean" },
+        "island_visible": { "type": "boolean" },
+        "language": { "type": "string" }
+      }
+    },
+    "personalization": {
+      "type": "object",
+      "properties": {
+        "island_style": { "type": "string", "enum": ["notch", "capsule"] },
+        "theme_mode": {
+          "type": "string",
+          "enum": ["auto", "pure-black", "pure-black-glass", "dark", "light", "liquid-glass"]
+        },
+        "settings_ui_theme": {
+          "type": "string",
+          "enum": ["obsidian-glass", "fluent-mica", "liquid-glass", "pure-black", "frosted-split"]
+        },
+        "font_preset": {
+          "type": "string",
+          "enum": ["modern-mix", "noto-sans", "system-classic", "custom"]
+        },
+        "custom_font_family": { "type": "string" },
+        "peek_pinned": { "type": "boolean" },
+        "smart_immersive_lyrics": { "type": "boolean" },
+        "wheel_resize_island": { "type": "boolean" },
+        "enable_online_lyrics": { "type": "boolean" }
+      }
+    },
+    "toolbox": {
+      "type": "object",
+      "description": "v2.9 工作台与无感增强独立开关",
+      "properties": {
+        "enable_workbench_tab": { "type": "boolean" },
+        "enable_pomodoro": { "type": "boolean" },
+        "pomodoro_default_minutes": { "type": "integer", "minimum": 1, "maximum": 120 },
+        "enable_file_shelf": { "type": "boolean" },
+        "enable_scratchpad": { "type": "boolean" },
+        "enable_transient_hud": { "type": "boolean" },
+        "enable_privacy_dots": { "type": "boolean" },
+        "enable_otp_detect": { "type": "boolean" },
+        "enable_bluetooth_battery": { "type": "boolean" }
+      }
+    },
+    "performance": {
+      "type": "object",
+      "properties": {
+        "fps_mode": { "description": "{ \"mode\": \"auto\" } 或 { \"mode\": \"manual\", \"fps\": 120 }" },
+        "idle_zero_fps": { "type": "boolean" },
+        "throttle_on_battery": { "type": "boolean" },
+        "show_perf_overlay": { "type": "boolean" }
+      }
+    },
+    "display": {
+      "type": "object",
+      "properties": {
+        "monitor_strategy": { "type": "string", "enum": ["primary", "active-cursor"] },
+        "hide_in_fullscreen": { "type": "boolean" },
+        "click_through_when_dormant": { "type": "boolean" }
+      }
+    },
+    "plugins": {
+      "type": "object",
+      "properties": {
+        "disabled_plugin_ids": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

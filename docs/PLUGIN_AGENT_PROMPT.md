@@ -2,7 +2,7 @@
 
 把下方对应模板整段复制给任意 AI Agent（Antigravity / Codex / Claude Code），只需把最后一行「我的需求」改成你想要的小功能，AI 就能直接为 XzIsland Native 生成可热加载的插件目录。
 
-插件安装目录：`%APPDATA%\XzIsland\plugins\<你的插件目录名>\`
+插件安装目录：`<软件根目录>\plugins\<你的插件目录名>\`（已彻底脱离 C 盘 `%APPDATA%`，随安装目录自带）
 
 ---
 
@@ -10,7 +10,7 @@
 
 ```text
 请为我的 Windows 灵动岛软件 XzIsland Native 开发一个零编译 TOML 插件，并直接写入：
-`%APPDATA%\XzIsland\plugins\<plugin-slug>\manifest.toml`
+`<软件根目录>\plugins\<plugin-slug>\manifest.toml`
 
 插件规范要求：
 1. manifest.toml 必须包含以下合法字段：
@@ -53,7 +53,7 @@
 
 ```text
 请为我的 Windows 灵动岛软件 XzIsland Native 配置一个 MCP 桥接插件，直接生成：
-`%APPDATA%\XzIsland\plugins\<mcp-slug>\manifest.toml`
+`<软件根目录>\plugins\<mcp-slug>\manifest.toml`
 
 规范要求：
 1. manifest.toml 基础字段：
@@ -94,7 +94,7 @@
 
 ```text
 请为我的 Windows 灵动岛软件 XzIsland Native 编写一个 WASM 沙箱插件，输出目录：
-`%APPDATA%\XzIsland\plugins\<wasm-slug>\`
+`<软件根目录>\plugins\<wasm-slug>\`
 
 项目结构：
 1. `manifest.toml`：

@@ -1,11 +1,11 @@
-param(
-    [string]$CoreWorktreePath = "D:\Project\XzWinTools-core"
+﻿param(
+    [string]$CoreWorktreePath = "..\XzWinTools-core"
 )
 
 $ErrorActionPreference = "Stop"
 
 if (-not (Test-Path ".git")) {
-    Write-Error "请在 d:\Project\XzWinTools 仓库根目录运行此脚本。"
+    Write-Error "请在仓库根目录运行此脚本。"
 }
 
 $hasCommit = git rev-parse --verify HEAD 2>$null

@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.9.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows Installer + Portable Zip
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version & tag
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event.inputs.tag }}") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v')
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch "(?m)^version\s*=\s*`"$([regex]::Escape($ver))`"") {
+            Write-Error "Cargo.toml version does not match tag $tag (expected $ver)"
+            exit 1
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Verify quality gates
+        run: |
+          cargo fmt --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build installer (.exe), portable archive (.zip) & SHA256SUMS
+        shell: pwsh
+        run: |
+          .\scripts\build-release.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Extract release notes from CHANGELOG.md
+        id: notes
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $raw = Get-Content -Raw CHANGELOG.md -Encoding UTF8
+          $pattern = "(?ms)^## \[$([regex]::Escape($ver))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
+          $m = [regex]::Match($raw, $pattern)
+          $body = if ($m.Success) { $m.Groups[1].Value.Trim() } else { "Release $ver`n`n详见仓库 [CHANGELOG.md](CHANGELOG.md)。" }
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          Set-Content -Path $notesFile -Value $body -Encoding UTF8
+          "path=$notesFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: XzIsland Native ${{ steps.meta.outputs.tag }}
+          body_path: ${{ steps.notes.outputs.path }}
+          files: |
+            dist/XzIsland-Setup-v${{ steps.meta.outputs.version }}-x64.exe
+            dist/XzIsland-Portable-v${{ steps.meta.outputs.version }}-x64.zip
+            dist/SHA256SUMS.txt
+          draft: false
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}

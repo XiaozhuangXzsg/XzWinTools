@@ -1,0 +1,18 @@
+---
+description: XzIsland Native (XzWinTools) 纯 Rust Windows 灵动岛与插件平台开发规范
+globs:
+  - "**/*"
+alwaysApply: true
+---
+
+# XzIsland Native Cursor Rules
+
+请先阅读仓库根目录 `AGENTS.md` 与 `docs/AI_ONBOARDING.md` 获取完整上下文，并严格遵守以下红线：
+
+1. **零 Web / Node 依赖**：纯 Rust 原生实现（Win32 + DirectComposition + Direct2D/DirectWrite + `iced`/wgpu），禁止引入 WebView2 / Electron / Node。
+2. **自包含目录结构**：运行期数据放在程序目录下的 `data/`（`config.toml`、`shelf.toml`、`notes.toml`、`lyrics/`），插件统一放在独立 `plugins/`，AI 引导放在 `ai/`，不再依赖 `%APPDATA%\XzIsland`。支持 `XZISLAND_HOME` 与 `XZISLAND_PLUGINS_DIR` 覆盖。
+3. **字体防方框（Tofu）**：
+   - `crates/xz-settings`（`iced`）：禁止向 `iced` 传递 CFF2 可变字体（如 `NotoSansSC-VF.ttf`），需使用静态 `Microsoft YaHei UI` / `DengXian`；
+   - `crates/xz-render`（DirectWrite）：Win11 现代黑体族名必须写 `"Segoe UI Variable Text"` 并搭配 `IDWriteFactory2` 混排回退链。
+4. **审美与材质红线**：禁用 `Inter`、通用衬线体、紫粉霓虹渐变、UI Emoji；`#000000` 仅限 `PureBlack` / `PureBlackGlass` 主题。
+5. **验收命令**：每次提交前在 Windows PowerShell 运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`。

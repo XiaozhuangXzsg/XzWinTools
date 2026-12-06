@@ -514,10 +514,18 @@ fn clamp_or_default(value: f32, min: f32, max: f32, default: f32) -> f32 {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct PluginsConfig {
     pub disabled_plugin_ids: Vec<String>,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            disabled_plugin_ids: vec!["com.example.status_card".to_string()],
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]

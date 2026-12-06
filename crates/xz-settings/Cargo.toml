@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 iced.workspace = true
 image.workspace = true
+serde_json.workspace = true
 tray-icon.workspace = true
 xz-bridges = { path = "../xz-bridges" }
 xz-core = { path = "../xz-core" }

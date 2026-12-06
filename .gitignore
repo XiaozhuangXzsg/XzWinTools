@@ -4,6 +4,10 @@
 *.pdb
 node_modules/
 
+# Release & Packaging Artifacts
+/dist/
+/packaging/output/
+
 # Logs & OS
 *.log
 .DS_Store

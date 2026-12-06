@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::{sync::mpsc, time::Instant};
 
 use iced::{
     alignment::Vertical,
@@ -15,13 +15,15 @@ use xz_bridges::{
         apply_settings_window_backdrop_kind, broadcast_reload_config, enumerate_gpu_adapters,
         get_autostart, set_autostart, trim_working_set, GpuAdapterInfo, SettingsBackdropKind,
     },
+    updater::{check_github_release, ReleaseInfo},
 };
 use xz_core::{
-    config_path, load_config, load_notes, plugins_dir, save_config, save_notes, unix_time_ms,
-    AppConfig, FontPreset, FpsMode, GpuPreference, HomeLayoutConfig, HomeModuleKind, IslandStyle,
-    LiquidGlassTone, MediaVisualEffect, MonitorStrategy, NotchState, PeekBarConfig, PeekModuleKind,
+    ai_dir, app_data_dir, app_root_dir, config_path, load_config, load_notes, plugins_dir,
+    save_config, save_notes, unix_time_ms, validate_public_https_url, AppConfig, FontPreset,
+    FpsMode, GpuPreference, HomeLayoutConfig, HomeModuleKind, IslandStyle, LiquidGlassTone,
+    MediaVisualEffect, MonitorStrategy, NotchState, PeekBarConfig, PeekModuleKind,
     PluginCardSnapshot, QuickNote, QuickTileKind, SettingsRendererMode, SettingsUiTheme, ThemeMode,
-    MANUAL_FPS_PRESETS, NOTES_LIMIT,
+    GITHUB_RELEASES_URL, GITHUB_REPO, MANUAL_FPS_PRESETS, NOTES_LIMIT,
 };
 use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
 
@@ -174,6 +176,11 @@ pub enum Message {
     OpenPluginsFolder,
     SelectPromptKind(AgentPromptKind),
     CopyAgentPrompt,
+    // About & Release Updater
+    CheckForUpdates,
+    OpenAiFolder,
+    CopyAiContext,
+    OpenPublicUrl(String),
     // Display & Anti-disturb
     SetMonitorStrategy(MonitorStrategy),
     ToggleHideFullscreen(bool),
@@ -182,6 +189,15 @@ pub enum Message {
     HoverTriggerWidthChanged(f32),
     BrowserDwellChanged(u32),
     MaxTriggerSpeedChanged(f32),
+}
+
+#[derive(Clone, Debug)]
+enum UpdateCheckState {
+    Idle,
+    Checking,
+    UpToDate(ReleaseInfo),
+    Available(ReleaseInfo),
+    Error(String),
 }
 
 struct SettingsApp {
@@ -213,6 +229,8 @@ struct SettingsApp {
     renderer_seg_pos: crate::ui::motion::SpringValue,
     notes: Vec<QuickNote>,
     note_draft: String,
+    update_state: UpdateCheckState,
+    update_rx: Option<mpsc::Receiver<Result<ReleaseInfo, String>>>,
 }
 
 impl SettingsApp {
@@ -293,6 +311,8 @@ impl SettingsApp {
             renderer_seg_pos: crate::ui::motion::SpringValue::settled(renderer_idx),
             notes,
             note_draft: String::new(),
+            update_state: UpdateCheckState::Idle,
+            update_rx: None,
         };
         app.sync_all_toggles();
         (app, Task::none())
@@ -466,7 +486,8 @@ impl SettingsApp {
             || self.liquid_tone_seg.is_moving()
             || self.island_style_seg.is_moving()
             || self.media_fx_seg.is_moving()
-            || self.font_preset_seg.is_moving();
+            || self.font_preset_seg.is_moving()
+            || self.update_rx.is_some();
         if animating {
             iced::window::frames().map(Message::Tick)
         } else {
@@ -537,6 +558,24 @@ impl SettingsApp {
                         trim_working_set();
                     }
                     self.memory_mb = xz_bridges::system::current_process_memory_mb();
+                }
+                if let Some(rx) = &self.update_rx {
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            self.update_rx = None;
+                            self.update_state = match res {
+                                Ok(info) if info.has_update => UpdateCheckState::Available(info),
+                                Ok(info) => UpdateCheckState::UpToDate(info),
+                                Err(err) => UpdateCheckState::Error(err),
+                            };
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.update_rx = None;
+                            self.update_state =
+                                UpdateCheckState::Error("更新检查后台通道意外中断".into());
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
                 }
             }
             Message::SelectTab(tab) => {
@@ -962,6 +1001,75 @@ impl SettingsApp {
                     }
                 }
             }
+            Message::CheckForUpdates => {
+                if self.update_rx.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    self.update_rx = Some(rx);
+                    self.update_state = UpdateCheckState::Checking;
+                    std::thread::spawn(move || {
+                        let res = check_github_release(env!("CARGO_PKG_VERSION"), GITHUB_REPO);
+                        let _ = tx.send(res);
+                    });
+                }
+            }
+            Message::OpenAiFolder => {
+                let target = if ai_dir().exists() {
+                    ai_dir()
+                } else {
+                    app_root_dir()
+                };
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(target)
+                    .spawn();
+            }
+            Message::CopyAiContext => {
+                let payload = serde_json::json!({
+                    "name": "XzIsland Native",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "repository": GITHUB_REPO,
+                    "releases_url": GITHUB_RELEASES_URL,
+                    "paths": {
+                        "app_root": app_root_dir(),
+                        "plugins_dir": plugins_dir(),
+                        "data_dir": app_data_dir(),
+                        "ai_dir": ai_dir(),
+                        "config_path": config_path(),
+                    },
+                    "plugins": self.plugins.iter().map(|p| {
+                        serde_json::json!({
+                            "id": p.manifest.id,
+                            "name": p.manifest.name,
+                            "kind": p.manifest.kind,
+                            "enabled": p.enabled,
+                        })
+                    }).collect::<Vec<_>>(),
+                    "quickstart": "Run `xz-island.exe --ai-context` or read `<app_root>/ai/AI_QUICKSTART.md`",
+                });
+                let text_out =
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+                match write_clipboard_text(text_out) {
+                    Ok(()) => {
+                        self.status_banner = Some((
+                            "已复制 JSON 格式 AI 上手上下文到剪贴板，可直接粘贴给任意 AI Agent"
+                                .into(),
+                            true,
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_banner = Some((format!("写入剪贴板失败: {e}"), false));
+                    }
+                }
+            }
+            Message::OpenPublicUrl(raw_url) => match validate_public_https_url(&raw_url) {
+                Ok(safe_url) => {
+                    let _ = std::process::Command::new("rundll32.exe")
+                        .args(["url.dll,FileProtocolHandler", &safe_url])
+                        .spawn();
+                }
+                Err(err) => {
+                    self.status_banner = Some((format!("已拦截不安全外链: {err}"), false));
+                }
+            },
             Message::SetMonitorStrategy(strategy) => {
                 self.config.display.monitor_strategy = strategy;
                 self.persist_and_broadcast();
@@ -1121,7 +1229,7 @@ impl SettingsApp {
                         .size(14.0)
                         .color(tokens.text_primary),
                     container(
-                        text("v2.9")
+                        text(concat!("v", env!("CARGO_PKG_VERSION")))
                             .size(10.0)
                             .line_height(text::LineHeight::Relative(1.0))
                             .color(tokens.accent_bright),
@@ -1906,7 +2014,7 @@ impl SettingsApp {
             heading(
                 tokens,
                 "个性化与外观",
-                "v2.9 无缝融腔声枢、去圆极简播控、现代混排字体、效率工作台与磨砂分体主题"
+                "v2.9.0 无缝融腔声枢、去圆极简播控、现代混排字体、效率工作台与磨砂分体主题"
             ),
             style_controls,
             preview_card,
@@ -2845,6 +2953,12 @@ impl SettingsApp {
                             self.prompt_kind == AgentPromptKind::WasmPlugin,
                             Message::SelectPromptKind(AgentPromptKind::WasmPlugin),
                         ),
+                        secondary_button(
+                            tokens,
+                            "源码维护",
+                            self.prompt_kind == AgentPromptKind::RepoMaintenance,
+                            Message::SelectPromptKind(AgentPromptKind::RepoMaintenance),
+                        ),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -3019,11 +3133,94 @@ impl SettingsApp {
             .into()
         };
 
+        let is_checking = matches!(self.update_state, UpdateCheckState::Checking);
+        let update_detail: Element<'_, Message> = match &self.update_state {
+            UpdateCheckState::Idle => text(format!(
+                "当前版本 v{} · 开源仓库 {GITHUB_REPO}",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .size(12.0)
+            .color(tokens.text_muted)
+            .into(),
+            UpdateCheckState::Checking => text("正在连接 GitHub Releases 查询最新版本...")
+                .size(12.0)
+                .color(tokens.accent_bright)
+                .into(),
+            UpdateCheckState::UpToDate(info) => row![
+                text(format!("已是最新版本（{}）", info.tag_name))
+                    .size(12.0)
+                    .color(tokens.text_primary),
+                horizontal_space(),
+                secondary_button(
+                    tokens,
+                    "查看 Release",
+                    false,
+                    Message::OpenPublicUrl(info.html_url.clone()),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            UpdateCheckState::Available(info) => {
+                let download_url = info
+                    .installer_url
+                    .clone()
+                    .unwrap_or_else(|| info.html_url.clone());
+                let mut col = column![row![
+                    text(format!(
+                        "发现新版本 {}（当前 v{}）",
+                        info.tag_name,
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .size(12.5)
+                    .color(tokens.accent_bright),
+                    horizontal_space(),
+                    primary_button(
+                        tokens,
+                        "下载新版安装包",
+                        Message::OpenPublicUrl(download_url),
+                    ),
+                    secondary_button(
+                        tokens,
+                        "Release 详情",
+                        false,
+                        Message::OpenPublicUrl(info.html_url.clone()),
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)]
+                .spacing(6);
+                if !info.body_excerpt.trim().is_empty() {
+                    col = col.push(
+                        text(info.body_excerpt.clone())
+                            .size(11.5)
+                            .color(tokens.text_secondary),
+                    );
+                }
+                col.into()
+            }
+            UpdateCheckState::Error(err) => row![
+                text(err.clone())
+                    .size(12.0)
+                    .color(Color::from_rgb(0.95, 0.58, 0.56)),
+                horizontal_space(),
+                secondary_button(
+                    tokens,
+                    "打开 Releases 页面",
+                    false,
+                    Message::OpenPublicUrl(GITHUB_RELEASES_URL.to_string()),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+        };
+
         column![
             heading(
                 tokens,
                 "关于 XzIsland Native",
-                "100% 纯 Rust 原生 Windows 灵动岛与插件扩展平台"
+                "100% 纯 Rust 原生 Windows 灵动岛与开放插件扩展平台（MIT 开源）"
             ),
             card_box(
                 tokens,
@@ -3041,11 +3238,23 @@ impl SettingsApp {
                     ),
                     grouped_well(
                         tokens,
-                        kv_row("配置文件路径", config_path().display().to_string())
+                        kv_row("软件安装根目录", app_root_dir().display().to_string())
                     ),
                     grouped_well(
                         tokens,
-                        kv_row("外部插件目录", plugins_dir().display().to_string())
+                        kv_row("独立插件目录", plugins_dir().display().to_string())
+                    ),
+                    grouped_well(
+                        tokens,
+                        kv_row("本地数据目录", app_data_dir().display().to_string())
+                    ),
+                    grouped_well(
+                        tokens,
+                        kv_row("AI 上手引导目录", ai_dir().display().to_string())
+                    ),
+                    grouped_well(
+                        tokens,
+                        kv_row("配置文件路径", config_path().display().to_string())
                     ),
                     grouped_well(
                         tokens,
@@ -3056,6 +3265,55 @@ impl SettingsApp {
                     ),
                 ]
                 .spacing(8)
+                .into(),
+            ),
+            card_box(
+                tokens,
+                false,
+                column![
+                    row![
+                        column![
+                            text("版本更新与开放 AI 协同")
+                                .size(14.0)
+                                .color(tokens.text_primary),
+                            text(
+                                "手动查询 GitHub Releases 更新，或快速提取内置 AI 引导与工程上下文"
+                            )
+                            .size(11.5)
+                            .color(tokens.text_muted),
+                        ]
+                        .spacing(3),
+                        horizontal_space(),
+                    ],
+                    row![
+                        primary_button(
+                            tokens,
+                            if is_checking {
+                                "检查中..."
+                            } else {
+                                "检查 GitHub 更新"
+                            },
+                            Message::CheckForUpdates,
+                        ),
+                        secondary_button(tokens, "打开 AI 引导目录", false, Message::OpenAiFolder,),
+                        secondary_button(
+                            tokens,
+                            "复制 AI 上手上下文",
+                            false,
+                            Message::CopyAiContext,
+                        ),
+                        secondary_button(
+                            tokens,
+                            "打开 GitHub 仓库",
+                            false,
+                            Message::OpenPublicUrl(format!("https://github.com/{GITHUB_REPO}")),
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    grouped_well(tokens, update_detail),
+                ]
+                .spacing(10)
                 .into(),
             ),
         ]
