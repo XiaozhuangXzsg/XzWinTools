@@ -44,7 +44,19 @@
       "title": "XzIsland — Temp & DNS Cleaner Showcase",
       "name": "projects/16362539813304980644/screens/c4dc8417bf4f4e128ec7f62a2a8dbc76",
       "localRef": "docs/design-refs/stitch-v30-cleaner-widget.png"
+    },
+    {
+      "id": "a16e0878c8cd47b5920289853ff5eb50",
+      "title": "XzClean v3.1.0 — Liquid Glass Showcase",
+      "name": "projects/16362539813304980644/screens/a16e0878c8cd47b5920289853ff5eb50",
+      "localRef": "docs/design-refs/stitch-v31-xzclean.png"
+    },
+    {
+      "id": "c04992f26e8f4260961e676734ee7140",
+      "title": "XzIsland Native v3.1.0 — iOS Edit Mode & Adaptive Modular Dynamic Island",
+      "name": "projects/16362539813304980644/screens/c04992f26e8f4260961e676734ee7140",
+      "localRef": "docs/design-refs/stitch-v31-island-edit.png"
     }
   ],
-  "status": "native-v3.0-generated"
+  "status": "native-v3.1-generated"
 }

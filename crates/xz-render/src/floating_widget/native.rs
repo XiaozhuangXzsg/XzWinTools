@@ -10,10 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::{w, Error, Result, HRESULT, PCWSTR},
+    core::{w, Error, Result, PCWSTR},
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::{Dwm::*, Gdi::*},
+        Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
@@ -51,19 +51,6 @@ const RESIZE_CORNER: f32 = 18.;
 const COMPACT: (f32, f32) = (188., 44.);
 const HEADER: f32 = 42.;
 const ROW: f32 = 25.;
-
-#[repr(C)]
-struct Margins {
-    left: i32,
-    right: i32,
-    top: i32,
-    bottom: i32,
-}
-
-#[link(name = "dwmapi")]
-extern "system" {
-    fn DwmExtendFrameIntoClientArea(hwnd: HWND, margins: *const Margins) -> HRESULT;
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
@@ -180,7 +167,7 @@ impl Window {
             .clone()?;
         EVENTS.with_borrow_mut(Vec::clear);
         RESIZE_CURSOR.set(false);
-        let mut style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let mut style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
         if pinned {
             style |= WS_EX_TOPMOST;
         }
@@ -201,46 +188,6 @@ impl Window {
                 None,
             )
             .map(Self)
-        }
-    }
-
-    fn backdrop(&self, theme: WidgetTheme) -> bool {
-        let set = |attribute, value: i32| unsafe {
-            DwmSetWindowAttribute(
-                self.0,
-                attribute,
-                (&value as *const i32).cast(),
-                size_of::<i32>() as u32,
-            )
-        };
-        let _ = set(
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            i32::from(theme != WidgetTheme::LiquidGlassLight),
-        );
-        let _ = set(DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE as i32);
-        let _ = set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
-        set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW.0).is_ok()
-            && unsafe {
-                DwmExtendFrameIntoClientArea(
-                    self.0,
-                    &Margins {
-                        left: -1,
-                        right: -1,
-                        top: -1,
-                        bottom: -1,
-                    },
-                )
-            }
-            .is_ok()
-    }
-
-    fn shape(&self, size: (i32, i32), diameter: i32) {
-        unsafe {
-            let region = CreateRoundRectRgn(0, 0, size.0 + 1, size.1 + 1, diameter, diameter);
-            // The system owns the region only after successful installation.
-            if !region.is_invalid() && SetWindowRgn(self.0, region, false) == 0 {
-                let _ = DeleteObject(region);
-            }
         }
     }
 }
@@ -360,7 +307,6 @@ struct Widget {
     position: POINT,
     idle_anchor: POINT,
     physical_size: (i32, i32),
-    corner_diameter: i32,
     morph: SpringChannel,
     expand_spring: SpringChannel,
     idle_width: SpringChannel,
@@ -369,7 +315,6 @@ struct Widget {
     hover: SpringChannel,
     theme_blend: SpringChannel,
     previous_colors: ThemeColors,
-    acrylic: bool,
     dirty: bool,
     tracking: bool,
     resize_hover: bool,
@@ -423,7 +368,6 @@ impl Widget {
             plugin.manifest.name, plugin.manifest.id
         );
         let window = Window::new(&title, position, physical_size, config.always_on_top)?;
-        let acrylic = window.backdrop(config.theme);
         let previous_colors = ThemeColors::for_widget(config.theme, is_cleaner);
         // Opening settles on the saved shape without moving the saved anchor.
         let mut morph = SpringChannel::new(if config.collapsed { -0.12 } else { 0.73 });
@@ -440,7 +384,6 @@ impl Widget {
             position,
             idle_anchor: position,
             physical_size,
-            corner_diameter: 0,
             morph,
             expand_spring: SpringChannel::new(0.),
             idle_width: SpringChannel::new(size.0),
@@ -449,7 +392,6 @@ impl Widget {
             hover: SpringChannel::new(0.),
             theme_blend: SpringChannel::new(1.),
             previous_colors,
-            acrylic,
             dirty: true,
             tracking: false,
             resize_hover: false,
@@ -568,7 +510,6 @@ impl Widget {
         } else {
             (20. - 3. * t.clamp(0., 1.)).min(size.1 as f32 / (2. * sc))
         };
-        let diameter = (2. * radius * sc).round() as i32;
         let mut position = self.position;
         if is_cleaner {
             let idle_px = pixels(idle, self.dpi);
@@ -592,10 +533,7 @@ impl Widget {
             }
         }
         position = fit(position, work, size, 0);
-        if position != self.position
-            || size != self.physical_size
-            || diameter != self.corner_diameter
-        {
+        if position != self.position || size != self.physical_size {
             unsafe {
                 SetWindowPos(
                     self.window.0,
@@ -609,8 +547,6 @@ impl Widget {
             }
             self.position = position;
             self.physical_size = size;
-            self.corner_diameter = diameter;
-            self.window.shape(size, diameter);
         }
         Ok((size.0 as f32 / sc, size.1 as f32 / sc, radius))
     }
@@ -872,7 +808,6 @@ impl Widget {
             self.config.theme = theme;
             self.theme_blend = SpringChannel::new(0.);
             self.theme_blend.target = 1.;
-            self.acrylic = self.window.backdrop(theme);
             self.save();
         }
     }
@@ -1122,7 +1057,6 @@ impl Widget {
                         };
                     }
                 }
-                self.corner_diameter = 0;
                 self.init_graphics()?;
                 self.dirty = true;
             }
@@ -1137,7 +1071,6 @@ impl Widget {
                         0,
                     );
                 }
-                self.corner_diameter = 0;
                 self.dirty = true;
             }
             Event::Close => return Ok(false),
@@ -1254,7 +1187,6 @@ struct MenuPopup {
     bounds: Rect,
     entries: [Hit; 9],
     dpi: u32,
-    acrylic: bool,
     deep_enabled: bool,
     hovered: Option<Action>,
 }
@@ -1287,7 +1219,7 @@ impl MenuPopup {
         let (position, size) = menu_placement(cursor, work, dpi);
         let window = Window(unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
                 MENU_CLASS,
                 w!("XzClean"),
                 WS_POPUP,
@@ -1301,8 +1233,6 @@ impl MenuPopup {
                 None,
             )?
         });
-        let acrylic = window.backdrop(WidgetTheme::ObsidianMinimal);
-        window.shape(size, (2. * MENU_RADIUS * scale(dpi)).round() as i32);
         let graphics = Graphics::new(
             window.0,
             size.0 as u32,
@@ -1321,7 +1251,6 @@ impl MenuPopup {
             bounds: Rect::xywh(0., 0., width, height),
             entries: menu_entries(width, height),
             dpi,
-            acrylic,
             deep_enabled,
             hovered: None,
         };
@@ -1350,7 +1279,6 @@ impl MenuPopup {
             &self.entries,
             config,
             self.hovered,
-            self.acrylic,
             self.deep_enabled,
         )
     }

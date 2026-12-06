@@ -32,7 +32,25 @@
         "peek_pinned": { "type": "boolean" },
         "smart_immersive_lyrics": { "type": "boolean" },
         "wheel_resize_island": { "type": "boolean" },
-        "enable_online_lyrics": { "type": "boolean" }
+        "enable_online_lyrics": { "type": "boolean" },
+        "clock": {
+          "type": "object",
+          "description": "v3.1.0 多时区与格式配置",
+          "properties": {
+            "timezone": { "type": "object" },
+            "use_24h": { "type": "boolean" },
+            "show_seconds": { "type": "boolean" },
+            "show_tz_tag": { "type": "boolean" }
+          }
+        },
+        "peek_bar": {
+          "type": "object",
+          "description": "悬停胶囊微模块队列（支持 size_tier 与 width_weight）"
+        },
+        "home_layout": {
+          "type": "object",
+          "description": "展开大窗主页模块化排列与比例（支持动态增删、size_tier 与 width_weight）"
+        }
       }
     },
     "toolbox": {

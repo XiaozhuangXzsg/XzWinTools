@@ -2,7 +2,12 @@ use crate::{
     backdrop::{exclude_from_capture, BackdropFrame, BackdropWorker, LuminanceTracker, ScreenRect},
     dcomp::{Graphics, SHELL_FEATHER_MARGIN},
     geometry::{horizontal_edges, point_in_tilted_notch, Rect},
-    renderer::{self, center, Action, Frame, Hit, Slot, SlotVisual},
+    island_edit::{
+        adjust_divider_weights, DividerDrag, EditLayer, EditState, EditTarget, ResizeDrag,
+    },
+    renderer::{
+        self, center, home_modules_or_legacy, Action, EditFrame, Frame, Hit, Slot, SlotVisual,
+    },
     tray_popup::{self, Popup},
     NotchCallbacks, RenderWakeup, SharedPlugins,
 };
@@ -51,9 +56,9 @@ use xz_bridges::{
     AudioCommand, MediaCommand, SharedRuntime,
 };
 use xz_core::{
-    AppConfig, DisplayConfig, FrameBudget, FramePacer, HudKind, IslandStyle, MonitorStrategy,
-    NotchAnimator, NotchGeometry, NotchState, NotchTab, RuntimeSnapshot, ShelfItem, SpringChannel,
-    ThemeMode, WorkbenchView,
+    clamp_module_weight, AppConfig, ClockTimezone, DisplayConfig, FrameBudget, FramePacer, HudKind,
+    IslandStyle, MonitorStrategy, NotchAnimator, NotchGeometry, NotchState, NotchTab,
+    RuntimeSnapshot, ShelfItem, SpringChannel, ThemeMode, WorkbenchView,
 };
 
 #[cfg(not(test))]
@@ -899,6 +904,7 @@ struct Interaction {
     drop_target: Option<Slot>,
     hovered_tip: Option<(&'static str, Rect)>,
     press: [SpringChannel; 7],
+    edit: EditState,
 }
 
 struct TabScrub {
@@ -994,7 +1000,14 @@ fn swap_slots(
     let p = &mut s.config.personalization;
     match (from.0, to.0) {
         (Slot::Peek(a), Slot::Peek(b)) => p.peek_bar.items.swap(a, b),
-        (Slot::Column(a), Slot::Column(b)) => p.home_layout.columns.swap(a, b),
+        (Slot::Column(a), Slot::Column(b)) => {
+            if p.home_layout.modules.is_empty() {
+                p.home_layout.columns.swap(a, b);
+            } else if a < p.home_layout.modules.len() && b < p.home_layout.modules.len() {
+                p.home_layout.modules.swap(a, b);
+                sync_home_columns(&mut p.home_layout);
+            }
+        }
         (Slot::Tile(a), Slot::Tile(b)) => p.home_layout.quick_tiles.swap(a, b),
         _ => return,
     }
@@ -1091,6 +1104,15 @@ impl Interaction {
             drop_target: None,
             hovered_tip: None,
             press: std::array::from_fn(|_| SpringChannel::new(100.)),
+            edit: EditState::default(),
+        }
+    }
+
+    fn exit_edit_mode(&mut self, s: &mut RuntimeSnapshot) {
+        if self.edit.active {
+            self.edit = EditState::default();
+            persist_personalization(s);
+            self.hits.clear();
         }
     }
 
@@ -1135,6 +1157,21 @@ impl Interaction {
         let Some(slot) = tracker.slot.filter(|_| tracker.dragging) else {
             return false;
         };
+        match slot {
+            Slot::Peek(_) => {
+                if !self.edit.active {
+                    self.edit.active = true;
+                }
+                self.edit.layer = Some(EditLayer::Peek);
+            }
+            Slot::Column(_) => {
+                if !self.edit.active {
+                    self.edit.active = true;
+                }
+                self.edit.layer = Some(EditLayer::Home);
+            }
+            Slot::Tile(_) => {}
+        }
         let candidate = drop_slot(&self.hits, slot, tracker.pointer);
         let target = candidate.map(|(target, _, _)| target);
         let changed = self.drop_target != target;
@@ -1167,6 +1204,9 @@ impl Interaction {
         }
         if s.active_tab != tab && tab == NotchTab::Clipboard {
             self.clipboard_scroll = SpringChannel::new(0.);
+        }
+        if tab != NotchTab::Home && self.edit.layer == Some(EditLayer::Home) {
+            self.edit = EditState::default();
         }
         s.active_tab = tab;
         self.page = 0;
@@ -1309,9 +1349,14 @@ impl Interaction {
         if !inside {
             self.suppress_hover = false;
         }
-        if self.tracker.is_some() {
-            self.leave = None;
-            return s.state;
+        if self.tracker.is_some() || self.edit.active {
+            if outside_click && self.edit.active {
+                self.edit = EditState::default();
+                self.hits.clear();
+            } else {
+                self.leave = None;
+                return s.state;
+            }
         }
         if s.state == NotchState::Dormant {
             self.leave = None;
@@ -1415,7 +1460,40 @@ impl Interaction {
             Event::Cancel => self.finish_press(s),
             Event::Down(x, y, now) => {
                 let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
-                if s.state == NotchState::ExpandedPanel {
+                if self.edit.active {
+                    if let Some(hit) =
+                        self.hits.iter().rev().find(|hit| {
+                            is_edit_hit(&hit.action) && hit.rect.contains(local.0, local.1)
+                        })
+                    {
+                        match hit.action {
+                            Action::EditDivider(layer, left_config_index) => {
+                                let initial_weights = collect_layer_weights(s, layer);
+                                let left_slot =
+                                    active_slot_position(s, layer, left_config_index).unwrap_or(0);
+                                self.edit.divider_drag = Some(DividerDrag {
+                                    layer,
+                                    left_slot,
+                                    start_x: local.0,
+                                    initial_weights,
+                                });
+                            }
+                            Action::EditResizeEdge(target) => {
+                                let initial_width = module_weight(s, target);
+                                self.edit.resize_drag = Some(ResizeDrag {
+                                    target,
+                                    start_x: local.0,
+                                    initial_width,
+                                });
+                            }
+                            _ => {}
+                        }
+                        self.tracker =
+                            Some(PressTracker::new(None, local, (x + pos.x, y + pos.y), now));
+                        return Effect::None;
+                    }
+                }
+                if s.state == NotchState::ExpandedPanel && !self.edit.active {
                     self.surface_drag = self
                         .hits
                         .iter()
@@ -1496,6 +1574,32 @@ impl Interaction {
             Event::Move(x, y, now) | Event::Release(x, y, now) => {
                 let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
                 let released = matches!(event, Event::Release(..));
+                if let Some(drag) = self.edit.divider_drag.clone() {
+                    let delta_px = local.0 - drag.start_x;
+                    let total_px = (pos.width as f32 / pos.scale() - 40.).max(180.);
+                    let mut weights = drag.initial_weights.clone();
+                    adjust_divider_weights(&mut weights, drag.left_slot, delta_px, total_px);
+                    apply_layer_weights(s, drag.layer, &weights);
+                    self.hits.clear();
+                    if released {
+                        self.edit.divider_drag = None;
+                        self.finish_press(s);
+                        persist_personalization(s);
+                    }
+                    return Effect::None;
+                }
+                if let Some(drag) = self.edit.resize_drag {
+                    let next_w =
+                        clamp_module_weight(drag.initial_width + (local.0 - drag.start_x) / 140.);
+                    set_module_weight(s, drag.target, next_w);
+                    self.hits.clear();
+                    if released {
+                        self.edit.resize_drag = None;
+                        self.finish_press(s);
+                        persist_personalization(s);
+                    }
+                    return Effect::None;
+                }
                 if let Some(drag) = self.surface_drag {
                     if let Some(tracker) = &mut self.tracker {
                         tracker.moved(local, now);
@@ -1638,7 +1742,14 @@ impl Interaction {
             Event::RightClick(_, y)
                 if self.tracker.is_none() && s.state == NotchState::ExpandedPanel =>
             {
-                if y as f32 / pos.scale() <= 48. {
+                if self.edit.active {
+                    if self.edit.add_drawer_open || self.edit.settings_open {
+                        self.edit.add_drawer_open = false;
+                        self.edit.settings_open = false;
+                    } else {
+                        self.exit_edit_mode(s);
+                    }
+                } else if y as f32 / pos.scale() <= 48. {
                     self.collapse_to_peek(s);
                 } else if self.audio_pane {
                     self.audio_pane = false;
@@ -1657,6 +1768,16 @@ impl Interaction {
                     && content_for(s.state, s.config.personalization.island_style)
                         == NotchState::HoverPeek =>
             {
+                if self.edit.active {
+                    if self.edit.add_drawer_open || self.edit.settings_open {
+                        self.edit.add_drawer_open = false;
+                        self.edit.settings_open = false;
+                    } else {
+                        self.exit_edit_mode(s);
+                    }
+                    self.hits.clear();
+                    return Effect::None;
+                }
                 let current = self.immersive_music(s);
                 let m = &s.media;
                 if s.config.personalization.smart_immersive_lyrics
@@ -1728,6 +1849,37 @@ impl Interaction {
             }
             Event::Click(x, y) if s.state != NotchState::ExpandedPanel => {
                 let (lx, ly) = (x as f32 / pos.scale(), y as f32 / pos.scale());
+                if self.edit.active {
+                    if let Some(hit) = self
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|hit| is_edit_hit(&hit.action) && hit.rect.contains(lx, ly))
+                        .map(|h| &h.action)
+                        .cloned()
+                    {
+                        self.handle_edit_click(s, &hit);
+                        return Effect::None;
+                    }
+                    if let Some(Action::Slot(Slot::Peek(idx))) = self
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|hit| {
+                            matches!(hit.action, Action::Slot(Slot::Peek(_)))
+                                && hit.rect.contains(lx, ly)
+                        })
+                        .map(|h| &h.action)
+                    {
+                        self.edit.selected = Some(EditTarget::Peek(*idx));
+                        self.edit.settings_open = true;
+                        self.edit.add_drawer_open = false;
+                        self.hits.clear();
+                        return Effect::None;
+                    }
+                    self.exit_edit_mode(s);
+                    return Effect::None;
+                }
                 if let Some(hit) = self.hits.iter().find(|hit| {
                     matches!(
                         hit.action,
@@ -1751,6 +1903,46 @@ impl Interaction {
             }
             Event::Click(x, y) => {
                 let (x, y) = (x as f32 / pos.scale(), y as f32 / pos.scale());
+                if self.edit.active {
+                    if let Some(action) = self
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|hit| is_edit_hit(&hit.action) && hit.rect.contains(x, y))
+                        .map(|h| &h.action)
+                        .cloned()
+                    {
+                        self.handle_edit_click(s, &action);
+                        return Effect::None;
+                    }
+                    if let Some(Action::Slot(Slot::Column(idx))) = self
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|hit| {
+                            matches!(hit.action, Action::Slot(Slot::Column(_)))
+                                && hit.rect.contains(x, y)
+                        })
+                        .map(|h| &h.action)
+                    {
+                        self.edit.selected = Some(EditTarget::Home(*idx));
+                        self.edit.settings_open = true;
+                        self.edit.add_drawer_open = false;
+                        self.hits.clear();
+                        return Effect::None;
+                    }
+                    if let Some(tab) = self.hits.iter().find_map(|hit| match hit.action {
+                        Action::Tab(tab) if hit.rect.contains(x, y) => Some(tab),
+                        _ => None,
+                    }) {
+                        self.exit_edit_mode(s);
+                        self.select_tab(s, tab);
+                        self.hits.clear();
+                        return Effect::None;
+                    }
+                    self.exit_edit_mode(s);
+                    return Effect::None;
+                }
                 if let Some(hit) = self.hits.iter().find(|hit| {
                     !matches!(hit.action, Action::Slot(_) | Action::AudioList(_))
                         && hit.rect.contains(x, y)
@@ -1897,7 +2089,21 @@ impl Interaction {
                             self.hits.clear();
                         }
                         Action::CopyOtp(code) => return copy_otp(s, code),
-                        Action::PomodoroStartPause
+                        Action::EditDone
+                        | Action::EditOpenAdd
+                        | Action::EditAddPeek(_)
+                        | Action::EditAddHome(_)
+                        | Action::EditRemove(_)
+                        | Action::EditDivider(..)
+                        | Action::EditResizeEdge(_)
+                        | Action::EditSetTier(..)
+                        | Action::EditResetWeight(_)
+                        | Action::EditSetTimezone(..)
+                        | Action::EditStepTimezone(_)
+                        | Action::EditToggle24h
+                        | Action::EditToggleSeconds
+                        | Action::EditToggleTzTag
+                        | Action::PomodoroStartPause
                         | Action::PomodoroReset
                         | Action::PomodoroPreset(_)
                         | Action::ShelfOpen(_)
@@ -1996,6 +2202,316 @@ fn add_quick_note(s: &mut RuntimeSnapshot) {
     );
     notes.truncate(xz_core::NOTES_LIMIT);
     commit_notes(s, notes);
+}
+
+fn is_edit_hit(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::EditDone
+            | Action::EditOpenAdd
+            | Action::EditAddPeek(_)
+            | Action::EditAddHome(_)
+            | Action::EditRemove(_)
+            | Action::EditDivider(..)
+            | Action::EditResizeEdge(_)
+            | Action::EditSetTier(..)
+            | Action::EditResetWeight(_)
+            | Action::EditSetTimezone(..)
+            | Action::EditStepTimezone(_)
+            | Action::EditToggle24h
+            | Action::EditToggleSeconds
+            | Action::EditToggleTzTag
+    )
+}
+
+fn sync_home_columns(layout: &mut xz_core::HomeLayoutConfig) {
+    let enabled: Vec<_> = layout
+        .modules
+        .iter()
+        .filter(|item| item.enabled)
+        .take(3)
+        .map(|item| item.kind)
+        .collect();
+    for (dst, src) in layout.columns.iter_mut().zip(enabled) {
+        *dst = src;
+    }
+}
+
+fn persist_personalization(s: &RuntimeSnapshot) {
+    match xz_core::save_config(&s.config) {
+        Ok(()) => environment::broadcast_reload_config(),
+        Err(error) => eprintln!("XzIsland edit config save failed: {error}"),
+    }
+}
+
+fn ensure_home_modules_populated(s: &mut RuntimeSnapshot) {
+    if s.config.personalization.home_layout.modules.is_empty() {
+        s.config.personalization.home_layout.modules =
+            home_modules_or_legacy(&s.config.personalization.home_layout);
+    }
+}
+
+fn collect_layer_weights(s: &RuntimeSnapshot, layer: EditLayer) -> Vec<f32> {
+    let p = &s.config.personalization;
+    match layer {
+        EditLayer::Peek => p
+            .peek_bar
+            .items
+            .iter()
+            .filter(|item| item.enabled)
+            .map(|item| item.width_weight)
+            .collect(),
+        EditLayer::Home => home_modules_or_legacy(&p.home_layout)
+            .into_iter()
+            .filter(|item| item.enabled)
+            .map(|item| item.width_weight)
+            .collect(),
+    }
+}
+
+fn active_slot_position(
+    s: &RuntimeSnapshot,
+    layer: EditLayer,
+    config_index: usize,
+) -> Option<usize> {
+    let p = &s.config.personalization;
+    match layer {
+        EditLayer::Peek => p
+            .peek_bar
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.enabled)
+            .position(|(idx, _)| idx == config_index),
+        EditLayer::Home => home_modules_or_legacy(&p.home_layout)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, item)| item.enabled)
+            .position(|(idx, _)| idx == config_index),
+    }
+}
+
+fn apply_layer_weights(s: &mut RuntimeSnapshot, layer: EditLayer, weights: &[f32]) {
+    let mut cursor = weights.iter().copied();
+    match layer {
+        EditLayer::Peek => {
+            for item in &mut s.config.personalization.peek_bar.items {
+                if item.enabled {
+                    if let Some(w) = cursor.next() {
+                        item.width_weight = clamp_module_weight(w);
+                    }
+                }
+            }
+        }
+        EditLayer::Home => {
+            ensure_home_modules_populated(s);
+            for item in &mut s.config.personalization.home_layout.modules {
+                if item.enabled {
+                    if let Some(w) = cursor.next() {
+                        item.width_weight = clamp_module_weight(w);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn module_weight(s: &RuntimeSnapshot, target: EditTarget) -> f32 {
+    match target {
+        EditTarget::Peek(idx) => s
+            .config
+            .personalization
+            .peek_bar
+            .items
+            .get(idx)
+            .map_or(1.0, |item| item.width_weight),
+        EditTarget::Home(idx) => home_modules_or_legacy(&s.config.personalization.home_layout)
+            .get(idx)
+            .map_or(1.0, |item| item.width_weight),
+    }
+}
+
+fn set_module_weight(s: &mut RuntimeSnapshot, target: EditTarget, weight: f32) {
+    let weight = clamp_module_weight(weight);
+    match target {
+        EditTarget::Peek(idx) => {
+            if let Some(item) = s.config.personalization.peek_bar.items.get_mut(idx) {
+                item.width_weight = weight;
+            }
+        }
+        EditTarget::Home(idx) => {
+            ensure_home_modules_populated(s);
+            if let Some(item) = s.config.personalization.home_layout.modules.get_mut(idx) {
+                item.width_weight = weight;
+            }
+        }
+    }
+}
+
+impl Interaction {
+    fn handle_edit_click(&mut self, s: &mut RuntimeSnapshot, action: &Action) {
+        let mut persist = true;
+        match action {
+            Action::EditDone => {
+                self.exit_edit_mode(s);
+                return;
+            }
+            Action::EditOpenAdd => {
+                self.edit.add_drawer_open = !self.edit.add_drawer_open;
+                if self.edit.add_drawer_open {
+                    self.edit.settings_open = false;
+                }
+                persist = false;
+            }
+            Action::EditAddPeek(kind) => {
+                if let Some(item) = s
+                    .config
+                    .personalization
+                    .peek_bar
+                    .items
+                    .iter_mut()
+                    .find(|item| item.kind == *kind)
+                {
+                    item.enabled = true;
+                }
+                self.edit.add_drawer_open = false;
+            }
+            Action::EditAddHome(kind) => {
+                ensure_home_modules_populated(s);
+                if let Some(item) = s
+                    .config
+                    .personalization
+                    .home_layout
+                    .modules
+                    .iter_mut()
+                    .find(|item| item.kind == *kind)
+                {
+                    item.enabled = true;
+                }
+                sync_home_columns(&mut s.config.personalization.home_layout);
+                self.edit.add_drawer_open = false;
+            }
+            Action::EditRemove(target) => {
+                match *target {
+                    EditTarget::Peek(idx) => {
+                        let count = s
+                            .config
+                            .personalization
+                            .peek_bar
+                            .items
+                            .iter()
+                            .filter(|i| i.enabled)
+                            .count();
+                        if count > 1 {
+                            if let Some(item) = s.config.personalization.peek_bar.items.get_mut(idx)
+                            {
+                                item.enabled = false;
+                            }
+                        }
+                    }
+                    EditTarget::Home(idx) => {
+                        ensure_home_modules_populated(s);
+                        let count = s
+                            .config
+                            .personalization
+                            .home_layout
+                            .modules
+                            .iter()
+                            .filter(|i| i.enabled)
+                            .count();
+                        if count > 1 {
+                            if let Some(item) =
+                                s.config.personalization.home_layout.modules.get_mut(idx)
+                            {
+                                item.enabled = false;
+                            }
+                            sync_home_columns(&mut s.config.personalization.home_layout);
+                        }
+                    }
+                }
+                if self.edit.selected == Some(*target) {
+                    self.edit.selected = None;
+                    self.edit.settings_open = false;
+                }
+            }
+            Action::EditSetTier(target, tier) => match *target {
+                EditTarget::Peek(idx) => {
+                    if let Some(item) = s.config.personalization.peek_bar.items.get_mut(idx) {
+                        item.size_tier = *tier;
+                    }
+                }
+                EditTarget::Home(idx) => {
+                    ensure_home_modules_populated(s);
+                    if let Some(item) = s.config.personalization.home_layout.modules.get_mut(idx) {
+                        item.size_tier = *tier;
+                    }
+                }
+            },
+            Action::EditResetWeight(target) => {
+                set_module_weight(s, *target, 1.0);
+                match *target {
+                    EditTarget::Peek(idx) => {
+                        if let Some(item) = s.config.personalization.peek_bar.items.get_mut(idx) {
+                            item.size_tier = xz_core::ModuleSizeTier::Auto;
+                        }
+                    }
+                    EditTarget::Home(idx) => {
+                        ensure_home_modules_populated(s);
+                        if let Some(item) =
+                            s.config.personalization.home_layout.modules.get_mut(idx)
+                        {
+                            item.size_tier = xz_core::ModuleSizeTier::Auto;
+                        }
+                    }
+                }
+            }
+            Action::EditSetTimezone(offset, label) => {
+                s.config.personalization.clock.timezone = match offset {
+                    Some(minutes) => ClockTimezone::UtcOffset {
+                        minutes: *minutes,
+                        label: (*label).to_owned(),
+                    },
+                    None => ClockTimezone::System,
+                };
+                s.config.personalization.clock.sanitize();
+            }
+            Action::EditStepTimezone(delta) => {
+                let current = match &s.config.personalization.clock.timezone {
+                    ClockTimezone::System => 480,
+                    ClockTimezone::UtcOffset { minutes, .. } => *minutes,
+                };
+                let next = (current + delta).clamp(-720, 840);
+                let sign = if next < 0 { '-' } else { '+' };
+                let abs = next.unsigned_abs();
+                let label = if abs % 60 == 0 {
+                    format!("UTC{sign}{}", abs / 60)
+                } else {
+                    format!("UTC{sign}{}:{:02}", abs / 60, abs % 60)
+                };
+                s.config.personalization.clock.timezone = ClockTimezone::UtcOffset {
+                    minutes: next,
+                    label,
+                };
+                s.config.personalization.clock.sanitize();
+            }
+            Action::EditToggle24h => {
+                s.config.personalization.clock.use_24h = !s.config.personalization.clock.use_24h;
+            }
+            Action::EditToggleSeconds => {
+                s.config.personalization.clock.show_seconds =
+                    !s.config.personalization.clock.show_seconds;
+            }
+            Action::EditToggleTzTag => {
+                s.config.personalization.clock.show_tz_tag =
+                    !s.config.personalization.clock.show_tz_tag;
+            }
+            _ => persist = false,
+        }
+        self.hits.clear();
+        if persist {
+            persist_personalization(s);
+        }
+    }
 }
 
 fn seek_percent(rect: Rect, x: f32) -> f32 {
@@ -2231,7 +2747,12 @@ fn frame_signature(
         sample.bgra.hash(&mut hash);
     }
     (
-        now_ms / 60_000,
+        now_ms
+            / if s.config.personalization.clock.show_seconds && frame.state != NotchState::Dormant {
+                1_000
+            } else {
+                60_000
+            },
         s.active_tab as u8,
         s.hover_view as u8,
         s.active_media_session,
@@ -2243,6 +2764,52 @@ fn frame_signature(
         frame.handle_hover,
     )
         .hash(&mut hash);
+    (
+        frame.edit.active,
+        frame.edit.layer.map(|l| l as u8),
+        frame.edit.add_drawer_open,
+        frame.edit.settings_open,
+        frame.edit.selected.map(|sel| match sel {
+            EditTarget::Peek(i) => (0u8, i),
+            EditTarget::Home(i) => (1u8, i),
+        }),
+    )
+        .hash(&mut hash);
+    let clock = &s.config.personalization.clock;
+    (
+        clock.use_24h,
+        clock.show_seconds,
+        clock.show_tz_tag,
+        match &clock.timezone {
+            ClockTimezone::System => (0u8, 0i16, ""),
+            ClockTimezone::UtcOffset { minutes, label } => (1u8, *minutes, label.as_str()),
+        },
+    )
+        .hash(&mut hash);
+    for item in &s.config.personalization.peek_bar.items {
+        (
+            item.kind as u8,
+            item.enabled,
+            item.size_tier as u8,
+            item.width_weight.to_bits(),
+        )
+            .hash(&mut hash);
+    }
+    for item in &s.config.personalization.home_layout.modules {
+        (
+            item.kind as u8,
+            item.enabled,
+            item.size_tier as u8,
+            item.width_weight.to_bits(),
+        )
+            .hash(&mut hash);
+    }
+    if frame.edit.active {
+        (frame.edit.jiggle_phase * 20.)
+            .round()
+            .to_bits()
+            .hash(&mut hash);
+    }
     s.toggles.hash(&mut hash);
     s.pomodoro.hash(&mut hash);
     s.privacy.hash(&mut hash);
@@ -2711,6 +3278,18 @@ pub(crate) fn run(
                 .target
                 .min(renderer::max_clipboard_scroll(&s));
             animator.set_target(s.state, p);
+            if interaction.edit.active
+                && interaction.edit.layer == Some(EditLayer::Peek)
+                && (interaction.edit.add_drawer_open || interaction.edit.settings_open)
+            {
+                animator.height.target = (p.hover_height + 128.0).min(p.expanded_height);
+                animator.bottom_radius.target = 18.0;
+            }
+            if content_for(s.state, p.island_style) == NotchState::Dormant
+                && interaction.edit.active
+            {
+                interaction.edit = EditState::default();
+            }
             let distance_x = ((x - center).abs() - half_width).max(0.);
             let proximity = (1. - y / 18.).clamp(0., 1.) * (1. - distance_x / 16.).clamp(0., 1.);
             let near_strip = !hidden
@@ -2741,7 +3320,14 @@ pub(crate) fn run(
             } else {
                 s.state
             };
-            let animated = animator.is_animating()
+            let clock_seconds_visible = p.clock.show_seconds
+                && ((s.state == NotchState::ExpandedPanel && s.active_tab == NotchTab::Home)
+                    || (content_for(s.state, p.island_style) == NotchState::HoverPeek
+                        && p.peek_bar.items.iter().any(|item| {
+                            item.enabled && item.kind == xz_core::PeekModuleKind::Clock
+                        })));
+            let animated = interaction.edit.active
+                || animator.is_animating()
                 || interaction.drag_stretch.is_moving()
                 || interaction.morph.as_ref().is_some_and(|drag| drag.active)
                 || interaction
@@ -2771,6 +3357,7 @@ pub(crate) fn run(
                 budget_state,
                 animated,
                 s.has_live_activity(now_ms)
+                    || clock_seconds_visible
                     || (s.state == NotchState::HoverPeek || visible_bar)
                         && s.system.mic_active
                         && !s.system.mic_muted,
@@ -2915,6 +3502,10 @@ pub(crate) fn run(
         let render = !hidden && !paused && (dirty || interval.is_some() && now >= next_frame);
         if render {
             let dt = now.duration_since(last_step).as_secs_f32();
+            if interaction.edit.active {
+                interaction.edit.jiggle_phase =
+                    (interaction.edit.jiggle_phase + dt * 13.5) % std::f32::consts::TAU;
+            }
             animator.step(dt);
             if let Some(drag) = interaction.morph.as_ref().filter(|drag| drag.active) {
                 let (detach, stretch) = drag.pull();
@@ -3029,6 +3620,14 @@ pub(crate) fn run(
                 audio_pane: interaction.audio_pane,
                 aurora_phase: (now - start).as_secs_f32() * 1.45,
                 press: std::array::from_fn(|i| interaction.press[i].value / 100.),
+                edit: EditFrame {
+                    active: interaction.edit.active,
+                    layer: interaction.edit.layer,
+                    jiggle_phase: interaction.edit.jiggle_phase,
+                    selected: interaction.edit.selected,
+                    add_drawer_open: interaction.edit.add_drawer_open,
+                    settings_open: interaction.edit.settings_open,
+                },
                 state: content_state,
                 bounds: shape.bounds,
                 opacity: animator.content_opacity.value,
@@ -4264,5 +4863,83 @@ mod tests {
         let ticks =
             |time: FILETIME| u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
         Ok(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+    }
+
+    #[test]
+    fn ios_edit_mode_enters_on_long_press_and_supports_remove_add_divider_and_timezone() {
+        let mut config = AppConfig::default();
+        config.sanitize();
+        let mut s = RuntimeSnapshot::with_config(config);
+        let mut interaction = Interaction::new();
+
+        // Long pressing a Home or Peek slot switches into iOS edit mode while allowing swap.
+        let origin = (100., 120.);
+        let start = Instant::now();
+        let mut tracker = PressTracker::new(Some(Slot::Column(0)), origin, (100, 120), start);
+        let after_hold = start + LONG_PRESS;
+        tracker.update(after_hold);
+        interaction.tracker = Some(tracker);
+        interaction.hits.push(Hit {
+            rect: Rect::xywh(50., 60., 160., 180.),
+            action: Action::Slot(Slot::Column(0)),
+        });
+        interaction.track_drag(after_hold, &mut s);
+        assert!(interaction.edit.active);
+        assert_eq!(interaction.edit.layer, Some(EditLayer::Home));
+
+        // Remove QuickTiles (slot 2) leaving 2 columns, then add Notes back.
+        interaction.handle_edit_click(&mut s, &Action::EditRemove(EditTarget::Home(2)));
+        assert_eq!(
+            s.config
+                .personalization
+                .home_layout
+                .modules
+                .iter()
+                .filter(|m| m.enabled)
+                .count(),
+            2
+        );
+        interaction.handle_edit_click(&mut s, &Action::EditAddHome(xz_core::HomeModuleKind::Notes));
+        assert_eq!(
+            s.config
+                .personalization
+                .home_layout
+                .modules
+                .iter()
+                .filter(|m| m.enabled)
+                .count(),
+            3
+        );
+
+        // Adjust divider weights across active Home modules and verify conservation.
+        let mut weights = collect_layer_weights(&s, EditLayer::Home);
+        let total_before: f32 = weights.iter().sum();
+        adjust_divider_weights(&mut weights, 0, 48., 480.);
+        apply_layer_weights(&mut s, EditLayer::Home, &weights);
+        let total_after: f32 = collect_layer_weights(&s, EditLayer::Home).iter().sum();
+        assert!((total_before - total_after).abs() < 1e-5);
+        assert!(collect_layer_weights(&s, EditLayer::Home)[0] > 1.0);
+
+        // Set Tokyo timezone, step +30m, toggle seconds, and cleanly exit edit mode.
+        interaction.handle_edit_click(&mut s, &Action::EditSetTimezone(Some(540), "东京"));
+        assert_eq!(
+            s.config.personalization.clock.timezone,
+            ClockTimezone::UtcOffset {
+                minutes: 540,
+                label: "东京".into(),
+            }
+        );
+        interaction.handle_edit_click(&mut s, &Action::EditStepTimezone(30));
+        assert_eq!(
+            s.config.personalization.clock.timezone,
+            ClockTimezone::UtcOffset {
+                minutes: 570,
+                label: "UTC+9:30".into(),
+            }
+        );
+        interaction.handle_edit_click(&mut s, &Action::EditToggleSeconds);
+        assert!(!s.config.personalization.clock.show_seconds);
+        interaction.handle_edit_click(&mut s, &Action::EditDone);
+        assert!(!interaction.edit.active);
     }
 }

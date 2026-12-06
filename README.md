@@ -4,10 +4,10 @@
 
 - **底层栈**：Win32 + DirectComposition + Direct2D / DirectWrite（灵动岛主渲染）+ `iced` / `wgpu`（按需启动的独立设置中心）+ TOML / MCP / WASM 插件协议
 - **开源仓库**：`https://github.com/XiaozhuangXzsg/XzWinTools`
-- **当前版本**：`v3.0.0`（MIT License）
+- **当前版本**：`v3.1.0`（MIT License）
 
-![XzIsland Native v3.0 Liquid Glass & Marketplace](docs/design-refs/stitch-v30-liquid-settings.png)
-![XzIsland Temp & DNS Cleaner Widget](docs/design-refs/stitch-v30-cleaner-widget.png)
+![XzClean v3.1 Minimal Pill Widget](docs/design-refs/stitch-v31-xzclean.png)
+![XzIsland v3.1 iOS Edit Mode](docs/design-refs/stitch-v31-island-edit.png)
 
 ---
 

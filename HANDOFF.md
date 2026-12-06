@@ -1,7 +1,7 @@
 # XzIsland Native（`XzWinTools`）— T3 Code 接手交接单 (`HANDOFF.md`)
 
 > **适用对象**：T3 Code / Codex 接任工程师 & Agent  
-> **当前代码基线**：**`v3.0.0` 全量构建与本地实机验收就绪**（`feat/ui`、`main`、`feat/core` 本地三分支同步；待用户确认后推送 `origin/main` 与 `v3.0.0` Release，激活 GitHub 开源插件市场线上源）  
+> **当前代码基线**：**`v3.1.0` 全量构建与交互桌面实机视觉验收就绪**（本地三分支待同步至 `feat/ui`；待用户确认后推送 `origin/main` 与 `v3.1.0` Release）  
 > **协同与设计前置文档**：[AGENTS.md](AGENTS.md) · [docs/SPEC.md](docs/SPEC.md) · [docs/DESIGN.md](docs/DESIGN.md) · [docs/AI_ONBOARDING.md](docs/AI_ONBOARDING.md) · [docs/HANDOFF.md](docs/HANDOFF.md)（历史迭代流水）
 
 ---
@@ -9,16 +9,16 @@
 ## 1. 当前目标与尚未完成的具体功能清单
 
 ### 1.1 当前阶段目标
-1. 已完成 **v3.0.0**：Apple iOS 26 / macOS Tahoe 真折射液态玻璃设置 UI（彻底消融刺眼 1px 白框、修复双显卡条目重复）、`--widget <plugin-id>` 双态独立肉感桌面悬浮窗引擎、GitHub 开放插件市场基础设施（`marketplace/` + PR 自动校验 CI + 本地导入 + SHA-256），以及首个官方免手动提权清理插件 `com.xzisland.temp_dns_cleaner`（极净清道夫 · TEMP & DNS）；
-2. 待用户确认后推送 `main` 与 `v3.0.0` Tag / Release，并在真实桌面验证 GitHub Raw / jsDelivr 线上拉取与一键清理手感；
+1. 已完成 **v3.1.0**：官方独立悬浮窗插件升级为 `XzClean` `1.1.0`（待机零文字超圆角胶囊、点击果冻扩展流动播报、右下角拖拽调尺寸 + `WS_EX_NOREDIRECTIONBITMAP` 零残影抗锯齿合成、5 主题右键弹窗），并实现灵动岛双层（`HoverPeek` + `ExpandedPanel` 主页）iOS 长按抖动编辑态、模块增删与比例拖拽、空余空间自动宽态升级、纯 Rust 多时区时钟与设置中心同步；
+2. 离线全量门禁（135 passed, 0 failed, 2 ignored）、离线发版打包与交互桌面 `cua-driver` 视觉验收已通过；待用户确认后推送 `main` 与 `v3.1.0` Tag / Release；
 3. 后续继续推进 `TomlCard` 定时 HTTPS 轮询、`McpBridge` 外部代理执行与 `Wasm` 沙箱接入。
 
 ### 1.2 尚未完成的具体清单（按优先级 P0–P3）
 
 | 优先级 | 任务项 | 当前状态 | 说明 / 对应文件 |
 | :--- | :--- | :--- | :--- |
-| **P0** | GitHub 推送 `main`、`v3.0.0` Release 与线上插件市场真机拉取 | 本地包已构建并完成隔离副本离线回退验收 | 等用户确认后执行 `git push origin main --tags` 与 `gh release create v3.0.0`，随后在设置中心「开源插件市场」点击「刷新市场」验证 GitHub Raw / jsDelivr CDN 在线拉取与覆盖安装 |
-| **P0** | 物理桌面交互手感（一键极净 / 深度提权 / 双态拖拽果冻形变 & 主岛 `WDA_EXCLUDEFROMCAPTURE`） | 单测 + 悬浮窗视觉/主题切换已截图验证 | `com.xzisland.temp_dns_cleaner` 真机扫描与主题切换已在 58.7 MB 独立进程实测通过；一键清理与可选右上角 UAC 提权清理按需在用户本机点按实测，主岛因防截屏属性需物理屏幕直视确认 |
+| **P0** | GitHub 推送 `main`、`v3.1.0` Release 与线上插件市场真机拉取 | 本地包已构建（`Setup` / `Portable` SHA-256 已生成） | 等用户确认后执行 `git push origin main --tags` 与 `gh release create v3.1.0`，随后在设置中心「开源插件市场」验证 GitHub Raw / jsDelivr CDN 拉取 `XzClean 1.1.0` |
+| **P0** | 物理桌面真实操作确认（`XzClean` 点击清理与主岛长按手势） | 悬浮窗渲染/缩放/右键/主题切换与编辑态核心逻辑已测 | 自动化验收刻意未触发 `XzClean` 真实删除本机 `%TEMP%`/DNS；主岛双层 iOS 编辑态已通过 `ios_edit_mode_enters_on_long_press_and_supports_remove_add_divider_and_timezone` 等单测，实际顶栏鼠标长按拖拽由用户在物理桌面体验确认 |
 | **P1** | QQ 音乐 / 网易云实机播放、麦摄隐私灯、蓝牙电量与桌面文件拖放 `WM_DROPFILES` | 单测通过，待真机回归 | 实机播放音乐软件核验歌词与沉浸胶囊，并在工作台拖放文件核验 `data/shelf.toml` |
 | **P2** | 第三方复杂插件真实运行时：`TomlCard` HTTPS 轮询与 `McpBridge` | 清单校验/市场安装与清理专属悬浮窗已落地 | [loader.rs](crates/xz-plugins/src/loader.rs) 与通用悬浮窗渲染待接入周期性 HTTPS 轮询与 stdio MCP 调用 |
 | **P2** | 插件 `Wasm` 沙箱运行时 | 未接入运行时 | `docs/SPEC.md` Phase N3 规划接入 `wasmtime`（fuel + 内存隔离）；主进程热重载回调已联通 [main.rs](crates/xz-app/src/main.rs) |
@@ -59,7 +59,8 @@
   - Screen `20922f5e89f04eec9196615f914923a6` → [stitch-settings-center.png](docs/design-refs/stitch-settings-center.png)
   - Screen `cc15594d176640e0b21c047c1d404375` → [stitch-settings-v2.png](docs/design-refs/stitch-settings-v2.png)
   - Screen `4c532123c3614920b6520543b757da1c`（v2.8）→ [stitch-v28-showcase.png](docs/design-refs/stitch-v28-showcase.png)
-  - **Screen `36e40607e04847d2a88fe1f89e368111`（v2.9 最新）** → [stitch-v29-showcase.png](docs/design-refs/stitch-v29-showcase.png)（规格已沉淀于 [docs/DESIGN.md](docs/DESIGN.md) 第 12 节）。
+  - **Screen `36e40607e04847d2a88fe1f89e368111`（v2.9）** → [stitch-v29-showcase.png](docs/design-refs/stitch-v29-showcase.png)（规格见 [docs/DESIGN.md](docs/DESIGN.md) 第 12 节）。
+  - **v3.0 / v3.1 最新参考稿** → [stitch-v30-liquid-settings.png](docs/design-refs/stitch-v30-liquid-settings.png)、[stitch-v30-cleaner-widget.png](docs/design-refs/stitch-v30-cleaner-widget.png)、[stitch-v31-xzclean.png](docs/design-refs/stitch-v31-xzclean.png)、[stitch-v31-island-edit.png](docs/design-refs/stitch-v31-island-edit.png)（规范已沉淀于 [docs/DESIGN.md](docs/DESIGN.md) 第 13–14 节）。
 
 ---
 

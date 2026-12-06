@@ -216,11 +216,7 @@ impl Painter {
             nodal_light,
             sweep,
         } = self;
-        let alpha = if widget.acrylic {
-            widget.config.opacity
-        } else {
-            1.
-        };
+        let alpha = widget.config.opacity;
         let top = D2D1_COLOR_F {
             a: (alpha * 0.85).clamp(0., 1.),
             ..theme.top
@@ -818,11 +814,10 @@ pub(super) fn draw_menu(
     entries: &[Hit],
     config: &WidgetInstanceConfig,
     hovered: Option<Action>,
-    acrylic: bool,
     deep_enabled: bool,
 ) -> Result<()> {
     let (width, height) = (bounds.right, bounds.bottom);
-    let alpha = if acrylic { 0.88 } else { 1. };
+    let alpha = 0.92;
     let fill = linear(&g.ctx, color(0x1A1F2A, alpha), color(0x12151D, alpha))?;
     let rim = linear(&g.ctx, color(0xDCE6F6, 0.27), color(0xDCE6F6, 0.035))?;
     let radius = MENU_RADIUS.min(width.min(height) * 0.5);

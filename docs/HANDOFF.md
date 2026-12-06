@@ -4,7 +4,27 @@
 
 ---
 
-## 当前里程碑状态：v3.0.0 全量交付就绪（本地 feat/ui · main · feat/core 同步，待确认推送）
+## 当前里程碑状态：v3.1.0 全量交付就绪（本地 feat/ui · main · feat/core 待同步，待确认推送）
+
+- **Stitch v3.1 设计定稿**：完成 `XzClean` 极简胶囊与双层 iOS 编辑态视觉设计，归档于 `docs/design-refs/stitch-v31-xzclean.png`、`docs/design-refs/stitch-v31-island-edit.png` 与 `docs/DESIGN.md` 第 14 节。
+- **插件 `XzClean` 升级（`1.1.0`，`com.xzisland.temp_dns_cleaner`）**：
+  - 待机 `116×46 dp` 全圆角（`r = min(min(w, h)/2, 42.0)`）无文字胶囊，点击果冻弹射向左/中扩展 `+112 dp` 滚动播报 `-XXX.X MB · DNS`（或 `已清爽 · DNS`），3.2s 自动回缩进入 0 FPS 休眠。
+  - 支持右下角鼠标拖动自由缩放（`76..=360 × 38..=220 dp`，持久化至 `data/widgets.toml`），并修复悬浮窗从 `SetWindowRgn` + `DWMSBT_TRANSIENTWINDOW` 切换为 `WS_EX_NOREDIRECTIONBITMAP` 预乘透明 DirectComposition 合成，消除缩放残影并实现全圆角抗锯齿边缘。
+  - 右键原生弹窗菜单提供 5 套独立主题色块、`置顶窗口`、`深度提权清理`、`恢复默认尺寸`、`关闭`。
+  - 市场与随包清单双源同步，LF `manifest.toml`（1212 bytes）SHA-256 锁定为 `c807e60a01b23147ccc6274d43e6d984c1318e6bd97abc46f18a96bd91f83f10`。
+- **灵动岛双层 iOS 编辑态与自适应模块（`crates/xz-render`、`crates/xz-core`、`crates/xz-settings`）**：
+  - 长按（`>= 360ms`）进入 iOS 抖动编辑态（`±1.1°`），覆盖 `HoverPeek` 与 `ExpandedPanel` 主页：支持左上角 `−` 移除徽标、`+` 添加抽屉、模块间垂直比例拖拽条与右缘宽高调整、空余空间自动将 `Auto` 模块升格为宽态（`Wide`），内置弹出设置面板支持 `自动 / 窄 / 标准 / 宽态` 切换及纯 Rust 多时区时钟（11 套常用时区预设、`±30 分钟` UTC 步进、12/24 小时制、秒针与时区徽标开关）。
+  - 设置中心同步新增多时区世界时钟卡片与宽度比例重置操作。
+- **实测验证通过（本地离线全量门禁 + 交互桌面实机视觉验收）**：
+  - `cargo --offline fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 0 警告；
+  - `cargo test --workspace --offline`：`135 passed, 0 failed, 2 ignored`（`xz-bridges` 28+1、`xz-core` 48、`xz-plugins` 11、`xz-render` 44+1、`xz-settings` 4）；
+  - `.\scripts\build-release.ps1 -Offline`：生成 `dist\XzIsland-Setup-v3.1.0-x64.exe`（`5,550,454 bytes`，SHA-256 `1b95e5ee5995468e0ad76292d7b60b20d98db88af06b497d3eb72845032264b7`）与 `dist\XzIsland-Portable-v3.1.0-x64.zip`（`5,119,310 bytes`，SHA-256 `c538b8dd738f05444ab242b8799159dd764226af5c26e3ed144d8a28aae3572a`）；
+  - 交互桌面 `cua-driver` 实机视觉验收（隔离 `scratch\qa_v310`，`XzClean` `51.4 MB`，设置中心 `10.8 MB`）：验证待机全圆角无字胶囊、右下角拖拽放大至 `220×101 dp`（`218×99 px`）无任何残影、右键菜单与 5 主题色块切换至 `liquid-glass-light` 并写回 `widgets.toml`、设置中心 `v3.1.0` 中文渲染正常。
+- **待确认 / 物理确认项**：`git push` 与 GitHub Release `v3.1.0` 发布（待用户确认后执行）、外网直连市场拉取、真实物理桌面顶栏长按手感以及用户本机真实 `%TEMP%` 清理（自动化验收期间刻意未触发删除操作以保护宿主机临时文件）。
+
+---
+
+## v3.0.0 里程碑归档（已合并）
 
 - **Stitch v3.0 设计定稿**：生成真折射 Apple Liquid Glass 设置页与极净清道夫悬浮窗设计稿，归档于 `docs/design-refs/stitch-v30-liquid-settings.png`、`docs/design-refs/stitch-v30-cleaner-widget.png` 与 `docs/DESIGN.md` 第 13 节。
 - **`xz-settings` 真正液态玻璃化改造**：

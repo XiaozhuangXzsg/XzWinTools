@@ -5,10 +5,10 @@
     {
       "id": "com.xzisland.temp_dns_cleaner",
       "slug": "temp-dns-cleaner",
-      "name": "极净清道夫 · TEMP & DNS",
-      "version": "1.0.0",
+      "name": "XzClean",
+      "version": "1.1.0",
       "author": "XiaozhuangXzsg",
-      "description": "免手动管理员确认，实时扫描当前用户 %TEMP% 体积、支持独立 5 主题肉感悬浮窗一键极净并刷新 Windows DNS 缓存",
+      "description": "极简零文字全圆角灵动胶囊悬浮窗：点击即静默清理用户 %TEMP% 与刷新 DNS 并流体展开播报体积，支持右下角自由缩放、独立主题及可选深度提权清理",
       "kind": "toml-card",
       "permissions": [
         "system.clean_temp",
@@ -19,12 +19,13 @@
         "system",
         "cleaner",
         "widget",
-        "official"
+        "official",
+        "xzclean"
       ],
       "files": [
         {
           "path": "manifest.toml",
-          "sha256": "4e79549e24e4aa63ba48c456ea706a75848ab58fc182626c7c688ec27776676c"
+          "sha256": "c807e60a01b23147ccc6274d43e6d984c1318e6bd97abc46f18a96bd91f83f10"
         }
       ]
     }

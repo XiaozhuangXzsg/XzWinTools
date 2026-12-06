@@ -2,13 +2,15 @@ use crate::{
     backdrop::ScreenRect,
     dcomp::{color, Font, GlassStyle, Graphics, Icon},
     geometry::Rect,
+    island_edit::{
+        solve_home_slots, solve_peek_slots, AdaptiveSlot, EditLayer, EditTarget, ResolvedTier,
+    },
 };
 use windows::{
     core::{Interface, Result},
     Win32::{
         Foundation::{BOOL, FILETIME, SYSTEMTIME},
         Graphics::Direct2D::{Common::D2D1_COLOR_F, ID2D1Geometry},
-        System::SystemInformation::GetLocalTime,
     },
 };
 use xz_bridges::{
@@ -17,9 +19,10 @@ use xz_bridges::{
     MediaCommand,
 };
 use xz_core::{
-    AudioDeviceKind, HomeModuleKind, HudKind, LyricsStatus, MediaVisualEffect, NotchGeometry,
-    NotchState, NotchTab, NotificationEntry, PeekModuleKind, PluginCardSnapshot, QuickTileKind,
-    RuntimeSnapshot, TextRole, ThemeMode, UiNode, WorkbenchView,
+    current_clock_datetime, AudioDeviceKind, CivilDateTime, HomeModuleItem, HomeModuleKind,
+    HudKind, LyricsStatus, MediaVisualEffect, ModuleSizeTier, NotchGeometry, NotchState, NotchTab,
+    NotificationEntry, PeekModuleKind, PluginCardSnapshot, QuickTileKind, RuntimeSnapshot,
+    TextRole, ThemeMode, UiNode, WorkbenchView, TIMEZONE_PRESETS,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -29,13 +32,13 @@ pub(crate) enum Slot {
     Tile(usize),
 }
 impl Slot {
-    pub const COUNT: usize = PeekModuleKind::ALL.len() + 7;
+    pub const COUNT: usize = PeekModuleKind::ALL.len() + HomeModuleKind::ALL.len() + 4;
 
     pub fn index(self) -> usize {
         match self {
-            Self::Peek(i) => i,
-            Self::Column(i) => PeekModuleKind::ALL.len() + i,
-            Self::Tile(i) => PeekModuleKind::ALL.len() + 3 + i,
+            Self::Peek(i) => i.min(PeekModuleKind::ALL.len() - 1),
+            Self::Column(i) => PeekModuleKind::ALL.len() + i.min(HomeModuleKind::ALL.len() - 1),
+            Self::Tile(i) => PeekModuleKind::ALL.len() + HomeModuleKind::ALL.len() + i.min(3),
         }
     }
 }
@@ -47,6 +50,7 @@ pub(crate) struct SlotVisual {
     pub tilt: f32,
 }
 
+#[derive(Clone)]
 pub(crate) enum Action {
     Collapse,
     Slot(Slot),
@@ -84,6 +88,20 @@ pub(crate) enum Action {
     NoteToggle(usize),
     NoteRemove(usize),
     CopyOtp(String),
+    EditDone,
+    EditOpenAdd,
+    EditAddPeek(PeekModuleKind),
+    EditAddHome(HomeModuleKind),
+    EditRemove(EditTarget),
+    EditDivider(EditLayer, usize),
+    EditResizeEdge(EditTarget),
+    EditSetTier(EditTarget, ModuleSizeTier),
+    EditResetWeight(EditTarget),
+    EditSetTimezone(Option<i16>, &'static str),
+    EditStepTimezone(i16),
+    EditToggle24h,
+    EditToggleSeconds,
+    EditToggleTzTag,
 }
 
 impl Action {
@@ -255,6 +273,16 @@ impl MediaControls {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EditFrame {
+    pub active: bool,
+    pub layer: Option<EditLayer>,
+    pub jiggle_phase: f32,
+    pub selected: Option<EditTarget>,
+    pub add_drawer_open: bool,
+    pub settings_open: bool,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Frame {
     pub state: NotchState,
@@ -294,6 +322,7 @@ pub(crate) struct Frame {
     pub aurora_phase: f32,
     pub press: [f32; 7],
     pub handle_hover: bool,
+    pub edit: EditFrame,
 }
 
 #[derive(Clone, Copy)]
@@ -516,7 +545,14 @@ pub(crate) fn draw(
         }
     } else {
         let (canvas_w, canvas_h) = if frame.state == NotchState::HoverPeek {
-            (geom.width, 42.)
+            (
+                geom.width,
+                if frame.edit.active && (frame.edit.add_drawer_open || frame.edit.settings_open) {
+                    geom.height.max(42.)
+                } else {
+                    42.
+                },
+            )
         } else {
             (s.config.personalization.island_width.max(520.), 276.)
         };
@@ -680,13 +716,31 @@ impl Canvas<'_> {
         if self.frame.drop_target == Some(slot) {
             self.highlight(rect, radius, self.semantic(Semantic::Home).0);
         }
+        let target = match slot {
+            Slot::Peek(i) => Some(EditTarget::Peek(i)),
+            Slot::Column(i) => Some(EditTarget::Home(i)),
+            Slot::Tile(_) => None,
+        };
+        let edit_matches = self.frame.edit.active
+            && matches!(
+                (self.frame.edit.layer, target),
+                (Some(EditLayer::Peek), Some(EditTarget::Peek(_)))
+                    | (Some(EditLayer::Home), Some(EditTarget::Home(_)))
+                    | (None, Some(_))
+            );
+        let jiggle = if edit_matches && self.frame.lifted != Some(slot) {
+            (self.frame.edit.jiggle_phase + slot.index() as f32 * 0.92).sin() * 0.018
+        } else {
+            0.
+        };
+        let selected = edit_matches && self.frame.edit.selected == target && target.is_some();
         let v = self.frame.slots[slot.index()];
         // Offsets use window dp so they survive changes in the panel's content scale.
         let old = self.g.slot_transform(
             center(rect),
             (v.offset.0 / self.scale, v.offset.1 / self.scale),
             v.scale,
-            v.tilt,
+            v.tilt + jiggle,
         );
         if self.frame.lifted == Some(slot) {
             let shadow = Rect::xywh(
@@ -698,6 +752,17 @@ impl Canvas<'_> {
             self.g
                 .rounded(outset(shadow, 2.), radius + 2., color(0x101218, 0.42));
             self.highlight(rect, radius, self.semantic(Semantic::Home).0);
+        } else if selected {
+            self.highlight(outset(rect, -1.5), (radius - 2.).max(6.), self.p.accent);
+        } else if edit_matches {
+            self.g.rounded(
+                outset(rect, -1.),
+                (radius - 1.).max(6.),
+                D2D1_COLOR_F {
+                    a: 0.045,
+                    ..self.p.ink
+                },
+            );
         }
         draw(self);
         unsafe { self.g.ctx.SetTransform(&old) };
@@ -708,7 +773,6 @@ impl Canvas<'_> {
     }
 
     fn peek(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) {
-        use PeekModuleKind::*;
         let pin_hit = Rect::xywh(self.width - 30., 6., 24., 30.);
         self.hits.push(Hit {
             rect: pin_hit,
@@ -871,71 +935,76 @@ impl Canvas<'_> {
             );
             return;
         }
-        let mut used = 0.;
-        let mut slots = [(0, MiniMedia, 0.); PeekModuleKind::ALL.len()];
-        let mut count = 0;
-        let available = (self.width - 44.).max(0.);
-        for (i, item) in s
-            .config
-            .personalization
-            .peek_bar
-            .items
-            .iter()
-            .enumerate()
-            .take(Slot::COUNT - 7)
-        {
-            if !item.enabled || (item.kind == Battery && s.system.battery_percent.is_none()) {
-                continue;
+        let edit_peek = self.frame.edit.active && self.frame.edit.layer != Some(EditLayer::Home);
+        let left_pad = if edit_peek { 16. } else { 20. };
+        let right_reserve = if edit_peek { 96. } else { 44. };
+        let available = (self.width - left_pad - right_reserve + 20.).max(0.);
+        let solved = solve_peek_slots(
+            &s.config.personalization.peek_bar.items,
+            available,
+            4.,
+            34.,
+            6.,
+            &s.config.toolbox,
+            s.system.battery_percent.is_some(),
+            !s.bluetooth_devices.is_empty(),
+            s.privacy.camera_active || s.privacy.mic_active,
+            edit_peek,
+        );
+        let shift_slot = |slot: AdaptiveSlot<PeekModuleKind>| AdaptiveSlot {
+            rect: Rect {
+                left: slot.rect.left + left_pad,
+                right: slot.rect.right + left_pad,
+                ..slot.rect
+            },
+            ..slot
+        };
+        let mut shifted: Vec<AdaptiveSlot<PeekModuleKind>> =
+            solved.into_iter().map(shift_slot).collect();
+        // Keep the lifted module rendered last so it stays above neighbors.
+        shifted.sort_by_key(|slot| self.frame.lifted == Some(Slot::Peek(slot.config_index)));
+        for slot in &shifted {
+            self.slot(slot.rect, 10., Slot::Peek(slot.config_index), |c| {
+                c.peek_module(s, cards, slot.kind, slot.rect, slot.tier);
+            });
+            if edit_peek {
+                self.draw_remove_badge(
+                    slot.rect,
+                    EditTarget::Peek(slot.config_index),
+                    s.config
+                        .personalization
+                        .peek_bar
+                        .items
+                        .iter()
+                        .filter(|item| item.enabled)
+                        .count()
+                        > 1,
+                );
             }
-            let w = match item.kind {
-                MiniMedia => 96.,
-                Waveform => 33.,
-                Microphone => 22.,
-                Battery => 38.,
-                Cpu | Gpu | Memory => 68.,
-                Network | DiskIo => 86.,
-                Clock => 40.,
-                PluginRings => 45.,
-                Pomodoro if s.config.toolbox.enable_pomodoro => 64.,
-                BluetoothBattery
-                    if s.config.toolbox.enable_bluetooth_battery
-                        && !s.bluetooth_devices.is_empty() =>
-                {
-                    68.
-                }
-                Privacy
-                    if s.config.toolbox.enable_privacy_dots
-                        && (s.privacy.camera_active || s.privacy.mic_active) =>
-                {
-                    26.
-                }
-                Pomodoro | BluetoothBattery | Privacy => continue,
-            };
-            if used + w > available {
-                break;
+        }
+        if edit_peek {
+            // Re-sort by x for divider handles and right-edge resize grip.
+            let mut ordered = shifted;
+            ordered.sort_by(|a, b| a.rect.left.total_cmp(&b.rect.left));
+            for pair in ordered.windows(2) {
+                let gap_x = (pair[0].rect.right + pair[1].rect.left) * 0.5;
+                self.draw_edit_divider(gap_x, 7., 35., EditLayer::Peek, pair[0].config_index);
             }
-            slots[count] = (i, item.kind, w);
-            count += 1;
-            used += w + 6.;
-        }
-        let slots = &mut slots[..count];
-        if let Some((_, _, width)) = slots.iter_mut().find(|(_, kind, _)| *kind == MiniMedia) {
-            *width += (available - used + 6.).clamp(0., 112.);
-        }
-        // Render the lifted module last so it stays above its neighbors.
-        let mut lifted = None;
-        let mut x = 20.;
-        for &(i, kind, w) in slots.iter() {
-            let r = Rect::xywh(x, 4., w, 34.);
-            if self.frame.lifted == Some(Slot::Peek(i)) {
-                lifted = Some((i, kind, r));
-            } else {
-                self.slot(r, 10., Slot::Peek(i), |c| c.peek_module(s, cards, kind, r));
+            if let Some(last) = ordered.last() {
+                self.draw_edge_resize_handle(
+                    last.rect.right,
+                    9.,
+                    33.,
+                    EditTarget::Peek(last.config_index),
+                );
             }
-            x += w + 6.;
-        }
-        if let Some((i, kind, r)) = lifted {
-            self.slot(r, 10., Slot::Peek(i), |c| c.peek_module(s, cards, kind, r));
+            self.draw_edit_toolbar(Rect::xywh(self.width - 92., 8., 80., 26.), EditLayer::Peek);
+            if self.frame.edit.add_drawer_open || self.frame.edit.settings_open {
+                self.draw_edit_overlay(
+                    s,
+                    Rect::xywh(12., 46., self.width - 24., self.height - 52.),
+                );
+            }
         }
     }
 
@@ -945,11 +1014,13 @@ impl Canvas<'_> {
         cards: &[PluginCardSnapshot],
         kind: PeekModuleKind,
         r: Rect,
+        tier: ResolvedTier,
     ) {
         use PeekModuleKind::*;
         let sys = &s.system;
         let (cx, cy) = center(r);
         let x = r.left;
+        let w = r.right - r.left;
         match kind {
             Pomodoro => {
                 let sec = s.pomodoro.remaining_sec;
@@ -960,8 +1031,22 @@ impl Canvas<'_> {
                 };
                 self.g
                     .rounded(Rect::xywh(x + 2., cy - 3., 6., 6.), 3., dot_color);
+                let label = if tier == ResolvedTier::Wide {
+                    format!(
+                        "{} {:02}:{:02}",
+                        if s.pomodoro.running {
+                            "专注"
+                        } else {
+                            "番茄"
+                        },
+                        sec / 60,
+                        sec % 60
+                    )
+                } else {
+                    format!("{:02}:{:02}", sec / 60, sec % 60)
+                };
                 self.text(
-                    &format!("{:02}:{:02}", sec / 60, sec % 60),
+                    &label,
                     Rect::xywh(x + 11., 4., (r.right - x - 11.).max(20.), 34.),
                     Font::Mono,
                     false,
@@ -971,12 +1056,20 @@ impl Canvas<'_> {
                 if let Some(dev) = s.bluetooth_devices.first() {
                     let ink = self.semantic(Semantic::Battery).1;
                     self.g.symbol(Icon::Bluetooth, x + 8., cy, 0.78, ink);
+                    let label = if tier == ResolvedTier::Wide && !dev.name.is_empty() {
+                        format!("{} · {}%", dev.name, dev.battery_percent)
+                    } else {
+                        format!("{}%", dev.battery_percent)
+                    };
                     self.text(
-                        &format!("{}%", dev.battery_percent),
+                        &label,
                         Rect::xywh(x + 20., 4., (r.right - x - 20.).max(24.), 34.),
                         Font::Mono,
                         false,
                     );
+                } else {
+                    self.g
+                        .symbol(Icon::Bluetooth, cx, cy, 0.78, self.p.secondary);
                 }
             }
             Privacy => {
@@ -990,6 +1083,13 @@ impl Canvas<'_> {
                     self.g
                         .rounded(Rect::xywh(px, cy - 3.5, 7., 7.), 3.5, color(0xF59E0B, 1.));
                 }
+                if !s.privacy.camera_active && !s.privacy.mic_active {
+                    self.g.rounded(
+                        Rect::xywh(cx - 3.5, cy - 3.5, 7., 7.),
+                        3.5,
+                        self.p.secondary,
+                    );
+                }
             }
             MiniMedia => {
                 self.g.album(
@@ -997,19 +1097,42 @@ impl Canvas<'_> {
                     6.,
                     self.semantic(Semantic::Home).0,
                 );
-                let title = s
-                    .media
-                    .title
+                let (clean_title, clean_artist) = xz_core::clean_media_metadata(
+                    &s.media.title,
+                    &s.media.artist,
+                    &s.media.source_app,
+                );
+                let title = clean_title
                     .lines()
                     .next()
                     .filter(|line| !line.is_empty())
                     .unwrap_or("等待播放");
-                self.text(
-                    title,
-                    Rect::xywh(x + 32., 8., r.right - x - 32., 26.),
-                    Font::Ui,
-                    false,
-                );
+                if tier == ResolvedTier::Wide && w >= 132. {
+                    let wave_w = 24.;
+                    let text_w = (w - 32. - wave_w).max(40.);
+                    self.text(title, Rect::xywh(x + 32., 6., text_w, 16.), Font::Ui, false);
+                    let sub = if clean_artist.is_empty() {
+                        "音频播放"
+                    } else {
+                        clean_artist.as_str()
+                    };
+                    self.secondary(sub, Rect::xywh(x + 32., 21., text_w, 14.), Font::Small);
+                    for (i, level) in self.frame.waveform.iter().take(4).enumerate() {
+                        let bh = 3. + 12. * level.clamp(0., 1.);
+                        self.g.rounded(
+                            Rect::xywh(r.right - 22. + i as f32 * 5., cy - bh * 0.5, 2.4, bh),
+                            1.2,
+                            self.semantic(Semantic::Home).1,
+                        );
+                    }
+                } else {
+                    self.text(
+                        title,
+                        Rect::xywh(x + 32., 8., (r.right - x - 32.).max(12.), 26.),
+                        Font::Ui,
+                        false,
+                    );
+                }
             }
             Waveform => {
                 for (i, level) in self.frame.waveform.into_iter().enumerate() {
@@ -1080,20 +1203,71 @@ impl Canvas<'_> {
                 };
                 self.hardware_ring((x + 12., cy), 10., pct, label, role);
                 let value = percent(pct);
-                self.metric_pair(
-                    Rect::xywh(x + 27., cy - 14., r.right - x - 27., 28.),
-                    [&value, &detail],
-                );
+                match tier {
+                    ResolvedTier::Narrow => {
+                        self.text(
+                            &value,
+                            Rect::xywh(x + 25., cy - 9., (r.right - x - 25.).max(16.), 18.),
+                            Font::MicroMono,
+                            false,
+                        );
+                    }
+                    ResolvedTier::Standard => {
+                        self.metric_pair(
+                            Rect::xywh(x + 27., cy - 14., (r.right - x - 27.).max(18.), 28.),
+                            [&value, &detail],
+                        );
+                    }
+                    ResolvedTier::Wide => {
+                        let ink = self.semantic(role).1;
+                        self.text(
+                            &format!("{value} · {detail}"),
+                            Rect::xywh(x + 27., cy - 13., (r.right - x - 27.).max(20.), 15.),
+                            Font::MicroMono,
+                            false,
+                        );
+                        self.g.segmented_bar(
+                            Rect::xywh(x + 27., cy + 5., (r.right - x - 32.).max(18.), 3.),
+                            pct.unwrap_or(0.) / 100.,
+                            self.p.border,
+                            ink,
+                        );
+                    }
+                }
             }
-            Network | DiskIo => self.rates(s, r, kind == Network),
+            Network | DiskIo => self.rates(s, r, kind == Network, tier),
             Clock => {
-                let t = unsafe { GetLocalTime() };
-                self.text(
-                    &format!("{:02}:{:02}", t.wHour, t.wMinute),
-                    r,
-                    Font::Mono,
-                    true,
-                );
+                let clock_cfg = &s.config.personalization.clock;
+                let now = current_clock_datetime(clock_cfg);
+                match tier {
+                    ResolvedTier::Narrow => {
+                        self.text(&now.format_time(clock_cfg, false), r, Font::MicroMono, true);
+                    }
+                    ResolvedTier::Standard => {
+                        let time = now.format_time(clock_cfg, clock_cfg.show_seconds);
+                        if w >= 72. && clock_cfg.show_tz_tag {
+                            self.text(&time, Rect::xywh(x, 6., w, 17.), Font::Mono, true);
+                            self.g.text(
+                                &now.tz_short,
+                                Rect::xywh(x, 22., w, 14.),
+                                Font::MicroMono,
+                                self.p.secondary,
+                                true,
+                            );
+                        } else {
+                            self.text(&time, r, Font::Mono, true);
+                        }
+                    }
+                    ResolvedTier::Wide => {
+                        let time = now.format_time(clock_cfg, true);
+                        let wide_text = if clock_cfg.show_tz_tag {
+                            format!("{} · {time} · {}", now.tz_short, now.format_tz_tag())
+                        } else {
+                            format!("{} · {time}", now.tz_short)
+                        };
+                        self.text(&wide_text, r, Font::Mono, true);
+                    }
+                }
             }
             PluginRings => {
                 for (i, card) in cards.iter().take(3).enumerate() {
@@ -1163,7 +1337,7 @@ impl Canvas<'_> {
         }
     }
 
-    fn rates(&self, s: &RuntimeSnapshot, r: Rect, network: bool) {
+    fn rates(&self, s: &RuntimeSnapshot, r: Rect, network: bool, tier: ResolvedTier) {
         let sys = &s.system;
         let (first, second, role) = if network {
             (sys.upload_bps, sys.download_bps, Semantic::Network)
@@ -1172,12 +1346,38 @@ impl Canvas<'_> {
         };
         let ink = self.semantic(role).1;
         let cy = center(r).1;
+        if tier == ResolvedTier::Narrow {
+            self.g.symbol(
+                if network {
+                    Icon::NetDown
+                } else {
+                    Icon::DiskDrive
+                },
+                r.left + 8.,
+                cy,
+                0.62,
+                ink,
+            );
+            self.text(
+                &format_rate_bps(if network { second } else { first }),
+                Rect::xywh(
+                    r.left + 16.,
+                    cy - 9.,
+                    (r.right - r.left - 16.).max(16.),
+                    18.,
+                ),
+                Font::MicroMono,
+                false,
+            );
+            return;
+        }
+        let pairs = [format_rate_bps(first), format_rate_bps(second)];
         self.metric_pair(
             Rect {
                 left: r.left + 18.,
                 ..r
             },
-            [&format_rate_bps(first), &format_rate_bps(second)],
+            [&pairs[0], &pairs[1]],
         );
         if network {
             self.g.symbol(Icon::NetUp, r.left + 8., cy - 9., 0.65, ink);
@@ -1351,16 +1551,17 @@ impl Canvas<'_> {
     }
 
     fn lyrics_header(&self, s: &RuntimeSnapshot, rects: &[Rect]) {
-        let t = unsafe { GetLocalTime() };
-        let weekday = ["日", "一", "二", "三", "四", "五", "六"][usize::from(t.wDayOfWeek).min(6)];
+        let now = current_clock_datetime(&s.config.personalization.clock);
+        let weekday =
+            ["日", "一", "二", "三", "四", "五", "六"][usize::from(now.weekday_sun0).min(6)];
         self.text(
-            &format!("{:02}:{:02}", t.wHour, t.wMinute),
+            &now.format_time(&s.config.personalization.clock, false),
             Rect::xywh(20., 10., 65., 30.),
             Font::BoldMono,
             false,
         );
         self.secondary(
-            &format!("{}月{}日 周{weekday}", t.wMonth, t.wDay),
+            &format!("{}月{}日 周{weekday}", now.month, now.day),
             Rect::xywh(88., 10., self.width / 2. - 153., 30.),
             Font::Small,
         );
@@ -1416,49 +1617,107 @@ impl Canvas<'_> {
 
     fn home(&mut self, s: &RuntimeSnapshot) {
         let body = self.home_surface();
-        let width = (body.right - body.left) / 3.;
-        for i in [1., 2.] {
-            self.home_divider(body.left + i * width, body);
-        }
-        for lifted_pass in [false, true] {
-            for (i, module) in s
-                .config
-                .personalization
-                .home_layout
-                .columns
-                .into_iter()
-                .enumerate()
-            {
-                let slot = Slot::Column(i);
-                if (self.frame.lifted == Some(slot)) != lifted_pass {
-                    continue;
-                }
-                let r = Rect::xywh(
-                    body.left + i as f32 * width,
-                    body.top,
-                    width,
-                    body.bottom - body.top,
+        let edit_home = self.frame.edit.active && self.frame.edit.layer != Some(EditLayer::Peek);
+        let modules = home_modules_or_legacy(&s.config.personalization.home_layout);
+        let mut slots = solve_home_slots(&modules, body, 8., edit_home);
+        let mut ordered = slots.clone();
+        ordered.sort_by(|a, b| a.rect.left.total_cmp(&b.rect.left));
+        if edit_home {
+            for pair in ordered.windows(2) {
+                let x = (pair[0].rect.right + pair[1].rect.left) * 0.5;
+                self.draw_edit_divider(
+                    x,
+                    body.top + 16.,
+                    body.bottom - 16.,
+                    EditLayer::Home,
+                    pair[0].config_index,
                 );
-                self.slot(r, 16., slot, |c| match module {
-                    HomeModuleKind::Media => c.media(s, r),
-                    HomeModuleKind::ClockTelemetry => c.clock(s, r),
-                    HomeModuleKind::QuickTiles => c.tiles(s, r),
-                    HomeModuleKind::SystemRings
-                    | HomeModuleKind::Pomodoro
-                    | HomeModuleKind::Notes => {}
-                });
+            }
+            if let Some(last) = ordered.last() {
+                self.draw_edge_resize_handle(
+                    last.rect.right,
+                    body.top + 18.,
+                    body.bottom - 18.,
+                    EditTarget::Home(last.config_index),
+                );
+            }
+        } else {
+            for pair in ordered.windows(2) {
+                self.home_divider((pair[0].rect.right + pair[1].rect.left) * 0.5, body);
+            }
+        }
+        let active_count = ordered.len();
+        // Draw lifted column last so drag motion renders above neighbors.
+        slots.sort_by_key(|slot| self.frame.lifted == Some(Slot::Column(slot.config_index)));
+        for slot in slots {
+            let col_slot = Slot::Column(slot.config_index);
+            let r = slot.rect;
+            self.slot(r, 16., col_slot, |c| match slot.kind {
+                HomeModuleKind::Media => c.media(s, r, slot.tier),
+                HomeModuleKind::ClockTelemetry => c.clock(s, r, slot.tier),
+                HomeModuleKind::QuickTiles => c.tiles(s, r, slot.tier),
+                HomeModuleKind::SystemRings => c.home_system_rings(s, r, slot.tier),
+                HomeModuleKind::Pomodoro => c.home_pomodoro(s, r, slot.tier),
+                HomeModuleKind::Notes => c.home_notes(s, r, slot.tier),
+            });
+            if edit_home {
+                self.draw_remove_badge(
+                    Rect {
+                        left: r.left + 6.,
+                        top: r.top + 6.,
+                        ..r
+                    },
+                    EditTarget::Home(slot.config_index),
+                    active_count > 1,
+                );
+            }
+        }
+        if edit_home {
+            self.draw_edit_toolbar(
+                Rect::xywh(self.width - 102., self.height - 32., 88., 24.),
+                EditLayer::Home,
+            );
+            if self.frame.edit.add_drawer_open || self.frame.edit.settings_open {
+                let overlay = Rect::xywh(
+                    16.,
+                    if self.frame.edit.add_drawer_open {
+                        self.height - 102.
+                    } else {
+                        58.
+                    },
+                    self.width - 32.,
+                    if self.frame.edit.add_drawer_open {
+                        64.
+                    } else {
+                        self.height - 96.
+                    },
+                );
+                self.draw_edit_overlay(s, overlay);
             }
         }
     }
 
-    fn media(&mut self, s: &RuntimeSnapshot, r: Rect) {
+    fn media(&mut self, s: &RuntimeSnapshot, r: Rect, tier: ResolvedTier) {
+        let w = r.right - r.left;
+        if tier == ResolvedTier::Wide && w >= 232. {
+            self.media_wide(s, r);
+            return;
+        }
         let x = r.left + 12.;
-        let width = r.right - x - 12.;
-        let art_x = (r.left + r.right) * 0.5 - 26.;
-        self.g
-            .album(Rect::xywh(art_x, 60., 52., 52.), 12., color(0xFFFFFF, 0.08));
+        let width = (r.right - x - 12.).max(40.);
+        let cover_size = if tier == ResolvedTier::Narrow {
+            40.
+        } else {
+            52.
+        };
+        let art_x = (r.left + r.right) * 0.5 - cover_size * 0.5;
+        self.g.album(
+            Rect::xywh(art_x, 60., cover_size, cover_size),
+            12.,
+            color(0xFFFFFF, 0.08),
+        );
         let count = s.media_sessions.len();
-        if count > 1 {
+        if count > 1 && tier != ResolvedTier::Narrow {
             let dot_w = 10.;
             let total = count as f32 * dot_w;
             let start_x = (r.left + r.right - total) * 0.5;
@@ -1496,6 +1755,53 @@ impl Canvas<'_> {
             true,
         );
         self.media_controls(s, r, false);
+    }
+
+    fn media_wide(&mut self, s: &RuntimeSnapshot, r: Rect) {
+        let left = r.left + 14.;
+        let right = r.right - 14.;
+        let cover = Rect::xywh(left, r.top + 10., 62., 62.);
+        self.g.album(cover, 13., color(0xFFFFFF, 0.08));
+        self.hits.push(Hit {
+            rect: cover,
+            action: Action::ActivateMediaSource,
+        });
+        let (clean_title, clean_artist) =
+            xz_core::clean_media_metadata(&s.media.title, &s.media.artist, &s.media.source_app);
+        let title = if clean_title.is_empty() {
+            "等待媒体播放"
+        } else {
+            clean_title.as_str()
+        };
+        let artist = if clean_artist.is_empty() {
+            "本地或在线媒体"
+        } else {
+            clean_artist.as_str()
+        };
+        let wave_w = 34.;
+        let info_left = cover.right + 12.;
+        let info_w = (right - info_left - wave_w - 8.).max(60.);
+        self.text(
+            title,
+            Rect::xywh(info_left, r.top + 14., info_w, 22.),
+            Font::Title,
+            false,
+        );
+        self.secondary(
+            artist,
+            Rect::xywh(info_left, r.top + 38., info_w, 18.),
+            Font::Small,
+        );
+        let wave_y = r.top + 40.;
+        for (i, level) in self.frame.waveform.into_iter().enumerate() {
+            let bh = 4. + 18. * level.clamp(0., 1.);
+            self.g.rounded(
+                Rect::xywh(right - wave_w + i as f32 * 5.6, wave_y - bh * 0.5, 2.6, bh),
+                1.3,
+                self.semantic(Semantic::Home).1,
+            );
+        }
+        self.media_controls(s, r, true);
     }
 
     fn media_controls(&mut self, s: &RuntimeSnapshot, area: Rect, expanded: bool) {
@@ -1989,25 +2295,71 @@ impl Canvas<'_> {
         });
     }
 
-    fn clock(&self, s: &RuntimeSnapshot, r: Rect) {
-        let t = unsafe { GetLocalTime() };
+    fn clock(&self, s: &RuntimeSnapshot, r: Rect, tier: ResolvedTier) {
+        let clock_cfg = &s.config.personalization.clock;
+        let now = current_clock_datetime(clock_cfg);
         let w = r.right - r.left;
-        let weekday = ["日", "一", "二", "三", "四", "五", "六"][usize::from(t.wDayOfWeek).min(6)];
+        let weekday =
+            ["日", "一", "二", "三", "四", "五", "六"][usize::from(now.weekday_sun0).min(6)];
+        let stats = &s.system;
+        if tier == ResolvedTier::Wide && w >= 225. {
+            let left_w = (w * 0.52).max(120.);
+            if clock_cfg.show_tz_tag {
+                self.g.text(
+                    &format!("{} · {}", now.tz_short, now.format_tz_tag()),
+                    Rect::xywh(r.left + 10., 66., left_w - 16., 18.),
+                    Font::MicroMono,
+                    self.p.accent,
+                    false,
+                );
+            }
+            self.text(
+                &now.format_time(clock_cfg, clock_cfg.show_seconds),
+                Rect::xywh(r.left + 8., 84., left_w - 12., 58.),
+                Font::Clock,
+                false,
+            );
+            self.g.text(
+                &format!("{}月{}日 · 周{weekday}", now.month, now.day),
+                Rect::xywh(r.left + 10., 148., left_w - 16., 20.),
+                Font::Small,
+                self.p.secondary,
+                false,
+            );
+            let ring_area = Rect::xywh(r.left + left_w, 72., (w - left_w - 8.).max(72.), 112.);
+            self.hardware(s, ring_area, false);
+            return;
+        }
+        if clock_cfg.show_tz_tag && tier != ResolvedTier::Narrow {
+            self.g.text(
+                &format!("{} · {}", now.tz_short, now.format_tz_tag()),
+                Rect::xywh(r.left + 6., 62., w - 12., 16.),
+                Font::MicroMono,
+                self.p.secondary,
+                true,
+            );
+        }
+        let show_sec = clock_cfg.show_seconds && w >= 158. && clock_cfg.use_24h;
         self.text(
-            &format!("{:02}:{:02}", t.wHour, t.wMinute),
+            &now.format_time(clock_cfg, show_sec),
             Rect::xywh(r.left, 78., w, 62.),
-            Font::Clock,
+            if show_sec && w < 190. {
+                Font::BoldMono
+            } else {
+                Font::Clock
+            },
             true,
         );
         self.g.text(
-            &format!("{}月{}日 · 周{weekday}", t.wMonth, t.wDay),
+            &format!("{}月{}日 · 周{weekday}", now.month, now.day),
             Rect::xywh(r.left, 144., w, 22.),
             Font::Small,
             self.p.secondary,
             true,
         );
-        let stats = &s.system;
-        let summary = if let Some(bat) = stats.battery_percent {
+        let summary = if tier == ResolvedTier::Narrow {
+            format!("CPU {:.0}%", stats.cpu_percent)
+        } else if let Some(bat) = stats.battery_percent {
             format!(
                 "CPU {:.0}%  ·  RAM {:.0}%  ·  {bat}%",
                 stats.cpu_percent, stats.memory_percent
@@ -2025,6 +2377,102 @@ impl Canvas<'_> {
             self.p.secondary,
             true,
         );
+    }
+
+    fn home_system_rings(&self, s: &RuntimeSnapshot, r: Rect, tier: ResolvedTier) {
+        let inset = Rect::xywh(
+            r.left + 6.,
+            r.top + 14.,
+            (r.right - r.left - 12.).max(60.),
+            (r.bottom - r.top - 24.).max(80.),
+        );
+        self.hardware(s, inset, tier == ResolvedTier::Wide);
+    }
+
+    fn home_pomodoro(&mut self, s: &RuntimeSnapshot, r: Rect, tier: ResolvedTier) {
+        let rem = s.pomodoro.remaining_sec;
+        let total = s.pomodoro.total_sec.max(1);
+        let pct = 1. - (rem as f32 / total as f32).clamp(0., 1.);
+        let w = (r.right - r.left - 20.).max(60.);
+        self.g.text(
+            if s.pomodoro.running {
+                "专注计时"
+            } else {
+                "番茄钟"
+            },
+            Rect::xywh(r.left + 10., r.top + 12., w, 18.),
+            Font::Small,
+            self.p.secondary,
+            true,
+        );
+        self.text(
+            &format!("{:02}:{:02}", rem / 60, rem % 60),
+            Rect::xywh(r.left + 10., r.top + 38., w, 52.),
+            if tier == ResolvedTier::Narrow {
+                Font::BoldMono
+            } else {
+                Font::Clock
+            },
+            true,
+        );
+        self.progress_bar(
+            Rect::xywh(r.left + 18., r.top + 100., (w - 16.).max(40.), 3.5),
+            pct,
+            false,
+            false,
+        );
+        let btn_w = w.clamp(68., 96.);
+        let btn = Rect::xywh(center(r).0 - btn_w * 0.5, r.bottom - 48., btn_w, 28.);
+        self.button(
+            if s.pomodoro.running {
+                "暂停"
+            } else {
+                "开始"
+            },
+            btn,
+            s.pomodoro.running,
+            Action::PomodoroStartPause,
+        );
+    }
+
+    fn home_notes(&mut self, s: &RuntimeSnapshot, r: Rect, tier: ResolvedTier) {
+        let w = (r.right - r.left - 20.).max(60.);
+        self.g.text(
+            "快捷速记",
+            Rect::xywh(r.left + 10., r.top + 10., w - 26., 20.),
+            Font::Small,
+            self.p.secondary,
+            false,
+        );
+        let add = Rect::xywh(r.right - 34., r.top + 8., 24., 24.);
+        self.control_surface(add, 1., self.p.ink, true);
+        self.g
+            .symbol(Icon::Plus, center(add).0, center(add).1, 0.72, self.p.ink);
+        self.hits.push(Hit {
+            rect: add,
+            action: Action::NoteAddQuick,
+        });
+        let limit = if tier == ResolvedTier::Wide { 4 } else { 3 };
+        for (i, note) in s.notes.iter().take(limit).enumerate() {
+            let y = r.top + 38. + i as f32 * 30.;
+            let row = Rect::xywh(r.left + 10., y, w, 25.);
+            self.well(row, 7.);
+            self.g.text(
+                &note.text,
+                Rect::xywh(row.left + 8., y, (w - 16.).max(20.), 25.),
+                Font::Small,
+                if note.done {
+                    self.p.secondary
+                } else {
+                    self.p.ink
+                },
+                false,
+            );
+            self.hits.push(Hit {
+                rect: row,
+                action: Action::NoteToggle(i),
+            });
+        }
     }
 
     fn hardware(&self, s: &RuntimeSnapshot, r: Rect, large: bool) {
@@ -2123,9 +2571,21 @@ impl Canvas<'_> {
         }
     }
 
-    fn tiles(&mut self, s: &RuntimeSnapshot, card: Rect) {
-        let w = (card.right - card.left - 24.) / 2.;
-        let h = 76.;
+    fn tiles(&mut self, s: &RuntimeSnapshot, card: Rect, tier: ResolvedTier) {
+        let card_w = (card.right - card.left).max(60.);
+        let (cols, rows) = if tier == ResolvedTier::Wide && card_w >= 260. {
+            (4usize, 1usize)
+        } else if tier == ResolvedTier::Narrow || card_w < 142. {
+            (1usize, 4usize)
+        } else {
+            (2usize, 2usize)
+        };
+        let w = (card_w - 16. - (cols.saturating_sub(1) as f32) * 8.) / cols as f32;
+        let avail_h = (card.bottom - card.top - 24.).max(72.);
+        let h = ((avail_h - (rows.saturating_sub(1) as f32) * 8.) / rows as f32).min(78.);
+        let top0 = card.top
+            + (avail_h - (rows as f32 * h + (rows.saturating_sub(1) as f32) * 8.)).max(0.) * 0.5
+            + 8.;
         for lifted_pass in [false, true] {
             for (i, kind) in s
                 .config
@@ -2151,9 +2611,10 @@ impl Canvas<'_> {
                     QuickTileKind::Mute => (s.toggles.muted, "静音", Action::Mute),
                     QuickTileKind::FocusMode => (s.toggles.focus_mode, "专注模式", Action::Focus),
                 };
+                let (col, row) = (i % cols, i / cols);
                 let rect = Rect::xywh(
-                    card.left + 8. + (i % 2) as f32 * (w + 8.),
-                    68. + (i / 2) as f32 * (h + 8.),
+                    card.left + 8. + col as f32 * (w + 8.),
+                    top0 + row as f32 * (h + 8.),
                     w,
                     h,
                 );
@@ -2165,28 +2626,477 @@ impl Canvas<'_> {
                         .frame
                         .pointer
                         .is_some_and(|(px, py)| rect.contains(px, py));
-                    if on || hovered {
-                        let half = (if on { 15.5 } else { 14.5 }) * scale;
-                        c.g.rounded(
-                            Rect::xywh(x - half, y - 8. - half, half * 2., half * 2.),
-                            9.,
-                            D2D1_COLOR_F {
-                                a: if on { 0.11 } else { 0.06 },
-                                ..c.p.ink
-                            },
+                    let ink = if on { c.p.ink } else { c.p.secondary };
+                    if h < 42. {
+                        if on || hovered {
+                            c.g.rounded(
+                                rect,
+                                8.,
+                                D2D1_COLOR_F {
+                                    a: if on { 0.11 } else { 0.06 },
+                                    ..c.p.ink
+                                },
+                            );
+                        }
+                        c.g.tile_icon(kind, rect.left + 16., y, 0.86 * scale, ink);
+                        c.g.text(
+                            label,
+                            Rect::xywh(rect.left + 30., rect.top, (w - 34.).max(20.), h),
+                            Font::Small,
+                            ink,
+                            false,
+                        );
+                    } else {
+                        if on || hovered {
+                            let half = (if on { 15.5 } else { 14.5 }) * scale;
+                            c.g.rounded(
+                                Rect::xywh(x - half, y - 8. - half, half * 2., half * 2.),
+                                9.,
+                                D2D1_COLOR_F {
+                                    a: if on { 0.11 } else { 0.06 },
+                                    ..c.p.ink
+                                },
+                            );
+                        }
+                        c.g.tile_icon(kind, x, y - 8., 1.04 * scale, ink);
+                        c.g.text(
+                            label,
+                            Rect::xywh(rect.left, y + 12., w, 18.),
+                            Font::Small,
+                            ink,
+                            true,
                         );
                     }
-                    let ink = if on { c.p.ink } else { c.p.secondary };
-                    c.g.tile_icon(kind, x, y - 8., 1.04 * scale, ink);
-                    c.g.text(
-                        label,
-                        Rect::xywh(rect.left, y + 12., w, 18.),
-                        Font::Small,
-                        ink,
-                        true,
-                    );
                 });
             }
+        }
+    }
+
+    fn draw_remove_badge(&mut self, slot_rect: Rect, target: EditTarget, can_remove: bool) {
+        if !can_remove {
+            return;
+        }
+        let rect = Rect::xywh(slot_rect.left - 2., slot_rect.top - 1., 16., 16.);
+        let hovered = self
+            .frame
+            .pointer
+            .is_some_and(|(px, py)| rect.contains(px, py));
+        let fill = if hovered {
+            color(0xEF4444, 0.90)
+        } else {
+            color(if self.p.light { 0x1E293B } else { 0xE2E8F0 }, 0.28)
+        };
+        self.g.rounded(rect, 8., fill);
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        self.g.rounded(
+            Rect::xywh(cx - 4., cy - 0.9, 8., 1.8),
+            0.9,
+            if hovered {
+                color(0xFFFFFF, 1.)
+            } else {
+                self.p.ink
+            },
+        );
+        self.hits.push(Hit {
+            rect: outset(rect, 3.),
+            action: Action::EditRemove(target),
+        });
+    }
+
+    fn draw_edit_divider(
+        &mut self,
+        center_x: f32,
+        top: f32,
+        bottom: f32,
+        layer: EditLayer,
+        left_config_index: usize,
+    ) {
+        let hit_rect = Rect::xywh(center_x - 7., top, 14., (bottom - top).max(18.));
+        let hovered = self
+            .frame
+            .pointer
+            .is_some_and(|(px, py)| hit_rect.contains(px, py));
+        let h = ((bottom - top) * 0.52).clamp(16., 54.);
+        let cy = (top + bottom) * 0.5;
+        let pill = Rect::xywh(center_x - 2., cy - h * 0.5, 4., h);
+        self.g.rounded(
+            pill,
+            2.,
+            if hovered {
+                self.p.accent
+            } else {
+                D2D1_COLOR_F {
+                    a: 0.34,
+                    ..self.p.ink
+                }
+            },
+        );
+        self.hits.push(Hit {
+            rect: hit_rect,
+            action: Action::EditDivider(layer, left_config_index),
+        });
+    }
+
+    fn draw_edge_resize_handle(&mut self, right_x: f32, top: f32, bottom: f32, target: EditTarget) {
+        let hit_rect = Rect::xywh(right_x - 7., top, 14., (bottom - top).max(18.));
+        let hovered = self
+            .frame
+            .pointer
+            .is_some_and(|(px, py)| hit_rect.contains(px, py));
+        let h = ((bottom - top) * 0.42).clamp(14., 36.);
+        let cy = (top + bottom) * 0.5;
+        self.g.rounded(
+            Rect::xywh(right_x - 2., cy - h * 0.5, 4., h),
+            2.,
+            if hovered {
+                self.p.accent
+            } else {
+                D2D1_COLOR_F {
+                    a: 0.24,
+                    ..self.p.ink
+                }
+            },
+        );
+        self.hits.push(Hit {
+            rect: hit_rect,
+            action: Action::EditResizeEdge(target),
+        });
+    }
+
+    fn draw_edit_toolbar(&mut self, rect: Rect, _layer: EditLayer) {
+        let add_rect = Rect::xywh(rect.left, rect.top, 26., rect.bottom - rect.top);
+        let done_rect = Rect::xywh(
+            add_rect.right + 6.,
+            rect.top,
+            (rect.right - add_rect.right - 6.).max(44.),
+            rect.bottom - rect.top,
+        );
+        let add_fill = if self.frame.edit.add_drawer_open {
+            D2D1_COLOR_F {
+                a: 0.34,
+                ..self.p.accent
+            }
+        } else {
+            self.p.well
+        };
+        self.g
+            .rounded(add_rect, (add_rect.bottom - add_rect.top) * 0.5, add_fill);
+        self.g.symbol(
+            Icon::Plus,
+            center(add_rect).0,
+            center(add_rect).1,
+            0.78,
+            self.p.ink,
+        );
+        self.hits.push(Hit {
+            rect: add_rect,
+            action: Action::EditOpenAdd,
+        });
+        let done_r = (done_rect.bottom - done_rect.top) * 0.5;
+        self.g.rounded(
+            done_rect,
+            done_r,
+            D2D1_COLOR_F {
+                a: 0.86,
+                ..self.p.accent
+            },
+        );
+        self.g
+            .text("完成", done_rect, Font::Small, color(0xF8FAFC, 1.), true);
+        self.hits.push(Hit {
+            rect: done_rect,
+            action: Action::EditDone,
+        });
+    }
+
+    fn draw_edit_overlay(&mut self, s: &RuntimeSnapshot, box_rect: Rect) {
+        let bg = color(
+            if self.p.light { 0xF1F5F9 } else { 0x111824 },
+            if self.p.light { 0.94 } else { 0.92 },
+        );
+        self.g
+            .rounded(outset(box_rect, 2.), 15., color(0x000000, 0.22));
+        self.g.rounded(box_rect, 13., bg);
+        self.g.border(
+            box_rect,
+            13.,
+            D2D1_COLOR_F {
+                a: if self.p.light { 0.14 } else { 0.12 },
+                ..self.p.ink
+            },
+            false,
+        );
+        if self.frame.edit.add_drawer_open {
+            self.draw_add_module_drawer(s, box_rect);
+        } else if self.frame.edit.settings_open {
+            self.draw_module_settings_popover(s, box_rect);
+        }
+    }
+
+    fn draw_add_module_drawer(&mut self, s: &RuntimeSnapshot, r: Rect) {
+        let layer = self.frame.edit.layer.unwrap_or(EditLayer::Home);
+        let header_y = r.top + 6.;
+        self.g.text(
+            "添加可显示模块（点击加入灵动岛）",
+            Rect::xywh(r.left + 12., header_y, r.right - r.left - 24., 16.),
+            Font::Small,
+            self.p.secondary,
+            false,
+        );
+        let mut x = r.left + 12.;
+        let mut y = r.top + 26.;
+        let row_h = 22.;
+        let avail_right = r.right - 12.;
+        match layer {
+            EditLayer::Peek => {
+                let mut any = false;
+                for item in &s.config.personalization.peek_bar.items {
+                    if item.enabled {
+                        continue;
+                    }
+                    any = true;
+                    let label = format!("+ {}", peek_kind_label(item.kind));
+                    let w = (label.chars().count() as f32 * 10.5 + 16.).clamp(48., 92.);
+                    if x + w > avail_right {
+                        x = r.left + 12.;
+                        y += row_h + 6.;
+                    }
+                    if y + row_h > r.bottom - 4. {
+                        break;
+                    }
+                    let pill = Rect::xywh(x, y, w, row_h);
+                    self.g.rounded(pill, 8., self.p.well);
+                    self.text(&label, pill, Font::Small, true);
+                    self.hits.push(Hit {
+                        rect: pill,
+                        action: Action::EditAddPeek(item.kind),
+                    });
+                    x += w + 6.;
+                }
+                if !any {
+                    self.g.text(
+                        "全部微模块已添加到胶囊栏",
+                        Rect::xywh(r.left + 12., y, avail_right - r.left - 12., 22.),
+                        Font::Small,
+                        self.p.secondary,
+                        false,
+                    );
+                }
+            }
+            EditLayer::Home => {
+                let modules = home_modules_or_legacy(&s.config.personalization.home_layout);
+                let mut any = false;
+                for item in modules {
+                    if item.enabled {
+                        continue;
+                    }
+                    any = true;
+                    let label = format!("+ {}", home_kind_label(item.kind));
+                    let w = (label.chars().count() as f32 * 11. + 18.).clamp(62., 116.);
+                    if x + w > avail_right {
+                        x = r.left + 12.;
+                        y += row_h + 6.;
+                    }
+                    if y + row_h > r.bottom - 4. {
+                        break;
+                    }
+                    let pill = Rect::xywh(x, y, w, row_h);
+                    self.g.rounded(pill, 8., self.p.well);
+                    self.text(&label, pill, Font::Small, true);
+                    self.hits.push(Hit {
+                        rect: pill,
+                        action: Action::EditAddHome(item.kind),
+                    });
+                    x += w + 6.;
+                }
+                if !any {
+                    self.g.text(
+                        "全部主页模块已开启，点击「−」移除后可空出宽态空间",
+                        Rect::xywh(r.left + 12., y, avail_right - r.left - 12., 22.),
+                        Font::Small,
+                        self.p.secondary,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    fn draw_module_settings_popover(&mut self, s: &RuntimeSnapshot, r: Rect) {
+        let Some(target) = self.frame.edit.selected else {
+            return;
+        };
+        let (title, current_tier, weight, is_clock) = match target {
+            EditTarget::Peek(idx) => {
+                let Some(item) = s.config.personalization.peek_bar.items.get(idx) else {
+                    return;
+                };
+                (
+                    peek_kind_label(item.kind),
+                    item.size_tier,
+                    item.width_weight,
+                    item.kind == PeekModuleKind::Clock,
+                )
+            }
+            EditTarget::Home(idx) => {
+                let modules = home_modules_or_legacy(&s.config.personalization.home_layout);
+                let Some(item) = modules.get(idx) else {
+                    return;
+                };
+                (
+                    home_kind_label(item.kind),
+                    item.size_tier,
+                    item.width_weight,
+                    item.kind == HomeModuleKind::ClockTelemetry,
+                )
+            }
+        };
+        self.text(
+            &format!("{title} · 尺寸与参数"),
+            Rect::xywh(r.left + 12., r.top + 8., 220., 18.),
+            Font::Ui,
+            false,
+        );
+        self.g.text(
+            &format!("比例 {weight:.2}×"),
+            Rect::xywh(r.right - 140., r.top + 8., 66., 18.),
+            Font::MicroMono,
+            self.p.secondary,
+            true,
+        );
+        let reset_rect = Rect::xywh(r.right - 68., r.top + 7., 56., 20.);
+        self.g.rounded(reset_rect, 7., self.p.well);
+        self.g
+            .text("复位", reset_rect, Font::Small, self.p.ink, true);
+        self.hits.push(Hit {
+            rect: reset_rect,
+            action: Action::EditResetWeight(target),
+        });
+
+        let mut x = r.left + 12.;
+        let tier_y = r.top + 31.;
+        for (tier, label) in [
+            (ModuleSizeTier::Auto, "自动"),
+            (ModuleSizeTier::Compact, "窄"),
+            (ModuleSizeTier::Standard, "标准"),
+            (ModuleSizeTier::Wide, "宽态"),
+        ] {
+            let pill = Rect::xywh(x, tier_y, 52., 22.);
+            let active = current_tier == tier;
+            self.g.rounded(
+                pill,
+                7.,
+                if active {
+                    D2D1_COLOR_F {
+                        a: 0.34,
+                        ..self.p.accent
+                    }
+                } else {
+                    self.p.well
+                },
+            );
+            self.text(label, pill, Font::Small, true);
+            self.hits.push(Hit {
+                rect: pill,
+                action: Action::EditSetTier(target, tier),
+            });
+            x += 58.;
+        }
+
+        if !is_clock || r.bottom - r.top < 94. {
+            return;
+        }
+        let clock_cfg = &s.config.personalization.clock;
+        let tz_y = r.top + 60.;
+        let mut tx = r.left + 12.;
+        let mut ty = tz_y;
+        let max_r = r.right - 12.;
+        for &(name, offset) in TIMEZONE_PRESETS.iter().take(6) {
+            let tag = match offset {
+                Some(m) if m >= 0 => format!("{name} +{}", m / 60),
+                Some(m) => format!("{name} {}", m / 60),
+                None => name.to_owned(),
+            };
+            let pw = (tag.chars().count() as f32 * 8.5 + 14.).clamp(52., 84.);
+            if tx + pw > max_r {
+                tx = r.left + 12.;
+                ty += 24.;
+            }
+            let active = match (&clock_cfg.timezone, offset) {
+                (xz_core::ClockTimezone::System, None) => true,
+                (xz_core::ClockTimezone::UtcOffset { minutes, .. }, Some(o)) => *minutes == o,
+                _ => false,
+            };
+            let pill = Rect::xywh(tx, ty, pw, 20.);
+            self.g.rounded(
+                pill,
+                6.,
+                if active {
+                    D2D1_COLOR_F {
+                        a: 0.34,
+                        ..self.p.accent
+                    }
+                } else {
+                    self.p.well
+                },
+            );
+            self.text(&tag, pill, Font::MicroMono, true);
+            self.hits.push(Hit {
+                rect: pill,
+                action: Action::EditSetTimezone(offset, name),
+            });
+            tx += pw + 5.;
+        }
+        let row2_y = (ty + 25.).min(r.bottom - 26.);
+        let now_dt: CivilDateTime = current_clock_datetime(clock_cfg);
+        let step_minus = Rect::xywh(r.left + 12., row2_y, 44., 20.);
+        let step_plus = Rect::xywh(r.left + 124., row2_y, 44., 20.);
+        self.g.rounded(step_minus, 6., self.p.well);
+        self.g.rounded(step_plus, 6., self.p.well);
+        self.text("-30m", step_minus, Font::MicroMono, true);
+        self.text("+30m", step_plus, Font::MicroMono, true);
+        self.g.text(
+            &now_dt.format_tz_tag(),
+            Rect::xywh(r.left + 58., row2_y, 64., 20.),
+            Font::MicroMono,
+            self.p.secondary,
+            true,
+        );
+        self.hits.push(Hit {
+            rect: step_minus,
+            action: Action::EditStepTimezone(-30),
+        });
+        self.hits.push(Hit {
+            rect: step_plus,
+            action: Action::EditStepTimezone(30),
+        });
+
+        let mut fx = r.left + 178.;
+        for (label, active, action) in [
+            ("24h", clock_cfg.use_24h, Action::EditToggle24h),
+            ("秒", clock_cfg.show_seconds, Action::EditToggleSeconds),
+            ("时区", clock_cfg.show_tz_tag, Action::EditToggleTzTag),
+        ] {
+            if fx + 44. > max_r {
+                break;
+            }
+            let pill = Rect::xywh(fx, row2_y, 42., 20.);
+            self.g.rounded(
+                pill,
+                6.,
+                if active {
+                    D2D1_COLOR_F {
+                        a: 0.32,
+                        ..self.p.accent
+                    }
+                } else {
+                    self.p.well
+                },
+            );
+            self.text(label, pill, Font::Small, true);
+            self.hits.push(Hit { rect: pill, action });
+            fx += 46.;
         }
     }
 
@@ -2344,7 +3254,12 @@ impl Canvas<'_> {
             self.g
                 .tangible_pod(Rect::xywh(x, 171., width, 62.), 12., self.p.light);
             self.secondary(label, Rect::xywh(x + 12., 177., width - 24., 18.), Font::Ui);
-            self.rates(s, Rect::xywh(x + 12., 196., width - 24., 34.), network);
+            self.rates(
+                s,
+                Rect::xywh(x + 12., 196., width - 24., 34.),
+                network,
+                ResolvedTier::Standard,
+            );
         }
         let bt = s
             .config
@@ -2897,6 +3812,64 @@ impl Canvas<'_> {
                 self.p.secondary,
             );
         }
+    }
+}
+
+pub(crate) fn home_modules_or_legacy(layout: &xz_core::HomeLayoutConfig) -> Vec<HomeModuleItem> {
+    if !layout.modules.is_empty() {
+        return layout.modules.clone();
+    }
+    let mut modules: Vec<HomeModuleItem> = layout
+        .columns
+        .into_iter()
+        .map(|kind| HomeModuleItem {
+            kind,
+            enabled: true,
+            size_tier: ModuleSizeTier::Auto,
+            width_weight: 1.0,
+        })
+        .collect();
+    for kind in HomeModuleKind::ALL {
+        if !modules.iter().any(|item| item.kind == kind) {
+            modules.push(HomeModuleItem {
+                kind,
+                enabled: false,
+                size_tier: ModuleSizeTier::Auto,
+                width_weight: 1.0,
+            });
+        }
+    }
+    modules
+}
+
+fn peek_kind_label(kind: PeekModuleKind) -> &'static str {
+    use PeekModuleKind::*;
+    match kind {
+        MiniMedia => "媒体",
+        Waveform => "声波",
+        Microphone => "麦克风",
+        Battery => "电量",
+        Cpu => "CPU",
+        Gpu => "GPU",
+        Memory => "内存",
+        Network => "网速",
+        DiskIo => "磁盘",
+        Clock => "时钟",
+        PluginRings => "插件",
+        Pomodoro => "番茄钟",
+        BluetoothBattery => "蓝牙",
+        Privacy => "隐私灯",
+    }
+}
+
+fn home_kind_label(kind: HomeModuleKind) -> &'static str {
+    match kind {
+        HomeModuleKind::Media => "声枢媒体",
+        HomeModuleKind::ClockTelemetry => "时钟遥测",
+        HomeModuleKind::QuickTiles => "快捷控制",
+        HomeModuleKind::SystemRings => "硬件仪表",
+        HomeModuleKind::Pomodoro => "番茄专注",
+        HomeModuleKind::Notes => "快捷速记",
     }
 }
 

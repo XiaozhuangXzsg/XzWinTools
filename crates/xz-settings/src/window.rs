@@ -18,12 +18,13 @@ use xz_bridges::{
     updater::{check_github_release, ReleaseInfo},
 };
 use xz_core::{
-    ai_dir, app_data_dir, app_root_dir, config_path, load_config, load_notes, plugins_dir,
-    save_config, save_notes, unix_time_ms, validate_public_https_url, AppConfig, FontPreset,
-    FpsMode, GpuPreference, HomeLayoutConfig, HomeModuleKind, IslandStyle, LiquidGlassTone,
-    MediaVisualEffect, MonitorStrategy, NotchState, PeekBarConfig, PeekModuleKind,
-    PluginCardSnapshot, QuickNote, QuickTileKind, SettingsRendererMode, SettingsUiTheme, ThemeMode,
-    GITHUB_RELEASES_URL, GITHUB_REPO, MANUAL_FPS_PRESETS, NOTES_LIMIT,
+    ai_dir, app_data_dir, app_root_dir, config_path, current_clock_datetime, load_config,
+    load_notes, plugins_dir, save_config, save_notes, unix_time_ms, validate_public_https_url,
+    AppConfig, ClockTimezone, FontPreset, FpsMode, GpuPreference, HomeLayoutConfig, HomeModuleKind,
+    IslandStyle, LiquidGlassTone, MediaVisualEffect, ModuleSizeTier, MonitorStrategy, NotchState,
+    PeekBarConfig, PeekModuleKind, PluginCardSnapshot, QuickNote, QuickTileKind,
+    SettingsRendererMode, SettingsUiTheme, ThemeMode, GITHUB_RELEASES_URL, GITHUB_REPO,
+    MANUAL_FPS_PRESETS, NOTES_LIMIT, TIMEZONE_PRESETS,
 };
 use xz_plugins::{
     fetch_marketplace_index, import_local_plugin_dir, install_marketplace_plugin,
@@ -166,6 +167,12 @@ pub enum Message {
     MoveColumn(usize, isize),
     MoveTile(usize, isize),
     ResetHomeLayout,
+    ResetModuleProportions,
+    SetClockTimezone(Option<i16>, &'static str),
+    StepClockOffset(i16),
+    ToggleClock24h(bool),
+    ToggleClockSeconds(bool),
+    ToggleClockTzTag(bool),
     ResetPersonalization,
     // Performance & FPS
     SetFpsMode(FpsMode),
@@ -410,6 +417,10 @@ impl SettingsApp {
             .sync_toggle("battery_throttle", perf.battery_saver_throttle);
         self.motion
             .sync_toggle("fullscreen_pause", perf.fullscreen_pause);
+        self.motion.sync_toggle("clock_24h", p.clock.use_24h);
+        self.motion
+            .sync_toggle("clock_seconds", p.clock.show_seconds);
+        self.motion.sync_toggle("clock_tz_tag", p.clock.show_tz_tag);
         self.motion
             .sync_toggle("perf_overlay", perf.show_perf_overlay);
         self.motion
@@ -977,11 +988,16 @@ impl SettingsApp {
             Message::MoveColumn(idx, delta) => {
                 let target = idx as isize + delta;
                 if (0..3).contains(&target) {
+                    let target = target as usize;
                     self.config
                         .personalization
                         .home_layout
                         .columns
-                        .swap(idx, target as usize);
+                        .swap(idx, target);
+                    let modules = &mut self.config.personalization.home_layout.modules;
+                    if idx < modules.len() && target < modules.len() {
+                        modules.swap(idx, target);
+                    }
                     self.persist_and_broadcast();
                 }
             }
@@ -999,7 +1015,62 @@ impl SettingsApp {
             Message::ResetHomeLayout => {
                 self.config.personalization.home_layout = HomeLayoutConfig::default();
                 self.persist_and_broadcast();
-                self.status_banner = Some(("悬浮窗主页三栏与快捷磁贴排布已恢复默认".into(), true));
+                self.status_banner = Some(("悬浮窗主页模块与快捷磁贴排布已恢复默认".into(), true));
+            }
+            Message::ResetModuleProportions => {
+                let p = &mut self.config.personalization;
+                for item in &mut p.peek_bar.items {
+                    item.size_tier = ModuleSizeTier::Auto;
+                    item.width_weight = 1.0;
+                }
+                for item in &mut p.home_layout.modules {
+                    item.size_tier = ModuleSizeTier::Auto;
+                    item.width_weight = 1.0;
+                }
+                self.persist_and_broadcast();
+                self.status_banner =
+                    Some(("灵动岛全部模块宽度比例与宽态档位已恢复自动".into(), true));
+            }
+            Message::SetClockTimezone(minutes, label) => {
+                self.config.personalization.clock.timezone = match minutes {
+                    Some(offset) => ClockTimezone::UtcOffset {
+                        minutes: offset,
+                        label: label.to_owned(),
+                    },
+                    None => ClockTimezone::System,
+                };
+                self.persist_and_broadcast();
+            }
+            Message::StepClockOffset(delta) => {
+                let current = match &self.config.personalization.clock.timezone {
+                    ClockTimezone::System => 480,
+                    ClockTimezone::UtcOffset { minutes, .. } => *minutes,
+                };
+                let next = (current + delta).clamp(-720, 840);
+                let sign = if next < 0 { '-' } else { '+' };
+                let abs = next.unsigned_abs();
+                let label = if abs % 60 == 0 {
+                    format!("UTC{sign}{}", abs / 60)
+                } else {
+                    format!("UTC{sign}{}:{:02}", abs / 60, abs % 60)
+                };
+                self.config.personalization.clock.timezone = ClockTimezone::UtcOffset {
+                    minutes: next,
+                    label,
+                };
+                self.persist_and_broadcast();
+            }
+            Message::ToggleClock24h(v) => {
+                self.config.personalization.clock.use_24h = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleClockSeconds(v) => {
+                self.config.personalization.clock.show_seconds = v;
+                self.persist_and_broadcast();
+            }
+            Message::ToggleClockTzTag(v) => {
+                self.config.personalization.clock.show_tz_tag = v;
+                self.persist_and_broadcast();
             }
             Message::ResetPersonalization => {
                 let p = &self.config.personalization;
@@ -2257,7 +2328,7 @@ impl SettingsApp {
             heading(
                 tokens,
                 "个性化与外观",
-                "v3.0.0 真折射液态玻璃、无白框层次美学、无缝融腔声枢与混排字体体系"
+                "v3.1.0 灵动岛双层 iOS 编辑态、多时区时钟、宽态自适应与 XzClean 极简胶囊"
             ),
             style_controls,
             preview_card,
@@ -2610,13 +2681,14 @@ impl SettingsApp {
                     row![
                         column![
                             text("灵动岛组件自定义与排布").size(14).color(tokens.text_primary),
-                            text("直接在灵动岛上鼠标长按 0.36 秒即可浮起拖动换序；此处亦可开关微模块与调整顺序")
+                            text("在灵动岛上长按任意模块进入 iOS 编辑态（删/加/调比例/设时区）；空余空间自动展开宽态")
                                 .size(11.5)
                                 .color(tokens.text_muted),
                         ]
                         .spacing(2),
                         horizontal_space(),
                         row![
+                            secondary_button(tokens, "默认比例", false, Message::ResetModuleProportions),
                             secondary_button(tokens, "默认微模块", false, Message::ResetPeekBar),
                             secondary_button(tokens, "默认主页排布", false, Message::ResetHomeLayout),
                         ]
@@ -2637,10 +2709,144 @@ impl SettingsApp {
                 .spacing(10)
                 .into(),
             ),
+            self.clock_timezone_card(tokens),
             self.toolbox_card(tokens),
         ]
         .spacing(14)
         .into()
+    }
+
+    fn clock_timezone_card(&self, tokens: ThemeTokens) -> Element<'_, Message> {
+        let clock = &self.config.personalization.clock;
+        let preview = current_clock_datetime(clock);
+        let live_text = format!(
+            "{} · {} ({})",
+            preview.tz_short,
+            preview.format_time(clock, clock.show_seconds),
+            preview.format_tz_tag()
+        );
+        let mut preset_row1 = row![].spacing(8).width(Length::Fill);
+        let mut preset_row2 = row![].spacing(8).width(Length::Fill);
+        for (i, &(label, minutes)) in TIMEZONE_PRESETS.iter().enumerate() {
+            let active = match (&clock.timezone, minutes) {
+                (ClockTimezone::System, None) => true,
+                (ClockTimezone::UtcOffset { minutes: cur, .. }, Some(m)) => *cur == m,
+                _ => false,
+            };
+            let btn = secondary_button(
+                tokens,
+                label,
+                active,
+                Message::SetClockTimezone(minutes, label),
+            );
+            if i < 6 {
+                preset_row1 = preset_row1.push(btn);
+            } else {
+                preset_row2 = preset_row2.push(btn);
+            }
+        }
+        card_box(
+            tokens,
+            false,
+            column![
+                row![
+                    column![
+                        text("世界时钟时区与显示格式")
+                            .size(14)
+                            .color(tokens.text_primary),
+                        text("纯 Rust 零依赖计算，与灵动岛 iOS 编辑态内联时钟浮层实时双向同步")
+                            .size(11.5)
+                            .color(tokens.text_muted),
+                    ]
+                    .spacing(2),
+                    horizontal_space(),
+                    container(
+                        text(live_text)
+                            .size(12)
+                            .font(Font::MONOSPACE)
+                            .color(tokens.accent_bright),
+                    )
+                    .padding([5, 10])
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(tokens.nested_bg)),
+                        border: Border {
+                            radius: border::radius(tokens.control_radius),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                ]
+                .align_y(Alignment::Center),
+                preset_row1,
+                preset_row2,
+                grouped_well(
+                    tokens,
+                    column![
+                        row![
+                            column![
+                                text("自定义 UTC 偏移微调 (UTC-12:00 ~ UTC+14:00)")
+                                    .size(12.5)
+                                    .color(tokens.text_primary),
+                                text("支持任意整点与半小时时区偏移")
+                                    .size(11)
+                                    .color(tokens.text_muted),
+                            ]
+                            .spacing(2),
+                            horizontal_space(),
+                            row![
+                                compact_icon_button(
+                                    tokens,
+                                    "-30m",
+                                    false,
+                                    Message::StepClockOffset(-30)
+                                ),
+                                text(preview.format_tz_tag())
+                                    .size(12)
+                                    .font(Font::MONOSPACE)
+                                    .color(tokens.text_secondary),
+                                compact_icon_button(
+                                    tokens,
+                                    "+30m",
+                                    false,
+                                    Message::StepClockOffset(30)
+                                ),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        ]
+                        .align_y(Alignment::Center),
+                        self.toggle_item(
+                            tokens,
+                            "clock_24h",
+                            "启用 24 小时制",
+                            "关闭后以 AM/PM 12 小时格式呈现",
+                            clock.use_24h,
+                            Message::ToggleClock24h,
+                        ),
+                        self.toggle_item(
+                            tokens,
+                            "clock_seconds",
+                            "显示秒数 (1 Hz 轻唤醒)",
+                            "关闭时维持每分钟仅刷新 1 次的极致低功耗",
+                            clock.show_seconds,
+                            Message::ToggleClockSeconds,
+                        ),
+                        self.toggle_item(
+                            tokens,
+                            "clock_tz_tag",
+                            "在标准/宽态显示城市与 UTC 时区标签",
+                            "灵动岛进入宽态或空间充裕时展示如「东京 · 15:48:22 · UTC+9」",
+                            clock.show_tz_tag,
+                            Message::ToggleClockTzTag,
+                        ),
+                    ]
+                    .spacing(10)
+                    .into(),
+                ),
+            ]
+            .spacing(10)
+            .into(),
+        )
     }
 
     fn toolbox_card(&self, tokens: ThemeTokens) -> Element<'_, Message> {
