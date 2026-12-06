@@ -19,7 +19,7 @@ use xz_bridges::{
 use xz_core::{
     AudioDeviceKind, HomeModuleKind, LyricsStatus, MediaVisualEffect, NotchGeometry, NotchState,
     NotchTab, NotificationEntry, PeekModuleKind, PluginCardSnapshot, QuickTileKind,
-    RuntimeSnapshot, TextRole, ThemeMode, UiNode,
+    RuntimeSnapshot, TextRole, ThemeMode, UiNode, WorkbenchView,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -73,6 +73,28 @@ pub(crate) enum Action {
     Focus,
     Copy(String),
     Page(isize),
+    #[allow(dead_code)] // Emitted by Batch 2 workbench and HUD controls.
+    WorkbenchView(WorkbenchView),
+    #[allow(dead_code)]
+    PomodoroStartPause,
+    #[allow(dead_code)]
+    PomodoroReset,
+    #[allow(dead_code)]
+    PomodoroPreset(u16),
+    #[allow(dead_code)]
+    ShelfOpen(usize),
+    #[allow(dead_code)]
+    ShelfReveal(usize),
+    #[allow(dead_code)]
+    ShelfRemove(usize),
+    #[allow(dead_code)]
+    NoteAddQuick,
+    #[allow(dead_code)]
+    NoteToggle(usize),
+    #[allow(dead_code)]
+    NoteRemove(usize),
+    #[allow(dead_code)]
+    CopyOtp(String),
 }
 
 impl Action {
@@ -102,6 +124,7 @@ pub(crate) const TABS: [NotchTab; 5] = [
     NotchTab::Clipboard,
     NotchTab::Plugins,
 ];
+pub(crate) const CLIPBOARD_ROW_HEIGHT: f32 = 48.;
 
 pub(crate) fn tab_rects(width: f32, slide: f32, lyrics_mode: bool) -> [Rect; TABS.len()] {
     let mut left = if lyrics_mode { width / 2. - 60. } else { 16. };
@@ -238,6 +261,7 @@ pub(crate) struct Frame {
     pub peek_pinned: bool,
     pub seek_preview: Option<f32>,
     pub audio_scroll: f32,
+    pub clipboard_scroll: f32,
     pub audio_drag_index: Option<usize>,
     pub lyric_index: Option<usize>,
     pub lyric_scroll: f32,
@@ -550,7 +574,6 @@ pub(crate) fn max_audio_scroll(s: &RuntimeSnapshot) -> f32 {
 pub(crate) fn pages(s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) -> usize {
     match s.active_tab {
         NotchTab::Notifications => s.notifications.len().div_ceil(4),
-        NotchTab::Clipboard => s.clipboard.len().div_ceil(4),
         NotchTab::Plugins => cards
             .iter()
             .filter(|c| c.enabled && c.manifest.surfaces.expanded.enabled)
@@ -781,6 +804,7 @@ impl Canvas<'_> {
                 Network | DiskIo => 86.,
                 Clock => 40.,
                 PluginRings => 45.,
+                Pomodoro | BluetoothBattery | Privacy => continue,
             };
             if used + w > available {
                 break;
@@ -822,6 +846,7 @@ impl Canvas<'_> {
         let (cx, cy) = center(r);
         let x = r.left;
         match kind {
+            Pomodoro | BluetoothBattery | Privacy => {}
             MiniMedia => {
                 self.g.album(
                     Rect::xywh(x, 8., 26., 26.),
@@ -1072,8 +1097,9 @@ impl Canvas<'_> {
             NotchTab::Home => c.home(s),
             NotchTab::Notifications => c.notifications(s, page),
             NotchTab::System => c.system(s),
-            NotchTab::Clipboard => c.clipboard(s, page),
+            NotchTab::Clipboard => c.clipboard(s),
             NotchTab::Plugins => c.plugins(cards, page),
+            NotchTab::Workbench => c.empty("效率工作台"),
         });
         self.fading_content(body, blend, lyrics_mode, |c| c.full_span_lyrics(s));
         self.footer(s, cards, page);
@@ -2192,31 +2218,54 @@ impl Canvas<'_> {
         }
     }
 
-    fn clipboard(&mut self, s: &RuntimeSnapshot, page: usize) {
+    fn clipboard(&mut self, s: &RuntimeSnapshot) {
         if s.clipboard.is_empty() {
             self.empty("剪贴板为空");
+            return;
         }
-        for (i, entry) in s.clipboard.iter().enumerate().skip(page * 4).take(4) {
-            let y = 58. + (i % 4) as f32 * 48.;
-            let rect = self.legacy_rect(18., y, 604., 45.);
-            self.well(rect, 9.);
-            self.text(
-                &one_line(&entry.text),
-                self.legacy_rect(30., y + 1., 517., 23.),
-                Font::Ui,
-                false,
-            );
-            self.secondary(
-                &entry.source_app,
-                self.legacy_rect(30., y + 24., 517., 19.),
-                Font::Small,
-            );
-            self.text("复制", self.legacy_rect(558., y, 52., 45.), Font::Ui, true);
-            self.hits.push(Hit {
-                rect,
-                action: Action::Copy(entry.id.clone()),
-            });
-        }
+        let scroll = self
+            .frame
+            .clipboard_scroll
+            .clamp(0., max_clipboard_scroll(s));
+        let viewport = self.legacy_rect(18., 58., 604., 189.);
+        let graphics = self.g;
+        graphics.with_clip(viewport, || {
+            for (i, entry) in s
+                .clipboard
+                .iter()
+                .enumerate()
+                .skip(scroll.floor() as usize)
+                .take(5)
+            {
+                let y = 58. + (i as f32 - scroll) * CLIPBOARD_ROW_HEIGHT;
+                let rect = self.legacy_rect(18., y, 604., 45.);
+                let hit = Rect {
+                    top: rect.top.max(viewport.top),
+                    bottom: rect.bottom.min(viewport.bottom),
+                    ..rect
+                };
+                if hit.bottom <= hit.top {
+                    continue;
+                }
+                self.well(rect, 9.);
+                self.text(
+                    &one_line(&entry.text),
+                    self.legacy_rect(30., y + 1., 517., 23.),
+                    Font::Ui,
+                    false,
+                );
+                self.secondary(
+                    &entry.source_app,
+                    self.legacy_rect(30., y + 24., 517., 19.),
+                    Font::Small,
+                );
+                self.text("复制", self.legacy_rect(558., y, 52., 45.), Font::Ui, true);
+                self.hits.push(Hit {
+                    rect: hit,
+                    action: Action::Copy(entry.id.clone()),
+                });
+            }
+        });
     }
 
     fn plugins(&self, cards: &[PluginCardSnapshot], mut page: usize) {
@@ -2347,6 +2396,10 @@ impl Canvas<'_> {
             );
         }
     }
+}
+
+pub(crate) fn max_clipboard_scroll(s: &RuntimeSnapshot) -> f32 {
+    s.clipboard.len().saturating_sub(4) as f32
 }
 
 fn notification_groups<'a>(

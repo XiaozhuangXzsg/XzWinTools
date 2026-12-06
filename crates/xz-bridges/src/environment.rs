@@ -118,6 +118,8 @@ pub enum SettingsBackdropKind {
     Mica,
     LiquidGlassDark,
     LiquidGlassLight,
+    FrostedSplitDark,
+    FrostedSplitLight,
 }
 
 pub fn apply_settings_window_backdrop(title: &str, mica: bool) {
@@ -276,8 +278,12 @@ mod native {
         let (dark, backdrop, margin) = match kind {
             SettingsBackdropKind::Obsidian => (1i32, 1i32, 1),
             SettingsBackdropKind::Mica => (1, 2, 1),
-            SettingsBackdropKind::LiquidGlassDark => (1, 3, -1),
-            SettingsBackdropKind::LiquidGlassLight => (0, 3, -1),
+            SettingsBackdropKind::LiquidGlassDark | SettingsBackdropKind::FrostedSplitDark => {
+                (1, 3, -1)
+            }
+            SettingsBackdropKind::LiquidGlassLight | SettingsBackdropKind::FrostedSplitLight => {
+                (0, 3, -1)
+            }
         };
         for (attribute, value) in [
             (DWMWA_WINDOW_CORNER_PREFERENCE, 2),

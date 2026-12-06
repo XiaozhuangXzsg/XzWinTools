@@ -21,6 +21,18 @@ pub enum SettingsUiTheme {
     LiquidGlass,
     #[serde(rename = "pure-black")]
     PureBlack,
+    #[serde(rename = "frosted-split")]
+    FrostedSplit,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FontPreset {
+    #[default]
+    ModernMix,
+    NotoSans,
+    SystemClassic,
+    Custom,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -53,10 +65,13 @@ pub enum PeekModuleKind {
     DiskIo,
     Clock,
     PluginRings,
+    Pomodoro,
+    BluetoothBattery,
+    Privacy,
 }
 
 impl PeekModuleKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 14] = [
         Self::MiniMedia,
         Self::Waveform,
         Self::Cpu,
@@ -68,6 +83,9 @@ impl PeekModuleKind {
         Self::DiskIo,
         Self::Clock,
         Self::PluginRings,
+        Self::Pomodoro,
+        Self::BluetoothBattery,
+        Self::Privacy,
     ];
 
     fn default_item(self) -> PeekModuleItem {
@@ -246,6 +264,10 @@ impl Default for GeneralConfig {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct PersonalizationConfig {
+    #[serde(default = "FontPreset::default")]
+    pub font_preset: FontPreset,
+    #[serde(default = "String::new")]
+    pub custom_font_family: String,
     #[serde(default = "IslandStyle::default")]
     pub island_style: IslandStyle,
     #[serde(default = "MediaVisualEffect::default")]
@@ -353,6 +375,8 @@ impl Default for PersonalizationConfig {
     fn default() -> Self {
         Self {
             font_scale: default_font_scale(),
+            font_preset: FontPreset::ModernMix,
+            custom_font_family: String::new(),
             island_style: IslandStyle::default(),
             media_visual_effect: MediaVisualEffect::default(),
             media_beat_intensity: default_media_beat_intensity(),
@@ -497,11 +521,57 @@ pub struct AppConfig {
     pub performance: PerformanceConfig,
     pub display: DisplayConfig,
     pub plugins: PluginsConfig,
+    #[serde(default)]
+    pub toolbox: ToolboxConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct ToolboxConfig {
+    pub enable_workbench_tab: bool,
+    pub enable_pomodoro: bool,
+    pub pomodoro_default_minutes: u16,
+    pub enable_file_shelf: bool,
+    pub enable_scratchpad: bool,
+    pub enable_transient_hud: bool,
+    pub enable_privacy_dots: bool,
+    pub enable_otp_detect: bool,
+    pub enable_bluetooth_battery: bool,
+}
+
+impl Default for ToolboxConfig {
+    fn default() -> Self {
+        Self {
+            enable_workbench_tab: true,
+            enable_pomodoro: true,
+            pomodoro_default_minutes: 25,
+            enable_file_shelf: true,
+            enable_scratchpad: true,
+            enable_transient_hud: true,
+            enable_privacy_dots: true,
+            enable_otp_detect: true,
+            enable_bluetooth_battery: true,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct ShelfStore {
+    pub items: Vec<crate::ShelfItem>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct NotesStore {
+    pub notes: Vec<crate::QuickNote>,
 }
 
 impl AppConfig {
     pub fn sanitize(&mut self) {
         let p = &mut self.personalization;
+        p.custom_font_family = p.custom_font_family.trim().chars().take(64).collect();
+        self.toolbox.pomodoro_default_minutes = self.toolbox.pomodoro_default_minutes.clamp(1, 180);
         p.media_beat_intensity = if p.media_beat_intensity.is_finite() {
             p.media_beat_intensity.clamp(0.0, 3.0)
         } else {
@@ -674,6 +744,94 @@ pub fn plugins_dir() -> PathBuf {
     app_data_dir().join("plugins")
 }
 
+pub const SHELF_LIMIT: usize = 32;
+pub const NOTES_LIMIT: usize = 50;
+
+pub fn shelf_path() -> PathBuf {
+    app_data_dir().join("shelf.toml")
+}
+
+pub fn notes_path() -> PathBuf {
+    app_data_dir().join("notes.toml")
+}
+
+pub fn load_shelf() -> Vec<crate::ShelfItem> {
+    let mut store: ShelfStore = load_store(shelf_path());
+    store.items.truncate(SHELF_LIMIT);
+    store.items
+}
+
+pub fn save_shelf(items: &[crate::ShelfItem]) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Store<'a> {
+        items: &'a [crate::ShelfItem],
+    }
+    save_store(
+        shelf_path(),
+        &Store {
+            items: &items[..items.len().min(SHELF_LIMIT)],
+        },
+    )
+}
+
+pub fn load_notes() -> Vec<crate::QuickNote> {
+    let mut store: NotesStore = load_store(notes_path());
+    store.notes.truncate(NOTES_LIMIT);
+    store.notes
+}
+
+pub fn save_notes(notes: &[crate::QuickNote]) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Store<'a> {
+        notes: &'a [crate::QuickNote],
+    }
+    save_store(
+        notes_path(),
+        &Store {
+            notes: &notes[..notes.len().min(NOTES_LIMIT)],
+        },
+    )
+}
+
+fn load_store<T: serde::de::DeserializeOwned + Default>(path: PathBuf) -> T {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| toml::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_store(path: PathBuf, value: &impl Serialize) -> Result<(), String> {
+    use std::{
+        io::Write,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let text = toml::to_string_pretty(value).map_err(|error| error.to_string())?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let temp = path.with_extension(format!(
+        "{}.{}.tmp",
+        std::process::id(),
+        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| error.to_string())?;
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all());
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result.map_err(|error| error.to_string())
+}
+
 pub fn load_config() -> AppConfig {
     let path = config_path();
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -699,6 +857,79 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_one_toolbox_and_fonts_migrate_and_round_trip() {
+        let mut legacy: AppConfig =
+            toml::from_str("[[personalization.peek_bar.items]]\nkind = 'clock'\nenabled = true")
+                .unwrap();
+        legacy.sanitize();
+        assert_eq!(legacy.toolbox, ToolboxConfig::default());
+        assert_eq!(legacy.toolbox.pomodoro_default_minutes, 25);
+        assert_eq!(legacy.personalization.font_preset, FontPreset::ModernMix);
+        assert!(legacy.personalization.custom_font_family.is_empty());
+        assert_eq!(legacy.personalization.peek_bar.items.len(), 14);
+        assert_eq!(
+            legacy.personalization.peek_bar.items[0].kind,
+            PeekModuleKind::Clock
+        );
+        let mut custom: AppConfig = toml::from_str("[personalization]\nsettings_ui_theme = 'frosted-split'\nfont_preset = 'custom'\n[toolbox]\nenable_pomodoro = false\npomodoro_default_minutes = 200").unwrap();
+        custom.personalization.custom_font_family = format!("  {}  ", "字".repeat(65));
+        custom.sanitize();
+        assert_eq!(
+            custom.personalization.settings_ui_theme,
+            SettingsUiTheme::FrostedSplit
+        );
+        assert_eq!(custom.personalization.custom_font_family, "字".repeat(64));
+        assert_eq!(custom.toolbox.pomodoro_default_minutes, 180);
+        assert!(!custom.toolbox.enable_pomodoro);
+        assert!(custom.toolbox.enable_scratchpad);
+        assert_eq!(
+            toml::from_str::<AppConfig>(&toml::to_string(&custom).unwrap()).unwrap(),
+            custom
+        );
+        for (name, preset) in [
+            ("modern-mix", FontPreset::ModernMix),
+            ("noto-sans", FontPreset::NotoSans),
+            ("system-classic", FontPreset::SystemClassic),
+            ("custom", FontPreset::Custom),
+        ] {
+            assert_eq!(
+                toml::from_str::<PersonalizationConfig>(&format!("font_preset = '{name}'"))
+                    .unwrap()
+                    .font_preset,
+                preset
+            );
+        }
+    }
+
+    #[test]
+    fn toolbox_stores_replace_existing_files_and_handle_malformed_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "xz-island-stores-{}-{}",
+            std::process::id(),
+            crate::unix_time_ms()
+        ));
+        let path = dir.join("notes.toml");
+        assert!(load_store::<NotesStore>(path.clone()).notes.is_empty());
+        let mut store = NotesStore {
+            notes: vec![crate::QuickNote {
+                id: "one".into(),
+                text: "第一行\n第二行".into(),
+                done: false,
+                created_ms: 12,
+            }],
+        };
+        save_store(path.clone(), &store).unwrap();
+        assert_eq!(load_store::<NotesStore>(path.clone()).notes, store.notes);
+        store.notes[0].done = true;
+        save_store(path.clone(), &store).unwrap();
+        assert_eq!(load_store::<NotesStore>(path.clone()).notes, store.notes);
+        fs::write(&path, "[invalid").unwrap();
+        assert!(load_store::<NotesStore>(path.clone()).notes.is_empty());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn lyrics_and_pure_black_settings_round_trip() {
@@ -759,6 +990,9 @@ mod tests {
                 r#""disk-io""#,
                 r#""clock""#,
                 r#""plugin-rings""#,
+                r#""pomodoro""#,
+                r#""bluetooth-battery""#,
+                r#""privacy""#,
             ]
         );
         assert_eq!(
@@ -767,7 +1001,10 @@ mod tests {
                 .iter()
                 .map(|item| item.enabled)
                 .collect::<Vec<_>>(),
-            [true, true, true, true, true, true, false, false, false, false, false]
+            [
+                true, true, true, true, true, true, false, false, false, false, false, false,
+                false, false
+            ]
         );
         assert_eq!(toml::from_str::<PeekBarConfig>(&raw).unwrap(), config);
     }

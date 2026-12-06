@@ -56,12 +56,7 @@ fn record(
 #[cfg(windows)]
 mod native {
     use super::*;
-    use std::{
-        mem, ptr,
-        sync::Arc,
-        thread,
-        time::{Duration, SystemTime, UNIX_EPOCH},
-    };
+    use std::{mem, ptr, sync::Arc, thread, time::Duration};
     use windows::{
         core::{w, Error, Result},
         Win32::{
@@ -108,15 +103,30 @@ mod native {
                 let sequence = unsafe { GetClipboardSequenceNumber() };
                 if sequence != 0 && sequence != previous {
                     if let Ok((sequence, item)) = read() {
+                        let changed = previous != 0 && sequence != previous;
                         previous = sequence;
                         if let Some((text, source)) = item {
-                            let now = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
+                            let now = xz_core::unix_time_ms();
                             let Ok(mut snapshot) = runtime.lock() else {
                                 return;
                             };
+                            if changed
+                                && snapshot.config.toolbox.enable_otp_detect
+                                && snapshot
+                                    .clipboard
+                                    .first()
+                                    .is_none_or(|entry| entry.text != text)
+                            {
+                                if let Some(code) = xz_core::detect_otp_code(&text) {
+                                    snapshot.hud = Some(xz_core::TransientHud {
+                                        kind: xz_core::HudKind::Otp,
+                                        value: 1.0,
+                                        label: "验证码".into(),
+                                        detail: code,
+                                        expires_at_ms: now + 5000,
+                                    });
+                                }
+                            }
                             record(&mut snapshot.clipboard, text, source, sequence, now);
                         }
                     }

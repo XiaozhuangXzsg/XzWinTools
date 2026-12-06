@@ -1,5 +1,5 @@
 use crate::{
-    backdrop::{exclude_from_capture, BackdropWorker, LuminanceTracker, ScreenRect},
+    backdrop::{exclude_from_capture, BackdropFrame, BackdropWorker, LuminanceTracker, ScreenRect},
     dcomp::{Graphics, SHELL_FEATHER_MARGIN},
     geometry::{horizontal_edges, point_in_tilted_notch, Rect},
     renderer::{self, center, Action, Frame, Hit, Slot, SlotVisual},
@@ -8,6 +8,8 @@ use crate::{
 };
 use std::{
     cell::RefCell,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::PathBuf,
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -20,7 +22,7 @@ use windows::{
         },
         Graphics::Gdi::*,
         System::{
-            Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+            Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED},
             LibraryLoader::GetModuleHandleW,
             Threading::{
                 CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
@@ -33,6 +35,10 @@ use windows::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
             },
             Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture},
+            Shell::{
+                DragAcceptFiles, DragFinish, DragQueryFileW, SHOpenFolderAndSelectItems,
+                SHParseDisplayName, ShellExecuteW, HDROP,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -45,8 +51,9 @@ use xz_bridges::{
     AudioCommand, MediaCommand, SharedRuntime,
 };
 use xz_core::{
-    AppConfig, DisplayConfig, FrameBudget, FramePacer, IslandStyle, MonitorStrategy, NotchAnimator,
-    NotchGeometry, NotchState, NotchTab, RuntimeSnapshot, SpringChannel, ThemeMode,
+    AppConfig, DisplayConfig, FrameBudget, FramePacer, HudKind, IslandStyle, MonitorStrategy,
+    NotchAnimator, NotchGeometry, NotchState, NotchTab, RuntimeSnapshot, ShelfItem, SpringChannel,
+    ThemeMode, WorkbenchView,
 };
 
 #[cfg(not(test))]
@@ -59,7 +66,6 @@ const OPEN_POLL: Duration = Duration::from_millis(16);
 const SHOW_TRAY_MENU: u32 = WM_APP + 1;
 const GLOW_BREATH: Duration = Duration::from_millis(1200);
 
-#[derive(Clone, Copy)]
 enum Event {
     Wake(RenderWakeup),
     Display,
@@ -71,6 +77,7 @@ enum Event {
     Move(i32, i32, Instant),
     Release(i32, i32, Instant),
     Cancel,
+    DropFiles(Vec<PathBuf>),
 }
 
 thread_local! {
@@ -179,6 +186,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
             queue(Event::Wheel((wp.0 >> 16) as i16, x, y));
             LRESULT(0)
         }
+        WM_DROPFILES => {
+            queue(Event::DropFiles(dropped_paths(HDROP(wp.0 as *mut _))));
+            LRESULT(0)
+        }
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             queue(Event::Display);
             LRESULT(0)
@@ -204,6 +215,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
             unsafe { DefWindowProcW(hwnd, message, wp, lp) }
         }
     }
+}
+
+fn dropped_paths(drop: HDROP) -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    struct DropHandle(HDROP);
+    impl Drop for DropHandle {
+        fn drop(&mut self) {
+            unsafe { DragFinish(self.0) };
+        }
+    }
+    let handle = DropHandle(drop);
+    (0..unsafe { DragQueryFileW(handle.0, u32::MAX, None) }.min(xz_core::SHELF_LIMIT as u32))
+        .filter_map(|index| {
+            let len = unsafe { DragQueryFileW(handle.0, index, None) } as usize;
+            if !(1..=32767).contains(&len) {
+                return None;
+            }
+            let mut wide = vec![0; len + 1];
+            let read = unsafe { DragQueryFileW(handle.0, index, Some(&mut wide)) } as usize;
+            (read == len).then(|| PathBuf::from(std::ffi::OsString::from_wide(&wide[..len])))
+        })
+        .collect()
 }
 
 pub(crate) struct Shape {
@@ -817,12 +851,21 @@ enum SurfaceDrag {
         scroll: f32,
         row_height: f32,
     },
+    Clipboard {
+        origin_y: f32,
+        scroll: f32,
+        moved: bool,
+    },
+    Workbench,
 }
 
 struct Interaction {
     surface_drag: Option<SurfaceDrag>,
     seek_preview: SpringChannel,
     audio_scroll: SpringChannel,
+    clipboard_scroll: SpringChannel,
+    pomodoro_deadline: Option<Instant>,
+    pomodoro_paused: Option<Duration>,
     audio_drag_index: Option<usize>,
     lyric_scroll: SpringChannel,
     lyric_pop: SpringChannel,
@@ -1009,6 +1052,9 @@ impl Interaction {
             surface_drag: None,
             seek_preview: SpringChannel::new(0.),
             audio_scroll: SpringChannel::new(0.),
+            clipboard_scroll: SpringChannel::new(0.),
+            pomodoro_deadline: None,
+            pomodoro_paused: None,
             audio_drag_index: None,
             lyric_scroll: SpringChannel::new(0.),
             lyric_pop: SpringChannel::new(0.),
@@ -1106,6 +1152,12 @@ impl Interaction {
     }
 
     fn select_tab(&mut self, s: &mut RuntimeSnapshot, tab: NotchTab) {
+        if tab == NotchTab::Workbench && !s.config.toolbox.enable_workbench_tab {
+            return;
+        }
+        if s.active_tab != tab && tab == NotchTab::Clipboard {
+            self.clipboard_scroll = SpringChannel::new(0.);
+        }
         s.active_tab = tab;
         self.page = 0;
         if tab != NotchTab::Home {
@@ -1114,6 +1166,83 @@ impl Interaction {
             self.lyrics_blend.target = 0.;
         }
         self.tab_slide.target = tab as u8 as f32 * 100.;
+    }
+
+    fn tick_toolbox(&mut self, s: &mut RuntimeSnapshot, now: Instant, now_ms: u64) -> bool {
+        let mut changed = false;
+        if !s.config.toolbox.enable_workbench_tab && s.active_tab == NotchTab::Workbench {
+            self.select_tab(s, NotchTab::Home);
+            self.hits.clear();
+            changed = true;
+        }
+        if let Some(deadline) = self.pomodoro_deadline {
+            let remaining = deadline.saturating_duration_since(now);
+            let seconds = remaining.as_secs() as u32 + u32::from(remaining.subsec_nanos() != 0);
+            changed |= s.pomodoro.remaining_sec != seconds;
+            s.pomodoro.remaining_sec = seconds;
+            if !s.config.toolbox.enable_pomodoro || seconds == 0 {
+                self.pomodoro_deadline = None;
+                self.pomodoro_paused = (!remaining.is_zero()).then_some(remaining);
+                s.pomodoro.running = false;
+                if seconds == 0 {
+                    s.pomodoro.completed_flash_until_ms = now_ms + 1600;
+                }
+                changed = true;
+            }
+        }
+        if s.pomodoro.completed_flash_until_ms != 0 && s.pomodoro.completed_flash_until_ms <= now_ms
+        {
+            s.pomodoro.completed_flash_until_ms = 0;
+            changed = true;
+        }
+        if s.hud.as_ref().is_some_and(|hud| {
+            hud.expires_at_ms <= now_ms
+                || match hud.kind {
+                    HudKind::Otp => !s.config.toolbox.enable_otp_detect,
+                    HudKind::Volume | HudKind::Brightness => !s.config.toolbox.enable_transient_hud,
+                }
+        }) {
+            s.hud = None;
+            changed = true;
+        }
+        changed
+    }
+
+    fn toggle_pomodoro(&mut self, s: &mut RuntimeSnapshot, now: Instant) {
+        if let Some(deadline) = self.pomodoro_deadline.take() {
+            self.pomodoro_paused = Some(deadline.saturating_duration_since(now));
+            s.pomodoro.running = false;
+        } else {
+            if s.pomodoro.remaining_sec == 0 {
+                s.pomodoro.remaining_sec = s.pomodoro.total_sec;
+                self.pomodoro_paused = None;
+            }
+            let duration = self
+                .pomodoro_paused
+                .take()
+                .unwrap_or_else(|| Duration::from_secs(u64::from(s.pomodoro.remaining_sec)));
+            self.pomodoro_deadline = Some(now + duration);
+            s.pomodoro.running = true;
+            s.pomodoro.completed_flash_until_ms = 0;
+        }
+    }
+
+    fn reset_pomodoro(&mut self, s: &mut RuntimeSnapshot, preset: Option<u16>) {
+        self.pomodoro_deadline = None;
+        self.pomodoro_paused = None;
+        if let Some(min) = preset {
+            s.pomodoro.total_sec = u32::from(min.clamp(1, 180)) * 60;
+        }
+        s.pomodoro.remaining_sec = s.pomodoro.total_sec;
+        s.pomodoro.running = false;
+        s.pomodoro.completed_flash_until_ms = 0;
+    }
+
+    fn select_workbench_view(&mut self, s: &mut RuntimeSnapshot, view: WorkbenchView) {
+        if s.config.toolbox.enable_workbench_tab && workbench_view_enabled(s, view) {
+            s.workbench_view = view;
+            self.hits.clear();
+        }
     }
 
     fn scrub_to(&mut self, s: &mut RuntimeSnapshot, local: (f32, f32)) {
@@ -1277,26 +1406,47 @@ impl Interaction {
             Event::Down(x, y, now) => {
                 let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
                 if s.state == NotchState::ExpandedPanel {
-                    self.surface_drag = self.hits.iter().find_map(|hit| {
-                        if !hit.rect.contains(local.0, local.1) {
-                            return None;
-                        }
-                        match hit.action {
-                            Action::Seek => {
-                                self.seek_preview =
-                                    SpringChannel::new(seek_percent(hit.rect, local.0));
-                                Some(SurfaceDrag::Seek(hit.rect))
+                    self.surface_drag = self
+                        .hits
+                        .iter()
+                        .find_map(|hit| {
+                            if !hit.rect.contains(local.0, local.1) {
+                                return None;
                             }
-                            Action::AudioList(row_height) if self.audio_pane => {
-                                Some(SurfaceDrag::Audio {
-                                    origin_y: local.1,
-                                    scroll: self.audio_scroll.value,
-                                    row_height,
-                                })
+                            match hit.action {
+                                Action::Seek => {
+                                    self.seek_preview =
+                                        SpringChannel::new(seek_percent(hit.rect, local.0));
+                                    Some(SurfaceDrag::Seek(hit.rect))
+                                }
+                                Action::AudioList(row_height) if self.audio_pane => {
+                                    Some(SurfaceDrag::Audio {
+                                        origin_y: local.1,
+                                        scroll: self.audio_scroll.value,
+                                        row_height,
+                                    })
+                                }
+                                _ => None,
                             }
-                            _ => None,
-                        }
-                    });
+                        })
+                        .or_else(|| {
+                            if local.1 <= 48. {
+                                return None;
+                            }
+                            match s.active_tab {
+                                NotchTab::Clipboard => {
+                                    self.clipboard_scroll =
+                                        SpringChannel::new(self.clipboard_scroll.value);
+                                    Some(SurfaceDrag::Clipboard {
+                                        origin_y: local.1,
+                                        scroll: self.clipboard_scroll.value,
+                                        moved: false,
+                                    })
+                                }
+                                NotchTab::Workbench => Some(SurfaceDrag::Workbench),
+                                _ => None,
+                            }
+                        });
                     if self.surface_drag.is_some() {
                         self.audio_drag_index = self.audio_index_at(local);
                         self.tracker =
@@ -1360,6 +1510,72 @@ impl Interaction {
                                 .map_or(Effect::None, |device| {
                                     Effect::SetOutputDevice(device.id.clone())
                                 })
+                        }
+                        SurfaceDrag::Clipboard {
+                            origin_y,
+                            scroll,
+                            moved,
+                        } => {
+                            let press = self
+                                .tracker
+                                .as_ref()
+                                .map_or(local, |tracker| tracker.origin);
+                            let moved = moved
+                                || (local.0 - press.0).hypot(local.1 - origin_y) * pos.scale() > 5.;
+                            if moved {
+                                self.clipboard_scroll.target = (scroll
+                                    + (origin_y - local.1) / renderer::CLIPBOARD_ROW_HEIGHT)
+                                    .clamp(0., renderer::max_clipboard_scroll(s));
+                                self.surface_drag = Some(SurfaceDrag::Clipboard {
+                                    origin_y,
+                                    scroll,
+                                    moved,
+                                });
+                            } else if released {
+                                let (x, y) = self.tracker.as_ref().map_or((x, y), |tracker| {
+                                    (
+                                        tracker.screen_origin.0 - pos.x,
+                                        tracker.screen_origin.1 - pos.y,
+                                    )
+                                });
+                                self.finish_press(s);
+                                return self.event(Event::Click(x, y), pos, s, cards);
+                            }
+                            Effect::None
+                        }
+                        SurfaceDrag::Workbench => {
+                            if released {
+                                let origin = self
+                                    .tracker
+                                    .as_ref()
+                                    .map_or(local, |tracker| tracker.origin);
+                                let (dx, dy) = (local.0 - origin.0, local.1 - origin.1);
+                                self.finish_press(s);
+                                if dx.abs() >= 32. && dx.abs() > dy.abs() {
+                                    let views = [
+                                        WorkbenchView::Pomodoro,
+                                        WorkbenchView::FileShelf,
+                                        WorkbenchView::Scratchpad,
+                                    ];
+                                    let index = s.workbench_view as usize;
+                                    let next = if dx < 0. {
+                                        views[index + 1..]
+                                            .iter()
+                                            .find(|&&view| workbench_view_enabled(s, view))
+                                    } else {
+                                        views[..index]
+                                            .iter()
+                                            .rev()
+                                            .find(|&&view| workbench_view_enabled(s, view))
+                                    };
+                                    if let Some(view) = next {
+                                        self.select_workbench_view(s, *view);
+                                    }
+                                } else if dx.hypot(dy) * pos.scale() <= 5. {
+                                    return self.event(Event::Click(x, y), pos, s, cards);
+                                }
+                            }
+                            Effect::None
                         }
                     };
                     if released {
@@ -1444,6 +1660,12 @@ impl Interaction {
                 }
             }
             Event::Wheel(delta, _, y) if self.tracker.is_none() => {
+                if s.state == NotchState::ExpandedPanel && s.active_tab == NotchTab::Clipboard {
+                    self.clipboard_scroll.target = (self.clipboard_scroll.target
+                        - f32::from(delta) / 120.)
+                        .clamp(0., renderer::max_clipboard_scroll(s));
+                    return Effect::None;
+                }
                 self.wheel += i32::from(delta);
                 let steps = self.wheel / 120;
                 self.wheel %= 120;
@@ -1457,10 +1679,7 @@ impl Interaction {
                     self.audio_scroll.target = (self.audio_scroll.target - steps as f32)
                         .clamp(0., renderer::max_audio_scroll(s));
                 } else if scrollable
-                    && matches!(
-                        s.active_tab,
-                        NotchTab::Notifications | NotchTab::Clipboard | NotchTab::Plugins
-                    )
+                    && matches!(s.active_tab, NotchTab::Notifications | NotchTab::Plugins)
                 {
                     self.page = self
                         .page
@@ -1500,8 +1719,10 @@ impl Interaction {
             Event::Click(x, y) if s.state != NotchState::ExpandedPanel => {
                 let (lx, ly) = (x as f32 / pos.scale(), y as f32 / pos.scale());
                 if let Some(hit) = self.hits.iter().find(|hit| {
-                    matches!(hit.action, Action::TogglePeekPin | Action::Media(_))
-                        && hit.rect.contains(lx, ly)
+                    matches!(
+                        hit.action,
+                        Action::TogglePeekPin | Action::Media(_) | Action::CopyOtp(_)
+                    ) && hit.rect.contains(lx, ly)
                 }) {
                     match &hit.action {
                         Action::TogglePeekPin => {
@@ -1509,6 +1730,7 @@ impl Interaction {
                             return Effect::TogglePeekPin(!s.config.personalization.peek_pinned);
                         }
                         Action::Media(cmd) => return Effect::Media(*cmd),
+                        Action::CopyOtp(code) => return copy_otp(s, code),
                         _ => {}
                     }
                 }
@@ -1623,6 +1845,60 @@ impl Interaction {
                                 return Effect::Copy(entry.text.clone());
                             }
                         }
+                        Action::WorkbenchView(view) => self.select_workbench_view(s, *view),
+                        Action::PomodoroStartPause if s.config.toolbox.enable_pomodoro => {
+                            self.toggle_pomodoro(s, Instant::now());
+                        }
+                        Action::PomodoroReset if s.config.toolbox.enable_pomodoro => {
+                            self.reset_pomodoro(s, None)
+                        }
+                        Action::PomodoroPreset(minutes) if s.config.toolbox.enable_pomodoro => {
+                            self.reset_pomodoro(s, Some(*minutes))
+                        }
+                        Action::ShelfOpen(index) | Action::ShelfReveal(index)
+                            if s.config.toolbox.enable_file_shelf =>
+                        {
+                            if let Some(item) = s.shelf.get(*index) {
+                                return Effect::OpenShelf(
+                                    item.path.clone(),
+                                    matches!(hit.action, Action::ShelfReveal(_)),
+                                );
+                            }
+                        }
+                        Action::ShelfRemove(index)
+                            if s.config.toolbox.enable_file_shelf && *index < s.shelf.len() =>
+                        {
+                            let mut items = s.shelf.clone();
+                            items.remove(*index);
+                            commit_shelf(s, items);
+                            self.hits.clear();
+                        }
+                        Action::NoteAddQuick if s.config.toolbox.enable_scratchpad => {
+                            add_quick_note(s);
+                            self.hits.clear();
+                        }
+                        Action::NoteToggle(index) | Action::NoteRemove(index)
+                            if s.config.toolbox.enable_scratchpad && *index < s.notes.len() =>
+                        {
+                            let mut notes = s.notes.clone();
+                            if matches!(hit.action, Action::NoteToggle(_)) {
+                                notes[*index].done = !notes[*index].done;
+                            } else {
+                                notes.remove(*index);
+                            }
+                            commit_notes(s, notes);
+                            self.hits.clear();
+                        }
+                        Action::CopyOtp(code) => return copy_otp(s, code),
+                        Action::PomodoroStartPause
+                        | Action::PomodoroReset
+                        | Action::PomodoroPreset(_)
+                        | Action::ShelfOpen(_)
+                        | Action::ShelfReveal(_)
+                        | Action::ShelfRemove(_)
+                        | Action::NoteAddQuick
+                        | Action::NoteToggle(_)
+                        | Action::NoteRemove(_) => {}
                     }
                 }
             }
@@ -1630,6 +1906,89 @@ impl Interaction {
         }
         Effect::None
     }
+}
+
+fn workbench_view_enabled(s: &RuntimeSnapshot, view: WorkbenchView) -> bool {
+    let toolbox = &s.config.toolbox;
+    match view {
+        WorkbenchView::Pomodoro => toolbox.enable_pomodoro,
+        WorkbenchView::FileShelf => toolbox.enable_file_shelf,
+        WorkbenchView::Scratchpad => toolbox.enable_scratchpad,
+    }
+}
+
+fn copy_otp(s: &RuntimeSnapshot, code: &str) -> Effect {
+    if s.config.toolbox.enable_otp_detect
+        && s.hud.as_ref().is_some_and(|hud| {
+            hud.kind == HudKind::Otp
+                && hud.detail == code
+                && hud.expires_at_ms > xz_core::unix_time_ms()
+        })
+    {
+        Effect::Copy(code.to_owned())
+    } else {
+        Effect::None
+    }
+}
+
+fn shelf_item(path: PathBuf) -> Option<ShelfItem> {
+    let metadata = path.metadata().ok()?;
+    Some(ShelfItem {
+        path: path.to_str()?.to_owned(),
+        name: path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(path.to_str()?)
+            .to_owned(),
+        is_dir: metadata.is_dir(),
+        size_bytes: if metadata.is_dir() { 0 } else { metadata.len() },
+    })
+}
+
+fn commit_shelf(s: &mut RuntimeSnapshot, items: Vec<ShelfItem>) -> bool {
+    match xz_core::save_shelf(&items) {
+        Ok(()) => {
+            s.shelf = items;
+            true
+        }
+        Err(error) => {
+            eprintln!("XzIsland could not save file shelf: {error}");
+            false
+        }
+    }
+}
+
+fn commit_notes(s: &mut RuntimeSnapshot, notes: Vec<xz_core::QuickNote>) {
+    match xz_core::save_notes(&notes) {
+        Ok(()) => s.notes = notes,
+        Err(error) => eprintln!("XzIsland could not save notes: {error}"),
+    }
+}
+
+fn add_quick_note(s: &mut RuntimeSnapshot) {
+    let text = s
+        .clipboard
+        .first()
+        .map(|entry| entry.text.trim())
+        .filter(|text| !text.is_empty())
+        .unwrap_or("快速备忘");
+    let created_ms = xz_core::unix_time_ms();
+    let id = (0..=s.notes.len())
+        .map(|i| format!("{created_ms}-{i}"))
+        .find(|id| s.notes.iter().all(|note| note.id != *id));
+    let Some(id) = id else { return };
+    let mut notes = s.notes.clone();
+    notes.insert(
+        0,
+        xz_core::QuickNote {
+            id,
+            text: text.to_owned(),
+            done: false,
+            created_ms,
+        },
+    );
+    notes.truncate(xz_core::NOTES_LIMIT);
+    commit_notes(s, notes);
 }
 
 fn seek_percent(rect: Rect, x: f32) -> f32 {
@@ -1645,6 +2004,7 @@ enum Effect {
     Mute,
     SetOutputDevice(String),
     Copy(String),
+    OpenShelf(String, bool),
 }
 
 impl Effect {
@@ -1668,6 +2028,35 @@ impl Effect {
                     eprintln!("XzIsland could not copy clipboard history: {error}");
                 }
             }
+            Self::OpenShelf(path, reveal) => open_shelf_item(&path, reveal),
+        }
+    }
+}
+
+fn open_shelf_item(path: &str, reveal: bool) {
+    let path = std::path::Path::new(path);
+    if !path.is_absolute() || !path.exists() {
+        return;
+    }
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let name = PCWSTR(wide.as_ptr());
+    unsafe {
+        if reveal {
+            let mut pidl = std::ptr::null_mut();
+            if SHParseDisplayName(name, None, &mut pidl, 0, None).is_ok() && !pidl.is_null() {
+                let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
+                CoTaskMemFree(Some(pidl.cast()));
+            }
+        } else {
+            let _ = ShellExecuteW(
+                None,
+                w!("open"),
+                name,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
         }
     }
 }
@@ -1745,6 +2134,7 @@ fn snapshot_for_render(
         } else {
             Vec::new()
         };
+    let workbench = s.active_tab == NotchTab::Workbench;
     RuntimeSnapshot {
         config: s.config.clone(),
         state: s.state,
@@ -1804,8 +2194,135 @@ fn snapshot_for_render(
                 timestamp_ms: entry.timestamp_ms,
             })
             .collect(),
+        workbench_view: s.workbench_view,
+        pomodoro: s.pomodoro.clone(),
+        shelf: if workbench {
+            s.shelf.clone()
+        } else {
+            Vec::new()
+        },
+        notes: if workbench {
+            s.notes.clone()
+        } else {
+            Vec::new()
+        },
+        hud: s.hud.clone(),
+        privacy: s.privacy.clone(),
+        bluetooth_devices: s.bluetooth_devices.clone(),
+        display_brightness: s.display_brightness,
         perf: s.perf.clone(),
     }
+}
+
+fn frame_signature(
+    s: &RuntimeSnapshot,
+    frame: &Frame,
+    sample: Option<&BackdropFrame>,
+    now_ms: u64,
+) -> u64 {
+    let mut hash = DefaultHasher::new();
+    (
+        frame.state as u8,
+        frame.unread,
+        frame.theme as u8,
+        frame.liquid_light,
+        frame.peek_pinned,
+    )
+        .hash(&mut hash);
+    if frame.state == NotchState::Dormant {
+        return hash.finish();
+    }
+    if let Some(sample) = sample {
+        sample.width.hash(&mut hash);
+        sample.height.hash(&mut hash);
+        sample.bgra.hash(&mut hash);
+    }
+    (
+        now_ms / 60_000,
+        s.active_tab as u8,
+        s.hover_view as u8,
+        s.active_media_session,
+        s.sleep_timer_remaining_sec,
+        frame.page,
+        frame.lyrics_mode,
+        frame.audio_pane,
+        frame.immersive_music,
+        frame.handle_hover,
+    )
+        .hash(&mut hash);
+    s.toggles.hash(&mut hash);
+    s.pomodoro.hash(&mut hash);
+    s.privacy.hash(&mut hash);
+    s.bluetooth_devices.hash(&mut hash);
+    s.display_brightness.hash(&mut hash);
+    let sys = &s.system;
+    (
+        sys.battery_percent,
+        sys.battery_charging,
+        sys.mic_muted,
+        sys.mic_active,
+        sys.volume_percent,
+        sys.muted,
+        sys.gpu_percent.map(f32::to_bits),
+    )
+        .hash(&mut hash);
+    [
+        sys.cpu_percent,
+        sys.cpu_freq_ghz,
+        sys.gpu_vram_used_gb,
+        sys.gpu_vram_total_gb,
+        sys.memory_used_gb,
+        sys.memory_total_gb,
+        sys.memory_percent,
+        sys.download_bps,
+        sys.upload_bps,
+        sys.disk_read_bps,
+        sys.disk_write_bps,
+    ]
+    .map(f32::to_bits)
+    .hash(&mut hash);
+    let media = &s.media;
+    (
+        &media.title,
+        &media.artist,
+        &media.album,
+        &media.source_app,
+        media.duration_sec.to_bits(),
+        media.position_sec.to_bits(),
+    )
+        .hash(&mut hash);
+    if frame.state == NotchState::ExpandedPanel {
+        match s.active_tab {
+            NotchTab::Home => {
+                s.media_sessions.hash(&mut hash);
+                if frame.audio_pane {
+                    s.audio_outputs.hash(&mut hash);
+                }
+            }
+            NotchTab::Notifications => s.notifications.hash(&mut hash),
+            NotchTab::Clipboard => {
+                s.clipboard.len().hash(&mut hash);
+                for item in &s.clipboard {
+                    (
+                        &item.id,
+                        &item.source_app,
+                        &item.text.as_bytes()[..item.text.len().min(1200)],
+                    )
+                        .hash(&mut hash);
+                }
+            }
+            NotchTab::Workbench => {
+                (s.workbench_view as u8).hash(&mut hash);
+                s.shelf.hash(&mut hash);
+                s.notes.hash(&mut hash);
+            }
+            NotchTab::System | NotchTab::Plugins => {}
+        }
+    }
+    if frame.lyrics_mode || frame.lyrics_blend > 0. || frame.immersive_music {
+        s.lyrics.hash(&mut hash);
+    }
+    hash.finish()
 }
 
 fn runtime_lock(runtime: &SharedRuntime) -> Result<std::sync::MutexGuard<'_, RuntimeSnapshot>> {
@@ -1832,10 +2349,13 @@ pub(crate) fn run(
             config.performance.gpu_preference,
             p.font_scale,
             p.bold_text,
+            p.font_preset,
+            &p.custom_font_family,
         )
     };
     let (mut graphics, mut active_gpu_pref) = {
         let s = runtime_lock(&runtime)?;
+        unsafe { DragAcceptFiles(host.hwnd, s.config.toolbox.enable_file_shelf) };
         (
             Some(create(placement, &s.config)?),
             s.config.performance.gpu_preference,
@@ -1864,10 +2384,12 @@ pub(crate) fn run(
     let mut trim_pending = false;
     let mut dirty = true;
     let mut next_frame = start;
+    let mut last_signature = None;
     let mut popup: Option<Popup> = None;
 
     while let Some(events) = pump() {
         let now = Instant::now();
+        let now_ms = xz_core::unix_time_ms();
         let mouse = cursor();
         let mut reload_graphics_config = false;
         let mut inspect_display = now >= next_display;
@@ -1927,6 +2449,7 @@ pub(crate) fn run(
                         let mut s = runtime_lock(&runtime)?;
                         interaction.finish_press(&mut s);
                         s.config = xz_core::load_config();
+                        unsafe { DragAcceptFiles(host.hwnd, s.config.toolbox.enable_file_shelf) };
                         interaction.hover.since = None;
                         reload_graphics_config = true;
                         drop(s);
@@ -1942,6 +2465,32 @@ pub(crate) fn run(
                 Event::Display => {
                     inspect_display = true;
                     force_geometry = true;
+                }
+                Event::DropFiles(paths) => {
+                    if !runtime_lock(&runtime)?.config.toolbox.enable_file_shelf {
+                        continue;
+                    }
+                    let incoming: Vec<_> = paths.into_iter().filter_map(shelf_item).collect();
+                    if incoming.is_empty() {
+                        continue;
+                    }
+                    let mut s = runtime_lock(&runtime)?;
+                    if !s.config.toolbox.enable_file_shelf {
+                        continue;
+                    }
+                    let mut items = s.shelf.clone();
+                    for item in incoming.into_iter().rev() {
+                        items.retain(|stored| stored.path != item.path);
+                        items.insert(0, item);
+                    }
+                    items.truncate(xz_core::SHELF_LIMIT);
+                    if commit_shelf(&mut s, items) && s.config.toolbox.enable_workbench_tab {
+                        interaction.finish_press(&mut s);
+                        interaction.select_tab(&mut s, NotchTab::Workbench);
+                        interaction.select_workbench_view(&mut s, WorkbenchView::FileShelf);
+                        interaction.leave = None;
+                        s.state = NotchState::ExpandedPanel;
+                    }
                 }
                 _ => {
                     let hit_point = match event {
@@ -1980,9 +2529,10 @@ pub(crate) fn run(
                             }
                             event => event,
                         };
+                        let down = matches!(event, Event::Down(..));
                         let effect = interaction.event(event, placement, &mut s, &cards);
                         if s.config.personalization.enable_liquid_motion {
-                            if matches!(event, Event::Down(..)) {
+                            if down {
                                 animator.trigger_press_recoil();
                             }
                             if previous != (s.active_tab, s.hover_view, interaction.page) {
@@ -2031,8 +2581,14 @@ pub(crate) fn run(
                     active_gpu_pref = config.performance.gpu_preference;
                 } else if let Some(graphics) = &mut graphics {
                     let p = &config.personalization;
-                    graphics.rebuild_fonts(p.font_scale, p.bold_text)?;
+                    graphics.rebuild_fonts(
+                        p.font_scale,
+                        p.bold_text,
+                        p.font_preset,
+                        &p.custom_font_family,
+                    )?;
                 }
+                dirty = true;
             }
         }
 
@@ -2090,8 +2646,10 @@ pub(crate) fn run(
             immersive_music,
             peek_pinned,
             visible_bar,
+            animated,
         ) = {
             let mut s = runtime_lock(&runtime)?;
+            let toolbox_changed = interaction.tick_toolbox(&mut s, now, now_ms);
             s.monitor_refresh_hz = placement.refresh;
             let hidden = !s.config.general.island_visible
                 || s.config.display.hide_in_fullscreen && s.fullscreen_active;
@@ -2152,10 +2710,15 @@ pub(crate) fn run(
                         && immersive_music),
             );
             let visible_bar = p.island_style == IslandStyle::Capsule || p.peek_pinned;
+            dirty |= toolbox_changed && (s.state != NotchState::Dormant || visible_bar);
             interaction.audio_scroll.target = interaction
                 .audio_scroll
                 .target
                 .min(renderer::max_audio_scroll(&s));
+            interaction.clipboard_scroll.target = interaction
+                .clipboard_scroll
+                .target
+                .min(renderer::max_clipboard_scroll(&s));
             animator.set_target(s.state, p);
             let distance_x = ((x - center).abs() - half_width).max(0.);
             let proximity = (1. - y / 18.).clamp(0., 1.) * (1. - distance_x / 16.).clamp(0., 1.);
@@ -2187,34 +2750,36 @@ pub(crate) fn run(
             } else {
                 s.state
             };
+            let animated = animator.is_animating()
+                || interaction.drag_stretch.is_moving()
+                || interaction.morph.as_ref().is_some_and(|drag| drag.active)
+                || interaction
+                    .tracker
+                    .as_ref()
+                    .is_some_and(|p| p.slot.is_some())
+                || interaction.slots.iter().any(SlotMotion::moving)
+                || [
+                    &interaction.audio_scroll,
+                    &interaction.clipboard_scroll,
+                    &interaction.lyric_scroll,
+                    &interaction.lyric_pop,
+                ]
+                .into_iter()
+                .any(SpringChannel::is_moving)
+                || matches!(interaction.surface_drag, Some(SurfaceDrag::Seek(_)))
+                    && interaction.seek_preview.is_moving()
+                || (s.state == NotchState::ExpandedPanel
+                    && interaction
+                        .press
+                        .iter()
+                        .chain(std::iter::once(&interaction.tab_slide))
+                        .chain(std::iter::once(&interaction.lyrics_blend))
+                        .any(SpringChannel::is_moving));
             let budget = FramePacer::compute_budget_for_surface(
                 &s.config.performance,
                 budget_state,
-                animator.is_animating()
-                    || interaction.drag_stretch.is_moving()
-                    || interaction.morph.as_ref().is_some_and(|drag| drag.active)
-                    || interaction
-                        .tracker
-                        .as_ref()
-                        .is_some_and(|p| p.slot.is_some())
-                    || interaction.slots.iter().any(SlotMotion::moving)
-                    || [
-                        &interaction.audio_scroll,
-                        &interaction.lyric_scroll,
-                        &interaction.lyric_pop,
-                    ]
-                    .into_iter()
-                    .any(SpringChannel::is_moving)
-                    || matches!(interaction.surface_drag, Some(SurfaceDrag::Seek(_)))
-                        && interaction.seek_preview.is_moving()
-                    || (s.state == NotchState::ExpandedPanel
-                        && interaction
-                            .press
-                            .iter()
-                            .chain(std::iter::once(&interaction.tab_slide))
-                            .chain(std::iter::once(&interaction.lyrics_blend))
-                            .any(SpringChannel::is_moving)),
-                active.0
+                animated,
+                s.has_live_activity(now_ms)
                     || (s.state == NotchState::HoverPeek || visible_bar)
                         && s.system.mic_active
                         && !s.system.mic_muted,
@@ -2245,6 +2810,7 @@ pub(crate) fn run(
                 immersive_music,
                 p.peek_pinned,
                 visible_bar,
+                animated,
             )
         };
 
@@ -2428,6 +2994,7 @@ pub(crate) fn run(
             for channel in [
                 &mut interaction.seek_preview,
                 &mut interaction.audio_scroll,
+                &mut interaction.clipboard_scroll,
                 &mut interaction.lyric_scroll,
                 &mut interaction.lyric_pop,
             ] {
@@ -2443,6 +3010,7 @@ pub(crate) fn run(
                 seek_preview: matches!(interaction.surface_drag, Some(SurfaceDrag::Seek(_)))
                     .then(|| (interaction.seek_preview.value / 100.).clamp(0., 1.)),
                 audio_scroll: interaction.audio_scroll.value,
+                clipboard_scroll: interaction.clipboard_scroll.value,
                 audio_drag_index: interaction.audio_drag_index,
                 lyric_index: interaction.lyric_index,
                 lyric_scroll: interaction.lyric_scroll.value,
@@ -2496,8 +3064,8 @@ pub(crate) fn run(
                 page: interaction.page,
             };
 
-            let draw = |g: &mut Graphics| {
-                let (snapshot, artwork) = {
+            let draw = |g: &mut Graphics, previous_signature| {
+                let (snapshot, artwork, signature, backdrop_sample) = {
                     let s = runtime_lock(&runtime)?;
                     let show_art = (frame.state == NotchState::HoverPeek
                         && (frame.immersive_music
@@ -2506,30 +3074,40 @@ pub(crate) fn run(
                             })))
                         || (frame.state == NotchState::ExpandedPanel
                             && (s.active_tab == NotchTab::Home || frame.lyrics_blend > 0.));
-                    let artwork = (show_art && g.artwork_changed(&s.media.thumbnail_bytes))
-                        .then(|| s.media.thumbnail_bytes.clone());
-                    (
-                        snapshot_for_render(
-                            &s,
-                            frame.state,
-                            frame.lyrics_mode || frame.lyrics_blend > 0.,
-                            frame.immersive_music,
-                        ),
-                        artwork,
-                    )
-                };
-                if let Some(artwork) = artwork {
-                    g.update_artwork(&artwork);
-                }
-                let sample = {
+                    let art_changed = show_art && g.artwork_changed(&s.media.thumbnail_bytes);
                     let capture = backdrop.frame.lock().unwrap();
-                    if let Some(sample) = capture.as_ref().filter(|f| {
+                    let sample = capture.as_ref().filter(|f| {
                         frame.state != NotchState::Dormant
                             && (state != NotchState::Dormant
                                 || visible_bar
                                 || animator.is_animating())
                             && Some(f.region()) == blur_region
-                    }) {
+                    });
+                    let signature = (!animated
+                        && pointer.is_none()
+                        && interaction.tracker.is_none()
+                        && !s.media.is_playing
+                        && !(s.system.mic_active && !s.system.mic_muted)
+                        && s.hud.is_none()
+                        && glow_since.is_none()
+                        && !s.config.performance.show_perf_overlay)
+                        .then(|| frame_signature(&s, &frame, sample, now_ms));
+                    if !dirty
+                        && !art_changed
+                        && signature.is_some()
+                        && signature == previous_signature
+                    {
+                        return Ok(None);
+                    }
+                    let snapshot = snapshot_for_render(
+                        &s,
+                        frame.state,
+                        frame.lyrics_mode || frame.lyrics_blend > 0.,
+                        frame.immersive_music,
+                    );
+                    let artwork = art_changed.then(|| s.media.thumbnail_bytes.clone());
+                    drop(s);
+                    let backdrop_sample = if let Some(sample) = sample {
                         g.update_backdrop(sample)?;
                         let region = sample.region();
                         Some((
@@ -2542,8 +3120,12 @@ pub(crate) fn run(
                         ))
                     } else {
                         None
-                    }
+                    };
+                    (snapshot, artwork, signature, backdrop_sample)
                 };
+                if let Some(artwork) = artwork {
+                    g.update_artwork(&artwork);
+                }
                 let cards = plugins
                     .lock()
                     .map_err(|_| Error::new(E_FAIL, "XzIsland plugin lock was poisoned"))?;
@@ -2553,59 +3135,73 @@ pub(crate) fn run(
                     &cards,
                     &shape.geom,
                     Frame {
-                        backdrop: sample,
+                        backdrop: backdrop_sample,
                         page: frame.page.min(renderer::pages(&snapshot, &cards) - 1),
                         ..frame
                     },
                 )
+                .map(|hits| Some((hits, signature)))
             };
             let frame_start = Instant::now();
             let g = graphics
                 .as_mut()
                 .ok_or_else(|| Error::new(E_FAIL, "XzIsland graphics unavailable"))?;
-            interaction.hits = match draw(g) {
-                Ok(hits) => {
+            let presented = match draw(g, last_signature) {
+                Ok(result) => {
                     #[cfg(test)]
-                    PRESENT_COUNT.store(g.present_count(), std::sync::atomic::Ordering::Relaxed);
-                    hits
+                    if result.is_some() {
+                        PRESENT_COUNT
+                            .store(g.present_count(), std::sync::atomic::Ordering::Relaxed);
+                    }
+                    result
                 }
                 Err(error) if should_recreate(error.code()) => {
                     drop(graphics.take());
                     let config = runtime_lock(&runtime)?.config.clone();
                     let mut fresh = create(placement, &config)?;
-                    let hits = draw(&mut fresh)?;
+                    let result = draw(&mut fresh, None)?;
                     graphics = Some(fresh);
                     active_gpu_pref = config.performance.gpu_preference;
-                    hits
+                    result
                 }
                 Err(error) => return Err(error),
             };
-            let next_shape = shape;
-            let changed_shape = HIT_SHAPE.with_borrow(|shape| {
-                shape.as_ref().is_none_or(|(pos, old)| {
-                    *pos != placement || old.geom != next_shape.geom || old.tilt != next_shape.tilt
-                })
-            });
-            if changed_shape {
-                host.region(placement, &next_shape);
-            }
-            HIT_SHAPE.with_borrow_mut(|shape| *shape = Some((placement, next_shape)));
-            if hardware_hidden {
-                host.show(true);
-                hardware_hidden = false;
+            if let Some((hits, signature)) = presented {
+                interaction.hits = hits;
+                last_signature = signature;
+                let next_shape = shape;
+                let changed_shape = HIT_SHAPE.with_borrow(|shape| {
+                    shape.as_ref().is_none_or(|(pos, old)| {
+                        *pos != placement
+                            || old.geom != next_shape.geom
+                            || old.tilt != next_shape.tilt
+                    })
+                });
+                if changed_shape {
+                    host.region(placement, &next_shape);
+                }
+                HIT_SHAPE.with_borrow_mut(|shape| *shape = Some((placement, next_shape)));
+                if hardware_hidden {
+                    host.show(true);
+                    hardware_hidden = false;
+                }
+                if !sleeping {
+                    let mut s = runtime_lock(&runtime)?;
+                    s.perf.sleeping = false;
+                    s.perf.current_fps = last_draw.map_or(0., |last| {
+                        1. / now.duration_since(last).as_secs_f32().max(0.001)
+                    });
+                    s.perf.frame_time_ms = frame_start.elapsed().as_secs_f32() * 1000.;
+                    last_draw = Some(now);
+                }
+                last_glint = if liquid { glint_pointer } else { None };
+                dirty = false;
+            } else if last_draw.is_some_and(|last| now - last > Duration::from_millis(1200)) {
+                let mut s = runtime_lock(&runtime)?;
+                s.perf.current_fps = 0.;
+                s.perf.frame_time_ms = 0.;
             }
             last_step = now;
-            if !sleeping {
-                let mut s = runtime_lock(&runtime)?;
-                s.perf.sleeping = false;
-                s.perf.current_fps = last_draw.map_or(0., |last| {
-                    1. / now.duration_since(last).as_secs_f32().max(0.001)
-                });
-                s.perf.frame_time_ms = frame_start.elapsed().as_secs_f32() * 1000.;
-                last_draw = Some(now);
-            }
-            last_glint = if liquid { glint_pointer } else { None };
-            dirty = false;
             next_frame = now + interval.unwrap_or(DORMANT_POLL);
         }
 
@@ -2802,10 +3398,11 @@ mod tests {
             })
             .collect();
         ui.event(Event::Wheel(-120, 280, 100), pos, &mut s, &[]);
-        assert_eq!(ui.page, 1);
+        assert_eq!(ui.clipboard_scroll.target, 1.);
         ui.event(Event::Wheel(120, 280, 100), pos, &mut s, &[]);
-        assert_eq!(ui.page, 0);
+        assert_eq!(ui.clipboard_scroll.target, 0.);
         assert_eq!(s.state, NotchState::ExpandedPanel);
+        s.active_tab = NotchTab::Home;
         ui.audio_pane = true;
         s.audio_outputs = vec![xz_core::AudioOutputDevice::default(); 7];
         ui.event(Event::Wheel(-120, 280, 100), pos, &mut s, &[]);
@@ -2818,6 +3415,106 @@ mod tests {
         s.config.personalization.island_style = IslandStyle::Capsule;
         ui.event(Event::Wheel(-120, 280, 20), pos, &mut s, &[]);
         assert_eq!(s.state, NotchState::ExpandedPanel);
+    }
+
+    #[test]
+    fn clipboard_clicks_and_drag_scroll_do_not_fire_the_same_action() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        let mut ui = Interaction::new();
+        let pos = panel_placement();
+        let now = Instant::now();
+        s.state = NotchState::ExpandedPanel;
+        s.active_tab = NotchTab::Clipboard;
+        s.clipboard = (0..8)
+            .map(|i| xz_core::ClipboardEntry {
+                id: i.to_string(),
+                text: format!("entry {i}"),
+                source_app: String::new(),
+                timestamp_ms: 0,
+            })
+            .collect();
+        ui.hits.push(Hit {
+            rect: Rect::xywh(30., 90., 300., 45.),
+            action: Action::Copy("0".into()),
+        });
+        ui.event(Event::Down(50, 100, now), pos, &mut s, &[]);
+        assert!(
+            matches!(ui.event(Event::Release(50, 105, now), pos, &mut s, &[]), Effect::Copy(text) if text == "entry 0")
+        );
+
+        ui.event(Event::Down(50, 100, now), pos, &mut s, &[]);
+        ui.event(Event::Move(50, 60, now), pos, &mut s, &[]);
+        assert!(ui.clipboard_scroll.target > 0.);
+        assert!(matches!(
+            ui.event(Event::Release(50, 100, now), pos, &mut s, &[]),
+            Effect::None
+        ));
+        ui.event(Event::Wheel(-30, 50, 15), pos, &mut s, &[]);
+        assert_eq!(ui.clipboard_scroll.target, 0.25);
+        assert_eq!(s.state, NotchState::ExpandedPanel);
+    }
+
+    #[test]
+    fn workbench_gestures_skip_disabled_views_and_timer_uses_elapsed_time() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        let mut ui = Interaction::new();
+        let pos = panel_placement();
+        let now = Instant::now();
+        s.state = NotchState::ExpandedPanel;
+        s.active_tab = NotchTab::Workbench;
+        s.config.toolbox.enable_file_shelf = false;
+        ui.event(Event::Down(150, 100, now), pos, &mut s, &[]);
+        ui.event(Event::Release(100, 101, now), pos, &mut s, &[]);
+        assert_eq!(s.workbench_view, WorkbenchView::Scratchpad);
+
+        ui.reset_pomodoro(&mut s, Some(1));
+        ui.toggle_pomodoro(&mut s, now);
+        ui.tick_toolbox(&mut s, now + Duration::from_millis(20500), 20500);
+        assert_eq!(s.pomodoro.remaining_sec, 40);
+        ui.toggle_pomodoro(&mut s, now + Duration::from_millis(20500));
+        ui.tick_toolbox(&mut s, now + Duration::from_secs(80), 80000);
+        assert_eq!(s.pomodoro.remaining_sec, 40);
+        ui.toggle_pomodoro(&mut s, now + Duration::from_secs(80));
+        ui.tick_toolbox(&mut s, now + Duration::from_millis(119500), 119500);
+        assert_eq!(s.pomodoro.remaining_sec, 0);
+        assert!(!s.pomodoro.running);
+        assert_eq!(s.pomodoro.completed_flash_until_ms, 121100);
+
+        s.hud = Some(xz_core::TransientHud {
+            kind: HudKind::Otp,
+            value: 1.,
+            label: String::new(),
+            detail: "123456".into(),
+            expires_at_ms: 121100,
+        });
+        ui.tick_toolbox(&mut s, now + Duration::from_millis(121100), 121100);
+        assert_eq!(s.pomodoro.completed_flash_until_ms, 0);
+        assert!(s.hud.is_none());
+    }
+
+    #[test]
+    fn render_snapshot_carries_shelf_and_notes_only_for_workbench() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.shelf = vec![ShelfItem {
+            path: "example.txt".into(),
+            name: "example.txt".into(),
+            is_dir: false,
+            size_bytes: 10,
+        }];
+        s.notes = vec![xz_core::QuickNote {
+            id: "1".into(),
+            text: "note".into(),
+            done: false,
+            created_ms: 1,
+        }];
+        let render =
+            |s: &RuntimeSnapshot| snapshot_for_render(s, NotchState::ExpandedPanel, false, false);
+        let home = render(&s);
+        assert!(home.shelf.is_empty() && home.notes.is_empty());
+        s.active_tab = NotchTab::Workbench;
+        let workbench = render(&s);
+        assert_eq!(workbench.shelf, s.shelf);
+        assert_eq!(workbench.notes, s.notes);
     }
 
     #[test]
@@ -3382,7 +4079,7 @@ mod tests {
                 let updates = after.saturating_sub(presents);
                 if presents == 0
                     || if visible_bar {
-                        !(1..=3).contains(&updates)
+                        updates > 3
                     } else {
                         updates != 0
                     }
@@ -3402,7 +4099,7 @@ mod tests {
                     PRESENT_COUNT.load(Ordering::Relaxed) != presents
                         && runtime_lock(&runtime).is_ok_and(|s| {
                             if style == IslandStyle::Capsule {
-                                !s.perf.sleeping && (0.8..=1.2).contains(&s.perf.current_fps)
+                                !s.perf.sleeping && s.perf.current_fps <= 1.2
                             } else {
                                 s.perf.sleeping && s.perf.current_fps == 0.
                             }
@@ -3497,6 +4194,8 @@ mod tests {
             Default::default(),
             1.0,
             true,
+            xz_core::FontPreset::ModernMix,
+            "",
         )?;
         let shape = pos.shape(
             &NotchAnimator::new(&snapshot.config.personalization),

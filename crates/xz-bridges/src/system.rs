@@ -9,7 +9,7 @@ use sysinfo::{Networks, System};
 #[cfg(windows)]
 use crate::audio_devices::{enumerate_audio_outputs, set_default_audio_device, RenderMeter};
 #[cfg(windows)]
-use xz_core::{IslandStyle, NotchState, RuntimeSnapshot, SystemSnapshot};
+use xz_core::{HudKind, IslandStyle, NotchState, RuntimeSnapshot, SystemSnapshot, TransientHud};
 
 #[cfg(windows)]
 mod pdh;
@@ -30,6 +30,8 @@ pub fn start_system_worker(runtime: SharedRuntime) {
         let mut pdh = None;
         #[cfg(windows)]
         let mut output_sample = OutputSample::default();
+        #[cfg(windows)]
+        let (mut privacy_due, mut bluetooth_due, mut previous_volume) = (last, last, None);
         loop {
             #[cfg(windows)]
             if !output_sample.wait_until(&runtime, last + Duration::from_secs(1)) {
@@ -58,18 +60,39 @@ pub fn start_system_worker(runtime: SharedRuntime) {
             let on_battery = crate::environment::is_on_battery();
             let memory = current_process_memory_mb();
             #[cfg(windows)]
-            let optional = {
+            let (optional, privacy, bluetooth) = {
                 let Ok(snapshot) = runtime.lock() else {
                     break;
                 };
                 let awake = telemetry_awake(&snapshot);
+                let privacy_enabled = snapshot.config.toolbox.enable_privacy_dots;
+                let bluetooth_enabled = snapshot.config.toolbox.enable_bluetooth_battery;
                 drop(snapshot);
-                if awake {
+                let optional = if awake {
                     Some(optional_sample(&mut pdh))
                 } else {
                     pdh = None;
                     None
+                };
+                let privacy = if privacy_enabled && now >= privacy_due {
+                    privacy_due = now + Duration::from_secs(2);
+                    Some(crate::privacy::probe_privacy())
+                } else {
+                    None
+                };
+                let bluetooth = if bluetooth_enabled && now >= bluetooth_due {
+                    bluetooth_due = now + Duration::from_secs(30);
+                    Some(crate::bluetooth::probe_bluetooth_batteries())
+                } else {
+                    None
+                };
+                if !privacy_enabled {
+                    privacy_due = now;
                 }
+                if !bluetooth_enabled {
+                    bluetooth_due = now;
+                }
+                (optional, privacy, bluetooth)
             };
             let Ok(mut sample) = runtime.lock() else {
                 break;
@@ -100,23 +123,70 @@ pub fn start_system_worker(runtime: SharedRuntime) {
             sample.on_battery = on_battery;
             sample.perf.process_memory_mb = memory;
             #[cfg(windows)]
-            if let Some(optional) = optional.filter(|_| telemetry_awake(&sample)) {
+            if let Some(optional) = optional.as_ref().filter(|_| telemetry_awake(&sample)) {
                 sample.system.gpu_percent = optional.gpu_percent;
                 sample.system.gpu_vram_used_gb = optional.gpu_vram_used_gb;
                 sample.system.gpu_vram_total_gb = optional.gpu_vram_total_gb;
                 sample.system.disk_read_bps = optional.disk_read_bps;
                 sample.system.disk_write_bps = optional.disk_write_bps;
                 sample.system.mic_muted = optional.mic_muted;
-                sample.system.mic_active = optional.mic_active;
             }
             #[cfg(windows)]
-            if let Ok((volume, muted)) = audio(None) {
-                sample.system.volume_percent = volume;
-                sample.system.muted = muted;
-                sample.toggles.muted = muted;
+            {
+                if !sample.config.toolbox.enable_privacy_dots {
+                    sample.privacy = Default::default();
+                } else if let Some(privacy) = privacy {
+                    sample.privacy = privacy;
+                }
+                sample.system.mic_active =
+                    sample.privacy.mic_active || optional.is_some_and(|system| system.mic_active);
+                if !sample.config.toolbox.enable_bluetooth_battery {
+                    sample.bluetooth_devices.clear();
+                } else if let Some(bluetooth) = bluetooth {
+                    sample.bluetooth_devices = bluetooth;
+                }
+                // Display brightness remains unavailable until a reliable read-only probe supplies it.
+                if let Ok((volume, muted)) = audio(None) {
+                    if previous_volume
+                        .replace((volume, muted))
+                        .is_some_and(|previous| previous != (volume, muted))
+                    {
+                        publish_volume_hud(&mut sample, volume, muted);
+                    }
+                    sample.system.volume_percent = volume;
+                    sample.system.muted = muted;
+                    sample.toggles.muted = muted;
+                }
             }
         }
     });
+}
+
+#[cfg(windows)]
+fn publish_volume_hud(snapshot: &mut RuntimeSnapshot, volume: u8, muted: bool) {
+    let now = xz_core::unix_time_ms();
+    if snapshot.config.toolbox.enable_transient_hud
+        && !snapshot
+            .hud
+            .as_ref()
+            .is_some_and(|hud| hud.expires_at_ms > now && hud.kind == HudKind::Otp)
+    {
+        snapshot.hud = Some(TransientHud {
+            kind: HudKind::Volume,
+            value: if muted {
+                0.0
+            } else {
+                f32::from(volume) / 100.0
+            },
+            label: "音量".into(),
+            detail: if muted {
+                "静音".into()
+            } else {
+                format!("{volume}%")
+            },
+            expires_at_ms: now + 1600,
+        });
+    }
 }
 
 #[cfg(windows)]

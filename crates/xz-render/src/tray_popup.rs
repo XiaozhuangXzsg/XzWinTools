@@ -309,6 +309,8 @@ impl Popup {
                     config.performance.gpu_preference,
                     1.,
                     false,
+                    xz_core::FontPreset::SystemClassic,
+                    "",
                 )?,
                 _window: window,
                 acrylic,

@@ -4,6 +4,15 @@
 
 ---
 
+## v2.9 Batch 1（feat/core）
+
+- 核心新增 `FrostedSplit`、四种 `FontPreset`、`ToolboxConfig` 和三个默认关闭的 Peek 模块。旧 TOML 在加载时补齐。`RuntimeSnapshot` 初始化番茄钟并读取文件架与备忘。`shelf.toml` 和 `notes.toml` 分别保留前 32 和 50 项，同目录临时文件写完后替换目标文件。
+- 后台线程约每 2 秒读一次摄像头和麦克风的 ConsentStore，约每 30 秒查一次蓝牙电量。蓝牙仅上报注册表同时给出已连接状态与合法电量的设备，本机采样未找到可报值。亮度保留 `Option<u8>`，目前为 `None`。音量变化触发 1.6 秒 HUD，剪贴板识别的验证码使用独立开关和 5 秒有效期。
+- Batch 2 从 `renderer::Action` 接入工作台子视图、番茄钟、文件架、备忘和验证码复制。`Frame::clipboard_scroll` 以条目为单位，滚轮可输入分数步长。拖放用 `WM_DROPFILES`，成功入架后切到 `Workbench / FileShelf`。工作台导航入口、正式工作台内容、Peek 模块和 HUD 绘制由 Batch 2 接线。
+- DirectWrite 创建字体回退链并验证自定义字体是否已安装。主壳路径以 1/64 DP 量化键复用，媒体线性渐变用笔刷透明度跟随峰值，封面径向渐变在专辑主色变化时更新。静止帧跳过重复呈现，播放、活动波形、HUD 和动画继续绘制。Shell PIDL 调用启用了现有 `windows 0.58` 的 `Win32_UI_Shell_Common`，Cargo.lock 无变动。
+- 设置端接线待 Batch 3。`SettingsUiTheme::FrostedSplit` 需覆盖 `theme.rs` 的配色、`widgets.rs` 的预览背景和 `window.rs` 的窗口背景及主题段索引。`PeekModuleKind::{Pomodoro,BluetoothBattery,Privacy}` 需覆盖 `widgets.rs` 的颜色、预览宽度和预览绘制，以及 `window.rs` 的显示名称。
+- 离线格式检查和核心、桥接、插件、渲染四 crate 的严格 Clippy 通过。四 crate 共 88 个测试通过、0 个失败、1 个 DirectComposition 交互桌面测试按默认配置忽略。全仓 Clippy 和测试在 `xz-settings` 的上述 8 处穷尽匹配报 `E0004`。
+
 ## 当前里程碑状态：v2.8 Stitch 美学升级、6 样式 MediaDeck、Apple 弹簧歌词、沉浸听歌胶囊、滚轮缩放与可拖动分段控件已交付
 
 - **Batch 0（Stitch MCP + UI/UX Pro Max 视觉基准）**：

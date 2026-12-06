@@ -14,6 +14,230 @@ pub enum NotchTab {
     System,
     Clipboard,
     Plugins,
+    Workbench,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WorkbenchView {
+    #[default]
+    Pomodoro,
+    FileShelf,
+    Scratchpad,
+}
+
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub struct PomodoroState {
+    pub running: bool,
+    pub total_sec: u32,
+    pub remaining_sec: u32,
+    pub label: String,
+    pub completed_flash_until_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ShelfItem {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct QuickNote {
+    pub id: String,
+    pub text: String,
+    pub done: bool,
+    pub created_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HudKind {
+    Volume,
+    Brightness,
+    Otp,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransientHud {
+    pub kind: HudKind,
+    pub value: f32,
+    pub label: String,
+    pub detail: String,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub struct PrivacyStatus {
+    pub camera_active: bool,
+    pub mic_active: bool,
+    pub camera_app: String,
+    pub mic_app: String,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct BluetoothBatteryInfo {
+    pub name: String,
+    pub battery_percent: u8,
+}
+
+pub fn unix_time_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn detect_otp_code(text: &str) -> Option<String> {
+    const KEYWORDS: &[&str] = &[
+        "验证码",
+        "动态码",
+        "校验码",
+        "动态口令",
+        "安全码",
+        "otp",
+        "otp code",
+        "one-time code",
+        "one-time password",
+        "one time password",
+        "verification code",
+        "auth code",
+        "authentication code",
+        "security code",
+        "passcode",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let mut best = None;
+    for keyword in KEYWORDS {
+        for (start, _) in lower.match_indices(keyword) {
+            let end = start + keyword.len();
+            if lower[..start]
+                .chars()
+                .next_back()
+                .is_some_and(otp_token_char)
+                || lower[end..].starts_with(otp_token_char)
+            {
+                continue;
+            }
+            let prefix = &lower[..start];
+            let suffix = &lower[end..];
+            let token_prefix = prefix
+                .rsplit(char::is_whitespace)
+                .next()
+                .unwrap_or_default();
+            if token_prefix.contains("://") || token_prefix.starts_with("www.") {
+                continue;
+            }
+            for (edge, reverse) in [(end, false), (start, true)] {
+                let adjacent = if reverse {
+                    otp_before(prefix)
+                } else {
+                    otp_after(suffix)
+                };
+                let Some((offset, code)) = adjacent else {
+                    continue;
+                };
+                let index = if reverse { offset } else { edge + offset };
+                if !valid_otp_token(code, &text[..index], &text[index + code.len()..]) {
+                    continue;
+                }
+                let distance = if reverse {
+                    edge - index - code.len()
+                } else {
+                    offset
+                };
+                if best.is_none_or(|(existing, _)| distance < existing) {
+                    best = Some((distance, &text[index..index + code.len()]));
+                }
+            }
+        }
+    }
+    best.map(|(_, code)| code.to_owned())
+}
+
+fn otp_token_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '-'
+}
+
+fn otp_separator(ch: char) -> bool {
+    ch.is_whitespace() || ":：=【】[]()（）\"“”'".contains(ch)
+}
+
+fn otp_after(text: &str) -> Option<(usize, &str)> {
+    let mut rest = text.trim_start_matches(otp_separator);
+    for separator in ["is", "为", "是"] {
+        if let Some(value) = rest.strip_prefix(separator) {
+            if separator == "is" && !value.starts_with(otp_separator) {
+                continue;
+            }
+            rest = value.trim_start_matches(otp_separator);
+            break;
+        }
+    }
+    let end = rest.find(|ch| !otp_token_char(ch)).unwrap_or(rest.len());
+    (end > 0).then_some((text.len() - rest.len(), &rest[..end]))
+}
+
+fn otp_before(text: &str) -> Option<(usize, &str)> {
+    let mut rest = text.trim_end_matches(otp_separator);
+    for separator in [
+        " is your",
+        " is the",
+        " is",
+        " 是您的",
+        "是您的",
+        "是",
+        "为",
+    ] {
+        if let Some(value) = rest.strip_suffix(separator) {
+            rest = value.trim_end_matches(otp_separator);
+            break;
+        }
+    }
+    let start = rest.rfind(|ch| !otp_token_char(ch)).map_or(0, |i| {
+        i + rest[i..].chars().next().map_or(0, char::len_utf8)
+    });
+    (start < rest.len()).then_some((start, &rest[start..]))
+}
+
+fn valid_otp_token(code: &str, before: &str, after: &str) -> bool {
+    let digits = code.bytes().filter(u8::is_ascii_digit).count();
+    let letters = code.bytes().filter(u8::is_ascii_alphabetic).count();
+    let token_len = digits + letters;
+    if !(4..=8).contains(&token_len)
+        || digits == 0
+        || code.ends_with('-')
+        || code.starts_with('-')
+        || code.len() - token_len > 1
+    {
+        return false;
+    }
+    if before.ends_with(['/', '.', '+', '@', '_'])
+        || after.starts_with(['/', '@', '_'])
+        || after
+            .strip_prefix('.')
+            .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_alphanumeric()))
+    {
+        return false;
+    }
+    if letters == 0 {
+        let follows_digits = after
+            .trim_start_matches([' ', '\t', '.', '(', ')'])
+            .starts_with(|ch: char| ch.is_ascii_digit());
+        let precedes_digits = before
+            .trim_end_matches([' ', '\t', '.', '(', ')'])
+            .ends_with(|ch: char| ch.is_ascii_digit());
+        if code.contains('-')
+            || follows_digits
+            || precedes_digits
+            || after.starts_with(['年', '月', '日'])
+            || code
+                .parse::<u16>()
+                .is_ok_and(|year| (1900..=2099).contains(&year))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,7 +268,7 @@ impl HoverCycleView {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Hash)]
 pub struct QuickToggles {
     pub hover_expand: bool,
     pub click_through: bool,
@@ -65,13 +289,13 @@ pub struct MediaSnapshot {
     pub thumbnail_bytes: Vec<u8>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct LyricLine {
     pub time_ms: u64,
     pub text: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum LyricsStatus {
     #[default]
     Idle,
@@ -81,7 +305,7 @@ pub enum LyricsStatus {
     Unavailable,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct LyricsSnapshot {
     pub track_key: String,
     pub status: LyricsStatus,
@@ -112,7 +336,7 @@ pub struct SystemSnapshot {
     pub muted: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Hash, PartialEq)]
 pub struct NotificationEntry {
     pub id: String,
     pub app_name: String,
@@ -363,7 +587,7 @@ impl NotchAnimator {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct MediaSessionSummary {
     pub id: String,
     pub title: String,
@@ -372,7 +596,7 @@ pub struct MediaSessionSummary {
     pub is_playing: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum AudioDeviceKind {
     #[default]
     Speaker,
@@ -381,7 +605,7 @@ pub enum AudioDeviceKind {
     Display,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Hash, PartialEq, Eq)]
 pub struct AudioOutputDevice {
     pub id: String,
     pub name: String,
@@ -409,11 +633,20 @@ pub struct RuntimeSnapshot {
     pub system: SystemSnapshot,
     pub notifications: Vec<NotificationEntry>,
     pub clipboard: Vec<ClipboardEntry>,
+    pub workbench_view: WorkbenchView,
+    pub pomodoro: PomodoroState,
+    pub shelf: Vec<ShelfItem>,
+    pub notes: Vec<QuickNote>,
+    pub hud: Option<TransientHud>,
+    pub privacy: PrivacyStatus,
+    pub bluetooth_devices: Vec<BluetoothBatteryInfo>,
+    pub display_brightness: Option<u8>,
     pub perf: PerfTelemetry,
 }
 
 impl RuntimeSnapshot {
     pub fn with_config(config: AppConfig) -> Self {
+        let duration = u32::from(config.toolbox.pomodoro_default_minutes.clamp(1, 180)) * 60;
         Self {
             config,
             state: NotchState::Dormant,
@@ -448,14 +681,64 @@ impl RuntimeSnapshot {
             },
             notifications: Vec::new(),
             clipboard: Vec::new(),
+            workbench_view: WorkbenchView::default(),
+            pomodoro: PomodoroState {
+                total_sec: duration,
+                remaining_sec: duration,
+                label: "专注".into(),
+                ..PomodoroState::default()
+            },
+            shelf: crate::load_shelf(),
+            notes: crate::load_notes(),
+            hud: None,
+            privacy: PrivacyStatus::default(),
+            bluetooth_devices: Vec::new(),
+            display_brightness: None,
             perf: PerfTelemetry::default(),
         }
+    }
+
+    pub fn has_live_activity(&self, now_ms: u64) -> bool {
+        self.media.is_playing
+            || (self.config.toolbox.enable_pomodoro && self.pomodoro.running)
+            || self
+                .hud
+                .as_ref()
+                .is_some_and(|hud| hud.expires_at_ms > now_ms)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn otp_examples_require_context_and_reject_unrelated_numbers() {
+        for (text, code) in [
+            ("【服务】验证码为：123456，请勿泄露。", "123456"),
+            ("校验码 A9cd72，有效期五分钟", "A9cd72"),
+            ("7394 is your verification code.", "7394"),
+            ("Your SECURITY CODE is AB-12CD.", "AB-12CD"),
+            ("Dynamic passcode: 87123456", "87123456"),
+            ("Your one-time password is: 314159", "314159"),
+        ] {
+            assert_eq!(detect_otp_code(text).as_deref(), Some(code), "{text}");
+        }
+        for text in [
+            "123456",
+            "https://example.com/otp/123456",
+            "https://example.com/otp:123456",
+            "OTP: https://example.com/123456",
+            "验证码：2026-12-05",
+            "验证码：2026年12月5日",
+            "OTP: +1 415-555-1234",
+            "OTP: 13812345678",
+            "verification code: 87123456789",
+            "The 2026 OTP report is ready",
+        ] {
+            assert_eq!(detect_otp_code(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn animator_keeps_fixed_width_across_states_and_syncs_settings() {

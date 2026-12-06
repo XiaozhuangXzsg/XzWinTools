@@ -62,7 +62,10 @@ impl FramePacer {
                 };
                 return FrameBudget::Interval(Duration::from_nanos(1_000_000_000 / u64::from(fps)));
             }
-            if !perf.dormant_zero_fps_sleep && perf.fps_mode == FpsMode::Auto {
+            if perf.dormant_zero_fps_sleep {
+                return FrameBudget::SleepUntilEvent;
+            }
+            if perf.fps_mode == FpsMode::Auto {
                 return FrameBudget::Interval(Duration::from_secs(1));
             }
         }
@@ -144,6 +147,40 @@ impl FramePacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timer_and_unexpired_hud_tick_only_on_visible_static_surfaces() {
+        use crate::{AppConfig, HudKind, RuntimeSnapshot, TransientHud};
+
+        let mut snapshot = RuntimeSnapshot::with_config(AppConfig::default());
+        let budget = |s: &RuntimeSnapshot, now, visible| {
+            FramePacer::compute_budget_for_surface(
+                &s.config.performance,
+                NotchState::Dormant,
+                false,
+                s.has_live_activity(now),
+                60,
+                false,
+                false,
+                visible,
+            )
+            .target_fps()
+        };
+        assert_eq!(budget(&snapshot, 0, false), 0);
+        snapshot.pomodoro.running = true;
+        assert_eq!(budget(&snapshot, 0, true), 30);
+        assert_eq!(budget(&snapshot, 0, false), 0);
+        snapshot.pomodoro.running = false;
+        snapshot.hud = Some(TransientHud {
+            kind: HudKind::Volume,
+            value: 0.5,
+            label: String::new(),
+            detail: String::new(),
+            expires_at_ms: 10,
+        });
+        assert_eq!(budget(&snapshot, 9, true), 30);
+        assert_eq!(budget(&snapshot, 10, true), 1);
+    }
 
     #[test]
     fn dormant_surface_budgets_distinguish_hidden_idle_and_playing() {

@@ -2,12 +2,17 @@ use std::sync::{Arc, Mutex};
 use xz_core::RuntimeSnapshot;
 
 pub mod audio_devices;
+pub mod bluetooth;
 pub mod clipboard;
 pub mod environment;
 pub mod lyrics;
 pub mod media;
 pub mod notifications;
+pub mod privacy;
 pub mod system;
+
+#[cfg(windows)]
+mod registry;
 
 pub type SharedRuntime = Arc<Mutex<RuntimeSnapshot>>;
 

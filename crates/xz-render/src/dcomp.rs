@@ -28,7 +28,7 @@ use windows::{
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
     },
 };
-use xz_core::{GpuPreference, NotchGeometry};
+use xz_core::{FontPreset, GpuPreference, NotchGeometry};
 
 const COLOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
@@ -75,10 +75,13 @@ pub(crate) struct Graphics {
     glint: Option<(D2D1_COLOR_F, ID2D1RadialGradientBrush)>,
     album_accent: Option<u32>,
     ambient: Option<ID2D1RadialGradientBrush>,
+    media_contour: std::cell::RefCell<Option<(u32, ID2D1LinearGradientBrush)>>,
     formats: [IDWriteTextFormat; 7],
     write: IDWriteFactory,
     font_scale: f32,
     bold_text: bool,
+    font_preset: FontPreset,
+    custom_font_family: String,
     wic: Option<IWICImagingFactory>,
     artwork: Option<ID2D1Bitmap1>,
     artwork_bytes: Vec<u8>,
@@ -127,6 +130,7 @@ fn preferred_adapter(preference: GpuPreference) -> Option<IDXGIAdapter> {
 }
 
 impl Graphics {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         hwnd: HWND,
         width: u32,
@@ -135,6 +139,8 @@ impl Graphics {
         gpu_pref: GpuPreference,
         font_scale: f32,
         bold_text: bool,
+        font_preset: FontPreset,
+        custom_font_family: &str,
     ) -> Result<Self> {
         unsafe {
             let create = |adapter: Option<&IDXGIAdapter>, driver| {
@@ -254,7 +260,13 @@ impl Graphics {
             )?;
             ctx.SetTextRenderingParams(Some(&params));
             let font_scale = font_scale.clamp(0.90, 1.25);
-            let formats = Self::build_formats(&write, font_scale, bold_text)?;
+            let formats = Self::build_formats(
+                &write,
+                font_scale,
+                bold_text,
+                font_preset,
+                custom_font_family,
+            )?;
             Ok(Self {
                 active_gpu_name,
                 ctx,
@@ -271,10 +283,13 @@ impl Graphics {
                 glint: None,
                 album_accent: None,
                 ambient: None,
+                media_contour: Default::default(),
                 formats,
                 write,
                 font_scale,
                 bold_text,
+                font_preset,
+                custom_font_family: custom_font_family.to_owned(),
                 swap,
                 _target: target,
                 _composition: composition,
@@ -286,14 +301,32 @@ impl Graphics {
         }
     }
 
-    pub fn rebuild_fonts(&mut self, font_scale: f32, bold_text: bool) -> Result<()> {
+    pub fn rebuild_fonts(
+        &mut self,
+        font_scale: f32,
+        bold_text: bool,
+        font_preset: FontPreset,
+        custom_font_family: &str,
+    ) -> Result<()> {
         let font_scale = font_scale.clamp(0.90, 1.25);
-        if (self.font_scale - font_scale).abs() <= f32::EPSILON && self.bold_text == bold_text {
+        if (self.font_scale - font_scale).abs() <= f32::EPSILON
+            && self.bold_text == bold_text
+            && self.font_preset == font_preset
+            && self.custom_font_family == custom_font_family
+        {
             return Ok(());
         }
-        self.formats = Self::build_formats(&self.write, font_scale, bold_text)?;
+        self.formats = Self::build_formats(
+            &self.write,
+            font_scale,
+            bold_text,
+            font_preset,
+            custom_font_family,
+        )?;
         self.font_scale = font_scale;
         self.bold_text = bold_text;
+        self.font_preset = font_preset;
+        self.custom_font_family = custom_font_family.to_owned();
         Ok(())
     }
 
@@ -301,21 +334,82 @@ impl Graphics {
         write: &IDWriteFactory,
         scale: f32,
         bold_text: bool,
+        preset: FontPreset,
+        custom: &str,
     ) -> Result<[IDWriteTextFormat; 7]> {
         unsafe {
             let mut collection: Option<IDWriteFontCollection> = None;
-            write.GetSystemFontCollection(&mut collection, false)?;
-            let mut has_cascadia = BOOL(0);
-            if let Some(collection) = &collection {
-                collection.FindFamilyName(w!("Cascadia Mono"), &mut 0, &mut has_cascadia)?;
-            }
-            let mono = if has_cascadia.as_bool() {
+            let _ = write.GetSystemFontCollection(&mut collection, false);
+            let installed = |family| {
+                let mut found = BOOL(0);
+                collection.as_ref().is_some_and(|fonts| {
+                    fonts.FindFamilyName(family, &mut 0, &mut found).is_ok() && found.as_bool()
+                })
+            };
+            let mono = if installed(w!("Cascadia Mono")) {
                 w!("Cascadia Mono")
             } else {
                 w!("Consolas")
             };
-            let ui = w!("Microsoft YaHei UI");
-            let format = |family, size, weight| -> Result<IDWriteTextFormat> {
+            let yahei = w!("Microsoft YaHei UI");
+            let segoe = w!("Segoe UI");
+            let variable = w!("Segoe UI Variable");
+            let noto = w!("Noto Sans SC");
+            let custom_wide: Vec<_> = custom.encode_utf16().chain([0]).collect();
+            let custom_name = windows::core::PCWSTR(custom_wide.as_ptr());
+            let ui = match preset {
+                FontPreset::ModernMix if installed(variable) => variable,
+                FontPreset::ModernMix => segoe,
+                FontPreset::NotoSans if installed(noto) => noto,
+                FontPreset::Custom
+                    if !custom.is_empty() && !custom.contains('\0') && installed(custom_name) =>
+                {
+                    custom_name
+                }
+                _ => yahei,
+            };
+            let fallback = |is_mono| -> Result<IDWriteFontFallback> {
+                let write2: IDWriteFactory2 = write.cast()?;
+                let builder = write2.CreateFontFallbackBuilder()?;
+                let add = |first, last, families: &[windows::core::PCWSTR]| {
+                    let names: Vec<_> = families.iter().map(|name| name.0).collect();
+                    builder.AddMapping(
+                        &[DWRITE_UNICODE_RANGE { first, last }],
+                        &names,
+                        collection.as_ref(),
+                        windows::core::PCWSTR::null(),
+                        windows::core::PCWSTR::null(),
+                        1.0,
+                    )
+                };
+                if is_mono {
+                    add(0, 0x2fff, &[mono])?;
+                    if preset == FontPreset::ModernMix || preset == FontPreset::NotoSans {
+                        add(0x3000, 0x10ffff, &[noto, yahei])?;
+                    }
+                } else {
+                    match preset {
+                        FontPreset::ModernMix => {
+                            add(0, 0x2fff, &[variable, segoe])?;
+                            add(0x3000, 0x10ffff, &[noto, yahei])?;
+                        }
+                        FontPreset::NotoSans => add(0, 0x10ffff, &[noto, yahei])?,
+                        FontPreset::SystemClassic | FontPreset::Custom => {
+                            add(0, 0x10ffff, &[yahei])?
+                        }
+                    }
+                }
+                if let Ok(system) = write2.GetSystemFontFallback() {
+                    builder.AddMappings(&system)?;
+                }
+                builder.CreateFontFallback()
+            };
+            let (ui_fallback, mono_fallback) = (fallback(false).ok(), fallback(true).ok());
+            let format = |family,
+                          size,
+                          weight,
+                          fallback: Option<&IDWriteFontFallback>|
+             -> Result<IDWriteTextFormat> {
                 let format = write.CreateTextFormat(
                     family,
                     None,
@@ -325,6 +419,11 @@ impl Graphics {
                     size * scale,
                     w!("zh-CN"),
                 )?;
+                if let (Some(fallback), Ok(format1)) =
+                    (fallback, format.cast::<IDWriteTextFormat1>())
+                {
+                    let _ = format1.SetFontFallback(fallback);
+                }
                 format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
                 format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
                 let ellipsis = write.CreateEllipsisTrimmingSign(&format)?;
@@ -338,7 +437,7 @@ impl Graphics {
                 Ok(format)
             };
             let ui_weight = if bold_text {
-                DWRITE_FONT_WEIGHT_SEMI_BOLD
+                DWRITE_FONT_WEIGHT_MEDIUM
             } else {
                 DWRITE_FONT_WEIGHT_NORMAL
             };
@@ -348,13 +447,22 @@ impl Graphics {
                 DWRITE_FONT_WEIGHT_SEMI_BOLD
             };
             Ok([
-                format(ui, 11.5, ui_weight)?,
-                format(ui, 13.5, ui_weight)?,
-                format(ui, 16.0, DWRITE_FONT_WEIGHT_BOLD)?,
-                format(mono, 12.5, mono_weight)?,
-                format(mono, 40.0, DWRITE_FONT_WEIGHT_BOLD)?,
-                format(mono, 10.5, mono_weight)?,
-                format(mono, 16., DWRITE_FONT_WEIGHT_BOLD)?,
+                format(ui, 11.5, DWRITE_FONT_WEIGHT_NORMAL, ui_fallback.as_ref())?,
+                format(ui, 13.5, ui_weight, ui_fallback.as_ref())?,
+                format(
+                    ui,
+                    16.0,
+                    if bold_text {
+                        DWRITE_FONT_WEIGHT_BOLD
+                    } else {
+                        DWRITE_FONT_WEIGHT_SEMI_BOLD
+                    },
+                    ui_fallback.as_ref(),
+                )?,
+                format(mono, 12.5, mono_weight, mono_fallback.as_ref())?,
+                format(mono, 40.0, DWRITE_FONT_WEIGHT_BOLD, mono_fallback.as_ref())?,
+                format(mono, 10.5, mono_weight, mono_fallback.as_ref())?,
+                format(mono, 16., DWRITE_FONT_WEIGHT_BOLD, mono_fallback.as_ref())?,
             ])
         }
     }
@@ -394,7 +502,8 @@ impl Graphics {
             geom.top_radius,
             geom.detach,
             tilt,
-        ];
+        ]
+        .map(|value| (value * 64.).round() / 64.);
         if let Some(shell) = self.shell.as_ref().filter(|s| s.geometry == geometry) {
             return Ok((shell.fill.clone(), shell.rim.clone()));
         }
@@ -805,14 +914,19 @@ impl Graphics {
 
     pub fn media_contour_glow(&self, bounds: Rect, rgb: u32, peak: f32, beat: f32, light: bool) {
         let strength = (0.11 + 0.16 * peak.clamp(0., 1.) * beat.clamp(0., 3.)).min(0.40);
-        let top = color(rgb, 0.);
-        let bot = color(rgb, if light { strength * 0.60 } else { strength });
-        if let Ok(brush) = linear(&self.ctx, top, bot) {
+        let mut cached = self.media_contour.borrow_mut();
+        if cached.as_ref().is_none_or(|(accent, _)| *accent != rgb) {
+            *cached = linear(&self.ctx, color(rgb, 0.), color(rgb, 1.))
+                .ok()
+                .map(|brush| (rgb, brush));
+        }
+        if let Some((_, brush)) = &*cached {
             let glow_top = bounds.bottom - (bounds.bottom - bounds.top) * 0.62;
             unsafe {
+                brush.SetOpacity(if light { strength * 0.60 } else { strength });
                 brush.SetStartPoint(point(0., glow_top));
                 brush.SetEndPoint(point(0., bounds.bottom));
-                self.ctx.FillRoundedRectangle(&rounded(bounds, 16.), &brush);
+                self.ctx.FillRoundedRectangle(&rounded(bounds, 16.), brush);
             }
         }
     }
@@ -1217,21 +1331,23 @@ impl Graphics {
             .map(|(b, a)| (Some(b), a))
             .unwrap_or_default();
         self.artwork = bitmap;
-        self.album_accent = accent;
-        self.ambient = self.album_accent.and_then(|rgb| unsafe {
-            let stops = stops(&self.ctx, color(rgb, 0.20), color(rgb, 0.)).ok()?;
-            self.ctx
-                .CreateRadialGradientBrush(
-                    &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                        radiusX: 52.,
-                        radiusY: 52.,
-                        ..Default::default()
-                    },
-                    None,
-                    &stops,
-                )
-                .ok()
-        });
+        if self.album_accent != accent {
+            self.album_accent = accent;
+            self.ambient = accent.and_then(|rgb| unsafe {
+                let stops = stops(&self.ctx, color(rgb, 0.20), color(rgb, 0.)).ok()?;
+                self.ctx
+                    .CreateRadialGradientBrush(
+                        &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                            radiusX: 52.,
+                            radiusY: 52.,
+                            ..Default::default()
+                        },
+                        None,
+                        &stops,
+                    )
+                    .ok()
+            });
+        }
     }
 
     fn decode(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap1, Option<u32>)> {
@@ -1399,6 +1515,35 @@ fn identity() -> Matrix3x2 {
         M22: 1.,
         ..Default::default()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn font_presets_create_dwrite_formats_and_fallbacks() -> Result<()> {
+    let write: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+    for (preset, name) in [
+        (FontPreset::ModernMix, ""),
+        (FontPreset::NotoSans, ""),
+        (FontPreset::SystemClassic, ""),
+        (FontPreset::Custom, "Segoe UI"),
+        (FontPreset::Custom, "Missing XzIsland Test Font"),
+    ] {
+        let formats = Graphics::build_formats(&write, 1.0, true, preset, name)?;
+        let ui = formats[Font::Ui as usize].cast::<IDWriteTextFormat1>()?;
+        unsafe { ui.GetFontFallback()? };
+        if preset == FontPreset::Custom {
+            let mut family = vec![0; unsafe { ui.GetFontFamilyNameLength() } as usize + 1];
+            unsafe { ui.GetFontFamilyName(&mut family)? };
+            family.pop();
+            let expected = if name == "Segoe UI" {
+                name
+            } else {
+                "Microsoft YaHei UI"
+            };
+            assert_eq!(String::from_utf16_lossy(&family), expected);
+        }
+    }
+    Ok(())
 }
 
 fn stops(
