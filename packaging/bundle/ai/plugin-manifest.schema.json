@@ -47,7 +47,9 @@
           "media.read",
           "clipboard.read",
           "mcp.invoke",
-          "storage.local"
+          "storage.local",
+          "system.clean_temp",
+          "system.flush_dns"
         ]
       }
     },
@@ -55,7 +57,16 @@
       "type": "object",
       "properties": {
         "hover_peek": { "$ref": "#/$defs/surfaceToggle" },
-        "expanded": { "$ref": "#/$defs/surfaceToggle" }
+        "expanded": { "$ref": "#/$defs/surfaceToggle" },
+        "floating_widget": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "width": { "type": "number" },
+            "height": { "type": "number" },
+            "preset": { "type": "string" }
+          }
+        }
       }
     },
     "card": {

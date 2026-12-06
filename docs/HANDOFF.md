@@ -4,6 +4,23 @@
 
 ---
 
+## 当前里程碑状态：v3.0.0 全量交付就绪（本地 feat/ui · main · feat/core 同步，待确认推送）
+
+- **Stitch v3.0 设计定稿**：生成真折射 Apple Liquid Glass 设置页与极净清道夫悬浮窗设计稿，归档于 `docs/design-refs/stitch-v30-liquid-settings.png`、`docs/design-refs/stitch-v30-cleaner-widget.png` 与 `docs/DESIGN.md` 第 13 节。
+- **`xz-settings` 真正液态玻璃化改造**：
+  - 将 `SettingsUiTheme::FrostedSplit` 与 `is_liquid` 解耦（左栏真 Acrylic 半透明磨砂，右栏 100% 实体零白框）；大幅降低 `border_subtle` 强白高光；移除 `grouped_well` 边框并移除竖向刺眼反光线。
+  - 将 `SidebarPillQuad`、`DraggableSegmented` 与主选按钮改为竖向银蓝折射渐变 + 柔微顶缘描边 + 轻环境阴影。
+  - 「插件中心」重构为「已安装插件 / 开源插件市场 / AI Prompt 工作室」三子页，支持本地文件夹导入、独立悬浮窗一键拉起、市场双源在线检索与自定义镜像源。
+- **GitHub 开放插件市场与首个官方插件**：新增 `marketplace/{registry.json, README.md, plugins/temp-dns-cleaner/manifest.toml}`（SHA-256 `4e79549e24e4aa63ba48c456ea706a75848ab58fc182626c7c688ec27776676c`）、`.gitattributes`（LF 锁定防止跨平台哈希漂移）、`.github/workflows/marketplace-validate.yml`，并随包预装 `plugins/temp-dns-cleaner/manifest.toml` 与离线清单 `ai/marketplace-registry.json`。
+- **实测验证通过（本地离线全量门禁 + 隔离实机验收）**：
+  - `cargo --offline fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 0 警告；
+  - `cargo test --workspace --offline`：`119 passed, 0 failed, 1 ignored`；
+  - `.\scripts\build-release.ps1 -Offline`：生成 `dist\XzIsland-Setup-v3.0.0-x64.exe`（`5,498,661 bytes`，SHA-256 `c0a51c9...3abc47`）与 `dist\XzIsland-Portable-v3.0.0-x64.zip`（`5,042,715 bytes`，SHA-256 `7c83939...b611d8`）；
+  - 隔离副本 CLI 冒烟（`--version`、`--check-config`、`--ai-context`）与 `cua-driver` 实机 GUI 验收通过：设置页（`39.1 MB`）零白框、单张 RTX 5070、市场卡片渲染正常；独立悬浮窗（`WorkingSetMB = 58.7 MB`）实测扫描 `3516.0 MB / 1885 个文件`、主题点切换即刻响应且无中文方框。
+- **待联机 / 物理确认项**：`git push` 与 GitHub Release `v3.0.0` 发布（等用户确认后执行）、外网直连 GitHub Raw / jsDelivr CDN 在线安装、以及真实一键清理/提权清理按用户意愿自测。
+
+---
+
 ## v3.0.0 后端与悬浮窗引擎（feat/core）
 
 - 工作区版本同步到 `3.0.0`。`xz-core` 导出市场源常量、悬浮窗表面与两种清理权限，并提供 `WidgetTheme`、`WidgetInstanceConfig` 和 `widgets.toml` 读写接口。多个窗口进程通过文件锁协调配置保存。

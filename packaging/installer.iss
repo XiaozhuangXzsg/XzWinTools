@@ -2,11 +2,11 @@
 ; 由 scripts/build-release.ps1 或 GitHub Actions 调用 ISCC.exe 编译
 
 #ifndef MyAppVersion
-  #define MyAppVersion "2.9.0"
+  #define MyAppVersion "3.0.0"
 #endif
 
 #ifndef StageDir
-  #define StageDir "..\dist\XzIsland-v2.9.0-x64"
+  #define StageDir "..\dist\XzIsland-v3.0.0-x64"
 #endif
 
 #ifndef OutputDir
@@ -14,7 +14,7 @@
 #endif
 
 #ifndef OutputBaseName
-  #define OutputBaseName "XzIsland-Setup-v2.9.0-x64"
+  #define OutputBaseName "XzIsland-Setup-v3.0.0-x64"
 #endif
 
 #define MyAppName "XzIsland Native"
@@ -73,6 +73,7 @@ Source: "{#StageDir}\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recurs
 ; 插件目录：仅补充缺失示例与说明，绝不覆盖或删除用户已有插件！
 Source: "{#StageDir}\plugins\README.md"; DestDir: "{app}\plugins"; Flags: ignoreversion
 Source: "{#StageDir}\plugins\_example-status-card\*"; DestDir: "{app}\plugins\_example-status-card"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
+Source: "{#StageDir}\plugins\temp-dns-cleaner\*"; DestDir: "{app}\plugins\temp-dns-cleaner"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

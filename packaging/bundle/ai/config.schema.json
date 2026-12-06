@@ -70,7 +70,8 @@
     "plugins": {
       "type": "object",
       "properties": {
-        "disabled_plugin_ids": { "type": "array", "items": { "type": "string" } }
+        "disabled_plugin_ids": { "type": "array", "items": { "type": "string" } },
+        "marketplace_url": { "type": "string" }
       }
     }
   }

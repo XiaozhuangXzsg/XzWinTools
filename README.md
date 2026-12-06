@@ -4,9 +4,10 @@
 
 - **底层栈**：Win32 + DirectComposition + Direct2D / DirectWrite（灵动岛主渲染）+ `iced` / `wgpu`（按需启动的独立设置中心）+ TOML / MCP / WASM 插件协议
 - **开源仓库**：`https://github.com/XiaozhuangXzsg/XzWinTools`
-- **当前版本**：`v2.9.0`（MIT License）
+- **当前版本**：`v3.0.0`（MIT License）
 
-![XzIsland Native v2.9 Desktop Showcase](docs/design-refs/stitch-v29-showcase.png)
+![XzIsland Native v3.0 Liquid Glass & Marketplace](docs/design-refs/stitch-v30-liquid-settings.png)
+![XzIsland Temp & DNS Cleaner Widget](docs/design-refs/stitch-v30-cleaner-widget.png)
 
 ---
 
@@ -18,8 +19,9 @@
    - 无感增强：音量变化 1.6s 瞬态 HUD、`ConsentStore` 麦摄隐私指示微点、低频蓝牙电量探测、剪贴板 2FA 验证码 5s 识别直达；
    - 效率工作台（`Workbench`）：专注番茄钟、支持桌面拖入 (`WM_DROPFILES`) 的文件中转架、快捷速记便签；
    - 连续惯性剪贴板：支持滚轮与鼠标左键拖拽滑动。
-4. **独立按需 `iced` 设置中心**：5 套视觉风格（含 Win11 DWM Acrylic 左磨砂右实体的 **「磨砂分体」**）、水平拖动分段控件、现代混排字体预设（`Segoe UI Variable Text` + `Noto Sans SC` + `Cascadia Mono`）及一键检查 GitHub 更新。
-5. **全 AI Agent 开放友好的独立目录结构**：不把插件藏在隐蔽的 `%APPDATA%` 目录下，软件文件夹内开箱即带 `plugins/`、`data/`、`ai/` 与 `--ai-context` CLI。
+4. **真 · Apple 液态玻璃独立设置中心**：按 iOS 26 / macOS Tahoe 折射光学重塑，彻底去除刺眼亮白硬框，选中胶囊采用银蓝折射渐变与 240Hz 果冻动效；内置 5 套视觉风格（含 **「磨砂分体」**）。
+5. **独立插件悬浮窗 & GitHub 开源插件市场**：已安装插件可一键另起独立液态玻璃悬浮窗（`xz-island.exe --widget <id>`，双态折叠变形、5 主题独立持久化）；支持 GitHub Raw + jsDelivr CDN 双源下载、SHA-256 校验、本地文件夹导入及投稿插件 PR；随包预装首个官方插件 **「极净清道夫」（免手动管理员清理 `%TEMP%` 与刷新 DNS）**。
+6. **全 AI Agent 开放友好的独立目录结构**：不把插件藏在隐蔽的 `%APPDATA%` 目录下，软件文件夹内开箱即带 `plugins/`、`data/`、`ai/` 与 `--ai-context` CLI。
 
 ---
 

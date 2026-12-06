@@ -218,3 +218,14 @@
 ### 12.4 流畅性能架构级优化
 - **几何路径与画刷缓存**：主壳 `ID2D1PathGeometry` 与媒体渐变画刷按签名复用，播放与静止期间每帧 0 几何重建；
 - **零脏变跳过重绘 + 按需快照**：非交互完全静止帧跳过重复 `BeginDraw/Present`，非当前页零克隆裁剪；隐藏微刘海严格恪守 `0 FPS` 事件休眠。
+
+---
+
+## 13. v3.0.0 真液态玻璃重构、独立插件悬浮窗、开源插件市场与「极净清道夫」（Stitch Screens `465f3bd3846e491f9423a5a2340c4127` & `c4dc8417bf4f4e128ec7f62a2a8dbc76`）
+
+### 13.1 真实 Apple iOS 26 / macOS Tahoe Liquid Glass 视觉重构
+- **消除亮白线框与死灰胶囊**：严守 *Never stack glass borders on glass borders* 原则：`grouped_well` 内嵌槽彻底采用零边框微沉降凹槽；`FrostedSplit` 与 `is_liquid` 解耦，左侧维持 Acrylic 磨砂、右侧工作区恢复零白框纯实体；选中态胶囊统一升级为垂直光学折射渐变（`pill_grad_top -> pill_grad_bottom`）+ 克制 `0.75px` 边缘镜面微光 + 柔和悬浮投影。
+
+### 13.2 独立插件悬浮窗与「极净清道夫」首发组件
+- **双态肉感变形（`floating_widget.rs`）**：`300×176 dp` 精雕微卡片 ↔ 双击顶缘/右键果冻折叠为 `188×44 dp` 迷你胶囊（240Hz 弹簧物理 + 静态 `0 FPS` 休眠），支持自由拖动、边缘 16dp 磁吸、5 套独立主题与置顶切换持久化至 `data/widgets.toml`。
+- **首发官方插件 `temp-dns-cleaner`**：零 UAC 一键静默扫描清理 `%TEMP%` + `DnsFlushResolverCache()`，配合扫光波纹、等宽体积数字弹性归零与翡翠微光完成反馈，兼备可选「深度提权清理」分支与开源插件市场同步上架。

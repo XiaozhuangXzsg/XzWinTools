@@ -16,7 +16,7 @@
 - `version` 与开源仓库地址（`https://github.com/XiaozhuangXzsg/XzWinTools`）
 - 当前进程实际生效的 `app_root`、`plugins_dir`、`data_dir`、`config_path`、`ai_dir`、`lyrics_dir`
 - 当前已识别加载的外部插件列表及状态
-- 可直接调用的 CLI 指令清单（`--settings` / `--check-config` / `--print-prompt` / `--version`）
+- 可直接调用的 CLI 指令清单（`--settings` / `--widget <plugin-id>` / `--check-config` / `--print-prompt` / `--version`）
 
 ---
 
@@ -27,10 +27,13 @@
 ├── xz-island.exe                   # 纯 Rust 单文件主程序（主岛 + 设置中心双进程模型）
 ├── plugins/                        # 独立插件目录（彻底脱离 C 盘 %APPDATA%）
 │   ├── README.md
-│   └── _example-status-card/       # 现成的 TOML 插件示例模板（可复制一份直接修改）
+│   ├── _example-status-card/       # 现成的 TOML 插件示例模板（可复制一份直接修改）
+│   │   └── manifest.toml
+│   └── temp-dns-cleaner/           # 官方悬浮窗插件：极净清道夫 (%TEMP% + DNS)
 │       └── manifest.toml
 ├── data/                           # 用户配置与运行数据（升级保留，支持手动/AI 编辑）
 │   ├── config.toml                 # 主配置文件（修改后可在设置中心点「热重载」生效）
+│   ├── widgets.toml                # 独立插件悬浮窗位置、折叠与 5 套独立主题配置
 │   ├── shelf.toml                  # 效率工作台 · 文件中转架列表（最多 32 项）
 │   ├── notes.toml                  # 效率工作台 · 快捷速记便签（最多 50 项）
 │   └── lyrics/                     # LRC 同步歌词本地缓存

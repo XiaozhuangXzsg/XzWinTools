@@ -1,7 +1,7 @@
 # XzIsland Native（`XzWinTools`）— T3 Code 接手交接单 (`HANDOFF.md`)
 
-> **适用对象**：T3 Code 接任工程师 / Agent  
-> **当前代码基线**：Batch 1 核心提交 `326bb26` + v2.9 全量交付提交（见 `git log -1`；`feat/ui`、`main`、`feat/core` 三分支已同步；双工作区干净；尚未配置 `git remote`，未执行过 `git push`）  
+> **适用对象**：T3 Code / Codex 接任工程师 & Agent  
+> **当前代码基线**：**`v3.0.0` 全量构建与本地实机验收就绪**（`feat/ui`、`main`、`feat/core` 本地三分支同步；待用户确认后推送 `origin/main` 与 `v3.0.0` Release，激活 GitHub 开源插件市场线上源）  
 > **协同与设计前置文档**：[AGENTS.md](AGENTS.md) · [docs/SPEC.md](docs/SPEC.md) · [docs/DESIGN.md](docs/DESIGN.md) · [docs/AI_ONBOARDING.md](docs/AI_ONBOARDING.md) · [docs/HANDOFF.md](docs/HANDOFF.md)（历史迭代流水）
 
 ---
@@ -9,19 +9,19 @@
 ## 1. 当前目标与尚未完成的具体功能清单
 
 ### 1.1 当前阶段目标
-1. 完成 **v2.9 物理桌面实机目视与交互微调**（补齐 `WDA_EXCLUDEFROMCAPTURE` 下自动化截屏无法覆盖的主岛实机画面、真实音乐软件与桌面拖放链路）；
-2. 推进 **插件真实运行时执行**（`TomlCard` HTTPS 轮询、`McpBridge` 调用、`Wasm` 沙箱）与后续独立悬浮小组件。
+1. 已完成 **v3.0.0**：Apple iOS 26 / macOS Tahoe 真折射液态玻璃设置 UI（彻底消融刺眼 1px 白框、修复双显卡条目重复）、`--widget <plugin-id>` 双态独立肉感桌面悬浮窗引擎、GitHub 开放插件市场基础设施（`marketplace/` + PR 自动校验 CI + 本地导入 + SHA-256），以及首个官方免手动提权清理插件 `com.xzisland.temp_dns_cleaner`（极净清道夫 · TEMP & DNS）；
+2. 待用户确认后推送 `main` 与 `v3.0.0` Tag / Release，并在真实桌面验证 GitHub Raw / jsDelivr 线上拉取与一键清理手感；
+3. 后续继续推进 `TomlCard` 定时 HTTPS 轮询、`McpBridge` 外部代理执行与 `Wasm` 沙箱接入。
 
 ### 1.2 尚未完成的具体清单（按优先级 P0–P3）
 
 | 优先级 | 任务项 | 当前状态 | 说明 / 对应文件 |
 | :--- | :--- | :--- | :--- |
-| **P0** | 物理桌面验证 v2.9 主岛视觉（无色块融腔 MediaDeck / 去圆极简图标 / 混排字体 / 胶囊与工作台） | 代码、单测与设置中心截图已通过 | 因 `WDA_EXCLUDEFROMCAPTURE` 防截屏属性，[renderer.rs](crates/xz-render/src/renderer.rs) 与 [dcomp.rs](crates/xz-render/src/dcomp.rs) 的物理像素表现（以及 `Segoe UI Variable Text` + `Noto Sans SC` + `Cascadia Mono` 混排、剪贴板滚轮/拖拽滚动条、番茄钟/速记/文件架、胶囊左上/右上角圆弧裁剪）需在物理屏幕 100%/125%/150% DPI 下目视核验 |
-| **P0** | QQ 音乐 / 网易云实机播放、麦摄隐私灯、蓝牙电量与桌面文件拖放 `WM_DROPFILES` | 仅单测通过 | 需实机播放 QQ 音乐 / 网易云（`is_music_player_source`、Apple 7 行弹簧歌词、沉浸胶囊），在桌面拖放真实文件至文件架（`WM_DROPFILES` → `data/shelf.toml`），并接入实机蓝牙耳机/摄像头核验状态触发 |
-| **P0** | 交互手势 & 托盘联动退出实机手感核验 | 仅单测 + 设置页 `Alt+F4` 验证 | 实机测试 `wheel_resize_island` 滚轮展开/缩回、空白处右键逐级回退（音频设备→歌词→首页→`HoverPeek`）、中键/右端微图钉 `peek_pinned`，以及托盘右键退出联动关闭已打开的「XzIsland 设置中心」 |
-| **P2** | 插件真实运行时：`TomlCard` HTTPS 轮询与 `McpBridge` | 仅静态扫描/安全校验 | [loader.rs](crates/xz-plugins/src/loader.rs) 仅扫描解析与校验路径/HTTPS URL，尚无 HTTP 轮询刷新 `UiNode` 与 stdio/HTTPS MCP 真实执行 |
-| **P2** | 插件 `Wasm` 沙箱与热重载链路收口 | 未接入运行时 | `docs/SPEC.md` Phase N3 规划接入 `wasmtime`（fuel + 内存隔离）；需打通 [main.rs](crates/xz-app/src/main.rs) 空 `on_reload_plugins` 回调并与 `RenderWakeup::ReloadPlugins` 联通 |
-| **P3** | 独立桌面悬浮窗（Floating Widgets）与远端发布 | 仅状态模型预留 | V1.5 将插件卡片拆出为独立桌面悬浮窗；配置 Git remote 并按用户确认后推送 |
+| **P0** | GitHub 推送 `main`、`v3.0.0` Release 与线上插件市场真机拉取 | 本地包已构建并完成隔离副本离线回退验收 | 等用户确认后执行 `git push origin main --tags` 与 `gh release create v3.0.0`，随后在设置中心「开源插件市场」点击「刷新市场」验证 GitHub Raw / jsDelivr CDN 在线拉取与覆盖安装 |
+| **P0** | 物理桌面交互手感（一键极净 / 深度提权 / 双态拖拽果冻形变 & 主岛 `WDA_EXCLUDEFROMCAPTURE`） | 单测 + 悬浮窗视觉/主题切换已截图验证 | `com.xzisland.temp_dns_cleaner` 真机扫描与主题切换已在 58.7 MB 独立进程实测通过；一键清理与可选右上角 UAC 提权清理按需在用户本机点按实测，主岛因防截屏属性需物理屏幕直视确认 |
+| **P1** | QQ 音乐 / 网易云实机播放、麦摄隐私灯、蓝牙电量与桌面文件拖放 `WM_DROPFILES` | 单测通过，待真机回归 | 实机播放音乐软件核验歌词与沉浸胶囊，并在工作台拖放文件核验 `data/shelf.toml` |
+| **P2** | 第三方复杂插件真实运行时：`TomlCard` HTTPS 轮询与 `McpBridge` | 清单校验/市场安装与清理专属悬浮窗已落地 | [loader.rs](crates/xz-plugins/src/loader.rs) 与通用悬浮窗渲染待接入周期性 HTTPS 轮询与 stdio MCP 调用 |
+| **P2** | 插件 `Wasm` 沙箱运行时 | 未接入运行时 | `docs/SPEC.md` Phase N3 规划接入 `wasmtime`（fuel + 内存隔离）；主进程热重载回调已联通 [main.rs](crates/xz-app/src/main.rs) |
 
 ---
 

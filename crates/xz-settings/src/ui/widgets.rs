@@ -17,6 +17,13 @@ use xz_core::{
 
 use super::theme::ThemeTokens;
 
+fn refractive_pill_bg(tokens: ThemeTokens) -> Background {
+    let grad = gradient::Linear::new(Radians(std::f32::consts::FRAC_PI_2))
+        .add_stop(0.0, tokens.pill_grad_top)
+        .add_stop(1.0, tokens.pill_grad_bottom);
+    Background::Gradient(Gradient::Linear(grad))
+}
+
 pub fn card_box<'a, M: 'a>(
     tokens: ThemeTokens,
     highlighted: bool,
@@ -31,14 +38,14 @@ pub fn card_box<'a, M: 'a>(
                 color: if highlighted {
                     tokens.active_border
                 } else if tokens.is_liquid {
-                    tokens.glass_top_rim
+                    tokens.border_subtle
                 } else {
                     Color::TRANSPARENT
                 },
                 width: if highlighted {
-                    1.25
+                    1.0
                 } else if tokens.is_liquid {
-                    0.9
+                    0.75
                 } else {
                     0.0
                 },
@@ -47,7 +54,7 @@ pub fn card_box<'a, M: 'a>(
             shadow: Shadow {
                 color: Color::from_rgba(0.0, 0.0, 0.0, tokens.card_shadow_alpha),
                 offset: iced::Vector::new(0.0, 6.0),
-                blur_radius: 18.0,
+                blur_radius: 20.0,
             },
             ..Default::default()
         })
@@ -61,12 +68,8 @@ pub fn grouped_well<'a, M: 'a>(tokens: ThemeTokens, content: Element<'a, M>) -> 
         .style(move |_| container::Style {
             background: Some(Background::Color(tokens.nested_bg)),
             border: Border {
-                color: if tokens.is_liquid {
-                    tokens.glass_bottom_rim
-                } else {
-                    Color::TRANSPARENT
-                },
-                width: if tokens.is_liquid { 0.65 } else { 0.0 },
+                color: Color::TRANSPARENT,
+                width: 0.0,
                 radius: border::radius(tokens.control_radius + 1.0),
             },
             ..Default::default()
@@ -124,28 +127,38 @@ pub fn secondary_button<'a, M: Clone + 'a>(
     button(centered_label(label, 12.5, 14.0, 32.0, None))
         .padding(0)
         .style(move |_, status| button::Style {
-            background: Some(Background::Color(if active {
-                tokens.nav_active_bg
+            background: Some(if active {
+                refractive_pill_bg(tokens)
             } else if matches!(status, button::Status::Hovered) {
-                tokens.control_hover_bg
+                Background::Color(tokens.control_hover_bg)
             } else {
-                tokens.control_bg
-            })),
-            text_color: if active {
+                Background::Color(tokens.control_bg)
+            }),
+            text_color: if active && !tokens.is_light {
+                Color::WHITE
+            } else if active {
                 tokens.accent_bright
             } else {
                 tokens.text_primary
             },
             border: Border {
                 color: if active {
-                    tokens.active_border
+                    tokens.pill_rim
                 } else {
                     Color::TRANSPARENT
                 },
-                width: if active { 1.0 } else { 0.0 },
+                width: if active { 0.75 } else { 0.0 },
                 radius: border::radius(tokens.control_radius),
             },
-            ..Default::default()
+            shadow: if active {
+                Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, tokens.pill_shadow_alpha * 0.65),
+                    offset: iced::Vector::new(0.0, 3.0),
+                    blur_radius: 10.0,
+                }
+            } else {
+                Shadow::default()
+            },
         })
         .on_press(on_press)
         .into()
@@ -160,25 +173,27 @@ pub fn compact_icon_button<'a, M: Clone + 'a>(
     button(centered_label(label, 12.0, 9.0, 26.0, None))
         .padding(0)
         .style(move |_, status| button::Style {
-            background: Some(Background::Color(if active {
-                tokens.nav_active_bg
+            background: Some(if active {
+                refractive_pill_bg(tokens)
             } else if matches!(status, button::Status::Hovered) {
-                tokens.control_hover_bg
+                Background::Color(tokens.control_hover_bg)
             } else {
-                tokens.control_bg
-            })),
-            text_color: if active {
+                Background::Color(tokens.control_bg)
+            }),
+            text_color: if active && !tokens.is_light {
+                Color::WHITE
+            } else if active {
                 tokens.accent_bright
             } else {
                 tokens.text_primary
             },
             border: Border {
                 color: if active {
-                    tokens.active_border
+                    tokens.pill_rim
                 } else {
                     Color::TRANSPARENT
                 },
-                width: if active { 1.0 } else { 0.0 },
+                width: if active { 0.75 } else { 0.0 },
                 radius: border::radius((tokens.control_radius - 2.0).max(4.0)),
             },
             ..Default::default()
@@ -636,11 +651,11 @@ impl<M: Clone + 'static> Widget<M, Theme, iced::Renderer> for DraggableSegmented
                 bounds,
                 border: Border {
                     color: if self.tokens.is_liquid {
-                        self.tokens.glass_bottom_rim
+                        self.tokens.border_subtle
                     } else {
                         Color::TRANSPARENT
                     },
-                    width: if self.tokens.is_liquid { 0.75 } else { 0.0 },
+                    width: if self.tokens.is_liquid { 0.65 } else { 0.0 },
                     radius: border::radius(self.tokens.control_radius),
                 },
                 shadow: Shadow::default(),
@@ -651,7 +666,7 @@ impl<M: Clone + 'static> Widget<M, Theme, iced::Renderer> for DraggableSegmented
         let n = self.children.len().max(1) as f32;
         let pad = 3.0;
         let slot_w = ((w - pad * 2.0) / n).max(4.0);
-        let stretch = (vel.abs() * 0.55).min(8.0) + if state.dragging { 2.0 } else { 0.0 };
+        let stretch = (vel.abs() * 0.65).min(10.0) + if state.dragging { 2.5 } else { 0.0 };
         let x = bounds.x + (pad + pos * slot_w - stretch * 0.5).clamp(pad, w - pad - slot_w);
         let pill_w = (slot_w + stretch).min((w - pad * 2.0).max(4.0));
         let pill_h = (h - pad * 2.0).max(4.0);
@@ -660,25 +675,18 @@ impl<M: Clone + 'static> Widget<M, Theme, iced::Renderer> for DraggableSegmented
             renderer::Quad {
                 bounds: pill_bounds,
                 border: Border {
-                    color: if self.tokens.is_liquid || state.dragging {
-                        self.tokens.active_border
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: if self.tokens.is_liquid || state.dragging {
-                        0.85
-                    } else {
-                        0.0
-                    },
+                    color: self.tokens.pill_rim,
+                    width: 0.75,
                     radius: border::radius((self.tokens.control_radius - 2.0).max(4.0)),
                 },
-                shadow: Shadow::default(),
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, self.tokens.pill_shadow_alpha),
+                    offset: iced::Vector::new(0.0, 3.0),
+                    blur_radius: 12.0,
+                },
             },
-            Background::Color(self.tokens.nav_active_bg),
+            refractive_pill_bg(self.tokens),
         );
-        if self.tokens.is_liquid || state.dragging {
-            draw_pill_glint(renderer, pill_bounds, self.tokens.glass_top_rim);
-        }
 
         for ((child, child_tree), child_layout) in self
             .children
@@ -697,24 +705,6 @@ impl<M: Clone + 'static> Widget<M, Theme, iced::Renderer> for DraggableSegmented
             );
         }
     }
-}
-
-fn draw_pill_glint(renderer: &mut impl renderer::Renderer, bounds: Rectangle, color: Color) {
-    let inset = (bounds.width * 0.12).min(8.0);
-    renderer.fill_quad(
-        renderer::Quad {
-            bounds: Rectangle::new(
-                Point::new(bounds.x + inset, bounds.y + 1.5),
-                Size::new(bounds.width - 2.0 * inset, 1.0),
-            ),
-            border: Border {
-                radius: border::radius(0.5),
-                ..Default::default()
-            },
-            shadow: Shadow::default(),
-        },
-        Background::Color(color),
-    );
 }
 
 pub fn segmented_control<'a, M: Clone + 'static>(
@@ -812,22 +802,18 @@ where
             renderer::Quad {
                 bounds: pill_bounds,
                 border: Border {
-                    color: if self.tokens.is_liquid {
-                        self.tokens.glass_bottom_rim
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: if self.tokens.is_liquid { 0.8 } else { 0.0 },
+                    color: self.tokens.pill_rim,
+                    width: 0.75,
                     radius: border::radius(self.tokens.control_radius),
                 },
-                shadow: Shadow::default(),
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, self.tokens.pill_shadow_alpha),
+                    offset: iced::Vector::new(0.0, 4.0),
+                    blur_radius: 14.0,
+                },
             },
-            Background::Color(self.tokens.nav_active_bg),
+            refractive_pill_bg(self.tokens),
         );
-
-        if self.tokens.is_liquid {
-            draw_pill_glint(renderer, pill_bounds, self.tokens.glass_top_rim);
-        }
 
         if matches!(
             self.tokens.kind,

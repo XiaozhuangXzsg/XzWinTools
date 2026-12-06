@@ -1,0 +1,58 @@
+name: Marketplace Validate
+
+on:
+  pull_request:
+    paths:
+      - "marketplace/**"
+  push:
+    branches: [ main ]
+    paths:
+      - "marketplace/**"
+
+jobs:
+  validate-marketplace:
+    name: Validate registry.json, manifests & SHA-256
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify JSON syntax, plugin directories & SHA-256 hashes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $raw = Get-Content -Raw -Encoding UTF8 "marketplace/registry.json"
+          $index = $raw | ConvertFrom-Json
+          if (-not $index.plugins -or $index.plugins.Count -eq 0) {
+            throw "marketplace/registry.json must contain at least one plugin"
+          }
+          foreach ($p in $index.plugins) {
+            if ($p.slug -notmatch '^[a-z0-9_-]+$') {
+              throw "Invalid slug: $($p.slug)"
+            }
+            $dir = Join-Path "marketplace/plugins" $p.slug
+            if (-not (Test-Path $dir)) {
+              throw "Missing plugin directory: $dir"
+            }
+            foreach ($f in $p.files) {
+              if ($f.path -match '(^/|\\|\.\.|^[A-Za-z]:)') {
+                throw "Unsafe file path in $($p.slug): $($f.path)"
+              }
+              $target = Join-Path $dir $f.path
+              if (-not (Test-Path $target -PathType Leaf)) {
+                throw "Missing referenced file: $target"
+              }
+              $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $f.sha256.ToLowerInvariant()) {
+                throw "SHA-256 mismatch for $target : expected $($f.sha256), got $actual"
+              }
+            }
+            Write-Host "OK: $($p.id) ($($p.slug))"
+          }
+
+      - name: Setup Rust & run xz-plugins tests
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run xz-plugins validation suite
+        run: cargo test -p xz-plugins

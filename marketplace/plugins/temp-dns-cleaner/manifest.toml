@@ -1,0 +1,44 @@
+# XzIsland Native 官方插件：极净清道夫 (%TEMP% + DNS 一键清理悬浮窗)
+id = "com.xzisland.temp_dns_cleaner"
+name = "极净清道夫 · TEMP & DNS"
+description = "免手动管理员确认，实时扫描当前用户 %TEMP% 体积、支持独立 5 主题肉感悬浮窗一键极净并刷新 Windows DNS 缓存"
+version = "1.0.0"
+api_version = "1"
+kind = "toml-card"
+entry = "manifest.toml"
+permissions = ["system.clean_temp", "system.flush_dns"]
+
+[surfaces.hover_peek]
+enabled = false
+priority = 40
+
+[surfaces.expanded]
+enabled = true
+priority = 45
+
+[surfaces.floating_widget]
+enabled = true
+width = 300.0
+height = 176.0
+preset = "temp-dns-cleaner"
+
+[card]
+badge_text = "CLEAN"
+summary_text = "用户 %TEMP% 与 DNS 静默极净（零 UAC 打扰）"
+
+[[card.nodes]]
+type = "text"
+text = "免手动管理员清理 %TEMP% 并调用 DnsFlushResolverCache 刷新 DNS"
+role = "body"
+
+[[card.nodes]]
+type = "metric"
+label = "提权策略"
+value = "零 UAC"
+unit = ""
+
+[[card.nodes]]
+type = "action"
+label = "独立悬浮窗使用"
+command = "open_url"
+payload = "https://github.com/XiaozhuangXzsg/XzWinTools/tree/main/marketplace"

@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-06",
+  "plugins": [
+    {
+      "id": "com.xzisland.temp_dns_cleaner",
+      "slug": "temp-dns-cleaner",
+      "name": "极净清道夫 · TEMP & DNS",
+      "version": "1.0.0",
+      "author": "XiaozhuangXzsg",
+      "description": "免手动管理员确认，实时扫描当前用户 %TEMP% 体积、支持独立 5 主题肉感悬浮窗一键极净并刷新 Windows DNS 缓存",
+      "kind": "toml-card",
+      "permissions": [
+        "system.clean_temp",
+        "system.flush_dns"
+      ],
+      "supports_floating_widget": true,
+      "tags": [
+        "system",
+        "cleaner",
+        "widget",
+        "official"
+      ],
+      "files": [
+        {
+          "path": "manifest.toml",
+          "sha256": "4e79549e24e4aa63ba48c456ea706a75848ab58fc182626c7c688ec27776676c"
+        }
+      ]
+    }
+  ]
+}

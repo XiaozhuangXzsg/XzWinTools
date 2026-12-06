@@ -32,7 +32,19 @@
       "title": "XzIsland Native v2.9 Desktop Showcase",
       "name": "projects/16362539813304980644/screens/36e40607e04847d2a88fe1f89e368111",
       "localRef": "docs/design-refs/stitch-v29-showcase.png"
+    },
+    {
+      "id": "465f3bd3846e491f9423a5a2340c4127",
+      "title": "XzIsland Native v3.0.0 — Plugin Center",
+      "name": "projects/16362539813304980644/screens/465f3bd3846e491f9423a5a2340c4127",
+      "localRef": "docs/design-refs/stitch-v30-liquid-settings.png"
+    },
+    {
+      "id": "c4dc8417bf4f4e128ec7f62a2a8dbc76",
+      "title": "XzIsland — Temp & DNS Cleaner Showcase",
+      "name": "projects/16362539813304980644/screens/c4dc8417bf4f4e128ec7f62a2a8dbc76",
+      "localRef": "docs/design-refs/stitch-v30-cleaner-widget.png"
     }
   ],
-  "status": "native-v2.9-generated"
+  "status": "native-v3.0-generated"
 }

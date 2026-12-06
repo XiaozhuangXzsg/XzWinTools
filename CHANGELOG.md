@@ -2,6 +2,18 @@
 
 本文档遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范，供用户查阅与 GitHub Actions 自动生成 Release 说明使用。
 
+## [3.0.0] - 2026-12-06
+
+### 新增 (Added)
+- **独立插件悬浮窗引擎 (`xz-island.exe --widget <id>`)**：纯 Rust Win32 + DirectComposition + Direct2D + Win11 DWM Acrylic 实现独立桌面悬浮窗，支持 `300×176 dp` 微卡片 ↔ 双击顶缘/右键果冻折叠为 `188×44 dp` 迷你胶囊、自由拖动与边缘磁吸、5 套独立主题（与主岛解耦）、置顶切换及 `data/widgets.toml` 持久化，托盘退出主程序时联动关闭全部悬浮窗。
+- **GitHub 开源插件市场（`marketplace/`）**：设置中心「插件中心」升级为「已安装插件 / 开源插件市场 / AI Prompt 工作室」三栏，内置 GitHub Raw + jsDelivr CDN 双源自动故障回退、本地兜底清单、自定义加速源 URL、SHA-256 校验、防路径穿越及「从本地文件夹导入」；新增 `.github/workflows/marketplace-validate.yml` 自动校验社区 PR 插件投稿。
+- **首发官方插件「极净清道夫」(`com.xzisland.temp_dns_cleaner`)**：同时预装于 `plugins/` 并上架插件市场。打开即异步扫描 `%TEMP%` 体积，点击「一键极净」全程零 UAC 弹窗清理当前用户 `%TEMP%`（严格拦截盘符根目录误删并保留目录本身）并静默调用 `dnsapi.dll::DnsFlushResolverCache()` 刷新 DNS，配合果冻按压回弹、液态扫光、数字弹簧归零与翡翠完成光晕；角落另提供可选「深度提权清理」开关。
+- **真实热重载链路**：补全主守护 `on_reload_plugins` 回调，在设置中心安装、导入、卸载或启停插件后主岛即时同步。
+
+### 优化与修复 (Changed & Fixed)
+- **真 Apple Liquid Glass 重构与全 UI 去硬框美化**：参考 iOS 26 / macOS Tahoe 液态玻璃规范重写主题令牌与组件，将 `FrostedSplit` 右侧工作区与 `is_liquid` 解耦，移除全站内嵌槽与卡片的刺眼亮白硬边框，选中胶囊全面改用银蓝垂直折射渐变、极克制边缘高光与悬浮投影。
+- **修复多显卡重复枚举 Bug**：`enumerate_gpu_adapters()` 追加型号/显存/厂商去重，彻底解决同一块独显（如 RTX 5070）在设置中心重复出现两次的问题。
+
 ## [2.9.0] - 2026-12-06
 
 ### 新增 (Added)

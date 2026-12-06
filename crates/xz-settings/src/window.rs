@@ -25,7 +25,11 @@ use xz_core::{
     PluginCardSnapshot, QuickNote, QuickTileKind, SettingsRendererMode, SettingsUiTheme, ThemeMode,
     GITHUB_RELEASES_URL, GITHUB_REPO, MANUAL_FPS_PRESETS, NOTES_LIMIT,
 };
-use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
+use xz_plugins::{
+    fetch_marketplace_index, import_local_plugin_dir, install_marketplace_plugin,
+    load_external_plugins, render_agent_prompt, uninstall_plugin_by_id, AgentPromptKind,
+    MarketplaceIndex, MarketplacePlugin,
+};
 
 use crate::ui::{
     icons::NavIcon,
@@ -39,6 +43,7 @@ use crate::ui::{
 };
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/128x128.png");
+const BUNDLED_MARKETPLACE_JSON: &str = include_str!("../../../marketplace/registry.json");
 const SETTINGS_TITLE: &str = "XzIsland 设置中心";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -170,10 +175,20 @@ pub enum Message {
     ToggleBatteryThrottle(bool),
     ToggleFullscreenPause(bool),
     TogglePerfOverlay(bool),
-    // Plugins & AI Studio
+    // Plugins, Marketplace, Floating Widgets & AI Studio
+    SelectPluginsSubTab(PluginsSubTab),
     TogglePlugin(String),
     ReloadPlugins,
     OpenPluginsFolder,
+    LaunchFloatingWidget(String),
+    UninstallPlugin(String),
+    RefreshMarketplace,
+    MarketplaceQueryChanged(String),
+    MarketplaceUrlChanged(String),
+    SaveMarketplaceUrl,
+    InstallMarketplacePlugin(MarketplacePlugin),
+    LocalImportPathChanged(String),
+    ImportLocalPlugin,
     SelectPromptKind(AgentPromptKind),
     CopyAgentPrompt,
     // About & Release Updater
@@ -189,6 +204,24 @@ pub enum Message {
     HoverTriggerWidthChanged(f32),
     BrowserDwellChanged(u32),
     MaxTriggerSpeedChanged(f32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PluginsSubTab {
+    Installed,
+    Marketplace,
+    PromptStudio,
+}
+
+#[derive(Clone, Debug)]
+enum MarketplaceFetchState {
+    Idle,
+    Loading,
+    Loaded {
+        index: MarketplaceIndex,
+        source: String,
+    },
+    Error(String),
 }
 
 #[derive(Clone, Debug)]
@@ -229,6 +262,15 @@ struct SettingsApp {
     renderer_seg_pos: crate::ui::motion::SpringValue,
     notes: Vec<QuickNote>,
     note_draft: String,
+    plugins_subtab: PluginsSubTab,
+    plugin_subtab_seg: SpringValue,
+    marketplace_state: MarketplaceFetchState,
+    marketplace_rx: Option<mpsc::Receiver<Result<(MarketplaceIndex, String), String>>>,
+    marketplace_op_rx: Option<mpsc::Receiver<(String, Result<PluginCardSnapshot, String>)>>,
+    installing_plugin_id: Option<String>,
+    marketplace_query: String,
+    marketplace_url_draft: String,
+    local_import_draft: String,
     update_state: UpdateCheckState,
     update_rx: Option<mpsc::Receiver<Result<ReleaseInfo, String>>>,
 }
@@ -282,6 +324,7 @@ impl SettingsApp {
         motion.trigger_page_enter();
         trim_working_set();
         let initial_mem = xz_bridges::system::current_process_memory_mb();
+        let marketplace_url_draft = config.plugins.marketplace_url.clone();
         let mut app = Self {
             active_tab: SettingsTab::Personalization,
             preview_state: NotchState::HoverPeek,
@@ -311,6 +354,15 @@ impl SettingsApp {
             renderer_seg_pos: crate::ui::motion::SpringValue::settled(renderer_idx),
             notes,
             note_draft: String::new(),
+            plugins_subtab: PluginsSubTab::Installed,
+            plugin_subtab_seg: SpringValue::settled(0.0),
+            marketplace_state: MarketplaceFetchState::Idle,
+            marketplace_rx: None,
+            marketplace_op_rx: None,
+            installing_plugin_id: None,
+            marketplace_query: String::new(),
+            marketplace_url_draft,
+            local_import_draft: String::new(),
             update_state: UpdateCheckState::Idle,
             update_rx: None,
         };
@@ -487,6 +539,9 @@ impl SettingsApp {
             || self.island_style_seg.is_moving()
             || self.media_fx_seg.is_moving()
             || self.font_preset_seg.is_moving()
+            || self.plugin_subtab_seg.is_moving()
+            || self.marketplace_rx.is_some()
+            || self.marketplace_op_rx.is_some()
             || self.update_rx.is_some();
         if animating {
             iced::window::frames().map(Message::Tick)
@@ -546,6 +601,7 @@ impl SettingsApp {
                 self.island_style_seg.step(dt, LIQUID_PILL);
                 self.media_fx_seg.step(dt, LIQUID_PILL);
                 self.font_preset_seg.step(dt, LIQUID_PILL);
+                self.plugin_subtab_seg.step(dt, LIQUID_PILL);
                 self.fps_seg_pos.step(dt, crate::ui::motion::LIQUID_PILL);
                 self.preview_seg_pos
                     .step(dt, crate::ui::motion::LIQUID_PILL);
@@ -573,6 +629,60 @@ impl SettingsApp {
                             self.update_rx = None;
                             self.update_state =
                                 UpdateCheckState::Error("更新检查后台通道意外中断".into());
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+                if let Some(rx) = &self.marketplace_rx {
+                    match rx.try_recv() {
+                        Ok(res) => {
+                            self.marketplace_rx = None;
+                            self.marketplace_state = match res {
+                                Ok((index, source)) => {
+                                    MarketplaceFetchState::Loaded { index, source }
+                                }
+                                Err(err) => MarketplaceFetchState::Error(err),
+                            };
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.marketplace_rx = None;
+                            self.marketplace_state =
+                                MarketplaceFetchState::Error("插件市场后台请求意外中断".into());
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+                if let Some(rx) = &self.marketplace_op_rx {
+                    match rx.try_recv() {
+                        Ok((plugin_id, res)) => {
+                            self.marketplace_op_rx = None;
+                            self.installing_plugin_id = None;
+                            match res {
+                                Ok(card) => {
+                                    self.config
+                                        .plugins
+                                        .disabled_plugin_ids
+                                        .retain(|id| id != &plugin_id);
+                                    self.plugins = load_external_plugins(&self.config.plugins);
+                                    self.persist_and_broadcast();
+                                    self.status_banner = Some((
+                                        format!(
+                                            "已通过 SHA-256 校验安装插件「{}」并热重载生效",
+                                            card.manifest.name
+                                        ),
+                                        true,
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.status_banner =
+                                        Some((format!("安装插件失败: {err}"), false));
+                                }
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.marketplace_op_rx = None;
+                            self.installing_plugin_id = None;
+                            self.status_banner = Some(("插件安装任务意外中断".into(), false));
                         }
                         Err(mpsc::TryRecvError::Empty) => {}
                     }
@@ -977,9 +1087,139 @@ impl SettingsApp {
                     true,
                 ));
             }
+            Message::SelectPluginsSubTab(subtab) => {
+                self.plugins_subtab = subtab;
+                let idx = match subtab {
+                    PluginsSubTab::Installed => 0.0,
+                    PluginsSubTab::Marketplace => 1.0,
+                    PluginsSubTab::PromptStudio => 2.0,
+                };
+                self.plugin_subtab_seg.set_target(idx);
+                if subtab == PluginsSubTab::Marketplace
+                    && matches!(self.marketplace_state, MarketplaceFetchState::Idle)
+                {
+                    self.start_marketplace_fetch();
+                }
+            }
             Message::OpenPluginsFolder => {
                 let dir = xz_plugins::ensure_plugins_dir();
                 let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+            }
+            Message::LaunchFloatingWidget(id) => match std::env::current_exe() {
+                Ok(exe) => match std::process::Command::new(exe)
+                    .args(["--widget", &id])
+                    .spawn()
+                {
+                    Ok(_) => {
+                        self.status_banner = Some((
+                            format!("已开启插件独立悬浮窗（{id}），支持拖动与独立切换 5 套主题"),
+                            true,
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_banner = Some((format!("启动悬浮窗失败: {err}"), false));
+                    }
+                },
+                Err(err) => {
+                    self.status_banner = Some((format!("无法定位主程序路径: {err}"), false));
+                }
+            },
+            Message::UninstallPlugin(id) => match uninstall_plugin_by_id(&id, &plugins_dir()) {
+                Ok(()) => {
+                    self.config
+                        .plugins
+                        .disabled_plugin_ids
+                        .retain(|disabled| disabled != &id);
+                    self.plugins = load_external_plugins(&self.config.plugins);
+                    self.persist_and_broadcast();
+                    self.status_banner = Some((format!("已卸载插件 {id}"), true));
+                }
+                Err(err) => {
+                    self.status_banner = Some((format!("卸载插件失败: {err}"), false));
+                }
+            },
+            Message::RefreshMarketplace => {
+                self.start_marketplace_fetch();
+            }
+            Message::MarketplaceQueryChanged(q) => {
+                self.marketplace_query = q;
+            }
+            Message::MarketplaceUrlChanged(url) => {
+                self.marketplace_url_draft = url;
+            }
+            Message::SaveMarketplaceUrl => {
+                let trimmed = self.marketplace_url_draft.trim().to_string();
+                if trimmed.is_empty() || validate_public_https_url(&trimmed).is_ok() {
+                    self.config.plugins.marketplace_url = trimmed;
+                    self.marketplace_url_draft = self.config.plugins.marketplace_url.clone();
+                    self.persist_and_broadcast();
+                    self.start_marketplace_fetch();
+                    self.status_banner = Some(("已更新市场加速源并重新拉取清单".into(), true));
+                } else {
+                    self.status_banner = Some((
+                        "市场加速源必须为公开 https:// 地址（或留空恢复双默认源）".into(),
+                        false,
+                    ));
+                }
+            }
+            Message::InstallMarketplacePlugin(entry) => {
+                if self.marketplace_op_rx.is_none() {
+                    let id = entry.id.clone();
+                    self.installing_plugin_id = Some(id.clone());
+                    let custom = self.config.plugins.marketplace_url.clone();
+                    let target_dir = plugins_dir();
+                    let fallback_dir = app_root_dir()
+                        .join("marketplace")
+                        .join("plugins")
+                        .join(&entry.slug);
+                    let (tx, rx) = mpsc::channel();
+                    self.marketplace_op_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let custom_opt = (!custom.trim().is_empty()).then_some(custom.as_str());
+                        let mut res =
+                            install_marketplace_plugin(&entry, custom_opt, &target_dir, None);
+                        if res.is_err() && fallback_dir.is_dir() {
+                            res = install_marketplace_plugin(
+                                &entry,
+                                custom_opt,
+                                &target_dir,
+                                Some(&fallback_dir),
+                            );
+                        }
+                        let _ = tx.send((id, res));
+                    });
+                }
+            }
+            Message::LocalImportPathChanged(path) => {
+                self.local_import_draft = path;
+            }
+            Message::ImportLocalPlugin => {
+                let raw = self.local_import_draft.trim().trim_matches('"');
+                if raw.is_empty() {
+                    self.status_banner = Some(("请先填写本地插件目录路径".into(), false));
+                } else {
+                    match import_local_plugin_dir(std::path::Path::new(raw), &plugins_dir()) {
+                        Ok(card) => {
+                            self.local_import_draft.clear();
+                            self.config
+                                .plugins
+                                .disabled_plugin_ids
+                                .retain(|id| id != &card.manifest.id);
+                            self.plugins = load_external_plugins(&self.config.plugins);
+                            self.persist_and_broadcast();
+                            self.status_banner = Some((
+                                format!(
+                                    "已安全导入本地插件「{}」到独立 plugins/ 目录",
+                                    card.manifest.name
+                                ),
+                                true,
+                            ));
+                        }
+                        Err(err) => {
+                            self.status_banner = Some((format!("导入本地插件失败: {err}"), false));
+                        }
+                    }
+                }
             }
             Message::SelectPromptKind(kind) => {
                 self.prompt_kind = kind;
@@ -1169,11 +1409,11 @@ impl SettingsApp {
             background: Some(Background::Color(tokens.canvas_bg)),
             border: Border {
                 color: if tokens.is_liquid {
-                    tokens.glass_top_rim
+                    tokens.border_subtle
                 } else {
                     Color::TRANSPARENT
                 },
-                width: if tokens.is_liquid { 0.85 } else { 0.0 },
+                width: if tokens.is_liquid { 0.65 } else { 0.0 },
                 radius: border::radius(18.0),
             },
             shadow: iced::Shadow {
@@ -1672,11 +1912,11 @@ impl SettingsApp {
             background: Some(Background::Color(tokens.card_bg)),
             border: Border {
                 color: if tokens.is_liquid {
-                    tokens.glass_top_rim
+                    tokens.border_subtle
                 } else {
                     Color::TRANSPARENT
                 },
-                width: if tokens.is_liquid { 0.75 } else { 0.0 },
+                width: if tokens.is_liquid { 0.65 } else { 0.0 },
                 radius: border::radius(tokens.card_radius),
             },
             shadow: iced::Shadow {
@@ -2014,7 +2254,7 @@ impl SettingsApp {
             heading(
                 tokens,
                 "个性化与外观",
-                "v2.9.0 无缝融腔声枢、去圆极简播控、现代混排字体、效率工作台与磨砂分体主题"
+                "v3.0.0 真折射液态玻璃、无白框层次美学、无缝融腔声枢与混排字体体系"
             ),
             style_controls,
             preview_card,
@@ -2822,44 +3062,345 @@ impl SettingsApp {
         .into()
     }
 
+    fn start_marketplace_fetch(&mut self) {
+        if self.marketplace_rx.is_some() {
+            return;
+        }
+        let custom = self.config.plugins.marketplace_url.clone();
+        let (tx, rx) = mpsc::channel();
+        self.marketplace_rx = Some(rx);
+        self.marketplace_state = MarketplaceFetchState::Loading;
+        std::thread::spawn(move || {
+            let custom_opt = (!custom.trim().is_empty()).then_some(custom.as_str());
+            let res = fetch_marketplace_index(custom_opt, Some(BUNDLED_MARKETPLACE_JSON));
+            let _ = tx.send(res);
+        });
+    }
+
     fn view_plugins(&self, tokens: ThemeTokens) -> Element<'_, Message> {
-        let mut plugin_list = column![].spacing(8);
-        if self.plugins.is_empty() {
-            plugin_list = plugin_list.push(
-                container(
-                    text("暂未发现外部插件。复制下方任意 AI Agent Prompt 模板，即可自动生成 TOML 卡片 / MCP 桥接 / WASM 插件到插件目录。")
+        let permission_tag = |perm: xz_core::PluginPermission| -> &'static str {
+            match perm {
+                xz_core::PluginPermission::NetworkHttps => "HTTPS 请求",
+                xz_core::PluginPermission::SystemStats => "系统状态",
+                xz_core::PluginPermission::SystemCleanTemp => "清理 %TEMP%",
+                xz_core::PluginPermission::SystemFlushDns => "刷新 DNS",
+                xz_core::PluginPermission::MediaRead => "媒体信息",
+                xz_core::PluginPermission::ClipboardRead => "剪贴板读取",
+                xz_core::PluginPermission::McpInvoke => "MCP 桥接",
+                xz_core::PluginPermission::StorageLocal => "本地存储",
+            }
+        };
+
+        let subtab_bar = container(segmented_control(
+            tokens,
+            vec![
+                (
+                    "已安装插件",
+                    self.plugins_subtab == PluginsSubTab::Installed,
+                    Message::SelectPluginsSubTab(PluginsSubTab::Installed),
+                ),
+                (
+                    "开源插件市场",
+                    self.plugins_subtab == PluginsSubTab::Marketplace,
+                    Message::SelectPluginsSubTab(PluginsSubTab::Marketplace),
+                ),
+                (
+                    "AI Prompt 工作室",
+                    self.plugins_subtab == PluginsSubTab::PromptStudio,
+                    Message::SelectPluginsSubTab(PluginsSubTab::PromptStudio),
+                ),
+            ],
+            self.plugin_subtab_seg.value,
+            self.plugin_subtab_seg.velocity,
+        ))
+        .max_width(480.0);
+
+        let body: Element<'_, Message> = match self.plugins_subtab {
+            PluginsSubTab::Installed => {
+                let mut plugin_list = column![].spacing(8);
+                if self.plugins.is_empty() {
+                    plugin_list = plugin_list.push(grouped_well(
+                        tokens,
+                        text(
+                            "暂未发现独立插件，请前往「开源插件市场」一键安装或下方导入本地插件。",
+                        )
                         .size(12.5)
-                        .color(tokens.text_secondary),
-                )
-                .padding(14)
-                .width(Length::Fill)
-                .style(move |_| container::Style {
-                    background: Some(Background::Color(tokens.nested_bg)),
-                    border: Border {
-                        radius: border::radius(tokens.control_radius),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
-            );
-        } else {
-            for card in &self.plugins {
-                let id = card.manifest.id.clone();
-                let kind_label = match card.manifest.kind {
-                    xz_core::PluginKind::TomlCard => "TOML",
-                    xz_core::PluginKind::McpBridge => "MCP",
-                    xz_core::PluginKind::Wasm => "WASM",
-                };
-                plugin_list = plugin_list.push(
-                    container(
-                        row![
-                            column![
+                        .color(tokens.text_secondary)
+                        .into(),
+                    ));
+                } else {
+                    for card in &self.plugins {
+                        let id = card.manifest.id.clone();
+                        let id_widget = id.clone();
+                        let id_uninstall = id.clone();
+                        let kind_label = match card.manifest.kind {
+                            xz_core::PluginKind::TomlCard => "TOML",
+                            xz_core::PluginKind::McpBridge => "MCP",
+                            xz_core::PluginKind::Wasm => "WASM",
+                        };
+                        let mut badge_row = row![
+                            text(card.manifest.name.clone())
+                                .size(13.5)
+                                .color(tokens.text_primary),
+                            container(text(kind_label).size(10.5).color(tokens.accent_bright))
+                                .padding([2, 8])
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(tokens.nav_active_bg)),
+                                    border: Border {
+                                        radius: border::radius(999),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center);
+                        if card.manifest.surfaces.floating_widget.enabled {
+                            badge_row = badge_row.push(
+                                container(
+                                    text("支持悬浮窗").size(10.5).color(tokens.text_secondary),
+                                )
+                                .padding([2, 8])
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(tokens.control_bg)),
+                                    border: Border {
+                                        radius: border::radius(999),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }),
+                            );
+                        }
+                        for perm in card.manifest.permissions.iter().take(2) {
+                            badge_row = badge_row.push(
+                                text(permission_tag(*perm))
+                                    .size(10.5)
+                                    .color(tokens.text_muted),
+                            );
+                        }
+
+                        plugin_list = plugin_list.push(grouped_well(
+                            tokens,
+                            row![
+                                column![
+                                    badge_row,
+                                    text(format!(
+                                        "{} · v{} · {}",
+                                        card.manifest.id,
+                                        card.manifest.version,
+                                        card.manifest.description
+                                    ))
+                                    .size(11.5)
+                                    .color(tokens.text_muted),
+                                ]
+                                .spacing(4)
+                                .width(Length::Fill),
                                 row![
-                                    text(card.manifest.name.clone())
-                                        .size(13.5)
+                                    secondary_button(
+                                        tokens,
+                                        "独立悬浮窗",
+                                        false,
+                                        Message::LaunchFloatingWidget(id_widget),
+                                    ),
+                                    secondary_button(
+                                        tokens,
+                                        if card.enabled {
+                                            "已启用"
+                                        } else {
+                                            "已停用"
+                                        },
+                                        card.enabled,
+                                        Message::TogglePlugin(id),
+                                    ),
+                                    compact_icon_button(
+                                        tokens,
+                                        "卸载",
+                                        false,
+                                        Message::UninstallPlugin(id_uninstall),
+                                    ),
+                                ]
+                                .spacing(6)
+                                .align_y(Alignment::Center),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center)
+                            .into(),
+                        ));
+                    }
+                }
+
+                let local_import_card = card_box(
+                    tokens,
+                    false,
+                    column![
+                        text("从本地文件夹导入插件")
+                            .size(13.5)
+                            .color(tokens.text_primary),
+                        text("输入包含 manifest.toml 或 manifest.json 的插件文件夹路径，校验后复制到独立 plugins/ 目录。")
+                            .size(11.5)
+                            .color(tokens.text_muted),
+                        row![
+                            text_input(
+                                "例如 D:\\Plugins\\my-custom-card",
+                                &self.local_import_draft,
+                            )
+                            .on_input(Message::LocalImportPathChanged)
+                            .on_submit(Message::ImportLocalPlugin)
+                            .padding([8, 12])
+                            .size(12.5)
+                            .width(Length::Fill),
+                            primary_button(tokens, "安全导入", Message::ImportLocalPlugin),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(8)
+                    .into(),
+                );
+
+                column![
+                    card_box(tokens, false, plugin_list.into()),
+                    local_import_card,
+                ]
+                .spacing(12)
+                .into()
+            }
+            PluginsSubTab::Marketplace => {
+                let source_label = match &self.marketplace_state {
+                    MarketplaceFetchState::Idle => "等待刷新",
+                    MarketplaceFetchState::Loading => "正在拉取清单...",
+                    MarketplaceFetchState::Loaded { source, .. } => source.as_str(),
+                    MarketplaceFetchState::Error(_) => "拉取失败",
+                };
+
+                let toolbar = card_box(
+                    tokens,
+                    false,
+                    column![
+                        row![
+                            text("GitHub 开源插件市场")
+                                .size(14.0)
+                                .color(tokens.text_primary),
+                            container(
+                                text(format!("源: {source_label}"))
+                                    .size(10.5)
+                                    .color(tokens.accent_bright),
+                            )
+                            .padding([2, 8])
+                            .style(move |_| container::Style {
+                                background: Some(Background::Color(tokens.nav_active_bg)),
+                                border: Border {
+                                    radius: border::radius(999),
+                                    ..Default::default()
+                                },
+                                ..Default::default()
+                            }),
+                            horizontal_space(),
+                            secondary_button(
+                                tokens,
+                                "刷新市场",
+                                false,
+                                Message::RefreshMarketplace,
+                            ),
+                            secondary_button(
+                                tokens,
+                                "投稿插件 (PR)",
+                                false,
+                                Message::OpenPublicUrl(format!(
+                                    "https://github.com/{GITHUB_REPO}/tree/main/marketplace"
+                                )),
+                            ),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                        row![
+                            text_input("按名称、作者或标签搜索插件...", &self.marketplace_query)
+                                .on_input(Message::MarketplaceQueryChanged)
+                                .padding([8, 12])
+                                .size(12.5)
+                                .width(Length::Fill),
+                            text_input(
+                                "可选自定义镜像 registry.json URL（留空使用 GitHub Raw + jsDelivr 双源）",
+                                &self.marketplace_url_draft,
+                            )
+                            .on_input(Message::MarketplaceUrlChanged)
+                            .on_submit(Message::SaveMarketplaceUrl)
+                            .padding([8, 12])
+                            .size(12.0)
+                            .width(Length::Fill),
+                            secondary_button(tokens, "应用源", false, Message::SaveMarketplaceUrl),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(10)
+                    .into(),
+                );
+
+                let list_panel: Element<'_, Message> = match &self.marketplace_state {
+                    MarketplaceFetchState::Idle | MarketplaceFetchState::Loading => card_box(
+                        tokens,
+                        false,
+                        text("正在通过 GitHub Raw / jsDelivr CDN 双源同步开源插件列表...")
+                            .size(12.5)
+                            .color(tokens.text_secondary)
+                            .into(),
+                    ),
+                    MarketplaceFetchState::Error(err) => card_box(
+                        tokens,
+                        false,
+                        row![
+                            text(format!("拉取市场失败: {err}"))
+                                .size(12.5)
+                                .color(Color::from_rgb(0.95, 0.58, 0.56))
+                                .width(Length::Fill),
+                            secondary_button(tokens, "重试", false, Message::RefreshMarketplace),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    ),
+                    MarketplaceFetchState::Loaded { index, .. } => {
+                        let q = self.marketplace_query.trim().to_ascii_lowercase();
+                        let mut cards = column![].spacing(10);
+                        let filtered: Vec<&MarketplacePlugin> = index
+                            .plugins
+                            .iter()
+                            .filter(|p| {
+                                q.is_empty()
+                                    || p.name.to_ascii_lowercase().contains(&q)
+                                    || p.description.to_ascii_lowercase().contains(&q)
+                                    || p.author.to_ascii_lowercase().contains(&q)
+                                    || p.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+                            })
+                            .collect();
+                        if filtered.is_empty() {
+                            cards = cards.push(grouped_well(
+                                tokens,
+                                text("没有匹配该关键词的插件。")
+                                    .size(12.5)
+                                    .color(tokens.text_muted)
+                                    .into(),
+                            ));
+                        } else {
+                            for entry in filtered {
+                                let installed =
+                                    self.plugins.iter().find(|p| p.manifest.id == entry.id);
+                                let is_installing =
+                                    self.installing_plugin_id.as_deref() == Some(entry.id.as_str());
+                                let kind_label = match entry.kind {
+                                    xz_core::PluginKind::TomlCard => "TOML",
+                                    xz_core::PluginKind::McpBridge => "MCP",
+                                    xz_core::PluginKind::Wasm => "WASM",
+                                };
+                                let mut meta_row = row![
+                                    text(entry.name.clone())
+                                        .size(14.0)
                                         .color(tokens.text_primary),
                                     container(
-                                        text(kind_label).size(10.5).color(tokens.accent_bright)
+                                        text(format!("v{} · {kind_label}", entry.version))
+                                            .size(10.5)
+                                            .color(tokens.accent_bright),
                                     )
                                     .padding([2, 8])
                                     .style(move |_| {
@@ -2876,48 +3417,189 @@ impl SettingsApp {
                                     }),
                                 ]
                                 .spacing(8)
-                                .align_y(Alignment::Center),
-                                text(format!("{} · v{}", card.manifest.id, card.manifest.version))
-                                    .size(11.5)
-                                    .color(tokens.text_muted),
-                            ]
-                            .spacing(3),
+                                .align_y(Alignment::Center);
+                                if entry.supports_floating_widget {
+                                    meta_row = meta_row.push(
+                                        container(
+                                            text("独立悬浮窗")
+                                                .size(10.5)
+                                                .color(tokens.text_secondary),
+                                        )
+                                        .padding([2, 8])
+                                        .style(move |_| {
+                                            container::Style {
+                                                background: Some(Background::Color(
+                                                    tokens.control_bg,
+                                                )),
+                                                border: Border {
+                                                    radius: border::radius(999),
+                                                    ..Default::default()
+                                                },
+                                                ..Default::default()
+                                            }
+                                        }),
+                                    );
+                                }
+                                let perms_summary = if entry.permissions.is_empty() {
+                                    "零特殊权限".to_string()
+                                } else {
+                                    entry
+                                        .permissions
+                                        .iter()
+                                        .map(|p| permission_tag(*p))
+                                        .collect::<Vec<_>>()
+                                        .join(" / ")
+                                };
+
+                                let mut actions = row![].spacing(6).align_y(Alignment::Center);
+                                if let Some(inst) = installed {
+                                    let needs_update = inst.manifest.version != entry.version;
+                                    actions = actions.push(secondary_button(
+                                        tokens,
+                                        "打开悬浮窗",
+                                        false,
+                                        Message::LaunchFloatingWidget(entry.id.clone()),
+                                    ));
+                                    actions = actions.push(secondary_button(
+                                        tokens,
+                                        if is_installing {
+                                            "校验中..."
+                                        } else if needs_update {
+                                            "更新版本"
+                                        } else {
+                                            "校验覆盖"
+                                        },
+                                        false,
+                                        Message::InstallMarketplacePlugin(entry.clone()),
+                                    ));
+                                    actions = actions.push(compact_icon_button(
+                                        tokens,
+                                        "卸载",
+                                        false,
+                                        Message::UninstallPlugin(entry.id.clone()),
+                                    ));
+                                } else {
+                                    actions = actions.push(primary_button(
+                                        tokens,
+                                        if is_installing {
+                                            "安装校验中..."
+                                        } else {
+                                            "一键安装"
+                                        },
+                                        Message::InstallMarketplacePlugin(entry.clone()),
+                                    ));
+                                }
+
+                                cards = cards.push(grouped_well(
+                                    tokens,
+                                    row![
+                                        column![
+                                            meta_row,
+                                            text(entry.description.clone())
+                                                .size(12.0)
+                                                .color(tokens.text_secondary),
+                                            text(format!(
+                                                "作者: {} · 权限: {} · SHA-256 已签名校验",
+                                                entry.author, perms_summary
+                                            ))
+                                            .size(11.0)
+                                            .color(tokens.text_muted),
+                                        ]
+                                        .spacing(4)
+                                        .width(Length::Fill),
+                                        actions,
+                                    ]
+                                    .spacing(10)
+                                    .align_y(Alignment::Center)
+                                    .into(),
+                                ));
+                            }
+                        }
+                        card_box(tokens, false, cards.into())
+                    }
+                };
+
+                column![toolbar, list_panel].spacing(12).into()
+            }
+            PluginsSubTab::PromptStudio => {
+                let prompt_text = render_agent_prompt(self.prompt_kind);
+                card_box(
+                    tokens,
+                    false,
+                    column![
+                        row![
+                            text("用 AI Agent 快捷生成插件 (Prompt 模板)")
+                                .size(14)
+                                .color(tokens.text_primary),
                             horizontal_space(),
                             secondary_button(
                                 tokens,
-                                if card.enabled {
-                                    "已启用"
-                                } else {
-                                    "已停用"
-                                },
-                                card.enabled,
-                                Message::TogglePlugin(id),
+                                "TOML 卡片",
+                                self.prompt_kind == AgentPromptKind::TomlCard,
+                                Message::SelectPromptKind(AgentPromptKind::TomlCard),
+                            ),
+                            secondary_button(
+                                tokens,
+                                "MCP 工具接入",
+                                self.prompt_kind == AgentPromptKind::McpBridge,
+                                Message::SelectPromptKind(AgentPromptKind::McpBridge),
+                            ),
+                            secondary_button(
+                                tokens,
+                                "WASM 插件",
+                                self.prompt_kind == AgentPromptKind::WasmPlugin,
+                                Message::SelectPromptKind(AgentPromptKind::WasmPlugin),
+                            ),
+                            secondary_button(
+                                tokens,
+                                "源码维护",
+                                self.prompt_kind == AgentPromptKind::RepoMaintenance,
+                                Message::SelectPromptKind(AgentPromptKind::RepoMaintenance),
                             ),
                         ]
+                        .spacing(6)
                         .align_y(Alignment::Center),
-                    )
-                    .padding([10, 14])
-                    .width(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(tokens.nested_bg)),
-                        border: Border {
-                            radius: border::radius(tokens.control_radius),
+                        container(
+                            scrollable(
+                                text(prompt_text)
+                                    .size(12)
+                                    .font(Font::with_name("Cascadia Mono"))
+                                    .color(tokens.text_secondary),
+                            )
+                            .height(Length::Fixed(220.0))
+                            .width(Length::Fill),
+                        )
+                        .padding(14)
+                        .width(Length::Fill)
+                        .style(move |_| container::Style {
+                            background: Some(Background::Color(tokens.nested_bg)),
+                            border: Border {
+                                radius: border::radius(tokens.control_radius),
+                                ..Default::default()
+                            },
                             ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                );
+                        }),
+                        row![
+                            text("支持任意 AI Coding Agent，写完放入独立 plugins/ 目录后点击「热重载插件」即可打开独立悬浮窗。")
+                                .size(11.5)
+                                .color(tokens.text_muted),
+                            horizontal_space(),
+                            primary_button(tokens, "一键复制给 AI Agent", Message::CopyAgentPrompt),
+                        ]
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(10)
+                    .into(),
+                )
             }
-        }
-
-        let prompt_text = render_agent_prompt(self.prompt_kind);
+        };
 
         column![
             row![
                 heading(
                     tokens,
-                    "插件中心与 AI 扩展工作室",
-                    "由宿主 Direct2D 统一渲染声明式液态玻璃卡片，安全隔离且风格统一"
+                    "插件中心与开源插件市场",
+                    "独立 plugins/ 目录托管 · 一键拉起桌面悬浮窗 · 支持 GitHub 市场与本地文件夹导入"
                 ),
                 horizontal_space(),
                 secondary_button(tokens, "打开插件目录", false, Message::OpenPluginsFolder),
@@ -2925,75 +3607,8 @@ impl SettingsApp {
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            card_box(tokens, false, plugin_list.into()),
-            card_box(
-                tokens,
-                false,
-                column![
-                    row![
-                        text("用 AI Agent 快捷生成插件 (Prompt 模板)")
-                            .size(14)
-                            .color(tokens.text_primary),
-                        horizontal_space(),
-                        secondary_button(
-                            tokens,
-                            "TOML 卡片",
-                            self.prompt_kind == AgentPromptKind::TomlCard,
-                            Message::SelectPromptKind(AgentPromptKind::TomlCard),
-                        ),
-                        secondary_button(
-                            tokens,
-                            "MCP 工具接入",
-                            self.prompt_kind == AgentPromptKind::McpBridge,
-                            Message::SelectPromptKind(AgentPromptKind::McpBridge),
-                        ),
-                        secondary_button(
-                            tokens,
-                            "WASM 插件",
-                            self.prompt_kind == AgentPromptKind::WasmPlugin,
-                            Message::SelectPromptKind(AgentPromptKind::WasmPlugin),
-                        ),
-                        secondary_button(
-                            tokens,
-                            "源码维护",
-                            self.prompt_kind == AgentPromptKind::RepoMaintenance,
-                            Message::SelectPromptKind(AgentPromptKind::RepoMaintenance),
-                        ),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    container(
-                        scrollable(
-                            text(prompt_text)
-                                .size(12)
-                                .font(Font::with_name("Cascadia Mono"))
-                                .color(tokens.text_secondary),
-                        )
-                        .height(Length::Fixed(185.0))
-                        .width(Length::Fill),
-                    )
-                    .padding(14)
-                    .width(Length::Fill)
-                    .style(move |_| container::Style {
-                        background: Some(Background::Color(tokens.nested_bg)),
-                        border: Border {
-                            radius: border::radius(tokens.control_radius),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                    row![
-                        text("支持 Antigravity / Codex / Claude Code 等主流 Agent，填好最后一行需求即可直接生成插件。")
-                            .size(11.5)
-                            .color(tokens.text_muted),
-                        horizontal_space(),
-                        primary_button(tokens, "一键复制给 AI Agent", Message::CopyAgentPrompt),
-                    ]
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(10)
-                .into(),
-            ),
+            subtab_bar,
+            body,
         ]
         .spacing(14)
         .into()
