@@ -8,8 +8,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 use xz_core::{
-    app_root_dir, validate_public_https_url, PluginCardSnapshot, PluginKind, PluginPermission,
-    PluginsConfig, GITHUB_MARKETPLACE_CDN_BASE, GITHUB_MARKETPLACE_CDN_URL,
+    app_root_dir, validate_public_https_url, PluginCardSnapshot, PluginCategory, PluginKind,
+    PluginPermission, PluginsConfig, GITHUB_MARKETPLACE_CDN_BASE, GITHUB_MARKETPLACE_CDN_URL,
     GITHUB_MARKETPLACE_RAW_BASE, GITHUB_MARKETPLACE_RAW_URL,
 };
 
@@ -36,9 +36,29 @@ pub struct MarketplacePlugin {
     pub kind: PluginKind,
     pub permissions: Vec<PluginPermission>,
     pub supports_floating_widget: bool,
+    #[serde(default = "default_true")]
+    pub supports_island: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<PluginCategory>,
     pub files: Vec<MarketplaceFile>,
     #[serde(default)]
     pub tags: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl MarketplacePlugin {
+    pub fn resolved_category(&self) -> PluginCategory {
+        self.category.unwrap_or(
+            match (self.supports_floating_widget, self.supports_island) {
+                (true, true) => PluginCategory::Hybrid,
+                (true, false) => PluginCategory::DesktopWidget,
+                (false, _) => PluginCategory::IslandModule,
+            },
+        )
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -736,12 +756,38 @@ enabled = true
             kind: PluginKind::TomlCard,
             permissions: Vec::new(),
             supports_floating_widget: true,
+            supports_island: false,
+            category: None,
             files: vec![MarketplaceFile {
                 path: "manifest.toml".into(),
                 sha256: sha256_hex(MANIFEST.as_bytes()),
             }],
             tags: Vec::new(),
         }
+    }
+
+    #[test]
+    fn legacy_xzclean_marketplace_category_matches_bundled_manifest() {
+        let index: MarketplaceIndex = serde_json::from_str(include_str!(
+            "../../../packaging/bundle/ai/marketplace-registry.json"
+        ))
+        .unwrap();
+        let xzclean = index
+            .plugins
+            .iter()
+            .find(|plugin| plugin.id == "com.xzisland.temp_dns_cleaner")
+            .unwrap();
+        let manifest: xz_core::PluginManifest = toml::from_str(include_str!(
+            "../../../packaging/bundle/plugins/temp-dns-cleaner/manifest.toml"
+        ))
+        .unwrap();
+        assert_eq!(xzclean.resolved_category(), PluginCategory::Hybrid);
+        assert_eq!(xzclean.resolved_category(), manifest.resolved_category());
+
+        let mut desktop = package();
+        assert_eq!(desktop.resolved_category(), PluginCategory::DesktopWidget);
+        desktop.category = Some(PluginCategory::IslandModule);
+        assert_eq!(desktop.resolved_category(), PluginCategory::IslandModule);
     }
 
     #[test]

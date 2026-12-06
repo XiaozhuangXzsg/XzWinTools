@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex};
 use xz_core::RuntimeSnapshot;
 
 pub mod audio_devices;
+pub mod audio_spectrum;
 pub mod bluetooth;
 pub mod cleaner;
 pub mod clipboard;
@@ -14,6 +15,7 @@ pub mod media;
 pub mod notifications;
 pub mod privacy;
 pub mod secrets;
+pub mod shell_icons;
 pub mod system;
 #[cfg(windows)]
 mod uia_notify;

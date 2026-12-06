@@ -787,6 +787,26 @@ pub struct WidgetInstanceConfig {
     pub grid_snap: bool,
     pub dock_edge: Option<DockEdge>,
     pub folder_path: Option<String>,
+    pub file_view_mode: FileViewMode,
+    pub file_sort_mode: FileSortMode,
+    pub auto_dock_edge: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileViewMode {
+    #[default]
+    Grid,
+    List,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileSortMode {
+    #[default]
+    Name,
+    Modified,
+    Kind,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -816,6 +836,9 @@ impl Default for WidgetInstanceConfig {
             grid_snap: true,
             dock_edge: None,
             folder_path: None,
+            file_view_mode: FileViewMode::default(),
+            file_sort_mode: FileSortMode::default(),
+            auto_dock_edge: false,
         }
     }
 }
@@ -1612,6 +1635,28 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_box_settings_default_and_round_trip() {
+        let old: WidgetInstanceConfig = toml::from_str("plugin_id = 'desk-box'").unwrap();
+        assert_eq!(old.file_view_mode, FileViewMode::Grid);
+        assert_eq!(old.file_sort_mode, FileSortMode::Name);
+        assert!(!old.auto_dock_edge);
+        assert!(old.always_on_top);
+
+        let updated: WidgetInstanceConfig = toml::from_str(
+            "plugin_id = 'desk-box'\nfile_view_mode = 'list'\nfile_sort_mode = 'modified'\nauto_dock_edge = true",
+        )
+        .unwrap();
+        assert_eq!(updated.file_view_mode, FileViewMode::List);
+        assert_eq!(updated.file_sort_mode, FileSortMode::Modified);
+        assert!(updated.auto_dock_edge);
+        let serialized = toml::to_string(&updated).unwrap();
+        assert_eq!(
+            toml::from_str::<WidgetInstanceConfig>(&serialized).unwrap(),
+            updated
+        );
+    }
 
     #[test]
     fn liuli_settings_default_for_old_configs_and_sanitize() {

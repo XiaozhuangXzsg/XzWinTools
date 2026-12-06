@@ -9,6 +9,32 @@ pub enum PluginKind {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginCategory {
+    DesktopWidget,
+    IslandModule,
+    Hybrid,
+}
+
+impl PluginCategory {
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::DesktopWidget => "桌面悬浮窗",
+            Self::IslandModule => "灵动岛模块",
+            Self::Hybrid => "双栖插件",
+        }
+    }
+
+    pub fn supports_desktop_widget(self) -> bool {
+        matches!(self, Self::DesktopWidget | Self::Hybrid)
+    }
+
+    pub fn supports_island_module(self) -> bool {
+        matches!(self, Self::IslandModule | Self::Hybrid)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum PluginPermission {
     #[serde(rename = "network.https")]
     NetworkHttps,
@@ -116,6 +142,21 @@ pub struct PluginManifest {
     pub permissions: Vec<PluginPermission>,
     #[serde(default)]
     pub surfaces: PluginSurfaces,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<PluginCategory>,
+}
+
+impl PluginManifest {
+    pub fn resolved_category(&self) -> PluginCategory {
+        let has_widget =
+            self.surfaces.floating_widget.enabled || self.surfaces.floating_widget.preset.is_some();
+        let has_island = self.surfaces.hover_peek.enabled || self.surfaces.expanded.enabled;
+        self.category.unwrap_or(match (has_widget, has_island) {
+            (true, true) => PluginCategory::Hybrid,
+            (true, false) => PluginCategory::DesktopWidget,
+            (false, _) => PluginCategory::IslandModule,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -125,6 +166,12 @@ pub struct PluginCardSnapshot {
     pub badge_text: String,
     pub summary_text: String,
     pub nodes: Vec<UiNode>,
+}
+
+impl PluginCardSnapshot {
+    pub fn category(&self) -> PluginCategory {
+        self.manifest.resolved_category()
+    }
 }
 
 pub fn validate_public_https_url(raw: &str) -> Result<String, String> {
@@ -257,6 +304,7 @@ mod tests {
             kind: PluginKind::TomlCard,
             entry: "manifest.toml".into(),
             permissions: vec![],
+            category: None,
             surfaces: PluginSurfaces {
                 hover_peek: SurfaceToggle {
                     enabled: true,

@@ -742,6 +742,8 @@ pub struct RuntimeSnapshot {
     pub active_media_session: usize,
     pub audio_outputs: Vec<AudioOutputDevice>,
     pub audio_peak: f32,
+    pub audio_spectrum: [f32; 6],
+    pub audio_spectrum_active: bool,
     pub sleep_timer_remaining_sec: Option<u32>,
     pub lyrics: LyricsSnapshot,
     pub system: SystemSnapshot,
@@ -878,6 +880,8 @@ impl RuntimeSnapshot {
             active_media_session: 0,
             audio_outputs: Vec::new(),
             audio_peak: 0.0,
+            audio_spectrum: [0.0; 6],
+            audio_spectrum_active: false,
             sleep_timer_remaining_sec: None,
             lyrics: LyricsSnapshot::default(),
             system: SystemSnapshot {

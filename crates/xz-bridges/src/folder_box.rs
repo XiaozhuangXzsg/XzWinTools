@@ -1,10 +1,12 @@
 use std::{
+    cmp::Reverse,
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
+use xz_core::FileSortMode;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FolderEntry {
@@ -44,9 +46,33 @@ pub fn list_folder_entries(path: &Path) -> Result<Vec<FolderEntry>, String> {
             path,
         });
     }
-    entries
-        .sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase(), entry.name.clone()));
+    sort_folder_entries(&mut entries, FileSortMode::Name);
     Ok(entries)
+}
+
+pub fn sort_folder_entries(entries: &mut [FolderEntry], mode: FileSortMode) {
+    entries.sort_by_cached_key(|entry| {
+        let modified = match mode {
+            FileSortMode::Modified => Reverse(entry.modified_unix),
+            _ => Reverse(0),
+        };
+        let extension = match mode {
+            FileSortMode::Kind => entry
+                .extension
+                .as_deref()
+                .filter(|extension| !extension.is_empty())
+                .map(str::to_lowercase),
+            _ => None,
+        };
+        (
+            !entry.is_dir,
+            modified,
+            extension.is_none(),
+            extension,
+            entry.name.to_lowercase(),
+            entry.name.clone(),
+        )
+    });
 }
 
 pub fn open_path_in_shell(path: &Path) -> Result<(), String> {
@@ -282,6 +308,43 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_box_sort_modes_keep_directories_first() {
+        let entries = [
+            ("alpha.TXT", false, 1, Some("TXT")),
+            ("beta.png", false, 3, Some("png")),
+            ("Zoo", true, 0, None),
+            ("Gamma", false, 3, None),
+            ("delta.txt", false, 1, Some("txt")),
+        ]
+        .map(|(name, is_dir, modified_unix, extension)| FolderEntry {
+            name: name.into(),
+            path: name.into(),
+            is_dir,
+            size_bytes: 0,
+            modified_unix,
+            extension: extension.map(String::from),
+        });
+        for (mode, expected) in [
+            (
+                FileSortMode::Name,
+                ["Zoo", "alpha.TXT", "beta.png", "delta.txt", "Gamma"],
+            ),
+            (
+                FileSortMode::Modified,
+                ["Zoo", "beta.png", "Gamma", "alpha.TXT", "delta.txt"],
+            ),
+            (
+                FileSortMode::Kind,
+                ["Zoo", "beta.png", "alpha.TXT", "delta.txt", "Gamma"],
+            ),
+        ] {
+            let mut entries = entries.clone();
+            sort_folder_entries(&mut entries, mode);
+            assert_eq!(entries.map(|entry| entry.name), expected);
+        }
+    }
 
     #[test]
     fn file_box_copies_and_preserves_colliding_files() {

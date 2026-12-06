@@ -8,8 +8,8 @@ use std::{
 use xz_core::{
     config::{plugins_dir, PluginsConfig},
     ui_ast::{
-        validate_manifest, validate_public_https_url, PluginCardSnapshot, PluginKind,
-        PluginManifest, UiNode,
+        validate_manifest, validate_public_https_url, PluginCardSnapshot, PluginCategory,
+        PluginKind, PluginManifest, UiNode,
     },
 };
 
@@ -27,6 +27,8 @@ struct RawTomlPluginFile {
     entry: String,
     permissions: Vec<xz_core::ui_ast::PluginPermission>,
     surfaces: xz_core::ui_ast::PluginSurfaces,
+    #[serde(default)]
+    category: Option<PluginCategory>,
     card: RawCardSection,
     mcp: Option<RawMcpSection>,
 }
@@ -212,6 +214,7 @@ fn parse_toml_plugin(
         entry: parsed.entry,
         permissions: parsed.permissions,
         surfaces: parsed.surfaces,
+        category: parsed.category,
     };
 
     let badge = match manifest.kind {
@@ -297,6 +300,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("xz_plugins_{label}_{nanos}"));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn toml_plugin_categories_follow_surfaces_and_explicit_override() {
+        let dir = unique_temp_dir("categories");
+        let manifest = dir.join("manifest.toml");
+        let header = "id = 'com.example.category'\nname = 'Category'\nversion = '1.0.0'\napi_version = '1'\nentry = 'manifest.toml'\n";
+        let widget = "[surfaces.floating_widget]\nenabled = true\n";
+        let island = "[surfaces.expanded]\nenabled = true\n";
+        for (explicit, surfaces, expected) in [
+            ("", widget.to_string(), PluginCategory::DesktopWidget),
+            ("", island.to_string(), PluginCategory::IslandModule),
+            ("", format!("{widget}{island}"), PluginCategory::Hybrid),
+            (
+                "category = 'desktop-widget'\n",
+                island.to_string(),
+                PluginCategory::DesktopWidget,
+            ),
+        ] {
+            fs::write(&manifest, format!("{header}{explicit}{surfaces}")).unwrap();
+            let card = load_plugin_dir(&dir, &PluginsConfig::default()).unwrap();
+            assert_eq!(card.category(), expected);
+        }
+        fs::remove_file(manifest).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
