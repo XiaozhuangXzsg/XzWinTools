@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 xz-bridges = { path = "../xz-bridges" }
 xz-core = { path = "../xz-core" }
-xz-plugins = { path = "../xz-plugins" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

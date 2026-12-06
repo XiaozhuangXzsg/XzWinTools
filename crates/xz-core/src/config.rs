@@ -7,6 +7,14 @@ use std::{
 
 pub const GITHUB_REPO: &str = "XiaozhuangXzsg/XzWinTools";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/XiaozhuangXzsg/XzWinTools/releases";
+pub const GITHUB_MARKETPLACE_RAW_URL: &str =
+    "https://raw.githubusercontent.com/XiaozhuangXzsg/XzWinTools/main/marketplace/registry.json";
+pub const GITHUB_MARKETPLACE_CDN_URL: &str =
+    "https://cdn.jsdelivr.net/gh/XiaozhuangXzsg/XzWinTools@main/marketplace/registry.json";
+pub const GITHUB_MARKETPLACE_RAW_BASE: &str =
+    "https://raw.githubusercontent.com/XiaozhuangXzsg/XzWinTools/main/marketplace/";
+pub const GITHUB_MARKETPLACE_CDN_BASE: &str =
+    "https://cdn.jsdelivr.net/gh/XiaozhuangXzsg/XzWinTools@main/marketplace/";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -518,13 +526,83 @@ fn clamp_or_default(value: f32, min: f32, max: f32, default: f32) -> f32 {
 #[serde(default)]
 pub struct PluginsConfig {
     pub disabled_plugin_ids: Vec<String>,
+    #[serde(default)]
+    pub marketplace_url: String,
 }
 
 impl Default for PluginsConfig {
     fn default() -> Self {
         Self {
             disabled_plugin_ids: vec!["com.example.status_card".to_string()],
+            marketplace_url: String::new(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WidgetTheme {
+    #[default]
+    LiquidGlassDark,
+    LiquidGlassLight,
+    ObsidianMinimal,
+    PureBlackGlass,
+    FrostedSplit,
+}
+
+impl WidgetTheme {
+    pub const ALL: [Self; 5] = [
+        Self::LiquidGlassDark,
+        Self::LiquidGlassLight,
+        Self::ObsidianMinimal,
+        Self::PureBlackGlass,
+        Self::FrostedSplit,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LiquidGlassDark => "深邃液态玻璃",
+            Self::LiquidGlassLight => "冰晶浅色玻璃",
+            Self::ObsidianMinimal => "黑曜极简",
+            Self::PureBlackGlass => "极夜纯黑",
+            Self::FrostedSplit => "磨砂分体",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct WidgetInstanceConfig {
+    pub plugin_id: String,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub collapsed: bool,
+    pub always_on_top: bool,
+    pub theme: WidgetTheme,
+    pub opacity: f32,
+}
+
+impl Default for WidgetInstanceConfig {
+    fn default() -> Self {
+        Self {
+            plugin_id: String::new(),
+            x: None,
+            y: None,
+            collapsed: false,
+            always_on_top: true,
+            theme: WidgetTheme::default(),
+            opacity: 0.84,
+        }
+    }
+}
+
+impl WidgetInstanceConfig {
+    pub fn sanitize(&mut self) {
+        self.opacity = clamp_or_default(self.opacity, 0.45, 0.98, 0.84);
     }
 }
 
@@ -1017,6 +1095,73 @@ pub fn notes_path() -> PathBuf {
     app_data_dir().join("notes.toml")
 }
 
+pub fn widgets_path() -> PathBuf {
+    app_data_dir().join("widgets.toml")
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct WidgetStore {
+    widgets: Vec<WidgetInstanceConfig>,
+}
+
+pub fn load_widget_configs() -> Vec<WidgetInstanceConfig> {
+    let mut store: WidgetStore = load_store(widgets_path());
+    for widget in &mut store.widgets {
+        widget.sanitize();
+    }
+    store.widgets
+}
+
+pub fn load_widget_config(plugin_id: &str) -> WidgetInstanceConfig {
+    load_widget_configs()
+        .into_iter()
+        .find(|config| config.plugin_id == plugin_id)
+        .unwrap_or_else(|| WidgetInstanceConfig {
+            plugin_id: plugin_id.to_owned(),
+            ..WidgetInstanceConfig::default()
+        })
+}
+
+pub fn save_widget_config(cfg: &WidgetInstanceConfig) -> Result<(), String> {
+    save_widget_at(widgets_path(), cfg)
+}
+
+fn save_widget_at(path: PathBuf, cfg: &WidgetInstanceConfig) -> Result<(), String> {
+    if cfg.plugin_id.trim().is_empty() {
+        return Err("Missing widget plugin ID.".into());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    // Keep a separate lock file so atomic replacement does not change the locked file.
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))
+        .map_err(|error| error.to_string())?;
+    lock.lock().map_err(|error| error.to_string())?;
+    let mut store: WidgetStore = match fs::read_to_string(&path) {
+        Ok(raw) => toml::from_str(&raw).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => WidgetStore::default(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut cfg = cfg.clone();
+    cfg.sanitize();
+    if let Some(existing) = store
+        .widgets
+        .iter_mut()
+        .find(|entry| entry.plugin_id == cfg.plugin_id)
+    {
+        *existing = cfg;
+    } else {
+        store.widgets.push(cfg);
+    }
+    save_store(path, &store)
+}
+
 pub fn load_shelf() -> Vec<crate::ShelfItem> {
     let mut store: ShelfStore = load_store(shelf_path());
     store.items.truncate(SHELF_LIMIT);
@@ -1120,6 +1265,64 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_plugin_config_and_partial_widget_entries_keep_defaults() {
+        let config: AppConfig =
+            toml::from_str("[plugins]\ndisabled_plugin_ids = ['com.example.status_card']").unwrap();
+        assert_eq!(config.plugins, PluginsConfig::default());
+        let config: WidgetInstanceConfig =
+            toml::from_str("plugin_id = 'com.example.card'").unwrap();
+        assert_eq!(config.theme, WidgetTheme::LiquidGlassDark);
+        assert_eq!(config.opacity, 0.84);
+        assert!(config.always_on_top);
+        for (index, theme) in WidgetTheme::ALL.into_iter().enumerate() {
+            assert_eq!(theme.next(), WidgetTheme::ALL[(index + 1) % 5]);
+        }
+    }
+
+    #[test]
+    fn widget_store_preserves_other_widgets_and_sanitizes_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "xz-widget-store-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("widgets.toml");
+        let mut first = WidgetInstanceConfig {
+            plugin_id: "com.example.first".into(),
+            x: Some(-200),
+            opacity: 1.0,
+            ..WidgetInstanceConfig::default()
+        };
+        let second = WidgetInstanceConfig {
+            plugin_id: "com.example.second".into(),
+            theme: WidgetTheme::FrostedSplit,
+            ..WidgetInstanceConfig::default()
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| save_widget_at(path.clone(), &first).unwrap());
+            scope.spawn(|| save_widget_at(path.clone(), &second).unwrap());
+        });
+        let store: WidgetStore = load_store(path.clone());
+        assert_eq!(store.widgets.len(), 2);
+        first.sanitize();
+        assert!(store.widgets.contains(&first));
+        assert!(store.widgets.contains(&second));
+
+        first.collapsed = true;
+        first.opacity = f32::NAN;
+        save_widget_at(path.clone(), &first).unwrap();
+        let store: WidgetStore = load_store(path);
+        first.sanitize();
+        assert_eq!(store.widgets.len(), 2);
+        assert!(store.widgets.contains(&first));
+        assert!(store.widgets.contains(&second));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn app_root_prefers_override_then_writable_executable_dir() {

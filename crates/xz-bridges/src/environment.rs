@@ -26,6 +26,20 @@ fn pack_luid(high: i32, low: u32) -> u64 {
 }
 
 #[cfg(any(windows, test))]
+fn deduplicate_adapters(adapters: &mut Vec<GpuAdapterInfo>) {
+    let mut luids = std::collections::HashSet::new();
+    let mut devices = std::collections::HashSet::new();
+    adapters.retain(|adapter| {
+        let device = (
+            adapter.name.to_ascii_lowercase(),
+            adapter.dedicated_vram_mb,
+            adapter.vendor_id,
+        );
+        luids.insert(adapter.luid) && devices.insert(device)
+    });
+}
+
+#[cfg(any(windows, test))]
 fn is_integrated_heuristic(
     luid: u64,
     min_power_luid: Option<u64>,
@@ -106,6 +120,9 @@ pub fn acquire_single_instance(_: &str) -> Option<SingleInstanceGuard> {
 pub fn close_window_by_title(_: &str) -> bool {
     false
 }
+
+#[cfg(not(windows))]
+pub fn close_windows_with_title_prefix(_: &str) {}
 
 #[cfg(not(windows))]
 pub fn focus_window_by_title(_: &str) -> bool {
@@ -193,9 +210,10 @@ mod native {
             UI::{
                 Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN},
                 WindowsAndMessaging::{
-                    FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect,
-                    GetWindowThreadProcessId, IsZoomed, PostMessageW, RegisterWindowMessageW,
-                    SetForegroundWindow, ShowWindow, HWND_BROADCAST, SW_RESTORE, WM_CLOSE,
+                    EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect,
+                    GetWindowTextW, GetWindowThreadProcessId, IsZoomed, PostMessageW,
+                    RegisterWindowMessageW, SetForegroundWindow, ShowWindow, HWND_BROADCAST,
+                    SW_RESTORE, WM_CLOSE,
                 },
             },
         },
@@ -258,6 +276,25 @@ mod native {
         find_window_by_title(title).is_some_and(|hwnd| unsafe {
             PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
         })
+    }
+
+    pub fn close_windows_with_title_prefix(prefix: &str) {
+        if prefix.is_empty() {
+            return;
+        }
+        unsafe extern "system" fn close_matching(hwnd: HWND, context: LPARAM) -> BOOL {
+            // EnumWindows invokes the callback synchronously with this borrowed slice.
+            let prefix = unsafe { &*(context.0 as *const Vec<u16>) };
+            let mut title = vec![0; prefix.len() + 1];
+            let length = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
+            if title[..length].starts_with(prefix) {
+                let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            true.into()
+        }
+
+        let prefix: Vec<u16> = prefix.encode_utf16().collect();
+        let _ = unsafe { EnumWindows(Some(close_matching), LPARAM((&raw const prefix) as isize)) };
     }
 
     pub fn focus_window_by_title(title: &str) -> bool {
@@ -331,7 +368,6 @@ mod native {
                 .and_then(|adapter| adapter.GetDesc1().ok())
                 .map(|desc| pack_luid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart));
             let mut adapters = Vec::new();
-            let mut seen = std::collections::HashSet::new();
             for adapter in (0..).map_while(|index| factory.EnumAdapters1(index).ok()) {
                 let Ok(desc) = adapter.GetDesc1() else {
                     continue;
@@ -347,7 +383,7 @@ mod native {
                 );
                 let name = name.trim();
                 let luid = pack_luid(desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart);
-                if name.is_empty() || !seen.insert(luid) {
+                if name.is_empty() {
                     continue;
                 }
                 let dedicated_vram_mb = (desc.DedicatedVideoMemory / (1024 * 1024)) as u64;
@@ -371,6 +407,7 @@ mod native {
                     adapter.luid,
                 )
             });
+            deduplicate_adapters(&mut adapters);
             adapters
         }
     }
@@ -578,6 +615,32 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deduplicates_adapter_luids_and_case_insensitive_model_identity() {
+        let make = |name: &str, luid, dedicated_vram_mb, vendor_id| GpuAdapterInfo {
+            name: name.into(),
+            luid,
+            dedicated_vram_mb,
+            vendor_id,
+            is_integrated: false,
+        };
+        let mut adapters = vec![
+            make("NVIDIA RTX 5070", 1, 8192, 0x10de),
+            make("nvidia rtx 5070", 2, 8192, 0x10de),
+            make("NVIDIA GeForce RTX 5070", 1, 8192, 0x10de),
+            make("NVIDIA RTX 5070", 3, 4096, 0x10de),
+            make("NVIDIA RTX 5070", 4, 8192, 0x1002),
+        ];
+        deduplicate_adapters(&mut adapters);
+        assert_eq!(
+            adapters
+                .iter()
+                .map(|adapter| adapter.luid)
+                .collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+    }
 
     #[test]
     fn detects_known_browser_filenames_only() {

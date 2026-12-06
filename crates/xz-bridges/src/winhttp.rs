@@ -1,5 +1,6 @@
 use std::{
     ffi::c_void,
+    net::ToSocketAddrs,
     ptr,
     time::{Duration, Instant},
 };
@@ -20,6 +21,15 @@ type Close = unsafe extern "system" fn(Raw) -> BOOL;
 const ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const FLAG_SECURE: u32 = 0x0080_0000;
 const QUERY_STATUS_CODE_NUMBER: u32 = 19 | 0x2000_0000;
+const OPTION_DISABLE_FEATURE: u32 = 63;
+const DISABLE_REDIRECTS: u32 = 2;
+
+struct Target<'a> {
+    host: PCWSTR,
+    port: u16,
+    path: &'a str,
+    follow_redirects: bool,
+}
 
 struct Library(HMODULE);
 
@@ -52,6 +62,75 @@ pub(crate) fn get(
     deadline: Duration,
     body_limit: usize,
 ) -> Option<(u32, Vec<u8>)> {
+    get_target(
+        Target {
+            host,
+            port: 443,
+            path,
+            follow_redirects: true,
+        },
+        user_agent,
+        accept_header,
+        timeout_ms,
+        deadline,
+        body_limit,
+    )
+}
+
+/// Bounded HTTPS download for marketplace sources. Redirects cannot bypass URL validation.
+pub fn get_public_https(url: &str, body_limit: usize) -> Result<Vec<u8>, String> {
+    let validated = xz_core::validate_public_https_url(url)?;
+    let url = &validated["https://".len()..];
+    let split = url.find(['/', '?', '#']).unwrap_or(url.len());
+    let (authority, path) = url.split_at(split);
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, port.parse().map_err(|_| "HTTPS 端口无效")?),
+        None => (authority, 443),
+    };
+    let mut addresses = (host, port)
+        .to_socket_addrs()
+        .map_err(|err| format!("无法解析市场主机 {host}：{err}"))?
+        .peekable();
+    if addresses.peek().is_none() || !addresses.all(|addr| xz_core::is_public_ip_address(addr.ip()))
+    {
+        return Err(format!("市场主机 {host} 未解析为公网地址"));
+    }
+    let path = path.split('#').next().unwrap_or_default();
+    let path = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
+    let host_wide: Vec<_> = host.encode_utf16().chain([0]).collect();
+    let (status, body) = get_target(
+        Target {
+            host: PCWSTR(host_wide.as_ptr()),
+            port,
+            path: &path,
+            follow_redirects: false,
+        },
+        w!("XzIsland-Marketplace"),
+        "",
+        4000,
+        Duration::from_secs(12),
+        body_limit,
+    )
+    .ok_or_else(|| format!("无法从 {host} 下载市场内容"))?;
+    if status == 200 {
+        Ok(body)
+    } else {
+        Err(format!("{host} 返回 HTTP {status}"))
+    }
+}
+
+fn get_target(
+    target: Target<'_>,
+    user_agent: PCWSTR,
+    accept_header: &str,
+    timeout_ms: i32,
+    deadline: Duration,
+    body_limit: usize,
+) -> Option<(u32, Vec<u8>)> {
     let mut dll_path = [0_u16; 260];
     let len = unsafe { GetSystemDirectoryW(dll_path.as_mut_ptr(), dll_path.len() as u32) } as usize;
     if len == 0 || len >= dll_path.len() {
@@ -65,7 +144,7 @@ pub(crate) fn get(
     }
     let library = Library(module);
     let null_wide = PCWSTR::null();
-    let object: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    let object: Vec<u16> = target.path.encode_utf16().chain([0]).collect();
     let accept_header: Vec<u16> = accept_header.encode_utf16().chain([0]).collect();
     let request_headers = if accept_header.len() == 1 {
         null_wide
@@ -140,7 +219,7 @@ pub(crate) fn get(
         if !timeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms).as_bool() {
             return None;
         }
-        let connection = Handle::new(connect(session.0, host, 443, 0), close)?;
+        let connection = Handle::new(connect(session.0, target.host, target.port, 0), close)?;
         let request = Handle::new(
             request(
                 connection.0,
@@ -153,6 +232,23 @@ pub(crate) fn get(
             ),
             close,
         )?;
+        if !target.follow_redirects {
+            let set_option = symbol!(
+                "WinHttpSetOption",
+                unsafe extern "system" fn(Raw, u32, Raw, u32) -> BOOL
+            );
+            let mut disabled = DISABLE_REDIRECTS;
+            if !set_option(
+                request.0,
+                OPTION_DISABLE_FEATURE,
+                (&mut disabled as *mut u32).cast(),
+                std::mem::size_of_val(&disabled) as u32,
+            )
+            .as_bool()
+            {
+                return None;
+            }
+        }
         let start = Instant::now();
         if !send(
             request.0,

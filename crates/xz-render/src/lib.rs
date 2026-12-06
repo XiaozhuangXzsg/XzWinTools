@@ -4,6 +4,8 @@ mod backdrop;
 pub use backdrop::LuminanceTracker;
 #[cfg(windows)]
 mod dcomp;
+mod floating_widget;
+pub use floating_widget::{run_floating_widget, WIDGET_TITLE_PREFIX};
 pub mod geometry;
 #[cfg(windows)]
 mod renderer;

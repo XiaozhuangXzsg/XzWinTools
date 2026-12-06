@@ -4,6 +4,16 @@
 
 ---
 
+## v3.0.0 后端与悬浮窗引擎（feat/core）
+
+- 工作区版本同步到 `3.0.0`。`xz-core` 导出市场源常量、悬浮窗表面与两种清理权限，并提供 `WidgetTheme`、`WidgetInstanceConfig` 和 `widgets.toml` 读写接口。多个窗口进程通过文件锁协调配置保存。
+- `xz-bridges::cleaner` 提供 `resolve_safe_temp_dir`、`scan_temp_dir`、`clean_temp_dir`、`flush_dns_cache`、`clean_temp_and_flush_dns` 和 `launch_elevated_deep_clean`。Windows 桥接按 LUID 和显卡特征去重，并提供 `close_windows_with_title_prefix`。
+- `xz-plugins::marketplace` 导出 `fetch_marketplace_index`、`install_marketplace_plugin`、`import_local_plugin_dir`、`uninstall_plugin_by_id` 和 `sha256_hex`。安装分阶段校验文件与清单。更新期间扫描器通过共享锁读取完整版本，中断后可回退到备份。在线请求预检公网 DNS 并禁用重定向，实际连接仍由 WinHTTP 解析。
+- `xz-render` 导出 `run_floating_widget` 与 `WIDGET_TITLE_PREFIX`，支持五套主题、清理预设及通用 `UiNode`。通过 `xz-island --widget <plugin-id>` 打开或前置每插件独立进程中的悬浮窗。主进程热重载共享插件快照，退出时联动关闭悬浮窗。
+- 离线格式检查与全仓严格 Clippy 通过。指定五个 crate 共 115 项测试通过。全仓共 119 项通过、0 项失败、1 项已有的交互桌面测试跳过。隔离目录的 CLI 版本、插件识别与错误路径已冒烟验证。桌面启动审批未能发起，实际画面、刷新率与单实例前置留待桌面验收。实时市场请求、真实系统 TEMP 清理、UAC 和 DNS 刷新未实测。
+
+---
+
 ## v2.9.0 后端改造（feat/core）
 
 - `Cargo.toml` 与 `Cargo.lock` 将六个工作区 crate 同步到 `2.9.0`。`xz-app` 复用工作区的 `serde_json`。

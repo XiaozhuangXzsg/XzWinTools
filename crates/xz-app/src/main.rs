@@ -4,10 +4,12 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use xz_bridges::environment::{acquire_single_instance, focus_window_by_title};
+use xz_bridges::environment::{
+    acquire_single_instance, close_windows_with_title_prefix, focus_window_by_title,
+};
 use xz_core::{load_config, RuntimeSnapshot, GITHUB_RELEASES_URL, GITHUB_REPO};
 use xz_plugins::{load_external_plugins, render_agent_prompt, scan_plugins_dir, AgentPromptKind};
-use xz_render::{NotchCallbacks, RenderWakeup};
+use xz_render::{NotchCallbacks, RenderWakeup, SharedPlugins, WIDGET_TITLE_PREFIX};
 use xz_settings::{
     apply_tray_fps_mode, apply_tray_island_style, apply_tray_theme_mode, run_settings_window,
     spawn_tray_thread, toggle_island_visibility_config, TrayCommand,
@@ -38,6 +40,7 @@ fn ai_context() -> serde_json::Value {
                 "kind": plugin.manifest.kind,
                 "enabled": plugin.enabled,
                 "badge_text": plugin.badge_text,
+                "floating_widget": plugin.manifest.surfaces.floating_widget.enabled,
             })
         })
         .collect();
@@ -53,6 +56,7 @@ fn ai_context() -> serde_json::Value {
             "plugins_dir": plugins_dir.to_string_lossy(),
             "ai_dir": xz_core::ai_dir().to_string_lossy(),
             "lyrics_dir": xz_core::lyrics_dir().to_string_lossy(),
+            "widgets_path": xz_core::widgets_path().to_string_lossy(),
         },
         "plugins": plugins,
         "cli_commands": {
@@ -61,6 +65,7 @@ fn ai_context() -> serde_json::Value {
             "--ai-context": "Print application paths, plugins and CLI commands as JSON",
             "--print-prompt <toml|mcp|wasm|repo>": "Print an AI prompt template",
             "--settings": "Open the native settings window",
+            "--widget <plugin-id>": "Open or activate a plugin floating widget",
         },
     })
 }
@@ -88,6 +93,36 @@ fn attach_cli_console() {
 
 #[cfg(not(windows))]
 fn attach_cli_console() {}
+
+fn open_widget(plugin_id: Option<&str>) -> Result<(), String> {
+    let id = plugin_id
+        .filter(|id| !id.is_empty() && !id.starts_with("--"))
+        .ok_or("请指定插件 ID。用法：xz-island --widget <插件 ID>")?;
+    let plugin = load_external_plugins(&load_config().plugins)
+        .into_iter()
+        .find(|plugin| plugin.manifest.id == id)
+        .ok_or_else(|| format!("找不到已安装的插件「{id}」。"))?;
+    if !plugin.enabled {
+        return Err(format!("插件「{id}」已禁用。"));
+    }
+    if !plugin.manifest.surfaces.floating_widget.enabled {
+        return Err(format!("插件「{id}」未启用悬浮窗。"));
+    }
+    // The loader accepts only lowercase reverse-DNS IDs with safe ASCII punctuation.
+    let mutex = format!("Local\\XzIsland.Widget.{id}");
+    let title = format!("{WIDGET_TITLE_PREFIX}{} [{id}]", plugin.manifest.name);
+    let Some(_guard) = acquire_single_instance(&mutex) else {
+        // A concurrent launch can own the mutex before its window becomes visible.
+        for _ in 0..20 {
+            if focus_window_by_title(&title) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        return Err(format!("暂时无法前置插件「{id}」的悬浮窗。"));
+    };
+    xz_render::run_floating_widget(plugin)
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -124,6 +159,15 @@ fn main() {
         return;
     }
 
+    if let Some(pos) = args.iter().position(|arg| arg == "--widget") {
+        if let Err(error) = open_widget(args.get(pos + 1).map(String::as_str)) {
+            attach_cli_console();
+            eprintln!("无法打开悬浮窗。{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if args.iter().any(|a| a == "--settings") {
         let Some(_settings_guard) = acquire_single_instance(SETTINGS_MUTEX) else {
             let _ = focus_window_by_title(SETTINGS_TITLE);
@@ -141,7 +185,7 @@ fn main() {
     };
 
     let cfg = load_config();
-    let plugins = Arc::new(Mutex::new(load_external_plugins(&cfg.plugins)));
+    let plugins: SharedPlugins = Arc::new(Mutex::new(load_external_plugins(&cfg.plugins)));
     let runtime = Arc::new(Mutex::new(RuntimeSnapshot::with_config(cfg)));
 
     let media_ctrl = xz_bridges::media::start_media_worker(runtime.clone());
@@ -156,6 +200,7 @@ fn main() {
         Arc::new(move || {
             running.store(false, Ordering::SeqCst);
             xz_bridges::environment::close_window_by_title(SETTINGS_TITLE);
+            close_windows_with_title_prefix(WIDGET_TITLE_PREFIX);
             let _ = RenderWakeup::Shutdown.post();
         })
     };
@@ -185,12 +230,21 @@ fn main() {
         on_exit,
         on_open_settings: Arc::new(spawn_settings_subprocess),
         on_media_cmd: Arc::new(move |cmd| media_ctrl.send(cmd)),
-        on_reload_plugins: Arc::new(|| {}),
+        on_reload_plugins: {
+            let plugins = plugins.clone();
+            Arc::new(move || {
+                let fresh = load_external_plugins(&load_config().plugins);
+                if let Ok(mut cards) = plugins.lock() {
+                    *cards = fresh;
+                }
+            })
+        },
     };
 
     if let Err(err) = xz_render::run_notch_loop(runtime, plugins, callbacks) {
         eprintln!("XzIsland notch loop error: {err}");
     }
     xz_bridges::environment::close_window_by_title(SETTINGS_TITLE);
+    close_windows_with_title_prefix(WIDGET_TITLE_PREFIX);
     running.store(false, Ordering::SeqCst);
 }

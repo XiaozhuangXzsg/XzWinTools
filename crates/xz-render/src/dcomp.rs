@@ -1520,11 +1520,11 @@ pub(crate) fn color(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
-fn point(x: f32, y: f32) -> D2D_POINT_2F {
+pub(crate) fn point(x: f32, y: f32) -> D2D_POINT_2F {
     D2D_POINT_2F { x, y }
 }
 
-fn d2rect(rect: Rect) -> D2D_RECT_F {
+pub(crate) fn d2rect(rect: Rect) -> D2D_RECT_F {
     D2D_RECT_F {
         left: rect.left,
         top: rect.top,
@@ -1533,7 +1533,7 @@ fn d2rect(rect: Rect) -> D2D_RECT_F {
     }
 }
 
-fn rounded(rect: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+pub(crate) fn rounded(rect: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT {
         rect: d2rect(rect),
         radiusX: radius,
@@ -1578,7 +1578,7 @@ fn font_presets_create_dwrite_formats_and_fallbacks() -> Result<()> {
     Ok(())
 }
 
-fn stops(
+pub(crate) fn stops(
     ctx: &ID2D1DeviceContext,
     a: D2D1_COLOR_F,
     b: D2D1_COLOR_F,
@@ -1601,7 +1601,7 @@ fn stops(
         )
     }
 }
-fn linear(
+pub(crate) fn linear(
     ctx: &ID2D1DeviceContext,
     a: D2D1_COLOR_F,
     b: D2D1_COLOR_F,

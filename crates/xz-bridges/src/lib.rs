@@ -3,6 +3,7 @@ use xz_core::RuntimeSnapshot;
 
 pub mod audio_devices;
 pub mod bluetooth;
+pub mod cleaner;
 pub mod clipboard;
 pub mod environment;
 pub mod lyrics;
@@ -15,7 +16,7 @@ pub mod updater;
 #[cfg(windows)]
 mod registry;
 #[cfg(windows)]
-mod winhttp;
+pub mod winhttp;
 
 pub type SharedRuntime = Arc<Mutex<RuntimeSnapshot>>;
 

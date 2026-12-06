@@ -538,13 +538,13 @@ impl Drop for Host {
     }
 }
 
-struct ThreadContext {
+pub(crate) struct ThreadContext {
     dpi: DPI_AWARENESS_CONTEXT,
     uninitialize: bool,
 }
 
 impl ThreadContext {
-    fn enter() -> Result<Self> {
+    pub(crate) fn enter() -> Result<Self> {
         unsafe {
             let com = CoInitializeEx(None, COINIT_MULTITHREADED);
             if com != RPC_E_CHANGED_MODE {
@@ -571,10 +571,10 @@ impl Drop for ThreadContext {
     }
 }
 
-struct Timer(Option<HANDLE>);
+pub(crate) struct Timer(Option<HANDLE>);
 
 impl Timer {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let create = |flags| unsafe {
             CreateWaitableTimerExW(None, PCWSTR::null(), flags, TIMER_ALL_ACCESS.0)
         };
@@ -585,7 +585,7 @@ impl Timer {
         )
     }
 
-    fn wait(&self, delay: Duration, precise: bool) -> Result<()> {
+    pub(crate) fn wait(&self, delay: Duration, precise: bool) -> Result<()> {
         let ticks = -((delay.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64);
         let signal = self.0.filter(|handle| {
             precise && unsafe { SetWaitableTimer(*handle, &ticks, 0, None, None, false) }.is_ok()
@@ -597,7 +597,11 @@ impl Timer {
         let result = unsafe {
             MsgWaitForMultipleObjectsEx(
                 signal.as_slice().into(),
-                if signal.is_some() { u32::MAX } else { ms },
+                if signal.is_some() || delay == Duration::MAX {
+                    u32::MAX
+                } else {
+                    ms
+                },
                 QS_ALLINPUT,
                 MWMO_INPUTAVAILABLE,
             )
@@ -2086,20 +2090,6 @@ fn content_for(state: NotchState, style: IslandStyle) -> NotchState {
     }
 }
 
-fn reload_plugins(
-    runtime: &SharedRuntime,
-    plugins: &SharedPlugins,
-    callbacks: &NotchCallbacks,
-) -> Result<()> {
-    let config = runtime_lock(runtime)?.config.plugins.clone();
-    let fresh = xz_plugins::load_external_plugins(&config);
-    if let Ok(mut cards) = plugins.lock() {
-        *cards = fresh;
-    }
-    (callbacks.on_reload_plugins)();
-    Ok(())
-}
-
 fn cursor() -> POINT {
     let mut point = POINT::default();
     let _ = unsafe { GetCursorPos(&mut point) };
@@ -2414,9 +2404,7 @@ pub(crate) fn run(
                             Command::Visibility => update_config(&runtime, |cfg| {
                                 cfg.general.island_visible = !cfg.general.island_visible;
                             }),
-                            Command::ReloadPlugins => {
-                                reload_plugins(&runtime, &plugins, &callbacks)?
-                            }
+                            Command::ReloadPlugins => (callbacks.on_reload_plugins)(),
                             Command::Settings => (callbacks.on_open_settings)(),
                             Command::Exit => {
                                 (callbacks.on_exit)();
@@ -2459,7 +2447,7 @@ pub(crate) fn run(
                         inspect_display = true;
                         force_geometry = true;
                     }
-                    reload_plugins(&runtime, &plugins, &callbacks)?;
+                    (callbacks.on_reload_plugins)();
                 }
                 Event::Wake(RenderWakeup::ToggleVisibility) => {
                     let mut s = runtime_lock(&runtime)?;

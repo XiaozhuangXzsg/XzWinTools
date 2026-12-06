@@ -31,6 +31,15 @@ struct RawTomlPluginFile {
     mcp: Option<RawMcpSection>,
 }
 
+#[derive(Deserialize)]
+struct RawJsonPluginFile {
+    #[serde(flatten)]
+    manifest: PluginManifest,
+    #[serde(default)]
+    card: RawCardSection,
+    mcp: Option<RawMcpSection>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawCardSection {
@@ -67,12 +76,29 @@ pub fn load_external_plugins(cfg: &PluginsConfig) -> Vec<PluginCardSnapshot> {
 }
 
 pub fn scan_plugins_dir(root: &Path, cfg: &PluginsConfig) -> Vec<PluginCardSnapshot> {
+    let _marketplace = crate::marketplace::lock_for_scan(root);
+    scan_plugins_dir_unlocked(root, cfg)
+}
+
+pub(crate) fn scan_plugins_dir_unlocked(
+    root: &Path,
+    cfg: &PluginsConfig,
+) -> Vec<PluginCardSnapshot> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if let Some(slug) = crate::marketplace::backup_slug(&name) {
+                fs::symlink_metadata(root.join(slug))
+                    .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+            } else {
+                !crate::marketplace::is_staging_name(&name)
+            }
+        })
         .map(|e| e.path())
         .collect();
     dirs.sort();
@@ -80,23 +106,67 @@ pub fn scan_plugins_dir(root: &Path, cfg: &PluginsConfig) -> Vec<PluginCardSnaps
     let mut out: BTreeMap<String, PluginCardSnapshot> = BTreeMap::new();
 
     for plugin_dir in dirs {
-        let toml_path = plugin_dir.join("manifest.toml");
-        if toml_path.is_file() {
-            if let Some(card) = parse_toml_plugin(&plugin_dir, &toml_path, cfg) {
-                out.entry(card.manifest.id.clone()).or_insert(card);
-            }
-            continue;
-        }
-
-        let json_path = plugin_dir.join("manifest.json");
-        if json_path.is_file() {
-            if let Some(card) = parse_json_plugin(&plugin_dir, &json_path, cfg) {
-                out.entry(card.manifest.id.clone()).or_insert(card);
-            }
+        if let Some(card) = load_plugin_dir(&plugin_dir, cfg) {
+            out.entry(card.manifest.id.clone()).or_insert(card);
         }
     }
 
     out.into_values().collect()
+}
+
+pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Includes junctions and mount points as well as symbolic links.
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+pub(crate) fn load_plugin_dir(
+    plugin_dir: &Path,
+    cfg: &PluginsConfig,
+) -> Option<PluginCardSnapshot> {
+    let (manifest, is_toml) = find_manifest(plugin_dir)?;
+    if is_toml {
+        parse_toml_plugin(plugin_dir, &manifest, cfg)
+    } else {
+        parse_json_plugin(plugin_dir, &manifest, cfg)
+    }
+}
+
+pub(crate) fn load_plugin_id(plugin_dir: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    struct ManifestId {
+        id: String,
+    }
+
+    let (manifest, is_toml) = find_manifest(plugin_dir)?;
+    let text = read_bounded_string(&manifest)?;
+    let parsed: ManifestId = if is_toml {
+        toml::from_str(&text).ok()?
+    } else {
+        serde_json::from_str(&text).ok()?
+    };
+    (!parsed.id.is_empty()).then_some(parsed.id)
+}
+
+fn find_manifest(plugin_dir: &Path) -> Option<(PathBuf, bool)> {
+    let dir = fs::symlink_metadata(plugin_dir).ok()?;
+    if !dir.is_dir() || is_reparse_point(&dir) {
+        return None;
+    }
+    let toml_path = plugin_dir.join("manifest.toml");
+    if let Ok(meta) = fs::symlink_metadata(&toml_path) {
+        return (meta.is_file() && !is_reparse_point(&meta)).then_some((toml_path, true));
+    }
+    let json_path = plugin_dir.join("manifest.json");
+    let meta = fs::symlink_metadata(&json_path).ok()?;
+    (meta.is_file() && !is_reparse_point(&meta)).then_some((json_path, false))
 }
 
 fn read_bounded_string(path: &Path) -> Option<String> {
@@ -144,18 +214,47 @@ fn parse_toml_plugin(
         surfaces: parsed.surfaces,
     };
 
-    if validate_manifest(&manifest).is_err() {
-        return None;
-    }
+    let badge = match manifest.kind {
+        PluginKind::TomlCard => "TOML",
+        PluginKind::McpBridge => "MCP",
+        PluginKind::Wasm => "WASM",
+    };
+    plugin_snapshot(plugin_dir, manifest, parsed.card, parsed.mcp, badge, cfg)
+}
+
+fn parse_json_plugin(
+    plugin_dir: &Path,
+    manifest_path: &Path,
+    cfg: &PluginsConfig,
+) -> Option<PluginCardSnapshot> {
+    let raw = read_bounded_string(manifest_path)?;
+    let parsed: RawJsonPluginFile = serde_json::from_str(&raw).ok()?;
+    plugin_snapshot(
+        plugin_dir,
+        parsed.manifest,
+        parsed.card,
+        parsed.mcp,
+        "WASM",
+        cfg,
+    )
+}
+
+fn plugin_snapshot(
+    plugin_dir: &Path,
+    manifest: PluginManifest,
+    card: RawCardSection,
+    mcp: Option<RawMcpSection>,
+    badge: &str,
+    cfg: &PluginsConfig,
+) -> Option<PluginCardSnapshot> {
+    validate_manifest(&manifest).ok()?;
     if !verify_contained_entry(plugin_dir, &manifest.entry) {
         return None;
     }
-    if let Some(http) = &parsed.card.http_source {
-        if validate_public_https_url(&http.url).is_err() {
-            return None;
-        }
+    if let Some(http) = &card.http_source {
+        validate_public_https_url(&http.url).ok()?;
     }
-    if let Some(mcp) = &parsed.mcp {
+    if let Some(mcp) = mcp {
         if mcp.transport == "https" {
             let url = mcp.url.as_deref().unwrap_or("");
             if validate_public_https_url(url).is_err() {
@@ -169,44 +268,17 @@ fn parse_toml_plugin(
 
     let enabled = !cfg.disabled_plugin_ids.contains(&manifest.id);
     Some(PluginCardSnapshot {
-        badge_text: if parsed.card.badge_text.is_empty() {
-            match manifest.kind {
-                PluginKind::TomlCard => "TOML".into(),
-                PluginKind::McpBridge => "MCP".into(),
-                PluginKind::Wasm => "WASM".into(),
-            }
+        badge_text: if card.badge_text.is_empty() {
+            badge.into()
         } else {
-            parsed.card.badge_text
+            card.badge_text
         },
-        summary_text: if parsed.card.summary_text.is_empty() {
+        summary_text: if card.summary_text.is_empty() {
             manifest.description.clone()
         } else {
-            parsed.card.summary_text
+            card.summary_text
         },
-        nodes: parsed.card.nodes,
-        manifest,
-        enabled,
-    })
-}
-
-fn parse_json_plugin(
-    plugin_dir: &Path,
-    manifest_path: &Path,
-    cfg: &PluginsConfig,
-) -> Option<PluginCardSnapshot> {
-    let raw = read_bounded_string(manifest_path)?;
-    let manifest: PluginManifest = serde_json::from_str(&raw).ok()?;
-    if validate_manifest(&manifest).is_err() {
-        return None;
-    }
-    if !verify_contained_entry(plugin_dir, &manifest.entry) {
-        return None;
-    }
-    let enabled = !cfg.disabled_plugin_ids.contains(&manifest.id);
-    Some(PluginCardSnapshot {
-        badge_text: "WASM".into(),
-        summary_text: manifest.description.clone(),
-        nodes: Vec::new(),
+        nodes: card.nodes,
         manifest,
         enabled,
     })
