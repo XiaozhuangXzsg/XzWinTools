@@ -15,7 +15,10 @@ use std::{
     cell::RefCell,
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering},
+        OnceLock,
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -69,12 +72,14 @@ const DISPLAY_CHECK: Duration = Duration::from_millis(300);
 const DORMANT_POLL: Duration = Duration::from_millis(60);
 const OPEN_POLL: Duration = Duration::from_millis(16);
 const SHOW_TRAY_MENU: u32 = WM_APP + 1;
+const BROWSER_WHEEL_WAKE: u32 = WM_APP + 2;
 const GLOW_BREATH: Duration = Duration::from_millis(1200);
 
 enum Event {
     Wake(RenderWakeup),
     Display,
     Wheel(i16, i32, i32),
+    BrowserWheelWake(i16),
     RightClick(i32, i32),
     MiddleClick(i32, i32),
     Down(i32, i32, Instant),
@@ -83,6 +88,121 @@ enum Event {
     Release(i32, i32, Instant),
     Cancel,
     DropFiles(Vec<PathBuf>),
+}
+
+static WHEEL_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WHEEL_HOOK_HWND: AtomicIsize = AtomicIsize::new(0);
+static WHEEL_HOOK_LEFT: AtomicI32 = AtomicI32::new(0);
+static WHEEL_HOOK_TOP: AtomicI32 = AtomicI32::new(0);
+static WHEEL_HOOK_RIGHT: AtomicI32 = AtomicI32::new(0);
+static WHEEL_HOOK_BOTTOM: AtomicI32 = AtomicI32::new(0);
+
+unsafe extern "system" fn browser_wheel_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32
+        && wparam.0 as u32 == WM_MOUSEWHEEL
+        && WHEEL_HOOK_ACTIVE.load(Ordering::Relaxed)
+    {
+        let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let delta = ((info.mouseData >> 16) as u16) as i16;
+        if delta < 0
+            && info.pt.x >= WHEEL_HOOK_LEFT.load(Ordering::Relaxed)
+            && info.pt.x <= WHEEL_HOOK_RIGHT.load(Ordering::Relaxed)
+            && info.pt.y >= WHEEL_HOOK_TOP.load(Ordering::Relaxed)
+            && info.pt.y <= WHEEL_HOOK_BOTTOM.load(Ordering::Relaxed)
+        {
+            let raw_hwnd = WHEEL_HOOK_HWND.load(Ordering::Relaxed);
+            if raw_hwnd != 0 {
+                let _ = PostMessageW(
+                    HWND(raw_hwnd as *mut _),
+                    BROWSER_WHEEL_WAKE,
+                    WPARAM(delta as u16 as usize),
+                    LPARAM(0),
+                );
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+#[derive(Default)]
+struct BrowserWheelHook {
+    handle: Option<HHOOK>,
+}
+
+impl BrowserWheelHook {
+    fn sync(&mut self, hwnd: HWND, active: bool, rect: [i32; 4]) {
+        if !active {
+            WHEEL_HOOK_ACTIVE.store(false, Ordering::Release);
+            if let Some(handle) = self.handle.take() {
+                let _ = unsafe { UnhookWindowsHookEx(handle) };
+            }
+            return;
+        }
+        WHEEL_HOOK_LEFT.store(rect[0], Ordering::Relaxed);
+        WHEEL_HOOK_TOP.store(rect[1], Ordering::Relaxed);
+        WHEEL_HOOK_RIGHT.store(rect[2], Ordering::Relaxed);
+        WHEEL_HOOK_BOTTOM.store(rect[3], Ordering::Relaxed);
+        WHEEL_HOOK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        if self.handle.is_none() {
+            if let Ok(handle) =
+                unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(browser_wheel_hook_proc), None, 0) }
+            {
+                self.handle = Some(handle);
+            }
+        }
+        WHEEL_HOOK_ACTIVE.store(self.handle.is_some(), Ordering::Release);
+    }
+}
+
+impl Drop for BrowserWheelHook {
+    fn drop(&mut self) {
+        WHEEL_HOOK_ACTIVE.store(false, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = unsafe { UnhookWindowsHookEx(handle) };
+        }
+    }
+}
+
+fn should_passthrough_for_browser(
+    hidden: bool,
+    paused: bool,
+    style: IslandStyle,
+    state: NotchState,
+    peek_pinned: bool,
+    browser_smart_guard: bool,
+    browser_at_notch: bool,
+) -> bool {
+    !hidden
+        && !paused
+        && style == IslandStyle::Notch
+        && state == NotchState::Dormant
+        && !peek_pinned
+        && browser_smart_guard
+        && browser_at_notch
+}
+
+fn browser_wheel_wake_rect(pos: Placement, shape: &Shape) -> [i32; 4] {
+    let scale = pos.scale();
+    let ear = shape.geom.ear_radius.max(0.);
+    let left = pos.x + ((shape.bounds.left - ear - 8.).max(0.) * scale).floor() as i32;
+    let right = pos.x + (((shape.bounds.right + ear + 8.) * scale).ceil() as i32).min(pos.width);
+    let top = pos.y;
+    let bottom = pos.y + ((shape.bounds.bottom + 10.).max(24.) * scale).ceil() as i32;
+    [left, top, right.max(left + 1), bottom.max(top + 1)]
+}
+
+fn notch_overlap_rect(pos: Placement, notch_width_dp: f32) -> [i32; 4] {
+    let scale = pos.scale();
+    let half_px = ((notch_width_dp * 0.5).max(40.) * scale).ceil() as i32;
+    let cx = pos.x + pos.width / 2;
+    let top = pos.y;
+    let bottom = pos.y + (24. * scale).ceil() as i32;
+    [cx - half_px, top, cx + half_px, bottom]
 }
 
 thread_local! {
@@ -135,6 +255,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
                 wp.0 as i32,
                 lp.0 as i32,
             )));
+            LRESULT(0)
+        }
+        BROWSER_WHEEL_WAKE => {
+            queue(Event::BrowserWheelWake((wp.0 as u16) as i16));
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -751,7 +875,15 @@ struct HoverGuard {
 }
 
 impl HoverGuard {
-    fn sample(&mut self, point: POINT, y: f32, now: Instant, enabled: bool) {
+    fn sample(
+        &mut self,
+        point: POINT,
+        y: f32,
+        now: Instant,
+        enabled: bool,
+        force_check: bool,
+        notch_rect: [i32; 4],
+    ) {
         if let Some((last, at)) = self.last_sample {
             let elapsed = now.saturating_duration_since(at).as_secs_f32();
             if elapsed >= 0.008 {
@@ -762,17 +894,22 @@ impl HoverGuard {
         } else {
             self.last_sample = Some((point, now));
         }
-        if enabled
-            && (0.0..=48.0).contains(&y)
-            && self
-                .browser_checked
-                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(150))
+        if !enabled {
+            self.browser_maximized = false;
+            return;
+        }
+        let in_top_band = (0.0..=96.0).contains(&y);
+        if (force_check || in_top_band)
+            && (force_check
+                || self.browser_checked.is_none_or(|at| {
+                    now.saturating_duration_since(at) >= Duration::from_millis(120)
+                }))
         {
             self.browser_checked = Some(now);
-            let maximized = environment::is_foreground_maximized_browser();
-            if self.browser_maximized != maximized {
+            let at_notch = environment::is_foreground_browser_at_notch(Some(notch_rect));
+            if self.browser_maximized != at_notch {
                 self.since = None;
-                self.browser_maximized = maximized;
+                self.browser_maximized = at_notch;
             }
         }
     }
@@ -783,7 +920,6 @@ struct HoverSample {
     left_down: bool,
     center_offset: f32,
     notch_half_width: f32,
-    y: f32,
     speed: f32,
     browser_maximized: bool,
 }
@@ -797,15 +933,10 @@ impl HoverSample {
         {
             return None;
         }
-        let delay = if display.browser_smart_guard && self.browser_maximized {
-            if self.y > 2.5 {
-                return None;
-            }
-            display.browser_dwell_ms
-        } else {
-            hover_delay_ms
-        };
-        Some(Duration::from_millis(u64::from(delay)))
+        if display.browser_smart_guard && self.browser_maximized {
+            return None;
+        }
+        Some(Duration::from_millis(u64::from(hover_delay_ms)))
     }
 }
 
@@ -1861,6 +1992,16 @@ impl Interaction {
                     self.hits.clear();
                 }
             }
+            Event::BrowserWheelWake(delta) if self.tracker.is_none() => {
+                if delta < 0 && s.state == NotchState::Dormant {
+                    s.state = NotchState::HoverPeek;
+                    self.suppress_hover = false;
+                    self.leave = None;
+                    self.hover.since = None;
+                    self.wheel = 0;
+                    self.hits.clear();
+                }
+            }
             Event::Wheel(delta, _, y) if self.tracker.is_none() => {
                 if s.state == NotchState::ExpandedPanel && s.active_tab == NotchTab::Clipboard {
                     self.clipboard_scroll.target = (self.clipboard_scroll.target
@@ -1875,6 +2016,9 @@ impl Interaction {
                     return Effect::None;
                 }
                 let p = &s.config.personalization;
+                let browser_wheel_control = s.config.display.browser_smart_guard
+                    && self.hover.browser_maximized
+                    && p.island_style == IslandStyle::Notch;
                 let scrollable =
                     s.state == NotchState::ExpandedPanel && y as f32 / pos.scale() > 48.;
                 if scrollable && self.audio_pane {
@@ -1888,7 +2032,7 @@ impl Interaction {
                         .saturating_add_signed(-steps as isize)
                         .min(renderer::pages(s, cards) - 1);
                     self.hits.clear();
-                } else if p.wheel_resize_island {
+                } else if p.wheel_resize_island || browser_wheel_control {
                     let visible_bar = p.island_style == IslandStyle::Capsule || p.peek_pinned;
                     let previous = s.state;
                     for _ in 0..steps.unsigned_abs().min(2) {
@@ -3191,6 +3335,7 @@ pub(crate) fn run(
     let mut next_frame = start;
     let mut last_signature = None;
     let mut popup: Option<Popup> = None;
+    let mut wheel_hook = BrowserWheelHook::default();
 
     while let Some(events) = pump() {
         let now = Instant::now();
@@ -3199,6 +3344,7 @@ pub(crate) fn run(
         let mut reload_graphics_config = false;
         let mut inspect_display = now >= next_display;
         let mut force_geometry = false;
+        let mut woke_from_browser_wheel = false;
         if let Some(menu) = &mut popup {
             match menu.update() {
                 Ok((true, command)) => {
@@ -3325,7 +3471,8 @@ pub(crate) fn run(
                         let cards = plugins
                             .lock()
                             .map_err(|_| Error::new(E_FAIL, "XzIsland plugin lock was poisoned"))?;
-                        let previous = (s.active_tab, s.hover_view, interaction.page);
+                        let previous = (s.state, s.active_tab, s.hover_view, interaction.page);
+                        let browser_wake = matches!(event, Event::BrowserWheelWake(_));
                         let event = match event {
                             Event::Wheel(delta, x, y) => {
                                 Event::Wheel(delta, x - placement.x, y - placement.y)
@@ -3334,11 +3481,17 @@ pub(crate) fn run(
                         };
                         let down = matches!(event, Event::Down(..));
                         let effect = interaction.event(event, placement, &mut s, &cards);
+                        if browser_wake && s.state != previous.0 {
+                            woke_from_browser_wheel = true;
+                        }
                         if s.config.personalization.enable_liquid_motion {
                             if down {
                                 animator.trigger_press_recoil();
                             }
-                            if previous != (s.active_tab, s.hover_view, interaction.page) {
+                            if (previous.1, previous.2, previous.3)
+                                != (s.active_tab, s.hover_view, interaction.page)
+                                || (browser_wake && s.state != previous.0)
+                            {
                                 animator.trigger_pulse();
                             }
                         }
@@ -3440,6 +3593,7 @@ pub(crate) fn run(
             hidden,
             paused,
             passthrough,
+            browser_notch_passthrough,
             theme,
             liuli_blur,
             liuli_sat,
@@ -3460,11 +3614,17 @@ pub(crate) fn run(
             let paused = s.config.performance.fullscreen_pause && s.fullscreen_active;
             let center = placement.width as f32 / placement.scale() * 0.5;
             let half_width = animator.current().width.min(placement.max_notch_width) * 0.5;
+            let notch_rect = notch_overlap_rect(placement, half_width * 2.);
             interaction.hover.sample(
                 mouse,
                 y,
                 now,
-                s.config.display.browser_smart_guard && !hidden && !paused,
+                s.config.display.browser_smart_guard
+                    && s.config.personalization.island_style == IslandStyle::Notch
+                    && !hidden
+                    && !paused,
+                inspect_display,
+                notch_rect,
             );
             let active = (
                 s.media.is_playing,
@@ -3484,14 +3644,15 @@ pub(crate) fn run(
             } else if paused {
                 interaction.hover.since = None;
                 s.state
+            } else if woke_from_browser_wheel {
+                interaction.leave = None;
+                interaction.hover.since = None;
+                s.state
             } else {
-                let shell_top = HIT_SHAPE
-                    .with_borrow(|hit| hit.as_ref().map_or(0., |(_, shape)| shape.bounds.top));
                 let sample = HoverSample {
                     left_down: false,
                     center_offset: x - center,
                     notch_half_width: half_width,
-                    y: y - shell_top,
                     speed: interaction.hover.speed,
                     browser_maximized: interaction.hover.browser_maximized
                         && s.config.personalization.island_style == IslandStyle::Notch,
@@ -3505,6 +3666,15 @@ pub(crate) fn run(
             }
             let immersive_music = interaction.immersive_music(&s);
             let p = &s.config.personalization;
+            let browser_notch_passthrough = should_passthrough_for_browser(
+                hidden,
+                paused,
+                p.island_style,
+                s.state,
+                p.peek_pinned,
+                s.config.display.browser_smart_guard,
+                interaction.hover.browser_maximized,
+            );
             interaction.update_lyrics(
                 &s,
                 (s.state == NotchState::ExpandedPanel
@@ -3547,6 +3717,7 @@ pub(crate) fn run(
             let proximity = (1. - y / 18.).clamp(0., 1.) * (1. - distance_x / 16.).clamp(0., 1.);
             let near_strip = !hidden
                 && !paused
+                && !browser_notch_passthrough
                 && s.state == NotchState::Dormant
                 && p.island_style == IslandStyle::Notch
                 && y >= 0.
@@ -3625,6 +3796,7 @@ pub(crate) fn run(
             );
             let passthrough = hidden
                 || paused
+                || browser_notch_passthrough
                 || !inside
                     && interaction.tracker.is_none()
                     && s.config.display.click_through_when_dormant
@@ -3636,6 +3808,7 @@ pub(crate) fn run(
                 hidden,
                 paused,
                 passthrough,
+                browser_notch_passthrough,
                 p.theme_mode,
                 p.liuli_blur_strength,
                 p.liuli_saturation,
@@ -3735,6 +3908,17 @@ pub(crate) fn run(
             };
         }
         host.passthrough(passthrough);
+        let wake_rect = HIT_SHAPE
+            .with_borrow(|hit| {
+                hit.as_ref()
+                    .filter(|(pos, _)| *pos == placement)
+                    .map(|(_, shape)| browser_wheel_wake_rect(placement, shape))
+            })
+            .unwrap_or_else(|| {
+                let shape = placement.shape(&animator, false, 0.);
+                browser_wheel_wake_rect(placement, &shape)
+            });
+        wheel_hook.sync(host.hwnd, browser_notch_passthrough, wake_rect);
         if hidden && !hardware_hidden {
             host.show(false);
             hardware_hidden = true;
@@ -4213,7 +4397,6 @@ mod tests {
             left_down: false,
             center_offset: 0.,
             notch_half_width: 280.,
-            y: 15.,
             speed: 0.,
             browser_maximized: false,
         };
@@ -4703,9 +4886,8 @@ mod tests {
             left_down: false,
             center_offset: 0.,
             notch_half_width: 50.,
-            y: 1.,
             speed: 30.,
-            browser_maximized: true,
+            browser_maximized: false,
         };
         let triggers = |sample: HoverSample, elapsed| {
             should_trigger_hover(
@@ -4734,17 +4916,132 @@ mod tests {
             },
             500
         ));
-        assert!(!triggers(HoverSample { y: 12., ..baseline }, 500));
-        assert!(!triggers(baseline, 359));
-        assert!(triggers(baseline, 360));
-        assert!(triggers(
+        // When foreground top-snapped browser is protected, hover never wakes Dormant notch.
+        assert!(!triggers(
             HoverSample {
-                y: 12.,
-                browser_maximized: false,
+                browser_maximized: true,
                 ..baseline
             },
-            120
+            10_000
         ));
+        // Outside browser protection, normal centered slow dwell triggers at hover_delay_ms.
+        assert!(!triggers(baseline, 119));
+        assert!(triggers(baseline, 120));
+    }
+
+    #[test]
+    fn browser_passthrough_and_wheel_wake_only_apply_to_unpinned_dormant_notch() {
+        // Unpinned Dormant Notch with foreground top browser -> passthrough enabled
+        assert!(should_passthrough_for_browser(
+            false,
+            false,
+            IslandStyle::Notch,
+            NotchState::Dormant,
+            false,
+            true,
+            true
+        ));
+        // Pinned HoverPeek or already-awake HoverPeek/ExpandedPanel -> normal interactive clicks
+        assert!(!should_passthrough_for_browser(
+            false,
+            false,
+            IslandStyle::Notch,
+            NotchState::HoverPeek,
+            true,
+            true,
+            true
+        ));
+        assert!(!should_passthrough_for_browser(
+            false,
+            false,
+            IslandStyle::Notch,
+            NotchState::HoverPeek,
+            false,
+            true,
+            true
+        ));
+        assert!(!should_passthrough_for_browser(
+            false,
+            false,
+            IslandStyle::Notch,
+            NotchState::ExpandedPanel,
+            false,
+            true,
+            true
+        ));
+        // Capsule mode or guard disabled or non-browser foreground -> never passthrough
+        assert!(!should_passthrough_for_browser(
+            false,
+            false,
+            IslandStyle::Capsule,
+            NotchState::Dormant,
+            false,
+            true,
+            true
+        ));
+        assert!(!should_passthrough_for_browser(
+            false,
+            false,
+            IslandStyle::Notch,
+            NotchState::Dormant,
+            false,
+            false,
+            true
+        ));
+        assert!(!should_passthrough_for_browser(
+            false,
+            false,
+            IslandStyle::Notch,
+            NotchState::Dormant,
+            false,
+            true,
+            false
+        ));
+
+        // Wheel-wake works step-by-step even if wheel_resize_island is disabled by user
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.config.personalization.island_style = IslandStyle::Notch;
+        s.config.personalization.wheel_resize_island = false;
+        s.config.display.browser_smart_guard = true;
+        let mut ui = Interaction::new();
+        ui.hover.browser_maximized = true;
+        let pos = panel_placement();
+
+        // Upward wheel in Dormant does nothing
+        ui.event(Event::BrowserWheelWake(120), pos, &mut s, &[]);
+        assert_eq!(s.state, NotchState::Dormant);
+        // Downward wheel in Dormant wakes HoverPeek
+        ui.event(Event::BrowserWheelWake(-120), pos, &mut s, &[]);
+        assert_eq!(s.state, NotchState::HoverPeek);
+        // Subsequent downward wheel expands to ExpandedPanel
+        ui.event(Event::Wheel(-120, 280, 20), pos, &mut s, &[]);
+        assert_eq!(s.state, NotchState::ExpandedPanel);
+        // Upward wheel collapses step-by-step back to HoverPeek then Dormant
+        ui.event(Event::Wheel(120, 280, 20), pos, &mut s, &[]);
+        assert_eq!(s.state, NotchState::HoverPeek);
+        ui.event(Event::Wheel(120, 280, 20), pos, &mut s, &[]);
+        assert_eq!(s.state, NotchState::Dormant);
+    }
+
+    #[test]
+    fn browser_wheel_wake_rect_covers_notch_ears_and_top_strip() {
+        let pos = panel_placement();
+        let geom = NotchGeometry {
+            width: 140.,
+            height: 6.,
+            top_offset: 0.,
+            top_radius: 0.,
+            ear_radius: 10.,
+            bottom_radius: 6.,
+            detach: 0.,
+        };
+        let shape = Shape {
+            bounds: Rect::xywh(210., 0., 140., 6.),
+            geom,
+            tilt: 0.,
+        };
+        let rect = browser_wheel_wake_rect(pos, &shape);
+        assert_eq!(rect, [192, 0, 368, 24]);
     }
 
     #[test]

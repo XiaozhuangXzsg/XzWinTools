@@ -20,6 +20,11 @@ pub fn is_foreground_maximized_browser() -> bool {
     false
 }
 
+#[cfg(not(windows))]
+pub fn is_foreground_browser_at_notch(_notch_rect: Option<[i32; 4]>) -> bool {
+    false
+}
+
 #[cfg(any(windows, test))]
 fn pack_luid(high: i32, low: u32) -> u64 {
     (u64::from(high as u32) << 32) | u64::from(low)
@@ -63,13 +68,50 @@ fn is_known_browser_exe(path_or_name: &str) -> bool {
         "zen.exe",
         "floorp.exe",
         "waterfox.exe",
+        "librewolf.exe",
+        "chromium.exe",
+        "thorium.exe",
         "360chrome.exe",
         "360se.exe",
         "qqbrowser.exe",
         "sogouexplorer.exe",
+        "quark.exe",
+        "yandex.exe",
+        "cent.exe",
     ]
     .iter()
     .any(|browser| name.eq_ignore_ascii_case(browser))
+}
+
+#[cfg(any(windows, test))]
+fn window_overlaps_top_notch(
+    window: [i32; 4],
+    monitor: [i32; 4],
+    is_zoomed: bool,
+    notch_x_span: Option<(i32, i32)>,
+) -> bool {
+    let [wl, wt, wr, wb] = window;
+    let [ml, mt, mr, mb] = monitor;
+    let width = wr - wl;
+    let height = wb - wt;
+    if width < 200 || height < 120 {
+        return false;
+    }
+    if wr <= ml || wl >= mr || wb <= mt || wt >= mb {
+        return false;
+    }
+    if is_zoomed {
+        return true;
+    }
+    if wt > mt + 24 {
+        return false;
+    }
+    let (nl, nr) = notch_x_span.unwrap_or_else(|| {
+        let mw = mr - ml;
+        let margin = (mw * 3) / 10;
+        (ml + margin, mr - margin)
+    });
+    (wl < nr && wr > nl) || width >= (mr - ml) * 9 / 10
 }
 
 #[cfg(not(windows))]
@@ -177,7 +219,7 @@ mod native {
         Win32::{
             Foundation::{
                 CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
-                HANDLE, HWND, LPARAM, RECT, WPARAM,
+                HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
             },
             Graphics::{
                 Dwm::{
@@ -190,8 +232,9 @@ mod native {
                     DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
                 },
                 Gdi::{
-                    EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW,
-                    ENUM_CURRENT_SETTINGS, MONITORINFO, MONITOR_DEFAULTTONULL,
+                    EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow,
+                    DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+                    MONITOR_DEFAULTTONULL,
                 },
             },
             System::{
@@ -413,6 +456,10 @@ mod native {
     }
 
     pub fn is_foreground_maximized_browser() -> bool {
+        is_foreground_browser_at_notch(None)
+    }
+
+    pub fn is_foreground_browser_at_notch(notch_rect: Option<[i32; 4]>) -> bool {
         unsafe {
             let window = GetForegroundWindow();
             if window.is_invalid() {
@@ -423,28 +470,46 @@ mod native {
             if pid == 0 || pid == GetCurrentProcessId() {
                 return false;
             }
-            if !IsZoomed(window).as_bool() {
-                let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
-                let mut info = MONITORINFO {
-                    cbSize: size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                let mut rect = RECT::default();
-                if !GetMonitorInfoW(monitor, &mut info).as_bool()
-                    || (DwmGetWindowAttribute(
-                        window,
-                        DWMWA_EXTENDED_FRAME_BOUNDS,
-                        (&raw mut rect).cast(),
-                        size_of::<RECT>() as u32,
-                    )
-                    .is_err()
-                        && GetWindowRect(window, &mut rect).is_err())
-                    || rect.top > info.rcMonitor.top + 4
-                    || rect.right - rect.left
-                        < (info.rcMonitor.right - info.rcMonitor.left) * 9 / 10
-                {
-                    return false;
-                }
+            let mut rect = RECT::default();
+            if DwmGetWindowAttribute(
+                window,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut rect).cast(),
+                size_of::<RECT>() as u32,
+            )
+            .is_err()
+                && GetWindowRect(window, &mut rect).is_err()
+            {
+                return false;
+            }
+            let monitor = match notch_rect {
+                Some([nl, nt, nr, _]) => MonitorFromPoint(
+                    POINT {
+                        x: nl + (nr - nl) / 2,
+                        y: nt,
+                    },
+                    MONITOR_DEFAULTTONEAREST,
+                ),
+                None => MonitorFromWindow(window, MONITOR_DEFAULTTONULL),
+            };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return false;
+            }
+            let is_zoomed = IsZoomed(window).as_bool();
+            let win_box = [rect.left, rect.top, rect.right, rect.bottom];
+            let mon_box = [
+                info.rcMonitor.left,
+                info.rcMonitor.top,
+                info.rcMonitor.right,
+                info.rcMonitor.bottom,
+            ];
+            let notch_x_span = notch_rect.map(|[nl, _, nr, _]| (nl, nr));
+            if !window_overlaps_top_notch(win_box, mon_box, is_zoomed, notch_x_span) {
+                return false;
             }
             let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
                 return false;
@@ -732,5 +797,62 @@ mod tests {
         assert!(covers_monitor([-1928, -8, 8, 1088], monitor));
         assert!(!covers_monitor([-1920, 0, 0, 1040], monitor));
         assert!(!covers_monitor([0, 0, 1920, 1080], monitor));
+    }
+
+    #[test]
+    fn browser_notch_overlap_covers_maximized_and_top_snapped_split_windows() {
+        let monitor = [0, 0, 1920, 1080];
+        let notch_span = Some((860, 1060));
+        // Maximized browser on primary monitor
+        assert!(window_overlaps_top_notch(
+            [-8, -8, 1928, 1048],
+            monitor,
+            true,
+            notch_span
+        ));
+        // Left-half & right-half top-snapped browsers overlap the centered notch
+        assert!(window_overlaps_top_notch(
+            [0, 0, 960, 1040],
+            monitor,
+            false,
+            notch_span
+        ));
+        assert!(window_overlaps_top_notch(
+            [960, 0, 1920, 1040],
+            monitor,
+            false,
+            notch_span
+        ));
+        // Floating browser below top edge should not trigger notch passthrough
+        assert!(!window_overlaps_top_notch(
+            [200, 120, 1600, 960],
+            monitor,
+            false,
+            notch_span
+        ));
+        // Narrow browser pinned to top-left corner away from notch does not overlap
+        assert!(!window_overlaps_top_notch(
+            [0, 0, 620, 900],
+            monitor,
+            false,
+            notch_span
+        ));
+        // Maximized browser on secondary left monitor does not trigger primary monitor notch
+        assert!(!window_overlaps_top_notch(
+            [-1920, 0, 0, 1080],
+            monitor,
+            true,
+            notch_span
+        ));
+        for extra in [
+            "librewolf",
+            "chromium",
+            "thorium",
+            "quark",
+            "yandex",
+            "cent",
+        ] {
+            assert!(is_known_browser_exe(&format!("{extra}.exe")));
+        }
     }
 }

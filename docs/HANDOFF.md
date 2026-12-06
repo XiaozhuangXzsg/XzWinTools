@@ -4,7 +4,21 @@
 
 ---
 
-## 当前里程碑状态：v5.0.1 全软件人性化交互精修就绪（待确认推送）
+## 当前里程碑状态：v5.0.2 贴顶浏览器刘海穿透与滚轮唤出就绪（待确认推送）
+
+- **贴顶浏览器精准识别与多屏/分屏适配（[environment.rs](crates/xz-bridges/src/environment.rs)）**：新增 `window_overlaps_top_notch` 与 `is_foreground_browser_at_notch(notch_rect)`，覆盖最大化及左右半屏贴顶分屏浏览器（扩充至 20 款主流浏览器），多显示器精准按刘海所在显示器判定不误触发。
+- **待机微刘海全点击穿透 + 按需无锁 `WH_MOUSE_LL` 滚轮唤出（[window.rs](crates/xz-render/src/window.rs)）**：
+  - 仅在 `IslandStyle::Notch && state == Dormant && !peek_pinned && browser_smart_guard && browser_at_notch` 时强制 `WS_EX_TRANSPARENT` 穿透、禁用悬停误唤出与 `near_strip` 磁吸下探（手动固定窄条 `HoverPeek` 与胶囊模式保持原有直接点击）；
+  - 通过 RAII `BrowserWheelHook` 按需挂卸无锁 `WH_MOUSE_LL` 低级滚轮钩子：鼠标在顶部刘海热区向下滚轮时拦截消费（不滚底层网页）并 `PostMessageW(BROWSER_WHEEL_WAKE)` 唤醒 `Dormant -> HoverPeek`，随后继续向下滚展开 `ExpandedPanel`、向上滚逐级收回至 `Dormant` 自动恢复穿透（即使关闭 `wheel_resize_island` 也不死锁）。
+- **设置中心文案同步（[crates/xz-settings/src/window.rs](crates/xz-settings/src/window.rs)）**：更新「浏览器换标签页智能防误触」为点击穿透 + 滚轮唤出说明并精简旧驻留延时滑块（`DisplayConfig::browser_dwell_ms` 保持 TOML 向后兼容）。
+- **实测验证通过**：
+  - `cargo --offline fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 0 警告；`cargo test --workspace --offline`：**207 passed, 0 failed, 2 ignored**（`xz-bridges` 61+1、`xz-core` 64、`xz-plugins` 13、`xz-render` 65+1、`xz-settings` 4）；
+  - `.\scripts\build-release.ps1 -Offline`：`dist\XzIsland-Setup-v5.0.2-x64.exe`（`5,822,229 bytes`，SHA-256 `5c1c1ed7b0e6ad5dd544b92ff4971691a99c1339cf75562f0650fd606af7a312`）与 `dist\XzIsland-Portable-v5.0.2-x64.zip`（`5,515,982 bytes`，SHA-256 `bd69cb13f959769aacb03b73e10dec085c551e4016f85de7c4453ceec1b2c275`）；
+  - 打包成品 CLI 冒烟：`xz-island.exe --version` → `xz-island 5.0.2`，`--check-config` → 退出码 `0`。
+
+---
+
+## v5.0.1 里程碑归档（已合并）
 
 - **灵动岛右侧固定图标智能显隐（[renderer.rs](crates/xz-render/src/renderer.rs)）**：仅在 `IslandStyle::Notch && !peek_pinned` 时右侧才注册热区并显示固定图标；刘海已固定后或胶囊模式右侧彻底不显示图标也不占热区，不遮挡网速等最右模块（仍支持中键点击窄态或设置中心随时取消固定）。
 - **自研琉璃动态右键菜单彻底根治外部关闭、防首次误触与右键重开（[context_menu.rs](crates/xz-render/src/context_menu.rs)、[desktop_widgets.rs](crates/xz-render/src/desktop_widgets.rs)、[floating_widget/native.rs](crates/xz-render/src/floating_widget/native.rs)）**：

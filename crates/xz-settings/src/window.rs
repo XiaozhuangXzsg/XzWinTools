@@ -269,7 +269,6 @@ pub enum Message {
     ToggleClickThrough(bool),
     ToggleBrowserSmartGuard(bool),
     HoverTriggerWidthChanged(f32),
-    BrowserDwellChanged(u32),
     MaxTriggerSpeedChanged(f32),
 }
 
@@ -1909,10 +1908,6 @@ impl SettingsApp {
             }
             Message::HoverTriggerWidthChanged(v) => {
                 self.config.display.hover_trigger_width_ratio = (v * 100.0).round() / 100.0;
-                self.persist_and_broadcast();
-            }
-            Message::BrowserDwellChanged(v) => {
-                self.config.display.browser_dwell_ms = v;
                 self.persist_and_broadcast();
             }
             Message::MaxTriggerSpeedChanged(v) => {
@@ -4596,29 +4591,20 @@ impl SettingsApp {
                     self.toggle_item(
                         tokens,
                         "browser_smart_guard",
-                        "最大化浏览器位于前台时启用防误触（顶边中央驻留或单击唤出）",
-                        "开启后切换网页标签页不会轻易误唤出；直接左键单击微刘海仍可立即展开",
+                        "贴顶浏览器位于前台时待机刘海点击穿透，改用滚轮唤出",
+                        "点击或拖拽浏览器顶部标签页零遮挡直达；鼠标停在刘海区域向下滚轮可逐级唤出（已固定窄条不受影响）",
                         d.browser_smart_guard,
                         Message::ToggleBrowserSmartGuard,
-                    ),
-                    thin_slider_row(
-                        tokens,
-                        "悬停触发核心热区宽度（仅中央比例内触发）",
-                        format!("{:.0}%", d.hover_trigger_width_ratio * 100.0),
-                        0.25..=1.0,
-                        d.hover_trigger_width_ratio,
-                        0.05,
-                        Message::HoverTriggerWidthChanged,
                     ),
                     row![
                         thin_slider_row(
                             tokens,
-                            "最大化浏览器顶边驻留延时",
-                            format!("{} ms", d.browser_dwell_ms),
-                            150.0..=1000.0,
-                            d.browser_dwell_ms as f32,
-                            10.0,
-                            |v| Message::BrowserDwellChanged(v.round() as u32),
+                            "悬停触发核心热区宽度（仅中央比例内触发）",
+                            format!("{:.0}%", d.hover_trigger_width_ratio * 100.0),
+                            0.25..=1.0,
+                            d.hover_trigger_width_ratio,
+                            0.05,
+                            Message::HoverTriggerWidthChanged,
                         ),
                         thin_slider_row(
                             tokens,
