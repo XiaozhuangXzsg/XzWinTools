@@ -29,7 +29,12 @@ try {
         throw "cargo build --release -p xz-app 失败 (exit=$LASTEXITCODE)"
     }
 
-    $ExeSource = Join-Path $RepoRoot "target\release\xz-island.exe"
+    $TargetRoot = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        Join-Path $RepoRoot "target"
+    } else {
+        $env:CARGO_TARGET_DIR
+    }
+    $ExeSource = Join-Path $TargetRoot "release\xz-island.exe"
     if (-not (Test-Path $ExeSource)) {
         throw "未找到编译产物: $ExeSource"
     }

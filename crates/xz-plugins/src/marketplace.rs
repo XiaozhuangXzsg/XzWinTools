@@ -231,7 +231,12 @@ fn download_file(bases: &[&str], slug: &str, segments: &[&str]) -> Result<Vec<u8
     let path = encode_file_url(segments);
     let mut errors = Vec::new();
     for base in bases {
-        for bundle_prefix in ["", "plugins/"] {
+        let prefixes: &[&str] = if base.ends_with("/plugins/") {
+            &[""]
+        } else {
+            &["", "plugins/"]
+        };
+        for bundle_prefix in prefixes {
             let url = validate_public_https_url(&format!("{base}{bundle_prefix}{slug}/{path}"))?;
             match fetch_bytes(&url, MAX_FILE_BYTES) {
                 Ok(bytes) => return Ok(bytes),

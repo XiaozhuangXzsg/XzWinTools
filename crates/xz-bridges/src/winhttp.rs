@@ -77,6 +77,28 @@ pub(crate) fn get(
     )
 }
 
+fn is_trusted_marketplace_host(host: &str) -> bool {
+    matches!(
+        host.trim_end_matches('.').to_ascii_lowercase().as_str(),
+        "raw.githubusercontent.com" | "cdn.jsdelivr.net"
+    )
+}
+
+fn is_tun_fake_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        // Clash / Mihomo / Sing-box TUN Fake-IP pools commonly use 198.18.0.0/15.
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            a == 198 && matches!(b, 18 | 19)
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+fn is_allowed_resolved_ip(ip: std::net::IpAddr) -> bool {
+    xz_core::is_public_ip_address(ip) || is_tun_fake_ip(ip)
+}
+
 /// Bounded HTTPS download for marketplace sources. Redirects cannot bypass URL validation.
 pub fn get_public_https(url: &str, body_limit: usize) -> Result<Vec<u8>, String> {
     let validated = xz_core::validate_public_https_url(url)?;
@@ -87,13 +109,15 @@ pub fn get_public_https(url: &str, body_limit: usize) -> Result<Vec<u8>, String>
         Some((host, port)) => (host, port.parse().map_err(|_| "HTTPS 端口无效")?),
         None => (authority, 443),
     };
-    let mut addresses = (host, port)
-        .to_socket_addrs()
-        .map_err(|err| format!("无法解析市场主机 {host}：{err}"))?
-        .peekable();
-    if addresses.peek().is_none() || !addresses.all(|addr| xz_core::is_public_ip_address(addr.ip()))
-    {
-        return Err(format!("市场主机 {host} 未解析为公网地址"));
+    let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
+    if !is_trusted_marketplace_host(&host_lower) {
+        let mut addresses = (host, port)
+            .to_socket_addrs()
+            .map_err(|err| format!("无法解析市场主机 {host}：{err}"))?
+            .peekable();
+        if addresses.peek().is_none() || !addresses.all(|addr| is_allowed_resolved_ip(addr.ip())) {
+            return Err(format!("市场主机 {host} 未解析为公网地址"));
+        }
     }
     let path = path.split('#').next().unwrap_or_default();
     let path = if path.starts_with('/') {
@@ -310,5 +334,68 @@ fn get_target(
             }
             body.extend_from_slice(&buffer[..received as usize]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{get_public_https, is_allowed_resolved_ip, is_trusted_marketplace_host};
+
+    #[test]
+    fn recognizes_official_marketplace_hosts_case_insensitively() {
+        assert!(is_trusted_marketplace_host("raw.githubusercontent.com"));
+        assert!(is_trusted_marketplace_host("CDN.JSDELIVR.NET."));
+        assert!(!is_trusted_marketplace_host("github.com"));
+        assert!(!is_trusted_marketplace_host("127.0.0.1"));
+    }
+
+    #[test]
+    fn allows_tun_fake_ip_while_blocking_local_and_lan_addresses() {
+        for addr in ["198.18.0.139", "198.19.255.1", "140.82.114.4", "1.1.1.1"] {
+            assert!(
+                is_allowed_resolved_ip(addr.parse().unwrap()),
+                "expected {addr} to be allowed"
+            );
+        }
+        for blocked in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+        ] {
+            assert!(
+                !is_allowed_resolved_ip(blocked.parse().unwrap()),
+                "expected {blocked} to be blocked"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "hits live GitHub Raw and jsDelivr CDN over system network/proxy"]
+    fn live_downloads_official_marketplace_sources() {
+        for url in [
+            xz_core::GITHUB_MARKETPLACE_RAW_URL,
+            xz_core::GITHUB_MARKETPLACE_CDN_URL,
+        ] {
+            let bytes =
+                get_public_https(url, 256 * 1024).unwrap_or_else(|err| panic!("{url}: {err}"));
+            let text = std::str::from_utf8(&bytes).expect("marketplace registry must be utf-8");
+            assert!(
+                text.contains("com.xzisland.temp_dns_cleaner"),
+                "unexpected body from {url}"
+            );
+        }
+        let manifest_url = format!(
+            "{}plugins/temp-dns-cleaner/manifest.toml",
+            xz_core::GITHUB_MARKETPLACE_RAW_BASE
+        );
+        let manifest_bytes = get_public_https(&manifest_url, 256 * 1024)
+            .unwrap_or_else(|err| panic!("{manifest_url}: {err}"));
+        let manifest_text = std::str::from_utf8(&manifest_bytes).expect("manifest must be utf-8");
+        assert!(manifest_text.contains("com.xzisland.temp_dns_cleaner"));
     }
 }
