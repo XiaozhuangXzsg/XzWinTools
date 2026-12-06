@@ -12,7 +12,10 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-            Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent,
+                TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -97,11 +100,26 @@ struct LayoutRow {
     enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MenuOutcome {
+    Selected(usize),
+    Dismissed,
+    ReopenAt(POINT),
+}
+
 #[derive(Clone, Copy, Debug)]
 enum MenuEvent {
     Move(POINT),
     Leave,
-    Click(POINT),
+    Down {
+        pt: POINT,
+        right: bool,
+        middle: bool,
+    },
+    Up {
+        pt: POINT,
+        right: bool,
+    },
     Close,
 }
 
@@ -150,12 +168,92 @@ unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             MENU_EVENTS.with_borrow_mut(|q| q.push(MenuEvent::Leave));
             LRESULT(0)
         }
-        WM_LBUTTONUP | WM_RBUTTONUP => {
-            MENU_EVENTS.with_borrow_mut(|q| q.push(MenuEvent::Click(pt())));
+        WM_LBUTTONDOWN => {
+            MENU_EVENTS.with_borrow_mut(|q| {
+                q.push(MenuEvent::Down {
+                    pt: pt(),
+                    right: false,
+                    middle: false,
+                })
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            MENU_EVENTS.with_borrow_mut(|q| {
+                q.push(MenuEvent::Down {
+                    pt: pt(),
+                    right: true,
+                    middle: false,
+                })
+            });
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            MENU_EVENTS.with_borrow_mut(|q| {
+                q.push(MenuEvent::Down {
+                    pt: pt(),
+                    right: false,
+                    middle: true,
+                })
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            MENU_EVENTS.with_borrow_mut(|q| {
+                q.push(MenuEvent::Up {
+                    pt: pt(),
+                    right: false,
+                })
+            });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            MENU_EVENTS.with_borrow_mut(|q| {
+                q.push(MenuEvent::Up {
+                    pt: pt(),
+                    right: true,
+                })
+            });
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
+}
+
+fn rect_contains(rect: RECT, pt: POINT) -> bool {
+    pt.x >= rect.left && pt.x < rect.right && pt.y >= rect.top && pt.y < rect.bottom
+}
+
+fn classify_outside_press(
+    pt: POINT,
+    menu_rect: RECT,
+    owner_rect: Option<RECT>,
+    right_button: bool,
+    owner_hit: bool,
+) -> Option<MenuOutcome> {
+    if rect_contains(menu_rect, pt) {
+        return None;
+    }
+    if right_button && owner_hit && owner_rect.is_some_and(|r| rect_contains(r, pt)) {
+        Some(MenuOutcome::ReopenAt(pt))
+    } else {
+        Some(MenuOutcome::Dismissed)
+    }
+}
+
+fn key_pressed(vk: u16) -> bool {
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+}
+
+fn point_hits_owner(owner: HWND, screen_pt: POINT) -> (Option<RECT>, bool) {
+    let mut owner_rect = RECT::default();
+    let has_rect = unsafe { GetWindowRect(owner, &mut owner_rect) }.is_ok();
+    if !has_rect {
+        return (None, false);
+    }
+    let under = unsafe { WindowFromPoint(screen_pt) };
+    let owner_hit = under == owner || unsafe { GetAncestor(under, GA_ROOT) } == owner;
+    (Some(owner_rect), owner_hit)
 }
 
 fn measure_menu(items: &[MenuItem]) -> (f32, f32, Vec<LayoutRow>) {
@@ -244,6 +342,9 @@ fn work_area_for(pt: POINT) -> (RECT, u32) {
 
 /// Displays a silky Liuli frosted-glass popup menu with Q-bounce open scaling, smooth mercury
 /// hover highlight tracking, and real-time cubic-blurred backdrop (zero Win32 HMENU).
+/// Clicking anywhere outside dismisses immediately without firing underlying owner buttons;
+/// right-clicking another spot on `owner` returns `MenuOutcome::ReopenAt(pt)` so callers can
+/// seamlessly open a fresh menu for the newly targeted item.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show_liuli_context_menu(
     owner: HWND,
@@ -253,9 +354,9 @@ pub(crate) fn show_liuli_context_menu(
     pure_black: bool,
     app_cfg: &AppConfig,
     palette: &WallpaperPalette,
-) -> Result<Option<usize>> {
+) -> Result<MenuOutcome> {
     if items.is_empty() {
-        return Ok(None);
+        return Ok(MenuOutcome::Dismissed);
     }
     static READY: OnceLock<Result<()>> = OnceLock::new();
     let instance = HINSTANCE(unsafe { GetModuleHandleW(None) }?.0);
@@ -303,7 +404,12 @@ pub(crate) fn show_liuli_context_menu(
     struct MenuGuard(HWND);
     impl Drop for MenuGuard {
         fn drop(&mut self) {
-            let _ = unsafe { DestroyWindow(self.0) };
+            unsafe {
+                if GetCapture() == self.0 {
+                    let _ = ReleaseCapture();
+                }
+                let _ = DestroyWindow(self.0);
+            }
             MENU_EVENTS.with_borrow_mut(Vec::clear);
         }
     }
@@ -514,7 +620,19 @@ pub(crate) fn show_liuli_context_menu(
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetCapture(hwnd);
     }
+
+    let menu_screen_rect = RECT {
+        left: pos.x,
+        top: pos.y,
+        right: pos.x + phys_w,
+        bottom: pos.y + phys_h,
+    };
+    let mut prev_l = key_pressed(VK_LBUTTON.0);
+    let mut prev_r = key_pressed(VK_RBUTTON.0);
+    let mut prev_m = key_pressed(VK_MBUTTON.0);
+    let mut pressed_in_menu = false;
 
     let timer = Timer::new();
     let mut dirty = true;
@@ -523,7 +641,7 @@ pub(crate) fn show_liuli_context_menu(
         let mut msg = MSG::default();
         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
             if msg.message == WM_QUIT {
-                return Ok(None);
+                return Ok(MenuOutcome::Dismissed);
             }
             unsafe {
                 let _ = TranslateMessage(&msg);
@@ -535,9 +653,9 @@ pub(crate) fn show_liuli_context_menu(
         for ev in events {
             match ev {
                 MenuEvent::Close => {
-                    // Ignore spurious focus loss within the first 50ms of spawning.
-                    if opened_at.elapsed() >= Duration::from_millis(50) {
-                        return Ok(None);
+                    // Ignore spurious focus loss within the first 60ms of spawning.
+                    if opened_at.elapsed() >= Duration::from_millis(60) {
+                        return Ok(MenuOutcome::Dismissed);
                     }
                 }
                 MenuEvent::Leave => {
@@ -548,10 +666,12 @@ pub(crate) fn show_liuli_context_menu(
                 MenuEvent::Move(pt) => {
                     let lx = pt.x as f32 / sc - card_origin.0;
                     let ly = pt.y as f32 / sc - card_origin.1;
-                    let hit = rows
-                        .iter()
-                        .find(|r| r.action_id.is_some() && r.enabled && r.rect.contains(lx, ly));
-                    if let Some(row) = hit {
+                    let inside_card = lx >= 0.0 && lx <= w_dp && ly >= 0.0 && ly <= h_dp;
+                    let hit = inside_card.then(|| {
+                        rows.iter()
+                            .find(|r| r.action_id.is_some() && r.enabled && r.rect.contains(lx, ly))
+                    });
+                    if let Some(Some(row)) = hit {
                         if hovered_row.is_none() {
                             hover_y.value = row.rect.top;
                             hover_y.velocity = 0.0;
@@ -565,16 +685,66 @@ pub(crate) fn show_liuli_context_menu(
                     }
                     dirty = true;
                 }
-                MenuEvent::Click(pt) => {
+                MenuEvent::Down { pt, right, middle } => {
+                    let mut screen_pt = pt;
+                    let _ = unsafe { ClientToScreen(hwnd, &mut screen_pt) };
+                    let (owner_rect, owner_hit) = point_hits_owner(owner, screen_pt);
+                    if let Some(outcome) = classify_outside_press(
+                        screen_pt,
+                        menu_screen_rect,
+                        owner_rect,
+                        right && !middle,
+                        owner_hit,
+                    ) {
+                        return Ok(outcome);
+                    }
+                    pressed_in_menu = true;
+                }
+                MenuEvent::Up { pt, right } => {
                     let lx = pt.x as f32 / sc - card_origin.0;
                     let ly = pt.y as f32 / sc - card_origin.1;
-                    if let Some(row) = rows
-                        .iter()
-                        .find(|r| r.action_id.is_some() && r.enabled && r.rect.contains(lx, ly))
-                    {
-                        return Ok(row.action_id);
+                    let inside_card = lx >= 0.0 && lx <= w_dp && ly >= 0.0 && ly <= h_dp;
+                    if inside_card {
+                        if let Some(row) = rows
+                            .iter()
+                            .find(|r| r.action_id.is_some() && r.enabled && r.rect.contains(lx, ly))
+                        {
+                            if let Some(id) = row.action_id {
+                                return Ok(MenuOutcome::Selected(id));
+                            }
+                        }
+                    } else if pressed_in_menu && !right {
+                        return Ok(MenuOutcome::Dismissed);
                     }
-                    return Ok(None);
+                    pressed_in_menu = false;
+                }
+            }
+        }
+
+        // Cross-process global mouse edge guard: guarantees clicking the desktop, taskbar, or any
+        // other app dismisses the menu immediately even when Windows denies SetForegroundWindow
+        // to our background desktop-layer widget process.
+        let l_now = key_pressed(VK_LBUTTON.0);
+        let r_now = key_pressed(VK_RBUTTON.0);
+        let m_now = key_pressed(VK_MBUTTON.0);
+        let l_edge = l_now && !prev_l;
+        let r_edge = r_now && !prev_r;
+        let m_edge = m_now && !prev_m;
+        prev_l = l_now;
+        prev_r = r_now;
+        prev_m = m_now;
+        if (l_edge || r_edge || m_edge) && opened_at.elapsed() >= Duration::from_millis(25) {
+            let mut screen_pt = POINT::default();
+            if unsafe { GetCursorPos(&mut screen_pt) }.is_ok() {
+                let (owner_rect, owner_hit) = point_hits_owner(owner, screen_pt);
+                if let Some(outcome) = classify_outside_press(
+                    screen_pt,
+                    menu_screen_rect,
+                    owner_rect,
+                    r_edge && !l_edge && !m_edge,
+                    owner_hit,
+                ) {
+                    return Ok(outcome);
                 }
             }
         }
@@ -638,7 +808,7 @@ pub(crate) fn show_liuli_context_menu(
         let wait_ms = if open_spring.is_moving() || hover_y.is_moving() || hover_alpha.is_moving() {
             8
         } else {
-            60
+            16
         };
         timer.wait(Duration::from_millis(wait_ms), false)?;
     }
@@ -684,5 +854,41 @@ mod tests {
             open.step_tuned(0.008, 440.0, 0.72);
         }
         assert!(!open.is_moving());
+    }
+
+    #[test]
+    fn outside_press_dismisses_on_left_and_reopens_only_on_owner_right_click() {
+        let menu = RECT {
+            left: 200,
+            top: 200,
+            right: 420,
+            bottom: 460,
+        };
+        let owner = RECT {
+            left: 100,
+            top: 100,
+            right: 520,
+            bottom: 520,
+        };
+        assert_eq!(
+            classify_outside_press(POINT { x: 260, y: 260 }, menu, Some(owner), false, true),
+            None
+        );
+        assert_eq!(
+            classify_outside_press(POINT { x: 140, y: 140 }, menu, Some(owner), false, true),
+            Some(MenuOutcome::Dismissed)
+        );
+        assert_eq!(
+            classify_outside_press(POINT { x: 140, y: 140 }, menu, Some(owner), true, true),
+            Some(MenuOutcome::ReopenAt(POINT { x: 140, y: 140 }))
+        );
+        assert_eq!(
+            classify_outside_press(POINT { x: 140, y: 140 }, menu, Some(owner), true, false),
+            Some(MenuOutcome::Dismissed)
+        );
+        assert_eq!(
+            classify_outside_press(POINT { x: 20, y: 20 }, menu, Some(owner), true, false),
+            Some(MenuOutcome::Dismissed)
+        );
     }
 }

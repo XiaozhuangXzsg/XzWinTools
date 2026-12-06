@@ -1,7 +1,7 @@
 use super::WIDGET_TITLE_PREFIX;
 use crate::{
     backdrop::{exclude_from_capture, BackdropWorker, ScreenRect},
-    context_menu::{show_liuli_context_menu, MenuItem},
+    context_menu::{show_liuli_context_menu, MenuItem, MenuOutcome},
     dcomp::Graphics,
     geometry::Rect,
     liuli::resolve_liuli_surface,
@@ -146,7 +146,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DPICHANGED => Event::Dpi(wp.0 as u16 as u32, unsafe { *(lp.0 as *const RECT) }),
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => Event::DisplaysChanged,
         WORK_READY => Event::Ready,
-        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => Event::Close,
+        // Never close desktop widgets accidentally on Esc; closing is explicit via context menu.
+        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => return LRESULT(0),
         WM_CLOSE => Event::Close,
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     };
@@ -1033,29 +1034,41 @@ impl Widget {
         self.hover.target = 0.;
         self.resize_cursor(false);
         self.dirty = true;
-        let selected = show_liuli_context_menu(
-            hwnd,
-            cursor,
-            &items,
-            light,
-            pure_black,
-            &self.app_cfg,
-            &self.wallpaper_palette,
-        )?;
-        let Some(selected_id) = selected else {
-            return Ok(true);
-        };
-        let mut action_iter = actions.into_iter();
-        for item in &items {
-            if let MenuItem::Action { id, .. } = item {
-                if let Some(action) = action_iter.next() {
-                    if *id == selected_id {
-                        return self.invoke(action);
+        let mut screen_pt = cursor;
+        loop {
+            let outcome = show_liuli_context_menu(
+                hwnd,
+                screen_pt,
+                &items,
+                light,
+                pure_black,
+                &self.app_cfg,
+                &self.wallpaper_palette,
+            )?;
+            EVENTS.with_borrow_mut(Vec::clear);
+            self.pressed = None;
+            self.drag = None;
+            match outcome {
+                MenuOutcome::ReopenAt(next_pt) => {
+                    screen_pt = next_pt;
+                    continue;
+                }
+                MenuOutcome::Dismissed => return Ok(true),
+                MenuOutcome::Selected(selected_id) => {
+                    let mut action_iter = actions.into_iter();
+                    for item in &items {
+                        if let MenuItem::Action { id, .. } = item {
+                            if let Some(action) = action_iter.next() {
+                                if *id == selected_id {
+                                    return self.invoke(action);
+                                }
+                            }
+                        }
                     }
+                    return Ok(true);
                 }
             }
         }
-        Ok(true)
     }
 
     fn event(&mut self, event: Event) -> Result<bool> {

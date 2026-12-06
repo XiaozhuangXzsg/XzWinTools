@@ -1,7 +1,7 @@
 # XzIsland Native（`XzWinTools`）— T3 Code 接手交接单 (`HANDOFF.md`)
 
 > **适用对象**：T3 Code / Codex 接任工程师 & Agent  
-> **当前代码基线**：**`v5.0.0` 全量构建与交互桌面实机验收就绪**（本地 `feat/ui` / `main` / `feat/core` 同步就绪；待用户确认后推送 `origin/main` 与 `v5.0.0` Release）  
+> **当前代码基线**：**`v5.0.1` 全量构建与交互桌面实机验收就绪**（本地 `feat/ui` / `main` / `feat/core` 同步就绪；待用户确认后推送 `origin/main` 与 `v5.0.1` Release）  
 > **协同与设计前置文档**：[AGENTS.md](AGENTS.md) · [docs/SPEC.md](docs/SPEC.md) · [docs/DESIGN.md](docs/DESIGN.md) · [docs/AI_ONBOARDING.md](docs/AI_ONBOARDING.md) · [docs/HANDOFF.md](docs/HANDOFF.md)（历史迭代流水）
 
 ---
@@ -15,7 +15,8 @@
    - **全仓清零 Windows 原生菜单**：自研 `LiuliContextMenu`（DirectComposition 3-pass 高清模糊 + `open_spring` Q 弹缩放滑入 + `hover_y` 水银跟手高亮胶囊）全面接管所有悬浮窗右键，并升级托盘弹窗 Q 弹展开动效（全仓 `TrackPopupMenu`/`CreatePopupMenu` 0 命中）；
    - **真实 WASAPI Loopback 实时 6 频段频谱律动**：淘汰硬编码 `sin()` 循环动画，纯 Rust WASAPI Loopback + 6 频段对数 Goertzel 频谱 + AGC 包络实时驱动灵动岛律动条，暂停/静音自动释放采集流保持 0 CPU；
    - **MIT 净室高度还原 DeskBox 文件收纳箱**：后台异步 `SHGetFileInfoW`/`IImageList`（48×48 超清系统图标）+ WIC 64×64 图片缩略图 + GPU 缓存池、网格/列表视图切换、子目录双击下钻与 `←` 面包屑返回、名称/时间/类型排序，以及贴屏幕边缘自动收起为 12dp 晶透琉璃胶囊。
-2. 离线全量门禁（**202 passed, 0 failed, 2 ignored**）、离线发版打包（`XzIsland-Setup-v5.0.0-x64.exe` / `XzIsland-Portable-v5.0.0-x64.zip`）与隔离实机 Z-Order / `LiuliContextMenu` 验收已通过；待用户确认后推送 `main` 与 `v5.0.0` Tag / Release；
+2. 并在 **v5.0.1** 完成全软件人性化交互精修：刘海已固定/胶囊模式彻底隐藏右侧固定图标；自研 `LiuliContextMenu` 引入 `SetCapture` + 全局鼠标按键边沿检测 + `MenuOutcome::ReopenAt`，实现点击任意外部/桌面瞬间关闭、首次左键悬浮窗按钮仅关闭不误触、右键新部位自动关旧开新；禁用桌面悬浮窗 `Esc` 误关、`Event::Up` 严格按下配对防误触、文件盒右键自动高亮 + 悬停完整提示 + `Backspace`/侧键返回上级，以及托盘弹窗与灵动岛大面板外部左右键点击干脆收起；
+3. 离线全量门禁（**204 passed, 0 failed, 2 ignored**）、离线发版打包（`XzIsland-Setup-v5.0.1-x64.exe` / `XzIsland-Portable-v5.0.1-x64.zip`）与隔离实机 `Esc` / 外部点击关闭菜单验收已通过；待用户确认后推送 `main` 与 `v5.0.1` Tag / Release；
 3. 后续继续推进 `TomlCard` 定时 HTTPS 轮询、`McpBridge` 外部代理执行与 `Wasm` 沙箱接入。
 
 ### 1.2 尚未完成的具体清单（按优先级 P0–P3）

@@ -11,7 +11,10 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
-            Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+                VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -203,6 +206,7 @@ impl Drop for PopupWindow {
 pub(crate) struct Popup {
     graphics: Graphics,
     _window: PopupWindow,
+    hwnd: HWND,
     acrylic: bool,
     scale: f32,
     size: (f32, f32),
@@ -213,6 +217,8 @@ pub(crate) struct Popup {
     visible: bool,
     open_spring: SpringChannel,
     last_step: Instant,
+    opened_at: Instant,
+    prev_mouse: (bool, bool, bool),
 }
 
 impl Popup {
@@ -318,6 +324,7 @@ impl Popup {
                     "",
                 )?,
                 _window: window,
+                hwnd,
                 acrylic,
                 scale,
                 size: (width as f32 / scale, height as f32 / scale),
@@ -328,6 +335,12 @@ impl Popup {
                 visible: config.general.island_visible,
                 open_spring,
                 last_step: Instant::now(),
+                opened_at: Instant::now(),
+                prev_mouse: (
+                    GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0,
+                    GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0,
+                    GetAsyncKeyState(i32::from(VK_MBUTTON.0)) < 0,
+                ),
             };
             popup.draw()?;
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
@@ -346,6 +359,26 @@ impl Popup {
         let command = input.click.and_then(at);
         if input.close || command.is_some() {
             return Ok((true, command));
+        }
+        // Global outside-click dismiss guard so tray popup closes crisply even if focus wasn't granted.
+        let l = unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) < 0 };
+        let r = unsafe { GetAsyncKeyState(i32::from(VK_RBUTTON.0)) < 0 };
+        let m = unsafe { GetAsyncKeyState(i32::from(VK_MBUTTON.0)) < 0 };
+        let edge =
+            (l && !self.prev_mouse.0) || (r && !self.prev_mouse.1) || (m && !self.prev_mouse.2);
+        self.prev_mouse = (l, r, m);
+        if edge && self.opened_at.elapsed() >= std::time::Duration::from_millis(40) {
+            let mut cur = POINT::default();
+            let mut rect = RECT::default();
+            if unsafe {
+                GetCursorPos(&mut cur).is_ok() && GetWindowRect(self.hwnd, &mut rect).is_ok()
+            } && (cur.x < rect.left
+                || cur.x >= rect.right
+                || cur.y < rect.top
+                || cur.y >= rect.bottom)
+            {
+                return Ok((true, None));
+            }
         }
         let mut redraw = false;
         if self.open_spring.is_moving() {

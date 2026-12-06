@@ -2840,7 +2840,7 @@ impl SettingsApp {
             heading(
                 tokens,
                 "个性化与外观",
-                "v5.0.0 纯净丝滑琉璃、WASAPI 实时频谱律动、DeskBox 真实图标文件盒与插件三类路由"
+                "v5.0.1 丝滑琉璃右键零误触、智能显隐固定图标与全软件人性化交互精修"
             ),
             style_controls,
             preview_card,

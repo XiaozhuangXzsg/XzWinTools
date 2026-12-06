@@ -828,40 +828,38 @@ impl Canvas<'_> {
 
     fn peek(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) {
         let pin_hit = Rect::xywh(self.width - 30., 6., 24., 30.);
-        self.hits.push(Hit {
-            rect: pin_hit,
-            action: Action::TogglePeekPin,
-        });
-        let show_pin = self
-            .frame
-            .pointer
-            .is_some_and(|(px, _)| px >= self.width - 54.);
+        // Only show the right-edge pin icon for an unpinned Notch island. Once pinned (or in
+        // always-visible Capsule mode), hide it completely so far-right modules are never occluded.
+        let can_show_pin = s.config.personalization.island_style == xz_core::IslandStyle::Notch
+            && !self.frame.peek_pinned;
+        if can_show_pin {
+            self.hits.push(Hit {
+                rect: pin_hit,
+                action: Action::TogglePeekPin,
+            });
+        }
+        let show_pin = can_show_pin
+            && self
+                .frame
+                .pointer
+                .is_some_and(|(px, _)| px >= self.width - 54.);
         if show_pin {
             let hovered = self
                 .frame
                 .pointer
                 .is_some_and(|(px, py)| pin_hit.contains(px, py));
-            if hovered || self.frame.peek_pinned {
+            if hovered {
                 self.g.rounded(
                     Rect::xywh(self.width - 28., 11., 20., 20.),
                     6.,
                     D2D1_COLOR_F {
-                        a: if self.frame.peek_pinned { 0.14 } else { 0.075 },
+                        a: 0.075,
                         ..self.p.ink
                     },
                 );
             }
-            self.g.symbol(
-                Icon::Pin,
-                self.width - 18.,
-                21.,
-                0.68,
-                if self.frame.peek_pinned {
-                    self.p.ink
-                } else {
-                    self.p.secondary
-                },
-            );
+            self.g
+                .symbol(Icon::Pin, self.width - 18., 21., 0.68, self.p.secondary);
         }
         if self.frame.peek_pinned {
             self.g.rounded(
@@ -4677,5 +4675,16 @@ mod tests {
             mk("both.hybrid", xz_core::PluginCategory::Hybrid),
         ];
         assert_eq!(pages(&s, &cards), 2);
+    }
+
+    #[test]
+    fn peek_pin_icon_only_shows_for_unpinned_notch() {
+        let should_show = |style: xz_core::IslandStyle, peek_pinned: bool| {
+            style == xz_core::IslandStyle::Notch && !peek_pinned
+        };
+        assert!(should_show(xz_core::IslandStyle::Notch, false));
+        assert!(!should_show(xz_core::IslandStyle::Notch, true));
+        assert!(!should_show(xz_core::IslandStyle::Capsule, false));
+        assert!(!should_show(xz_core::IslandStyle::Capsule, true));
     }
 }

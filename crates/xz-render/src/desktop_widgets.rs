@@ -16,7 +16,7 @@ use windows::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
                 GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
-                TRACKMOUSEEVENT, VK_ESCAPE,
+                TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE,
             },
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::*,
@@ -43,7 +43,7 @@ use xz_core::{
 
 use crate::{
     backdrop::{exclude_from_capture, BackdropWorker, ScreenRect},
-    context_menu::{show_liuli_context_menu, MenuItem},
+    context_menu::{show_liuli_context_menu, MenuItem, MenuOutcome},
     dcomp::{color, Font, Graphics, Icon},
     floating_widget::WIDGET_TITLE_PREFIX,
     geometry::Rect,
@@ -165,6 +165,8 @@ enum Event {
     RightUp(POINT),
     Scroll(i16),
     DropFiles(Vec<PathBuf>),
+    Escape,
+    NavigateBack,
     Tick,
     Paint,
     Close,
@@ -231,8 +233,10 @@ unsafe extern "system" fn dw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             unsafe { DragFinish(hdrop) };
             Event::DropFiles(paths)
         }
+        WM_XBUTTONUP if ((wp.0 >> 16) as u16) == 1 => Event::NavigateBack,
         WM_TIMER if wp.0 == TIMER_TICK => Event::Tick,
-        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => Event::Close,
+        WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => Event::Escape,
+        WM_KEYDOWN if wp.0 == VK_BACK.0 as usize => Event::NavigateBack,
         WM_CLOSE => Event::Close,
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     };
@@ -1175,9 +1179,13 @@ impl DesktopWidgetState {
                         let _ = ReleaseCapture();
                     }
                 }
-                let drag = self.drag.take();
-                if drag.as_ref().is_some_and(|d| d.moved) {
-                    if !drag.as_ref().is_some_and(|d| d.resizing) {
+                // Strictly require a paired local Down before firing clicks so dismissing a
+                // context menu or dragging in from outside can never accidentally click a button.
+                let Some(drag) = self.drag.take() else {
+                    return Ok(true);
+                };
+                if drag.moved {
+                    if !drag.resizing {
                         let (work, _) = work_area_for(self.pos);
                         let (w_dp, h_dp) = self.visible_dp();
                         let sc = self.scale();
@@ -1204,6 +1212,22 @@ impl DesktopWidgetState {
                     self.handle_click(local)?;
                 }
             }
+            Event::Escape => {
+                if self.selected_file.is_some() {
+                    self.selected_file = None;
+                } else if self.kind == BuiltinWidgetKind::FileBox
+                    && self.folder_path != self.root_folder_path
+                {
+                    self.navigate_parent_dir();
+                }
+            }
+            Event::NavigateBack => {
+                if self.kind == BuiltinWidgetKind::FileBox
+                    && self.folder_path != self.root_folder_path
+                {
+                    self.navigate_parent_dir();
+                }
+            }
             Event::Double(pt) => {
                 let sc = self.scale();
                 let local = (pt.x as f32 / sc, pt.y as f32 / sc);
@@ -1227,13 +1251,11 @@ impl DesktopWidgetState {
                 }
             }
             Event::RightUp(pt) => {
-                let sc = self.scale();
-                let local = (pt.x as f32 / sc, pt.y as f32 / sc);
-                let file_idx = match self.hit_at(local) {
-                    Some(HitAction::FileSelect(i)) => Some(i),
-                    _ => None,
-                };
-                if !self.show_context_menu(file_idx)? {
+                let mut screen_pt = pt;
+                if !unsafe { ClientToScreen(self.hwnd, &mut screen_pt) }.as_bool() {
+                    let _ = unsafe { GetCursorPos(&mut screen_pt) };
+                }
+                if !self.show_context_menu_at(screen_pt)? {
                     return Ok(false);
                 }
             }
@@ -1277,18 +1299,7 @@ impl DesktopWidgetState {
                 self.persist();
             }
             HitAction::FileBack => {
-                if self.folder_path != self.root_folder_path {
-                    if let Some(parent) = self.folder_path.parent() {
-                        if parent.starts_with(&self.root_folder_path) {
-                            self.folder_path = parent.to_path_buf();
-                        } else {
-                            self.folder_path = self.root_folder_path.clone();
-                        }
-                        self.selected_file = None;
-                        self.scroll = 0.0;
-                        self.refresh_data();
-                    }
-                }
+                self.navigate_parent_dir();
             }
             HitAction::FileToggleView => {
                 self.config.file_view_mode = match self.config.file_view_mode {
@@ -1382,234 +1393,277 @@ impl DesktopWidgetState {
         Ok(())
     }
 
-    fn show_context_menu(&mut self, file_idx: Option<usize>) -> Result<bool> {
-        let mut items = Vec::new();
-        if let Some(idx) = file_idx {
-            if let Some(entry) = self.folder_entries.get(idx) {
-                items.push(MenuItem::section(if entry.is_dir {
-                    "文件夹操作"
+    fn navigate_parent_dir(&mut self) {
+        if self.folder_path != self.root_folder_path {
+            if let Some(parent) = self.folder_path.parent() {
+                if parent.starts_with(&self.root_folder_path) {
+                    self.folder_path = parent.to_path_buf();
                 } else {
-                    "文件操作"
-                }));
-                items.push(MenuItem::action(
-                    101,
-                    if entry.is_dir {
-                        format!("进入「{}」", entry.name)
+                    self.folder_path = self.root_folder_path.clone();
+                }
+                self.selected_file = None;
+                self.scroll = 0.0;
+                self.refresh_data();
+            }
+        }
+    }
+
+    fn show_context_menu_at(&mut self, initial_screen_pt: POINT) -> Result<bool> {
+        let mut screen_pt = initial_screen_pt;
+        loop {
+            self.leave_since = None;
+            let mut client_pt = screen_pt;
+            let file_idx = if unsafe { ScreenToClient(self.hwnd, &mut client_pt) }.as_bool() {
+                let sc = self.scale();
+                let local = (client_pt.x as f32 / sc, client_pt.y as f32 / sc);
+                match self.hit_at(local) {
+                    Some(HitAction::FileSelect(i)) => Some(i),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if self.kind == BuiltinWidgetKind::FileBox && file_idx != self.selected_file {
+                self.selected_file = file_idx;
+                let _ = self.draw();
+            }
+
+            let mut items = Vec::new();
+            if let Some(idx) = file_idx {
+                if let Some(entry) = self.folder_entries.get(idx) {
+                    items.push(MenuItem::section(if entry.is_dir {
+                        "文件夹操作"
                     } else {
-                        format!("打开「{}」", entry.name)
+                        "文件操作"
+                    }));
+                    items.push(MenuItem::action(
+                        101,
+                        if entry.is_dir {
+                            format!("进入「{}」", entry.name)
+                        } else {
+                            format!("打开「{}」", entry.name)
+                        },
+                        false,
+                    ));
+                    items.push(MenuItem::action(102, "在资源管理器中显示", false));
+                    items.push(MenuItem::action(103, "复制完整路径", false));
+                    items.push(MenuItem::danger(104, "移至回收站"));
+                    items.push(MenuItem::Separator);
+                }
+            }
+            if self.kind == BuiltinWidgetKind::FileBox {
+                items.push(MenuItem::section("DeskBox 文件视图"));
+                items.push(MenuItem::action(
+                    40,
+                    match self.config.file_view_mode {
+                        FileViewMode::Grid => "切换为列表视图",
+                        FileViewMode::List => "切换为图标网格",
                     },
                     false,
                 ));
-                items.push(MenuItem::action(102, "在资源管理器中显示", false));
-                items.push(MenuItem::action(103, "复制完整路径", false));
-                items.push(MenuItem::danger(104, "移至回收站"));
+                items.push(MenuItem::action(
+                    41,
+                    "排序 · 按名称",
+                    self.config.file_sort_mode == FileSortMode::Name,
+                ));
+                items.push(MenuItem::action(
+                    42,
+                    "排序 · 按修改时间",
+                    self.config.file_sort_mode == FileSortMode::Modified,
+                ));
+                items.push(MenuItem::action(
+                    43,
+                    "排序 · 按文件类型",
+                    self.config.file_sort_mode == FileSortMode::Kind,
+                ));
+                items.push(MenuItem::action(33, "打开当前文件夹", false));
                 items.push(MenuItem::Separator);
             }
-        }
-        if self.kind == BuiltinWidgetKind::FileBox {
-            items.push(MenuItem::section("DeskBox 文件视图"));
-            items.push(MenuItem::action(
-                40,
-                match self.config.file_view_mode {
-                    FileViewMode::Grid => "切换为列表视图",
-                    FileViewMode::List => "切换为图标网格",
-                },
-                false,
-            ));
-            items.push(MenuItem::action(
-                41,
-                "排序 · 按名称",
-                self.config.file_sort_mode == FileSortMode::Name,
-            ));
-            items.push(MenuItem::action(
-                42,
-                "排序 · 按修改时间",
-                self.config.file_sort_mode == FileSortMode::Modified,
-            ));
-            items.push(MenuItem::action(
-                43,
-                "排序 · 按文件类型",
-                self.config.file_sort_mode == FileSortMode::Kind,
-            ));
-            items.push(MenuItem::action(33, "打开当前文件夹", false));
+            items.push(MenuItem::section("琉璃主题"));
+            for (i, theme) in WidgetTheme::ALL.into_iter().enumerate() {
+                items.push(MenuItem::action(
+                    10 + i,
+                    theme.label(),
+                    self.config.theme == theme,
+                ));
+            }
             items.push(MenuItem::Separator);
-        }
-        items.push(MenuItem::section("琉璃主题"));
-        for (i, theme) in WidgetTheme::ALL.into_iter().enumerate() {
+            if self.kind == BuiltinWidgetKind::DesktopLyrics {
+                items.push(MenuItem::action(
+                    30,
+                    "窗口置顶（取消则驻留桌面层）",
+                    self.config.always_on_top,
+                ));
+            } else {
+                items.push(MenuItem::action(
+                    36,
+                    "贴屏幕边缘自动收起胶囊",
+                    self.config.auto_dock_edge,
+                ));
+            }
             items.push(MenuItem::action(
-                10 + i,
-                theme.label(),
-                self.config.theme == theme,
+                31,
+                "16dp 松手磁吸对齐",
+                self.config.grid_snap,
             ));
-        }
-        items.push(MenuItem::Separator);
-        if self.kind == BuiltinWidgetKind::DesktopLyrics {
             items.push(MenuItem::action(
-                30,
-                "窗口置顶（取消则驻留桌面层）",
-                self.config.always_on_top,
+                32,
+                "随主岛启动自动恢复",
+                self.config.auto_start,
             ));
-        } else {
-            items.push(MenuItem::action(
-                36,
-                "贴屏幕边缘自动收起胶囊",
-                self.config.auto_dock_edge,
-            ));
-        }
-        items.push(MenuItem::action(
-            31,
-            "16dp 松手磁吸对齐",
-            self.config.grid_snap,
-        ));
-        items.push(MenuItem::action(
-            32,
-            "随主岛启动自动恢复",
-            self.config.auto_start,
-        ));
-        if self.kind != BuiltinWidgetKind::DesktopLyrics {
-            items.push(MenuItem::action(
-                34,
-                if self.config.collapsed {
-                    "展开卡片"
-                } else {
-                    "折叠为胶囊"
-                },
-                self.config.collapsed,
-            ));
-        }
-        items.push(MenuItem::action(35, "恢复默认尺寸", false));
-        items.push(MenuItem::Separator);
-        items.push(MenuItem::danger(39, "关闭悬浮窗"));
-
-        let mut pt = POINT::default();
-        let _ = unsafe { GetCursorPos(&mut pt) };
-        let light = self.config.theme == WidgetTheme::LiquidGlassLight;
-        let pure_black = self.config.theme == WidgetTheme::PureBlackGlass;
-        let Some(cmd) = show_liuli_context_menu(
-            self.hwnd,
-            pt,
-            &items,
-            light,
-            pure_black,
-            &self.app_cfg,
-            &self.wallpaper_palette,
-        )?
-        else {
-            return Ok(true);
-        };
-
-        match cmd {
-            10..=14 => {
-                self.config.theme = WidgetTheme::ALL[cmd - 10];
-                self.persist();
-            }
-            30 if self.kind == BuiltinWidgetKind::DesktopLyrics => {
-                self.config.always_on_top = !self.config.always_on_top;
-                let lock_desktop = !self.config.always_on_top;
-                DW_LOCK_DESKTOP.set(lock_desktop);
-                unsafe {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        if self.config.always_on_top {
-                            HWND_TOPMOST
-                        } else {
-                            HWND_BOTTOM
-                        },
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    );
-                }
-                self.persist();
-            }
-            31 => {
-                self.config.grid_snap = !self.config.grid_snap;
-                self.persist();
-            }
-            32 => {
-                self.config.auto_start = !self.config.auto_start;
-                self.persist();
-            }
-            33 => {
-                let _ = open_path_in_shell(&self.folder_path);
-            }
-            34 => {
-                self.set_collapsed(!self.config.collapsed);
-                self.sync_window_rect()?;
-                self.persist();
-            }
-            35 => {
-                self.size_dp = self.kind.default_size();
-                self.set_collapsed(false);
-                self.dock_spring.target = 0.0;
-                self.sync_window_rect()?;
-                self.persist();
-            }
-            36 => {
-                self.config.auto_dock_edge = !self.config.auto_dock_edge;
-                if !self.config.auto_dock_edge {
-                    self.dock_spring.target = 0.0;
-                }
-                self.persist();
-            }
-            39 => return Ok(false),
-            40 => {
-                self.config.file_view_mode = match self.config.file_view_mode {
-                    FileViewMode::Grid => FileViewMode::List,
-                    FileViewMode::List => FileViewMode::Grid,
-                };
-                self.scroll = 0.0;
-                self.persist();
-            }
-            41..=43 => {
-                self.config.file_sort_mode = match cmd {
-                    41 => FileSortMode::Name,
-                    42 => FileSortMode::Modified,
-                    _ => FileSortMode::Kind,
-                };
-                sort_folder_entries(&mut self.folder_entries, self.config.file_sort_mode);
-                self.persist();
-            }
-            101 => {
-                if let Some(e) = file_idx.and_then(|i| self.folder_entries.get(i)).cloned() {
-                    if e.is_dir {
-                        self.folder_path = e.path;
-                        self.selected_file = None;
-                        self.scroll = 0.0;
-                        self.refresh_data();
+            if self.kind != BuiltinWidgetKind::DesktopLyrics {
+                items.push(MenuItem::action(
+                    34,
+                    if self.config.collapsed {
+                        "展开卡片"
                     } else {
-                        let _ = open_path_in_shell(&e.path);
+                        "折叠为胶囊"
+                    },
+                    self.config.collapsed,
+                ));
+            }
+            items.push(MenuItem::action(35, "恢复默认尺寸", false));
+            items.push(MenuItem::Separator);
+            items.push(MenuItem::danger(39, "关闭悬浮窗"));
+
+            let light = self.config.theme == WidgetTheme::LiquidGlassLight;
+            let pure_black = self.config.theme == WidgetTheme::PureBlackGlass;
+            let outcome = show_liuli_context_menu(
+                self.hwnd,
+                screen_pt,
+                &items,
+                light,
+                pure_black,
+                &self.app_cfg,
+                &self.wallpaper_palette,
+            )?;
+            // Discard any stale click/up messages generated while the menu owned pointer capture.
+            DW_EVENTS.with_borrow_mut(Vec::clear);
+            self.drag = None;
+            self.leave_since = None;
+
+            let cmd = match outcome {
+                MenuOutcome::ReopenAt(next_pt) => {
+                    screen_pt = next_pt;
+                    continue;
+                }
+                MenuOutcome::Dismissed => return Ok(true),
+                MenuOutcome::Selected(cmd) => cmd,
+            };
+
+            match cmd {
+                10..=14 => {
+                    self.config.theme = WidgetTheme::ALL[cmd - 10];
+                    self.persist();
+                }
+                30 if self.kind == BuiltinWidgetKind::DesktopLyrics => {
+                    self.config.always_on_top = !self.config.always_on_top;
+                    let lock_desktop = !self.config.always_on_top;
+                    DW_LOCK_DESKTOP.set(lock_desktop);
+                    unsafe {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            if self.config.always_on_top {
+                                HWND_TOPMOST
+                            } else {
+                                HWND_BOTTOM
+                            },
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        );
                     }
+                    self.persist();
                 }
-            }
-            102 => {
-                if let Some(e) = file_idx.and_then(|i| self.folder_entries.get(i)) {
-                    let _ = reveal_in_explorer(&e.path);
+                31 => {
+                    self.config.grid_snap = !self.config.grid_snap;
+                    self.persist();
                 }
-            }
-            103 => {
-                if let Some(e) = file_idx.and_then(|i| self.folder_entries.get(i)) {
-                    let _ = write_clipboard_text(e.path.to_string_lossy());
-                    self.set_status("已复制路径");
+                32 => {
+                    self.config.auto_start = !self.config.auto_start;
+                    self.persist();
                 }
-            }
-            104 => {
-                if let Some(e) = file_idx.and_then(|i| self.folder_entries.get(i)) {
-                    let path = e.path.clone();
-                    match move_to_recycle_bin(&path) {
-                        Ok(()) => {
-                            self.set_status("已移至回收站");
+                33 => {
+                    let _ = open_path_in_shell(&self.folder_path);
+                }
+                34 => {
+                    self.set_collapsed(!self.config.collapsed);
+                    self.sync_window_rect()?;
+                    self.persist();
+                }
+                35 => {
+                    self.size_dp = self.kind.default_size();
+                    self.set_collapsed(false);
+                    self.dock_spring.target = 0.0;
+                    self.sync_window_rect()?;
+                    self.persist();
+                }
+                36 => {
+                    self.config.auto_dock_edge = !self.config.auto_dock_edge;
+                    if !self.config.auto_dock_edge {
+                        self.dock_spring.target = 0.0;
+                    }
+                    self.persist();
+                }
+                39 => return Ok(false),
+                40 => {
+                    self.config.file_view_mode = match self.config.file_view_mode {
+                        FileViewMode::Grid => FileViewMode::List,
+                        FileViewMode::List => FileViewMode::Grid,
+                    };
+                    self.scroll = 0.0;
+                    self.persist();
+                }
+                41..=43 => {
+                    self.config.file_sort_mode = match cmd {
+                        41 => FileSortMode::Name,
+                        42 => FileSortMode::Modified,
+                        _ => FileSortMode::Kind,
+                    };
+                    sort_folder_entries(&mut self.folder_entries, self.config.file_sort_mode);
+                    self.persist();
+                }
+                101 => {
+                    if let Some(e) = file_idx.and_then(|i| self.folder_entries.get(i)).cloned() {
+                        if e.is_dir {
+                            self.folder_path = e.path;
+                            self.selected_file = None;
+                            self.scroll = 0.0;
                             self.refresh_data();
+                        } else {
+                            let _ = open_path_in_shell(&e.path);
                         }
-                        Err(err) => self.set_status(format!("删除失败：{err}")),
                     }
                 }
+                102 => {
+                    if let Some(e) = file_idx.and_then(|i| self.folder_entries.get(i)) {
+                        let _ = reveal_in_explorer(&e.path);
+                    }
+                }
+                103 => {
+                    if let Some(e) = file_idx.and_then(|i| self.folder_entries.get(i)) {
+                        let _ = write_clipboard_text(e.path.to_string_lossy());
+                        self.set_status("已复制路径");
+                    }
+                }
+                104 => {
+                    if let Some(e) = file_idx.and_then(|i| self.folder_entries.get(i)) {
+                        let path = e.path.clone();
+                        match move_to_recycle_bin(&path) {
+                            Ok(()) => {
+                                self.set_status("已移至回收站");
+                                self.refresh_data();
+                            }
+                            Err(err) => self.set_status(format!("删除失败：{err}")),
+                        }
+                    }
+                }
+                _ => {}
             }
-            _ => {}
+            return Ok(true);
         }
-        Ok(true)
     }
 
     fn draw(&mut self) -> Result<()> {
@@ -1797,6 +1851,18 @@ impl DesktopWidgetState {
             self.graphics.rounded(toast, 6.0, color(0x0B101A, 0.72));
             self.graphics
                 .text_crisp(msg, toast, Font::Small, color(0x60DDB0, 1.0), true, false);
+        } else if let Some(hint) = self.hover_hint() {
+            let bar = Rect::xywh(12.0, h - 22.0, w - 24.0, 17.0);
+            self.graphics.rounded(
+                bar,
+                6.0,
+                color(
+                    if p.light { 0xF8FAFC } else { 0x0B101A },
+                    if p.light { 0.80 } else { 0.68 },
+                ),
+            );
+            self.graphics
+                .text_crisp(&hint, bar, Font::Small, p.ink, true, p.light);
         }
 
         // Subtle resize grip arc on hover
@@ -1813,6 +1879,38 @@ impl DesktopWidgetState {
         }
 
         self.graphics.present()
+    }
+
+    fn hover_hint(&self) -> Option<String> {
+        let pt = self.pointer?;
+        if self.drag.is_some() || self.config.collapsed {
+            return None;
+        }
+        match self.hit_at(pt)? {
+            HitAction::FileSelect(idx) => {
+                let entry = self.folder_entries.get(idx)?;
+                if self.config.file_view_mode == FileViewMode::Grid
+                    && truncate_label(&entry.name, 14) != entry.name
+                {
+                    let size_tag = if entry.is_dir {
+                        "文件夹".to_owned()
+                    } else {
+                        human_size(entry.size_bytes)
+                    };
+                    Some(format!("{}  ·  {size_tag}", entry.name))
+                } else {
+                    None
+                }
+            }
+            HitAction::FileBack => Some("返回上一级目录（支持 Backspace / 鼠标侧键）".into()),
+            HitAction::FileToggleView => Some("切换图标网格 / 紧凑列表视图".into()),
+            HitAction::FileCycleSort => Some("切换排序：名称 / 修改时间 / 文件类型".into()),
+            HitAction::FileRefresh => Some("刷新当前目录内容".into()),
+            HitAction::FileOpenFolder => Some("在 Windows 资源管理器中打开当前目录".into()),
+            HitAction::CycleTheme => Some("切换悬浮窗琉璃主题".into()),
+            HitAction::ToggleFold => Some("折叠为胶囊 / 展开卡片".into()),
+            _ => None,
+        }
     }
 
     fn draw_header(&mut self, w: f32, p: Palette) {

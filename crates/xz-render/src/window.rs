@@ -903,6 +903,7 @@ struct Interaction {
     hover: HoverGuard,
     leave: Option<Instant>,
     left_down: bool,
+    right_down: bool,
     page: usize,
     wheel: i32,
     hits: Vec<Hit>,
@@ -1120,6 +1121,7 @@ impl Interaction {
             hover: HoverGuard::default(),
             leave: None,
             left_down: false,
+            right_down: false,
             page: 0,
             wheel: 0,
             hits: Vec::new(),
@@ -1389,23 +1391,27 @@ impl Interaction {
         mut sample: HoverSample,
         now: Instant,
     ) -> NotchState {
-        let p = &s.config.personalization;
         let left_down = unsafe { GetAsyncKeyState(1) } < 0;
+        let right_down = unsafe { GetAsyncKeyState(2) } < 0;
         sample.left_down = left_down;
-        let outside_click = !inside && left_down && !self.left_down;
+        let outside_click =
+            !inside && ((left_down && !self.left_down) || (right_down && !self.right_down));
         self.left_down = left_down;
+        self.right_down = right_down;
         if !inside {
             self.suppress_hover = false;
         }
         if self.tracker.is_some() || self.edit.active {
             if outside_click && self.edit.active {
                 self.edit = EditState::default();
+                self.edit_overlay.target = 0.;
                 self.hits.clear();
             } else {
                 self.leave = None;
                 return s.state;
             }
         }
+        let p = &s.config.personalization;
         if s.state == NotchState::Dormant {
             self.leave = None;
             if p.peek_pinned && p.island_style == IslandStyle::Notch {
@@ -1436,7 +1442,11 @@ impl Interaction {
                     >= Duration::from_millis(u64::from(p.collapse_delay_ms))
             {
                 self.hover.since = None;
-                return NotchState::Dormant;
+                return if p.peek_pinned && p.island_style == IslandStyle::Notch {
+                    NotchState::HoverPeek
+                } else {
+                    NotchState::Dormant
+                };
             }
         } else {
             self.leave = None;

@@ -4,7 +4,22 @@
 
 ---
 
-## 当前里程碑状态：v5.0.0 全量交付就绪（Neon + Codex `gpt-6.2-sol` 双工完成，待确认推送）
+## 当前里程碑状态：v5.0.1 全软件人性化交互精修就绪（待确认推送）
+
+- **灵动岛右侧固定图标智能显隐（[renderer.rs](crates/xz-render/src/renderer.rs)）**：仅在 `IslandStyle::Notch && !peek_pinned` 时右侧才注册热区并显示固定图标；刘海已固定后或胶囊模式右侧彻底不显示图标也不占热区，不遮挡网速等最右模块（仍支持中键点击窄态或设置中心随时取消固定）。
+- **自研琉璃动态右键菜单彻底根治外部关闭、防首次误触与右键重开（[context_menu.rs](crates/xz-render/src/context_menu.rs)、[desktop_widgets.rs](crates/xz-render/src/desktop_widgets.rs)、[floating_widget/native.rs](crates/xz-render/src/floating_widget/native.rs)）**：
+  - 引入 `SetCapture` + 全局 `GetAsyncKeyState` 物理鼠标左/右/中键上升沿检测 + `MenuOutcome::{Selected, Dismissed, ReopenAt}`，彻底摆脱后台窗口 `SetForegroundWindow` 限制：点桌面/任务栏/其他软件或本悬浮窗任意处瞬间关闭；
+  - 首次左键点悬浮窗内其他按钮仅关闭菜单且绝不触发底层按钮交互；
+  - 右键点击悬浮窗另一部位立即关闭旧菜单并无缝在目标部位弹出新菜单（文件收纳箱同步高亮目标文件）。
+- **全仓人性化交互体检与升级**：禁用桌面/插件悬浮窗 `Esc` 误关闭整个窗口、`Event::Up` 严格配对 `Event::Down`、右键展开期间暂停贴边自动收起、文件盒底缘悬停长文件名/按钮完整提示 + `Backspace`/鼠标侧键返回上级、同步加固 [tray_popup.rs](crates/xz-render/src/tray_popup.rs) 与 [window.rs](crates/xz-render/src/window.rs) 外部左右键点击干脆收起。
+- **实测验证通过**：
+  - `cargo --offline fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 0 警告；`cargo test --workspace --offline`：**204 passed, 0 failed, 2 ignored**；
+  - `.\scripts\build-release.ps1 -Offline`：`dist\XzIsland-Setup-v5.0.1-x64.exe`（`5,824,187 bytes`，SHA-256 `2eb5138b945fa81227cab21a68c8635c18e0b82be65799687cc2b7e1e400d979`）与 `dist\XzIsland-Portable-v5.0.1-x64.zip`（`5,514,472 bytes`，SHA-256 `08b5ac2d4d14df408c0e676f74223f3f4683b879e3e0c7742c2c06be9cec3a2d`）；
+  - 隔离沙箱实机验收（`scratch\qa_v501`）：验证 `xz-island 5.0.1`、`AliveAfterEsc=True`、`MenuOpened=True Visible=True`、`ClosedOnOutsideLeft=True WidgetStillAlive=True`。
+
+---
+
+## v5.0.0 里程碑归档（已合并）
 
 - **Codex `gpt-6.2-sol` (`feat/core`, `9ba4f3b`)**：
   - 升级工作区版本至 `5.0.0`（零新增外部依赖）；
