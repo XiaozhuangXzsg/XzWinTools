@@ -484,6 +484,11 @@ pub struct PersonalizationConfig {
     pub glass_refraction: f32,
     #[serde(default = "default_true")]
     pub glass_specular_glint: bool,
+    pub liuli_dynamic_color: bool,
+    pub liuli_blur_strength: f32,
+    pub liuli_saturation: f32,
+    pub liuli_glass_opacity: f32,
+    pub liuli_rim_glow: f32,
     #[serde(default)]
     pub settings_liquid_tone: LiquidGlassTone,
     #[serde(default = "default_settings_glass_opacity")]
@@ -550,6 +555,11 @@ fn default_liquid_motion() -> bool {
     true
 }
 
+const DEFAULT_LIULI_BLUR_STRENGTH: f32 = 18.0;
+const DEFAULT_LIULI_SATURATION: f32 = 1.60;
+const DEFAULT_LIULI_GLASS_OPACITY: f32 = 0.52;
+const DEFAULT_LIULI_RIM_GLOW: f32 = 1.0;
+
 impl Default for PersonalizationConfig {
     fn default() -> Self {
         Self {
@@ -584,6 +594,11 @@ impl Default for PersonalizationConfig {
             glass_opacity: 0.78,
             glass_refraction: default_glass_refraction(),
             glass_specular_glint: default_true(),
+            liuli_dynamic_color: true,
+            liuli_blur_strength: DEFAULT_LIULI_BLUR_STRENGTH,
+            liuli_saturation: DEFAULT_LIULI_SATURATION,
+            liuli_glass_opacity: DEFAULT_LIULI_GLASS_OPACITY,
+            liuli_rim_glow: DEFAULT_LIULI_RIM_GLOW,
             settings_liquid_tone: LiquidGlassTone::default(),
             settings_glass_opacity: default_settings_glass_opacity(),
             theme_mode: ThemeMode::Dark,
@@ -959,6 +974,21 @@ impl AppConfig {
         p.glass_opacity = p.glass_opacity.clamp(0.35, 0.98);
         p.glass_refraction =
             clamp_or_default(p.glass_refraction, 0.0, 1.0, default_glass_refraction());
+        p.liuli_blur_strength = clamp_or_default(
+            p.liuli_blur_strength,
+            4.0,
+            36.0,
+            DEFAULT_LIULI_BLUR_STRENGTH,
+        );
+        p.liuli_saturation =
+            clamp_or_default(p.liuli_saturation, 1.0, 2.2, DEFAULT_LIULI_SATURATION);
+        p.liuli_glass_opacity = clamp_or_default(
+            p.liuli_glass_opacity,
+            0.18,
+            0.88,
+            DEFAULT_LIULI_GLASS_OPACITY,
+        );
+        p.liuli_rim_glow = clamp_or_default(p.liuli_rim_glow, 0.0, 1.5, DEFAULT_LIULI_RIM_GLOW);
         p.settings_glass_opacity = clamp_or_default(
             p.settings_glass_opacity,
             0.45,
@@ -1582,6 +1612,44 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn liuli_settings_default_for_old_configs_and_sanitize() {
+        fn liuli(config: &AppConfig) -> (bool, f32, f32, f32, f32) {
+            let p = &config.personalization;
+            (
+                p.liuli_dynamic_color,
+                p.liuli_blur_strength,
+                p.liuli_saturation,
+                p.liuli_glass_opacity,
+                p.liuli_rim_glow,
+            )
+        }
+
+        let defaults = (true, 18.0, 1.60, 0.52, 1.0);
+        assert_eq!(liuli(&AppConfig::default()), defaults);
+        let mut config: AppConfig =
+            toml::from_str("[personalization]\nglass_opacity = 0.7\nblur_downscale = 10").unwrap();
+        assert_eq!(liuli(&config), defaults);
+        assert_eq!(config.personalization.glass_opacity, 0.7);
+
+        let p = &mut config.personalization;
+        p.liuli_dynamic_color = false;
+        p.liuli_blur_strength = 80.0;
+        p.liuli_saturation = 0.0;
+        p.liuli_glass_opacity = 1.0;
+        p.liuli_rim_glow = -1.0;
+        config.sanitize();
+        assert_eq!(liuli(&config), (false, 36.0, 1.0, 0.88, 0.0));
+
+        let p = &mut config.personalization;
+        p.liuli_blur_strength = f32::NAN;
+        p.liuli_saturation = f32::NAN;
+        p.liuli_glass_opacity = f32::NAN;
+        p.liuli_rim_glow = f32::NAN;
+        config.sanitize();
+        assert_eq!(liuli(&config), (false, 18.0, 1.60, 0.52, 1.0));
+    }
 
     #[test]
     fn old_plugin_config_and_partial_widget_entries_keep_defaults() {

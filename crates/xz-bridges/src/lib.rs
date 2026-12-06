@@ -18,6 +18,7 @@ pub mod system;
 #[cfg(windows)]
 mod uia_notify;
 pub mod updater;
+pub mod wallpaper;
 #[cfg(windows)]
 mod wpn_db;
 

@@ -1,4 +1,5 @@
 use crate::config::{AppConfig, IslandStyle, PersonalizationConfig};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NotchState {
@@ -744,6 +745,7 @@ pub struct RuntimeSnapshot {
     pub sleep_timer_remaining_sec: Option<u32>,
     pub lyrics: LyricsSnapshot,
     pub system: SystemSnapshot,
+    pub wallpaper_palette: WallpaperPalette,
     pub notifications: Vec<NotificationEntry>,
     pub clipboard: Vec<ClipboardEntry>,
     pub workbench_view: WorkbenchView,
@@ -755,6 +757,35 @@ pub struct RuntimeSnapshot {
     pub bluetooth_devices: Vec<BluetoothBatteryInfo>,
     pub display_brightness: Option<u8>,
     pub perf: PerfTelemetry,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WallpaperPalette {
+    pub source_rgb: u32,
+    pub brand_dark_rgb: u32,
+    pub brand_light_rgb: u32,
+    pub tint_dark_rgb: u32,
+    pub tint_light_rgb: u32,
+    pub wallpaper_stamp: u64,
+}
+
+impl Default for WallpaperPalette {
+    fn default() -> Self {
+        Self {
+            source_rgb: 0x1D9BF0,
+            brand_dark_rgb: 0x99CBFF,
+            brand_light_rgb: 0x00629D,
+            tint_dark_rgb: 0x1E2530,
+            tint_light_rgb: 0xDDE5ED,
+            wallpaper_stamp: 0,
+        }
+    }
+}
+
+impl Default for RuntimeSnapshot {
+    fn default() -> Self {
+        Self::empty(AppConfig::default())
+    }
 }
 
 impl RuntimeSnapshot {
@@ -786,6 +817,31 @@ impl RuntimeSnapshot {
         })
     }
 
+    pub fn mark_notification_read(&mut self, id: &str) -> bool {
+        self.notifications
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .is_some_and(|entry| !std::mem::replace(&mut entry.read, true))
+    }
+
+    pub fn mark_all_notifications_read(&mut self) -> usize {
+        let mut changed = 0;
+        for entry in &mut self.notifications {
+            if !entry.read {
+                entry.read = true;
+                changed += 1;
+            }
+        }
+        changed
+    }
+
+    pub fn clear_all_notifications(&mut self) -> usize {
+        let count = self.notifications.len();
+        self.notifications.clear();
+        std::sync::Arc::make_mut(&mut self.system.notification_details).clear();
+        count
+    }
+
     pub fn interpolated_position_ms(&self, now: std::time::Instant, offset_ms: i32) -> u64 {
         self.system
             .media_position
@@ -793,6 +849,14 @@ impl RuntimeSnapshot {
     }
 
     pub fn with_config(config: AppConfig) -> Self {
+        Self {
+            shelf: crate::load_shelf(),
+            notes: crate::load_notes(),
+            ..Self::empty(config)
+        }
+    }
+
+    fn empty(config: AppConfig) -> Self {
         let duration = u32::from(config.toolbox.pomodoro_default_minutes.clamp(1, 180)) * 60;
         Self {
             config,
@@ -826,6 +890,7 @@ impl RuntimeSnapshot {
                 muted: false,
                 ..SystemSnapshot::default()
             },
+            wallpaper_palette: WallpaperPalette::default(),
             notifications: Vec::new(),
             clipboard: Vec::new(),
             workbench_view: WorkbenchView::default(),
@@ -835,8 +900,8 @@ impl RuntimeSnapshot {
                 label: "专注".into(),
                 ..PomodoroState::default()
             },
-            shelf: crate::load_shelf(),
-            notes: crate::load_notes(),
+            shelf: Vec::new(),
+            notes: Vec::new(),
             hud: None,
             privacy: PrivacyStatus::default(),
             bluetooth_devices: Vec::new(),
@@ -858,6 +923,76 @@ impl RuntimeSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn notification(id: &str, read: bool) -> NotificationEntry {
+        NotificationEntry {
+            id: id.into(),
+            app_name: String::new(),
+            title: String::new(),
+            body: String::new(),
+            timestamp_ms: 0,
+            read,
+        }
+    }
+
+    #[test]
+    fn mark_notification_read_only_changes_the_requested_unread_entry() {
+        let mut snapshot = RuntimeSnapshot {
+            notifications: vec![notification("first", false), notification("second", false)],
+            ..RuntimeSnapshot::default()
+        };
+
+        assert!(snapshot.mark_notification_read("second"));
+        assert!(!snapshot.mark_notification_read("second"));
+        assert!(!snapshot.mark_notification_read("missing"));
+        assert!(!snapshot.notifications[0].read);
+        assert!(snapshot.notifications[1].read);
+    }
+
+    #[test]
+    fn mark_all_notifications_read_counts_only_unread_entries() {
+        let mut snapshot = RuntimeSnapshot {
+            notifications: vec![
+                notification("first", false),
+                notification("second", true),
+                notification("third", false),
+            ],
+            ..RuntimeSnapshot::default()
+        };
+
+        assert_eq!(snapshot.mark_all_notifications_read(), 2);
+        assert!(snapshot.notifications.iter().all(|entry| entry.read));
+        assert_eq!(snapshot.mark_all_notifications_read(), 0);
+    }
+
+    #[test]
+    fn clear_all_notifications_clears_details_without_affecting_other_snapshots() {
+        let mut snapshot = RuntimeSnapshot {
+            notifications: vec![notification("first", true), notification("second", false)],
+            ..RuntimeSnapshot::default()
+        };
+        std::sync::Arc::make_mut(&mut snapshot.system.notification_details)
+            .insert("first".into(), NotificationDetails::default());
+        let previous_details = snapshot.system.notification_details.clone();
+
+        assert_eq!(snapshot.clear_all_notifications(), 2);
+        assert!(snapshot.notifications.is_empty());
+        assert!(snapshot.system.notification_details.is_empty());
+        assert_eq!(snapshot.clear_all_notifications(), 0);
+        assert!(previous_details.contains_key("first"));
+    }
+
+    #[test]
+    fn wallpaper_palette_defaults_to_liuli_blue() {
+        let palette = WallpaperPalette::default();
+        assert_eq!(palette.source_rgb, 0x1D9BF0);
+        assert_eq!(palette.brand_dark_rgb, 0x99CBFF);
+        assert_eq!(palette.brand_light_rgb, 0x00629D);
+        assert_eq!(palette.tint_dark_rgb, 0x1E2530);
+        assert_eq!(palette.tint_light_rgb, 0xDDE5ED);
+        assert_eq!(palette.wallpaper_stamp, 0);
+        assert_eq!(RuntimeSnapshot::default().wallpaper_palette, palette);
+    }
 
     #[test]
     fn otp_examples_require_context_and_reject_unrelated_numbers() {

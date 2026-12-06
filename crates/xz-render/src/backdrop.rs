@@ -50,11 +50,28 @@ impl BackdropFrame {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+const LEGACY_VIBRANCY: f32 = 1.25;
+
+#[derive(Clone, Copy, PartialEq)]
 struct Capture {
     region: ScreenRect,
     downscale: u32,
-    vibrancy: bool,
+    blur_passes: u8,
+    saturation: f32,
+    idle_low_power: bool,
+    normal_interval_ms: u64,
+}
+
+impl Capture {
+    fn interval(self, animated: bool) -> Duration {
+        Duration::from_millis(if animated {
+            33
+        } else if self.idle_low_power {
+            750
+        } else {
+            self.normal_interval_ms
+        })
+    }
 }
 
 #[derive(Default)]
@@ -106,8 +123,40 @@ impl BackdropWorker {
         let capture = region.map(|region| Capture {
             region,
             downscale: downscale.clamp(6, 20),
-            vibrancy,
+            blur_passes: 2,
+            saturation: if vibrancy { LEGACY_VIBRANCY } else { 1.0 },
+            idle_low_power: false,
+            normal_interval_ms: 100,
         });
+        self.set_capture(capture, animated);
+    }
+
+    #[allow(dead_code)] // Wired by feat/ui.
+    pub(crate) fn configure_liuli(
+        &self,
+        region: Option<ScreenRect>,
+        blur_strength: f32,
+        saturation: f32,
+        animated: bool,
+        idle_low_power: bool,
+    ) {
+        let (downscale, blur_passes) = liuli_blur(blur_strength);
+        let capture = region.map(|region| Capture {
+            region,
+            downscale,
+            blur_passes,
+            saturation: if saturation.is_nan() {
+                1.60
+            } else {
+                saturation.clamp(1.0, 2.2)
+            },
+            idle_low_power,
+            normal_interval_ms: 180,
+        });
+        self.set_capture(capture, animated);
+    }
+
+    fn set_capture(&self, capture: Option<Capture>, animated: bool) {
         let mut settings = self.control.settings.lock().unwrap();
         if settings.capture != capture {
             settings.capture = capture;
@@ -119,6 +168,16 @@ impl BackdropWorker {
         settings.animated = animated;
         self.control.wake.notify_one();
     }
+}
+
+fn liuli_blur(strength: f32) -> (u32, u8) {
+    let strength = if strength.is_nan() {
+        18.0
+    } else {
+        strength.clamp(4.0, 36.0)
+    };
+    let downscale = 4 + ((strength - 4.0) * (10.0 / 32.0)).round() as u32;
+    (downscale, 3)
 }
 
 impl Drop for BackdropWorker {
@@ -144,11 +203,12 @@ fn capture_loop(control: &Control, output: &Mutex<Option<BackdropFrame>>) {
             // Release the blur pass buffer while the desktop sampler sleeps.
             scratch = Vec::new();
             pixels = Vec::new();
+            last_start = None;
             settings = control.wake.wait(settings).unwrap();
             continue;
         };
         let now = Instant::now();
-        let interval = Duration::from_millis(if settings.animated { 33 } else { 100 });
+        let interval = capture.interval(settings.animated);
         if let Some(delay) = last_start
             .map(|last| interval.saturating_sub(now - last))
             .filter(|delay| !delay.is_zero())
@@ -175,7 +235,7 @@ fn capture_frame(
     capture: Capture,
     seq: u64,
     bgra: &mut Vec<u8>,
-    scratch: &mut Vec<u8>,
+    scratch: &mut Vec<[u16; 4]>,
 ) -> Option<BackdropFrame> {
     let ScreenRect {
         x,
@@ -192,12 +252,14 @@ fn capture_frame(
     for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel[3] = 255;
     }
-    scratch.resize(bgra.len(), 0);
-    box_blur(bgra, scratch, width as usize, height as usize);
-    box_blur(scratch, bgra, width as usize, height as usize);
-    if capture.vibrancy {
-        boost_vibrancy(bgra);
+    let pixels = bgra.as_chunks_mut::<4>().0;
+    scratch.resize(pixels.len(), [0; 4]);
+    for pass in 0..capture.blur_passes {
+        // Liuli uses 3-, 5-, and 5-pixel boxes, about an 18 px sigma at the default scale.
+        let radius = 1 + usize::from(capture.blur_passes == 3 && pass > 0);
+        box_blur(pixels, scratch, width as usize, height as usize, radius);
     }
+    apply_saturation(bgra, capture.saturation);
     let luminance = bgra
         .as_chunks::<4>()
         .0
@@ -218,11 +280,22 @@ fn capture_frame(
     })
 }
 
+#[allow(dead_code)] // Retained for renderer callers that use the fixed Liuli boost.
 pub(crate) fn boost_vibrancy(bgra: &mut [u8]) {
+    apply_saturation(bgra, 1.48);
+}
+
+pub(crate) fn apply_saturation(bgra: &mut [u8], saturation: f32) {
+    if saturation.is_nan() || saturation <= 1.0 {
+        return;
+    }
+    let boost = saturation.min(2.2) - 1.0;
     for [b, g, r, _] in bgra.as_chunks_mut::<4>().0 {
         let luma = (77 * i32::from(*r) + 150 * i32::from(*g) + 29 * i32::from(*b)) >> 8;
         for channel in [b, g, r] {
-            *channel = ((i32::from(*channel) - luma) * 5 / 4 + luma).clamp(0, 255) as u8;
+            let value = i32::from(*channel);
+            let adjustment = ((value - luma) as f32 * boost) as i32;
+            *channel = (value + adjustment).clamp(0, 255) as u8;
         }
     }
 }
@@ -312,21 +385,43 @@ unsafe fn read_dib(
     pixels
 }
 
-fn box_blur(input: &[u8], output: &mut [u8], width: usize, height: usize) {
-    for y in 0..height {
-        for x in 0..width {
-            let mut sum = [0u16; 4];
-            for row in [y.saturating_sub(1), y, (y + 1).min(height - 1)] {
-                for column in [x.saturating_sub(1), x, (x + 1).min(width - 1)] {
-                    let i = (row * width + column) * 4;
-                    for (channel, value) in sum.iter_mut().zip(&input[i..i + 4]) {
-                        *channel += u16::from(*value);
-                    }
+fn box_blur(
+    pixels: &mut [[u8; 4]],
+    horizontal: &mut [[u16; 4]],
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    let diameter = radius * 2 + 1;
+    let area = (diameter * diameter) as u16;
+    let neighbor = |center: usize, offset: usize, length: usize| {
+        (center + offset).saturating_sub(radius).min(length - 1)
+    };
+    for (row, sums) in pixels
+        .chunks_exact(width)
+        .zip(horizontal.chunks_exact_mut(width))
+    {
+        for (x, sum) in sums.iter_mut().enumerate() {
+            *sum = [0; 4];
+            for offset in 0..diameter {
+                for (total, value) in sum.iter_mut().zip(row[neighbor(x, offset, width)]) {
+                    *total += u16::from(value);
                 }
             }
-            let i = (y * width + x) * 4;
-            for (pixel, sum) in output[i..i + 4].iter_mut().zip(sum) {
-                *pixel = ((sum + 4) / 9) as u8;
+        }
+    }
+    // Delay division to the vertical pass so each pixel rounds only once.
+    for y in 0..height {
+        for (x, pixel) in pixels[y * width..(y + 1) * width].iter_mut().enumerate() {
+            let mut sum = [0; 4];
+            for offset in 0..diameter {
+                let row = neighbor(y, offset, height) * width;
+                for (total, value) in sum.iter_mut().zip(horizontal[row + x]) {
+                    *total += value;
+                }
+            }
+            for (value, total) in pixel.iter_mut().zip(sum) {
+                *value = ((total + area / 2) / area) as u8;
             }
         }
     }
@@ -399,8 +494,66 @@ mod tests {
         boost_vibrancy(&mut pixels);
         assert_eq!(
             pixels,
-            [128, 128, 128, 20, 20, 95, 219, 65, 0, 26, 255, 255, 7]
+            [128, 128, 128, 20, 1, 89, 236, 65, 0, 13, 255, 255, 7]
         );
+    }
+
+    #[test]
+    fn saturation_clamps_without_changing_gray_alpha_or_incomplete_pixels() {
+        let original = [128, 128, 128, 20, 40, 100, 200, 65, 7];
+        for saturation in [1.0, 0.0, f32::NAN] {
+            let mut pixels = original;
+            apply_saturation(&mut pixels, saturation);
+            assert_eq!(pixels, original);
+        }
+        let mut pixels = original;
+        apply_saturation(&mut pixels, 5.0);
+        assert_eq!(pixels, [128, 128, 128, 20, 0, 73, 255, 65, 7]);
+
+        let mut legacy_pixels = [3, 40, 250, 255, 40, 100, 200, 65];
+        apply_saturation(&mut legacy_pixels, LEGACY_VIBRANCY);
+        assert_eq!(legacy_pixels, [0, 26, 255, 255, 20, 95, 219, 65]);
+    }
+
+    #[test]
+    fn liuli_blur_mapping_is_bounded_and_monotonic() {
+        assert_eq!(liuli_blur(0.0), (4, 3));
+        assert_eq!(liuli_blur(4.0), (4, 3));
+        assert_eq!(liuli_blur(18.0), (8, 3));
+        assert_eq!(liuli_blur(36.0), (14, 3));
+        assert_eq!(liuli_blur(f32::INFINITY), (14, 3));
+        assert_eq!(liuli_blur(f32::NAN), liuli_blur(18.0));
+        for strength in 4..36 {
+            let previous = liuli_blur(strength as f32);
+            let next = liuli_blur((strength + 1) as f32);
+            assert!(next.0 >= previous.0 && next.0 <= previous.0 + 1);
+            assert_eq!(next.1, 3);
+        }
+    }
+
+    #[test]
+    fn liuli_low_power_cadence_yields_to_animation() {
+        let worker = BackdropWorker {
+            control: Arc::default(),
+            frame: Arc::default(),
+            thread: None,
+        };
+        let region = Some(ScreenRect {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 48,
+        });
+        let interval = || {
+            let settings = worker.control.settings.lock().unwrap();
+            settings.capture.unwrap().interval(settings.animated)
+        };
+        worker.configure_liuli(region, 18.0, 1.6, false, false);
+        assert_eq!(interval(), Duration::from_millis(180));
+        worker.configure_liuli(region, 18.0, 1.6, false, true);
+        assert_eq!(interval(), Duration::from_millis(750));
+        worker.configure_liuli(region, 18.0, 1.6, true, true);
+        assert_eq!(interval(), Duration::from_millis(33));
     }
 
     #[test]
@@ -439,17 +592,20 @@ mod tests {
 
     #[test]
     fn two_box_passes_soften_an_impulse_with_clamped_edges() {
-        let mut input = [0; 12];
-        input[4..8].fill(243);
-        let (mut first, mut second) = ([0; 12], [0; 12]);
-        box_blur(&input, &mut first, 3, 1);
-        box_blur(&first, &mut second, 3, 1);
-        assert_eq!(first, [81; 12]);
-        assert_eq!(second, first);
-        let edge = [243, 243, 243, 255, 0, 0, 0, 255];
-        let mut result = [0; 8];
-        box_blur(&edge, &mut result, 2, 1);
-        assert_eq!(result, [162, 162, 162, 255, 81, 81, 81, 255]);
+        let mut pixels = [[0; 4], [243; 4], [0; 4]];
+        let mut scratch = [[0; 4]; 3];
+        box_blur(&mut pixels, &mut scratch, 3, 1, 1);
+        assert_eq!(pixels, [[81; 4]; 3]);
+        box_blur(&mut pixels, &mut scratch, 3, 1, 1);
+        assert_eq!(pixels, [[81; 4]; 3]);
+
+        let mut edge = [[243, 243, 243, 255], [0, 0, 0, 255]];
+        box_blur(&mut edge, &mut scratch[..2], 1, 2, 1);
+        assert_eq!(edge, [[162, 162, 162, 255], [81, 81, 81, 255]]);
+
+        let mut edge = [[250, 250, 250, 255], [0, 0, 0, 255]];
+        box_blur(&mut edge, &mut scratch[..2], 2, 1, 2);
+        assert_eq!(edge, [[150, 150, 150, 255], [100, 100, 100, 255]]);
     }
 
     #[test]
