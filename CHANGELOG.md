@@ -2,6 +2,18 @@
 
 本文档遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范，供用户查阅与 GitHub Actions 自动生成 Release 说明使用。
 
+## [4.2.0] - 2026-12-06
+
+### 优化与新增 (Changed & Added)
+- **纯净丝滑琉璃磨砂光学（彻底告别粗糙颗粒感）**：
+  - 彻底移除 128×128 `xorshift32` 程序化静态噪点叠层与 `NEAREST_NEIGHBOR` 颗粒笔刷（对齐 `qqnt-liuli-theme` 纯净琉璃主流风格）；
+  - `BackdropWorker` 窗后背景模糊降采样倍率由 `4–14×`（默认 `8×`）精细化至 **`2–5×`（默认 `3×`，像素密度提升 >7×）**，升级为 **3 遍大半径 `O(W·H)` 滑动窗口分离盒式模糊**（精准逼近连续高斯核；`187×92` 3 遍中位数 `0.24 ms`，`374×184` 中位数 `0.98 ms`）；
+  - Direct2D 模糊背景上采样与液态折射层全面升级为 **`D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC`**（GPU 高品质双三次插值），主岛与全部桌面悬浮窗均呈现奶油般柔润平滑的磨砂琉璃质感。
+- **全局 Q 弹物理动效与 GPU 离屏中英文无割裂合成**：
+  - 灵动岛全态（含 `ExpandedPanel`）全面恢复点击弹性压弹（`press_recoil`，调优 `velocity = 92.0 / stiffness = 460 / damping = 0.62`）、切页脉冲（`pulse`）与 Tab 内容切换柔和上浮淡入（`tab_enter`）；
+  - `dcomp.rs` 新增按需懒初始化 GPU 离屏 `content_layer`（`ID2D1Bitmap1`）：弹性缩放动画帧先以 `1:1` 绝对清晰比例绘制全部中英文界面，再以 `HIGH_QUALITY_CUBIC` 整体弹性合成进玻璃遮罩，彻底消除 DirectWrite 变量英文字体与静态中文字体的割裂错位抖动；静态帧零额外拷贝；
+  - 全部 6 大内置桌面悬浮微件（文件收纳箱、便签待办、性能监控、音乐微件、独立桌面歌词条等）全面接入 `SpringChannel`（`fold_spring` 折叠/展开平滑伸缩与内容淡入、`press_spring` 整卡 GPU 离屏 Q 弹点击回弹、`hover_spring` 琉璃高光描边与顶光呼吸），动效帧率最高 120Hz，收敛后自动回落 240ms 低功耗等待。
+
 ## [4.1.0] - 2026-12-06
 
 ### 新增 (Added)

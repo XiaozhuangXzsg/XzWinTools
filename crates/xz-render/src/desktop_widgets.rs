@@ -36,8 +36,8 @@ use xz_bridges::{
 };
 use xz_core::{
     load_config, load_todos, load_widget_config, save_todos, save_widget_config, unix_time_ms,
-    AppConfig, LyricsStatus, RuntimeSnapshot, TodoItem, WallpaperPalette, WidgetInstanceConfig,
-    WidgetTheme,
+    AppConfig, LyricsStatus, RuntimeSnapshot, SpringChannel, TodoItem, WallpaperPalette,
+    WidgetInstanceConfig, WidgetTheme,
 };
 
 use crate::{
@@ -341,6 +341,10 @@ struct DesktopWidgetState {
     up_history: VecDeque<f32>,
     last_refresh: Instant,
     click_through: bool,
+    fold_spring: SpringChannel,
+    press_spring: SpringChannel,
+    hover_spring: SpringChannel,
+    last_step: Instant,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -567,6 +571,11 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         Vec::new()
     };
 
+    let initial_fold = if config.collapsed && kind != BuiltinWidgetKind::DesktopLyrics {
+        0.0
+    } else {
+        1.0
+    };
     let mut state = DesktopWidgetState {
         kind,
         hwnd,
@@ -596,6 +605,10 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         up_history: VecDeque::from(vec![0.0; 44]),
         last_refresh: Instant::now(),
         click_through,
+        fold_spring: SpringChannel::new(initial_fold),
+        press_spring: SpringChannel::new(100.0),
+        hover_spring: SpringChannel::new(0.0),
+        last_step: Instant::now(),
     };
 
     state.draw()?;
@@ -640,6 +653,15 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
                 break;
             }
         }
+        if state.animated() {
+            let size_changed = state.step_springs(Instant::now());
+            if size_changed {
+                let _ = state.sync_window_rect();
+            }
+            dirty = true;
+        } else {
+            state.last_step = Instant::now();
+        }
         let latest_seq = state
             .backdrop
             .frame
@@ -654,7 +676,8 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
             state.draw()?;
             dirty = false;
         }
-        timer.wait(Duration::from_millis(240), false)?;
+        let wait_ms = if state.animated() { 8 } else { 240 };
+        timer.wait(Duration::from_millis(wait_ms), false)?;
     }
 }
 
@@ -663,12 +686,70 @@ impl DesktopWidgetState {
         self.dpi as f32 / 96.0
     }
 
-    fn visible_dp(&self) -> (f32, f32) {
-        if self.config.collapsed && self.kind != BuiltinWidgetKind::DesktopLyrics {
-            (210.0, HEADER_H + 4.0)
+    fn animated(&self) -> bool {
+        self.fold_spring.is_moving()
+            || self.press_spring.is_moving()
+            || self.hover_spring.is_moving()
+    }
+
+    fn step_springs(&mut self, now: Instant) -> bool {
+        let dt = now
+            .saturating_duration_since(self.last_step)
+            .as_secs_f32()
+            .clamp(0.001, 0.04);
+        self.last_step = now;
+        let was_folding = self.fold_spring.is_moving();
+        if self.app_cfg.personalization.enable_liquid_motion {
+            self.fold_spring.step_tuned(dt, 400.0, 0.72);
+            self.press_spring.step_tuned(dt, 480.0, 0.72);
+            self.hover_spring.step_tuned(dt, 340.0, 0.82);
         } else {
-            self.size_dp
+            self.fold_spring = SpringChannel::new(self.fold_spring.target);
+            self.press_spring = SpringChannel::new(100.0);
+            self.hover_spring = SpringChannel::new(self.hover_spring.target);
         }
+        was_folding || self.fold_spring.is_moving()
+    }
+
+    fn trigger_press_bounce(&mut self) {
+        if self.app_cfg.personalization.enable_liquid_motion {
+            self.press_spring.value = 97.4;
+            self.press_spring.target = 100.0;
+            self.press_spring.velocity = -135.0;
+            self.last_step = Instant::now();
+        }
+    }
+
+    fn set_collapsed(&mut self, collapsed: bool) {
+        self.config.collapsed = collapsed;
+        let target = if collapsed && self.kind != BuiltinWidgetKind::DesktopLyrics {
+            0.0
+        } else {
+            1.0
+        };
+        if self.app_cfg.personalization.enable_liquid_motion {
+            self.fold_spring.target = target;
+            self.fold_spring.velocity = if target > self.fold_spring.value {
+                2.2
+            } else {
+                -2.2
+            };
+            self.last_step = Instant::now();
+        } else {
+            self.fold_spring = SpringChannel::new(target);
+        }
+    }
+
+    fn visible_dp(&self) -> (f32, f32) {
+        if self.kind == BuiltinWidgetKind::DesktopLyrics {
+            return self.size_dp;
+        }
+        let t = self.fold_spring.value.clamp(0.0, 1.03);
+        let (_, (max_w, max_h)) = self.kind.min_max_size();
+        let w = (210.0 + (self.size_dp.0 - 210.0) * t).clamp(180.0, max_w + 12.0);
+        let h = ((HEADER_H + 4.0) + (self.size_dp.1 - (HEADER_H + 4.0)) * t)
+            .clamp(HEADER_H + 4.0, max_h + 12.0);
+        (w, h)
     }
 
     fn in_resize_corner(&self, pt: (f32, f32)) -> bool {
@@ -783,6 +864,7 @@ impl DesktopWidgetState {
                 let sc = self.scale();
                 let local = (pt.x as f32 / sc, pt.y as f32 / sc);
                 self.pointer = Some(local);
+                self.hover_spring.target = 1.0;
                 if !self.tracking {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -843,6 +925,7 @@ impl DesktopWidgetState {
             }
             Event::Leave => {
                 self.pointer = None;
+                self.hover_spring.target = 0.0;
                 self.tracking = false;
                 DW_RESIZE_CURSOR.set(false);
             }
@@ -850,7 +933,11 @@ impl DesktopWidgetState {
                 let sc = self.scale();
                 let local = (pt.x as f32 / sc, pt.y as f32 / sc);
                 self.pointer = Some(local);
+                self.hover_spring.target = 1.0;
                 let resizing = self.in_resize_corner(local);
+                if !resizing {
+                    self.trigger_press_bounce();
+                }
                 let mut cur = POINT::default();
                 let _ = unsafe { GetCursorPos(&mut cur) };
                 self.drag = Some(DragOp {
@@ -881,7 +968,7 @@ impl DesktopWidgetState {
                 let sc = self.scale();
                 let local = (pt.x as f32 / sc, pt.y as f32 / sc);
                 if local.1 <= HEADER_H && self.kind != BuiltinWidgetKind::DesktopLyrics {
-                    self.config.collapsed = !self.config.collapsed;
+                    self.set_collapsed(!self.config.collapsed);
                     self.sync_window_rect()?;
                     self.persist();
                 } else if self.kind == BuiltinWidgetKind::FileBox {
@@ -934,7 +1021,7 @@ impl DesktopWidgetState {
         };
         match action {
             HitAction::ToggleFold => {
-                self.config.collapsed = !self.config.collapsed;
+                self.set_collapsed(!self.config.collapsed);
                 self.sync_window_rect()?;
                 self.persist();
             }
@@ -1109,13 +1196,13 @@ impl DesktopWidgetState {
                 let _ = open_path_in_shell(&self.folder_path);
             }
             34 => {
-                self.config.collapsed = !self.config.collapsed;
+                self.set_collapsed(!self.config.collapsed);
                 self.sync_window_rect()?;
                 self.persist();
             }
             35 => {
                 self.size_dp = self.kind.default_size();
-                self.config.collapsed = false;
+                self.set_collapsed(false);
                 self.sync_window_rect()?;
                 self.persist();
             }
@@ -1235,7 +1322,25 @@ impl DesktopWidgetState {
             }
         }
 
+        let hover_t = self.hover_spring.value.clamp(0.0, 1.0);
+        let fold_t = if self.kind == BuiltinWidgetKind::DesktopLyrics {
+            1.0
+        } else {
+            self.fold_spring.value.clamp(0.0, 1.0)
+        };
+        let press_scale = (self.press_spring.value / 100.0).clamp(0.955, 1.012);
+        let rim_top = D2D1_COLOR_F {
+            a: (liuli.rim_top.a + 0.14 * hover_t).clamp(0.0, 0.92),
+            ..liuli.rim_top
+        };
+        let glow_color = D2D1_COLOR_F {
+            a: (liuli.glow_color.a + 0.18 * hover_t).clamp(0.0, 0.65),
+            ..liuli.glow_color
+        };
+
         self.graphics.begin();
+        let use_content_layer =
+            (press_scale - 1.0).abs() > 0.0015 && self.graphics.begin_content_layer()?;
         let bounds = Rect::xywh(0.0, 0.0, w, h);
         self.graphics.draw_liuli_rounded_card(
             bounds,
@@ -1243,30 +1348,37 @@ impl DesktopWidgetState {
             backdrop_sample,
             sc,
             liuli.acrylic_tint,
-            liuli.rim_top,
+            rim_top,
             liuli.rim_bottom,
-            liuli.glow_color,
+            glow_color,
             liuli.shadow_alpha,
         );
 
         match self.kind {
             BuiltinWidgetKind::DesktopLyrics => self.draw_desktop_lyrics(w, h, p),
-            BuiltinWidgetKind::MiniMedia if !self.config.collapsed => self.draw_mini_media(w, h, p),
+            BuiltinWidgetKind::MiniMedia if fold_t > 0.85 => self.draw_mini_media(w, h, p),
             _ => {
                 self.draw_header(w, p);
-                if !self.config.collapsed {
+                if fold_t > 0.18 {
                     let body = Rect::xywh(
                         12.0,
                         HEADER_H + 8.0,
                         w - 24.0,
                         (h - HEADER_H - 18.0).max(20.0),
                     );
+                    let body_alpha = ((fold_t - 0.18) / 0.82).clamp(0.0, 1.0);
+                    if body_alpha < 0.99 {
+                        self.graphics.fade_layer(body, body_alpha);
+                    }
                     match self.kind {
                         BuiltinWidgetKind::FileBox => self.draw_file_box(body, p),
                         BuiltinWidgetKind::NotesTodo => self.draw_notes_todo(body, p),
                         BuiltinWidgetKind::SysMonitor => self.draw_sys_monitor(body, p),
                         BuiltinWidgetKind::MiniMedia => self.draw_mini_media(w, h, p),
                         BuiltinWidgetKind::DesktopLyrics => {}
+                    }
+                    if body_alpha < 0.99 {
+                        self.graphics.pop();
                     }
                 }
             }
@@ -1285,6 +1397,11 @@ impl DesktopWidgetState {
                 .line((w - 11.0, h - 5.0), (w - 5.0, h - 11.0), 1.3, p.muted);
             self.graphics
                 .line((w - 7.0, h - 5.0), (w - 5.0, h - 7.0), 1.3, p.muted);
+        }
+
+        if use_content_layer {
+            self.graphics
+                .composite_content_layer(None, (w * 0.5, h * 0.5), press_scale, 1.0)?;
         }
 
         self.graphics.present()
@@ -1943,5 +2060,41 @@ mod tests {
             snap_desktop_position(103, 217, (300, 200), work, true),
             (96, 224)
         );
+    }
+
+    #[test]
+    fn widget_springs_produce_lively_motion_and_converge_cleanly() {
+        let mut fold = SpringChannel::new(0.0);
+        fold.target = 1.0;
+        fold.velocity = 2.2;
+
+        let mut press = SpringChannel::new(100.0);
+        press.value = 97.4;
+        press.target = 100.0;
+        press.velocity = -135.0;
+
+        let mut hover = SpringChannel::new(0.0);
+        hover.target = 1.0;
+
+        let mut min_press = press.value;
+        let mut max_fold = fold.value;
+        for _ in 0..100 {
+            fold.step_tuned(0.008, 400.0, 0.72);
+            press.step_tuned(0.008, 480.0, 0.72);
+            hover.step_tuned(0.008, 340.0, 0.82);
+            min_press = min_press.min(press.value);
+            max_fold = max_fold.max(fold.value);
+        }
+        assert!(
+            min_press < 97.0,
+            "press bounce should dip crisply: {min_press}"
+        );
+        assert!(
+            max_fold > 1.0,
+            "fold spring should have natural overshoot: {max_fold}"
+        );
+        assert!(!fold.is_moving(), "fold spring should settle within 0.8s");
+        assert!(!press.is_moving(), "press spring should settle within 0.8s");
+        assert!(!hover.is_moving(), "hover spring should settle within 0.8s");
     }
 }

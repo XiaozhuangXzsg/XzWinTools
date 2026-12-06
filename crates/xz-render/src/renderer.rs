@@ -322,6 +322,8 @@ pub(crate) struct Frame {
     pub tilt: f32,
     pub reveal_y: f32,
     pub pulse: f32,
+    pub press_recoil: f32,
+    pub tab_enter: f32,
     pub glow: f32,
     pub waveform: [f32; 6],
     pub mic_pulse: f32,
@@ -548,7 +550,8 @@ pub(crate) fn draw(
         } else {
             (s.config.personalization.island_width.max(520.), 276.)
         };
-        // Avoid fractional full-canvas pulse scaling so static Chinese/English labels never jitter.
+        // Keep the inner UI rendered 1:1 crisp and composite whole-island elastic bounce via GPU
+        // offscreen layer so Chinese & English glyphs move together with zero split jitter.
         let scale = (geom.width / canvas_w).min(geom.height / canvas_h).min(
             if frame.state == NotchState::HoverPeek {
                 1.
@@ -567,10 +570,15 @@ pub(crate) fn draw(
             0.,
             0.,
         );
-        graphics.mask(
-            &mask,
-            (frame.opacity * (0.97 + 0.03 * frame.pulse)).clamp(0., 1.),
-        );
+        let content_opacity = (frame.opacity * (0.97 + 0.03 * frame.pulse)).clamp(0., 1.);
+        let content_bounce = (1.0 + 0.016 * frame.pulse
+            - 0.0085 * frame.press_recoil.clamp(-1.8, 2.8))
+        .clamp(0.955, 1.032);
+        let use_content_layer =
+            (content_bounce - 1.0).abs() > 0.0015 && graphics.begin_content_layer()?;
+        if !use_content_layer {
+            graphics.mask(&mask, content_opacity);
+        }
         graphics.transform(origin, scale);
         let mut canvas = Canvas {
             g: graphics,
@@ -616,7 +624,16 @@ pub(crate) fn draw(
             canvas.panel(s, plugins, frame.page);
         }
         graphics.transform(Rect::xywh(0., 0., 0., 0.), 1.);
-        graphics.pop();
+        if use_content_layer {
+            graphics.composite_content_layer(
+                Some(&mask),
+                center(rect),
+                content_bounce,
+                content_opacity,
+            )?;
+        } else {
+            graphics.pop();
+        }
         for hit in &mut hits {
             let r = &mut hit.rect;
             *r = Rect::xywh(
@@ -1541,14 +1558,34 @@ impl Canvas<'_> {
             self.hits.push(Hit { rect, action });
         }
         let body = Rect::xywh(0., 48., self.width, self.height - 48.);
-        self.fading_content(body, 1. - blend, !lyrics_mode, |c| match s.active_tab {
-            NotchTab::Home => c.home(s),
-            NotchTab::Notifications => c.notifications(s, page),
-            NotchTab::System => c.system(s),
-            NotchTab::Clipboard => c.clipboard(s),
-            NotchTab::Plugins => c.plugins(cards, page),
-            NotchTab::Workbench => c.workbench(s),
+        let tab_enter = self.frame.tab_enter.clamp(0., 1.06);
+        let tab_dy = if (1. - tab_enter).abs() > 0.008 {
+            (1. - tab_enter) * 7.0
+        } else {
+            0.
+        };
+        let tab_alpha = (0.35 + 0.65 * tab_enter.clamp(0., 1.)).clamp(0., 1.);
+        let prior_tab_tx = if tab_dy.abs() > 0.05 {
+            Some(
+                self.g
+                    .push_anchor_transform((self.width * 0.5, 48.), (0., tab_dy), 1.0),
+            )
+        } else {
+            None
+        };
+        self.fading_content(body, (1. - blend) * tab_alpha, !lyrics_mode, |c| {
+            match s.active_tab {
+                NotchTab::Home => c.home(s),
+                NotchTab::Notifications => c.notifications(s, page),
+                NotchTab::System => c.system(s),
+                NotchTab::Clipboard => c.clipboard(s),
+                NotchTab::Plugins => c.plugins(cards, page),
+                NotchTab::Workbench => c.workbench(s),
+            }
         });
+        if let Some(prior) = prior_tab_tx {
+            self.g.restore_transform(&prior);
+        }
         self.fading_content(body, blend, lyrics_mode, |c| c.full_span_lyrics(s));
         self.footer(s, cards, page);
         if let Some((tip, rect)) = self.frame.hovered_tip {

@@ -2834,7 +2834,7 @@ impl SettingsApp {
             heading(
                 tokens,
                 "个性化与外观",
-                "v4.1.0 全局琉璃磨砂与壁纸动态取色、无色块融腔歌词、Q 弹交互与通知全修复"
+                "v4.2.0 纯净丝滑琉璃磨砂、全局 Q 弹同步动效与无色块融腔歌词"
             ),
             style_controls,
             preview_card,

@@ -4,7 +4,26 @@
 
 ---
 
-## 当前里程碑状态：v4.1.0 全量交付就绪（Neon + Codex `gpt-6.2-sol` 双工完成，待确认推送）
+## 当前里程碑状态：v4.2.0 全量交付就绪（Neon + Codex `gpt-6.2-sol` 双工完成，待确认推送）
+
+- **Codex `gpt-6.2-sol` (`feat/core`, `bf4c83f`)**：
+  - 升级工作区版本至 `4.2.0`（`Cargo.toml` / `Cargo.lock`，零新增外部依赖）；
+  - 重构 [backdrop.rs](crates/xz-render/src/backdrop.rs)：将 `liuli_blur` 降采样倍率由 `4–14×`（默认 `8×`）收细至 **`2–5×`（默认 `3×`）**，升级为 **3 遍大半径 `O(W·H)` 滑动窗口分离盒式模糊**（精准逼近高斯核；基准实测 `187×92` 中位数 `0.24 ms`，`374×184` 中位数 `0.98 ms`）；
+  - 调优 [state.rs](crates/xz-core/src/state.rs) `NotchAnimator::trigger_press_recoil`（`velocity = 92.0 / stiffness = 460 / damping = 0.62`）与 `pulse`（`stiffness = 340 / damping = 0.74`），0.8s 内稳健收敛归零。
+- **Antigravity Neon (`feat/ui`)**：
+  - **纯净丝滑琉璃（[dcomp.rs](crates/xz-render/src/dcomp.rs)）**：彻底删除 `128×128` 静态颗粒噪点笔刷，将全岛与全部悬浮窗模糊背景上采样升级为 **`D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC`**；
+  - **GPU 离屏中英文无割裂弹性合成（[dcomp.rs](crates/xz-render/src/dcomp.rs)、[renderer.rs](crates/xz-render/src/renderer.rs)、[window.rs](crates/xz-render/src/window.rs)）**：新增懒初始化 `content_layer` 离屏位图，在全岛点击压弹与切页脉冲帧先 1:1 清晰绘制中英文 UI 再 GPU 双三次整体缩放合成，彻底消除中英文割裂抖动，并补齐 Tab 内容入场柔和上浮（`tab_enter`）；
+  - **桌面悬浮窗全局弹簧动效（[desktop_widgets.rs](crates/xz-render/src/desktop_widgets.rs)）**：全部 6 大内置悬浮微件接入 `fold_spring`、`press_spring`（GPU 离屏整卡回弹）与 `hover_spring`（琉璃描边与顶光呼吸），动效收敛自动回落 240ms 低功耗等待。
+- **实测验证通过**：
+  - `cargo --offline fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 0 警告；
+  - `cargo test --workspace --offline`：**187 passed, 0 failed, 2 ignored**（`xz-bridges` 52+1、`xz-core` 63、`xz-plugins` 11、`xz-render` 57+1、`xz-settings` 4）；
+  - `.\scripts\build-release.ps1 -Offline`：`dist\XzIsland-Setup-v4.2.0-x64.exe`（`5,773,739 bytes`，SHA-256 `ae6df560128191925e222c7e18980000aef2f5c4c0deebf725820e820c09095f`）与 `dist\XzIsland-Portable-v4.2.0-x64.zip`（`5,442,899 bytes`，SHA-256 `459f5f5a7ca130f675168b9c0e98b949ce82a53bb4c90a36e49aeee68da4e278`）；
+  - 隔离沙箱实机验收（`scratch\qa_v420`）：验证 CLI `--version`（`xz-island 4.2.0`）与 `--check-config`；实机启动 4 类悬浮窗（工作集 `52.9–67.0 MB`），并对 `builtin.file_box` 真实投递 `WM_LBUTTONDOWN`（触发 `press_spring` + `content_layer` GPU 合成）与 `WM_LBUTTONDBLCLK`（触发 `fold_spring` 平滑折叠），全程零崩溃、零 stderr。
+- **待确认 / 物理桌面体验项**：`git push` 与 GitHub Release `v4.2.0` 发布（待用户确认）；主岛与悬浮窗均启用 `WDA_EXCLUDEFROMCAPTURE`，丝滑磨砂柔度、主岛/悬浮窗 Q 弹触感与中英文同步弹性效果请用户在物理显示器上直接体验确认。
+
+---
+
+## v4.1.0 里程碑归档（已合并）
 
 - **Codex `gpt-6.2-sol` (`feat/core`, `9dc1c92`)**：落地 5 项全局琉璃配置（`liuli_dynamic_color` / `liuli_blur_strength` / `liuli_saturation` / `liuli_glass_opacity` / `liuli_rim_glow`）、`WallpaperPalette` + 原子通知读写方法、`xz-bridges::wallpaper` 原生 Win32 WIC `64×64` MCU 取色引擎、`BackdropWorker::configure_liuli` 多遍模糊与 `1.6×` 提鲜低功耗采样、以及 `xz-render::liuli::resolve_liuli_surface` 统一琉璃光学令牌。
 - **Antigravity Neon (`feat/ui`)**：

@@ -897,6 +897,7 @@ struct Interaction {
     pub lyrics_mode: bool,
     pub audio_pane: bool,
     tab_slide: SpringChannel,
+    tab_enter: SpringChannel,
     lyrics_blend: SpringChannel,
     tab_scrub: Option<TabScrub>,
     hover: HoverGuard,
@@ -1113,6 +1114,7 @@ impl Interaction {
             lyrics_mode: false,
             audio_pane: false,
             tab_slide: SpringChannel::new(0.),
+            tab_enter: SpringChannel::new(100.),
             lyrics_blend: SpringChannel::new(0.),
             tab_scrub: None,
             hover: HoverGuard::default(),
@@ -1242,7 +1244,8 @@ impl Interaction {
         if tab == NotchTab::Workbench && !s.config.toolbox.enable_workbench_tab {
             return;
         }
-        if s.active_tab != tab && tab == NotchTab::Clipboard {
+        let changed_tab = s.active_tab != tab;
+        if changed_tab && tab == NotchTab::Clipboard {
             self.clipboard_scroll = SpringChannel::new(0.);
         }
         if tab != NotchTab::Home && self.edit.layer == Some(EditLayer::Home) {
@@ -1254,6 +1257,11 @@ impl Interaction {
             self.audio_pane = false;
             self.lyrics_mode = false;
             self.lyrics_blend.target = 0.;
+        }
+        if changed_tab {
+            self.tab_enter.value = 0.;
+            self.tab_enter.target = 100.;
+            self.tab_enter.velocity = 220.;
         }
         self.tab_slide.target = tab as u8 as f32 * 100.;
     }
@@ -3315,7 +3323,7 @@ pub(crate) fn run(
                         let down = matches!(event, Event::Down(..));
                         let effect = interaction.event(event, placement, &mut s, &cards);
                         if s.config.personalization.enable_liquid_motion {
-                            if down && s.state != NotchState::ExpandedPanel {
+                            if down {
                                 animator.trigger_press_recoil();
                             }
                             if previous != (s.active_tab, s.hover_view, interaction.page) {
@@ -3585,6 +3593,7 @@ pub(crate) fn run(
                         .press
                         .iter()
                         .chain(std::iter::once(&interaction.tab_slide))
+                        .chain(std::iter::once(&interaction.tab_enter))
                         .chain(std::iter::once(&interaction.lyrics_blend))
                         .any(SpringChannel::is_moving));
             let budget = FramePacer::compute_budget_for_surface(
@@ -3836,9 +3845,11 @@ pub(crate) fn run(
             if motion {
                 interaction.edit_overlay.step_tuned(dt, 380., 0.66);
                 interaction.click_bounce.step_tuned(dt, 460., 0.70);
+                interaction.tab_enter.step_tuned(dt, 380., 0.74);
             } else {
                 interaction.edit_overlay = SpringChannel::new(interaction.edit_overlay.target);
                 interaction.click_bounce = SpringChannel::new(100.);
+                interaction.tab_enter = SpringChannel::new(100.);
             }
             if !interaction.click_bounce.is_moving() {
                 interaction.click_bounce_rect = None;
@@ -3909,6 +3920,16 @@ pub(crate) fn run(
                     animator.pulse.value.clamp(0., 1.)
                 } else {
                     0.
+                },
+                press_recoil: if motion {
+                    animator.press_recoil.value
+                } else {
+                    0.
+                },
+                tab_enter: if motion {
+                    (interaction.tab_enter.value / 100.).clamp(0., 1.06)
+                } else {
+                    1.
                 },
                 glow,
                 waveform: std::array::from_fn(|i| waveform[i].value),

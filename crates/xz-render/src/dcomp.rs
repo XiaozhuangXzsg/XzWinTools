@@ -88,7 +88,10 @@ pub(crate) struct Graphics {
     artwork: Option<ID2D1Bitmap1>,
     artwork_bytes: Vec<u8>,
     backdrop: Option<(u64, ID2D1Bitmap1)>,
-    noise: Option<ID2D1BitmapBrush1>,
+    target_bitmap: ID2D1Bitmap1,
+    surface_size: D2D_SIZE_U,
+    surface_dpi: f32,
+    content_layer: Option<ID2D1Bitmap1>,
     swap: IDXGISwapChain1,
     _target: IDCompositionTarget,
     _composition: IDCompositionDevice,
@@ -270,7 +273,6 @@ impl Graphics {
                 font_preset,
                 custom_font_family,
             )?;
-            let noise = create_frosted_noise_brush(&ctx).ok();
             Ok(Self {
                 active_gpu_name,
                 ctx,
@@ -301,7 +303,10 @@ impl Graphics {
                 artwork: None,
                 artwork_bytes: Vec::new(),
                 backdrop: None,
-                noise,
+                target_bitmap: bitmap,
+                surface_size: D2D_SIZE_U { width, height },
+                surface_dpi: dpi as f32,
+                content_layer: None,
             })
         }
     }
@@ -477,9 +482,95 @@ impl Graphics {
 
     pub fn begin(&self) {
         unsafe {
+            self.ctx.SetTarget(&self.target_bitmap);
             self.ctx.BeginDraw();
+            self.ctx.SetTransform(&identity());
             self.ctx.Clear(None);
         }
+    }
+
+    /// Switches rendering to a 1:1 crisp offscreen bitmap so whole-surface elastic bounce can be
+    /// composited via GPU high-quality cubic scaling with zero Chinese/English glyph split jitter.
+    pub fn begin_content_layer(&mut self) -> Result<bool> {
+        if self.surface_size.width == 0 || self.surface_size.height == 0 {
+            return Ok(false);
+        }
+        unsafe {
+            if self.content_layer.is_none() {
+                let Ok(layer) = self.ctx.CreateBitmap(
+                    self.surface_size,
+                    None,
+                    0,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: COLOR_FORMAT,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: self.surface_dpi,
+                        dpiY: self.surface_dpi,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                        ..Default::default()
+                    },
+                ) else {
+                    return Ok(false);
+                };
+                self.content_layer = Some(layer);
+            }
+            let Some(layer) = self.content_layer.as_ref() else {
+                return Ok(false);
+            };
+            self.ctx.EndDraw(None, None)?;
+            self.ctx.SetTarget(layer);
+            self.ctx.BeginDraw();
+            self.ctx.SetTransform(&identity());
+            self.ctx.Clear(None);
+        }
+        Ok(true)
+    }
+
+    /// Composites the 1:1 offscreen content bitmap back onto the primary target with smooth GPU
+    /// cubic elastic scaling around `center` (optionally clipped to `mask`).
+    pub fn composite_content_layer(
+        &self,
+        mask: Option<&ID2D1Geometry>,
+        center: (f32, f32),
+        bounce_scale: f32,
+        opacity: f32,
+    ) -> Result<()> {
+        unsafe {
+            self.ctx.SetTransform(&identity());
+            self.ctx.EndDraw(None, None)?;
+            self.ctx.SetTarget(&self.target_bitmap);
+            self.ctx.BeginDraw();
+            self.ctx.SetTransform(&identity());
+            if let Some(layer) = self.content_layer.as_ref() {
+                let alpha = opacity.clamp(0., 1.);
+                if let Some(geom) = mask {
+                    self.mask(geom, alpha);
+                }
+                let prior = self.push_anchor_transform(center, (0., 0.), bounce_scale);
+                let size = layer.GetSize();
+                let dest = D2D_RECT_F {
+                    left: 0.,
+                    top: 0.,
+                    right: size.width,
+                    bottom: size.height,
+                };
+                self.ctx.DrawBitmap(
+                    layer,
+                    Some(&dest),
+                    if mask.is_some() { 1.0 } else { alpha },
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                    None,
+                    None,
+                );
+                self.restore_transform(&prior);
+                if mask.is_some() {
+                    self.pop();
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn present(&self) -> Result<()> {
@@ -705,7 +796,7 @@ impl Graphics {
                     bitmap,
                     Some(&dest),
                     1.,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                     None,
                     None,
                 );
@@ -722,7 +813,7 @@ impl Graphics {
                             bottom: zoom(dest.bottom, cy),
                         }),
                         0.22 * style.refraction,
-                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                         None,
                         None,
                     );
@@ -730,9 +821,6 @@ impl Graphics {
                 self.brush.SetColor(&tint);
                 self.ctx
                     .FillRectangle(&D2D_RECT_F { top: -1.5, ..dest }, &self.brush);
-                if let Some(noise) = &self.noise {
-                    self.ctx.FillRectangle(&d2rect(bounds), noise);
-                }
                 if style.is_liquid {
                     self.liquid_sheen(fill_path, bounds, style.refraction);
                     if let (Some((x, y)), Some((_, glint))) = (pointer, &self.glint) {
@@ -941,8 +1029,8 @@ impl Graphics {
         unsafe { self.ctx.SetTransform(prior) };
     }
 
-    /// Renders a rounded Liuli frosted-glass card with optional real-time blurred backdrop,
-    /// subtle procedural frosted grain, ambient drop shadow, and crisp 1px specular rim.
+    /// Renders a rounded silky Liuli frosted-glass card with optional real-time cubic-blurred
+    /// backdrop, soft ambient drop shadow, and crisp 1px specular rim (no coarse noise grain).
     #[allow(clippy::too_many_arguments, dead_code)]
     pub fn draw_liuli_rounded_card(
         &self,
@@ -995,7 +1083,7 @@ impl Graphics {
                             bitmap,
                             Some(&dest),
                             1.0,
-                            D2D1_INTERPOLATION_MODE_LINEAR,
+                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
                             None,
                             None,
                         );
@@ -1011,7 +1099,7 @@ impl Graphics {
                         },
                     );
                 }
-                // Soft top ambient glow & Liuli grain inside the glass mask.
+                // Soft top ambient glow inside the silky Liuli glass mask.
                 if glow.a > 0.005 {
                     let top_band = Rect::xywh(
                         rect.left,
@@ -1027,9 +1115,6 @@ impl Graphics {
                             ..glow
                         },
                     );
-                }
-                if let Some(noise) = &self.noise {
-                    unsafe { self.ctx.FillRectangle(&d2rect(rect), noise) };
                 }
                 self.pop();
             } else {
@@ -1855,51 +1940,6 @@ pub(crate) fn linear(
             None,
             &stops(ctx, a, b)?,
         )
-    }
-}
-
-fn create_frosted_noise_brush(ctx: &ID2D1DeviceContext) -> Result<ID2D1BitmapBrush1> {
-    const SIDE: u32 = 128;
-    let mut bgra = vec![0u8; (SIDE * SIDE * 4) as usize];
-    let mut state = 0x51A7_9D3B_u32;
-    for chunk in bgra.as_chunks_mut::<4>().0 {
-        // Deterministic xorshift32 monochrome frosted grain (alpha ~ 0.025 premultiplied).
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        let v = (state >> 24) as u8;
-        let a = 6_u8;
-        let p = ((u16::from(v) * u16::from(a)) / 255) as u8;
-        chunk[0] = p;
-        chunk[1] = p;
-        chunk[2] = p;
-        chunk[3] = a;
-    }
-    unsafe {
-        let bitmap = ctx.CreateBitmap(
-            D2D_SIZE_U {
-                width: SIDE,
-                height: SIDE,
-            },
-            Some(bgra.as_ptr().cast()),
-            SIDE * 4,
-            &D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: COLOR_FORMAT,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                ..Default::default()
-            },
-        )?;
-        let base_bitmap: ID2D1Bitmap = bitmap.cast()?;
-        let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
-            extendModeX: D2D1_EXTEND_MODE_WRAP,
-            extendModeY: D2D1_EXTEND_MODE_WRAP,
-            interpolationMode: D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-        };
-        ctx.CreateBitmapBrush(&base_bitmap, Some(&props), None)
     }
 }
 

@@ -1,7 +1,7 @@
 # XzIsland Native（`XzWinTools`）— T3 Code 接手交接单 (`HANDOFF.md`)
 
 > **适用对象**：T3 Code / Codex 接任工程师 & Agent  
-> **当前代码基线**：**`v4.1.0` 全量构建与交互桌面实机视觉验收就绪**（本地 `feat/ui` / `main` / `feat/core` 同步就绪；待用户确认后推送 `origin/main` 与 `v4.1.0` Release）  
+> **当前代码基线**：**`v4.2.0` 全量构建与交互桌面实机验收就绪**（本地 `feat/ui` / `main` / `feat/core` 同步就绪；待用户确认后推送 `origin/main` 与 `v4.2.0` Release）  
 > **协同与设计前置文档**：[AGENTS.md](AGENTS.md) · [docs/SPEC.md](docs/SPEC.md) · [docs/DESIGN.md](docs/DESIGN.md) · [docs/AI_ONBOARDING.md](docs/AI_ONBOARDING.md) · [docs/HANDOFF.md](docs/HANDOFF.md)（历史迭代流水）
 
 ---
@@ -9,12 +9,10 @@
 ## 1. 当前目标与尚未完成的具体功能清单
 
 ### 1.1 当前阶段目标
-1. 已由 **Neon (`feat/ui`) + Codex `gpt-6.2-sol` (`feat/core`)** 双工协同完成 **v4.1.0「琉璃质感全局重构与全岛交互精修」**（100% 纯 Rust / MIT 净室实现 / 零新增外部 Cargo 依赖）：
-   - **全局琉璃磨砂光学 + MCU 壁纸动态取色**：净室采纳 MIT `qqnt-liuli-theme` 单层琉璃材质规范与 `BV1byxy63ETc` 视觉质感，零新增依赖通过 `SPI_GETDESKWALLPAPER` + Windows WIC 64×64 采样自动提取桌面壁纸主色（实机提取 `#BA8799`）并派生暗/亮双色阶；将 `BackdropWorker` 多遍平滑模糊 + `1.6×` 饱和度提鲜 + 128×128 细颗粒噪点 + 1px 晶透高光边缘全面接入灵动岛主岛、全部 6 大内置桌面悬浮窗与插件悬浮窗（含 `XzClean`），并在设置中心「个性化」提供实时无级调参滑块与动态取色开关；
-   - **消息通知中心与全岛交互键全面修复并补强**：修正通知行验证码 `Action::Copy` → `Action::CopyOtp`、悬停态补放行 `Action::OpenVerifyUrl`、修复非槽位普通按钮长按 `>360ms` 被误吞与微抖触发 `MorphDrag` 吞点击的问题；补齐单条通知点击标为已读、右侧「清空全部」与点击顶部应用分组卡片按应用筛选；
-   - **灵动岛歌词彻底去除色块背景**：移除悬停沉浸歌词条与展开全幅歌词当前行的药丸底板与边框，纯靠字体大小、字重与深浅透明度梯度融入琉璃腔体；独立桌面歌词条（`builtin.desktop_lyrics`）保留常驻微透琉璃磨砂胶囊底板；
-   - **模块设置浮层 Q 弹动画与中英文点击防抖**：编辑态唤出浮层与 `+` 添加抽屉接入锚点阻尼弹簧（`stiffness = 380 / damping = 0.66`）；`dcomp.rs` 动画/缩放帧自动启用 `D2D1_DRAW_TEXT_OPTIONS_NO_SNAP` + `GRAYSCALE` 抗锯齿消除中英文各自吸附像素网格导致的异常抖动，并补齐全岛交互按钮局部微压弹反馈。
-2. 离线全量门禁（**183 passed, 0 failed, 2 ignored**）、离线发版打包与交互桌面实机视觉验收已通过；待用户确认后推送 `main` 与 `v4.1.0` Tag / Release；
+1. 已由 **Neon (`feat/ui`) + Codex `gpt-6.2-sol` (`feat/core`)** 双工协同完成 **v4.2.0「丝滑琉璃柔化与全局 Q 弹同步动效」**（100% 纯 Rust / MIT 净室实现 / 零新增外部 Cargo 依赖）：
+   - **纯净零颗粒丝滑琉璃光学**：彻底移除 `128×128` 静态颗粒噪点叠层，将 `BackdropWorker` 降采样由 `4–14×`（默认 `8×`）精细化至 **`2–5×`（默认 `3×`）** 并升级为 **3 遍大半径 `O(W·H)` 滑动窗口高斯近似模糊**（实测中位数 `0.24–0.98 ms`），同时将 Direct2D 背景上采样升级为 **`D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC`**；
+   - **全局 Q 弹物理动效与 GPU 离屏中英文无割裂合成**：灵动岛全态恢复点击压弹（`press_recoil`）、切页脉冲（`pulse`）与 Tab 内容上浮淡入（`tab_enter`），弹性缩放帧采用 `1:1` 离屏 `content_layer` + `HIGH_QUALITY_CUBIC` 整体合成彻底杜绝中英文割裂抖动；全部内置桌面悬浮窗全面接入 `fold_spring` / `press_spring` / `hover_spring` 弹簧物理（最高 120Hz，收敛后回落 240ms 低功耗等待）。
+2. 离线全量门禁（**187 passed, 0 failed, 2 ignored**）、离线发版打包（`XzIsland-Setup-v4.2.0-x64.exe` / `XzIsland-Portable-v4.2.0-x64.zip`）与隔离实机交互事件压测已通过；待用户确认后推送 `main` 与 `v4.2.0` Tag / Release；
 3. 后续继续推进 `TomlCard` 定时 HTTPS 轮询、`McpBridge` 外部代理执行与 `Wasm` 沙箱接入。
 
 ### 1.2 尚未完成的具体清单（按优先级 P0–P3）
