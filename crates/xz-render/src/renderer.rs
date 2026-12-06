@@ -660,11 +660,7 @@ pub(crate) fn pages(s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) -> usize 
         NotchTab::Notifications => s.notifications.len().div_ceil(4),
         NotchTab::Plugins => cards
             .iter()
-            .filter(|c| {
-                c.enabled
-                    && (c.manifest.surfaces.expanded.enabled
-                        || c.manifest.surfaces.floating_widget.enabled)
-            })
+            .filter(|c| c.enabled && c.category().supports_island_module())
             .map(|c| c.nodes.len().max(1).div_ceil(4))
             .sum(),
         _ => 1,
@@ -4078,11 +4074,7 @@ impl Canvas<'_> {
     fn plugins(&mut self, cards: &[PluginCardSnapshot], mut page: usize) {
         for (card_idx, card) in cards
             .iter()
-            .filter(|card| {
-                card.enabled
-                    && (card.manifest.surfaces.expanded.enabled
-                        || card.manifest.surfaces.floating_widget.enabled)
-            })
+            .filter(|card| card.enabled && card.category().supports_island_module())
             .enumerate()
         {
             let count = card.nodes.len().max(1).div_ceil(4);
@@ -4092,11 +4084,12 @@ impl Canvas<'_> {
             }
             let panel = self.legacy_rect(18., 56., 604., 190.);
             self.well(panel, 14.);
-            let has_widget = card.manifest.surfaces.floating_widget.enabled;
+            let category = card.category();
+            let has_widget = category.supports_desktop_widget();
             let settings_open = has_widget && self.frame.plugin_settings_card == Some(card_idx);
             let title_w = if has_widget { 386. } else { 565. };
             self.text(
-                &card.manifest.name,
+                &format!("{} · {}", card.manifest.name, category.label_zh()),
                 self.legacy_rect(31., 63., title_w, 28.),
                 Font::Title,
                 false,
@@ -4654,5 +4647,35 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn island_plugin_pages_exclude_desktop_only_widgets() {
+        let mut s = RuntimeSnapshot::with_config(xz_core::AppConfig::default());
+        s.active_tab = NotchTab::Plugins;
+        let mk = |id: &str, category: xz_core::PluginCategory| PluginCardSnapshot {
+            manifest: xz_core::PluginManifest {
+                id: id.into(),
+                name: id.into(),
+                description: String::new(),
+                version: "1.0.0".into(),
+                api_version: "1".into(),
+                kind: xz_core::PluginKind::TomlCard,
+                entry: "manifest.toml".into(),
+                permissions: Vec::new(),
+                surfaces: xz_core::PluginSurfaces::default(),
+                category: Some(category),
+            },
+            enabled: true,
+            badge_text: String::new(),
+            summary_text: String::new(),
+            nodes: Vec::new(),
+        };
+        let cards = vec![
+            mk("pure.desktop", xz_core::PluginCategory::DesktopWidget),
+            mk("pure.island", xz_core::PluginCategory::IslandModule),
+            mk("both.hybrid", xz_core::PluginCategory::Hybrid),
+        ];
+        assert_eq!(pages(&s, &cards), 2);
     }
 }

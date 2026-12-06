@@ -243,6 +243,7 @@ pub enum Message {
     TogglePerfOverlay(bool),
     // Plugins, Marketplace, Floating Widgets & AI Studio
     SelectPluginsSubTab(PluginsSubTab),
+    SetPluginCategoryFilter(Option<xz_core::PluginCategory>),
     TogglePlugin(String),
     ReloadPlugins,
     OpenPluginsFolder,
@@ -329,6 +330,7 @@ struct SettingsApp {
     notes: Vec<QuickNote>,
     note_draft: String,
     plugins_subtab: PluginsSubTab,
+    plugin_category_filter: Option<xz_core::PluginCategory>,
     plugin_subtab_seg: SpringValue,
     marketplace_state: MarketplaceFetchState,
     marketplace_rx: Option<mpsc::Receiver<Result<(MarketplaceIndex, String), String>>>,
@@ -446,6 +448,7 @@ impl SettingsApp {
             notes,
             note_draft: String::new(),
             plugins_subtab: PluginsSubTab::Installed,
+            plugin_category_filter: None,
             plugin_subtab_seg: SpringValue::settled(0.0),
             marketplace_state: MarketplaceFetchState::Idle,
             marketplace_rx: None,
@@ -1676,6 +1679,9 @@ impl SettingsApp {
                     self.start_marketplace_fetch();
                 }
             }
+            Message::SetPluginCategoryFilter(filter) => {
+                self.plugin_category_filter = filter;
+            }
             Message::OpenPluginsFolder => {
                 let dir = xz_plugins::ensure_plugins_dir();
                 let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
@@ -2834,7 +2840,7 @@ impl SettingsApp {
             heading(
                 tokens,
                 "个性化与外观",
-                "v4.2.0 纯净丝滑琉璃磨砂、全局 Q 弹同步动效与无色块融腔歌词"
+                "v5.0.0 纯净丝滑琉璃、WASAPI 实时频谱律动、DeskBox 真实图标文件盒与插件三类路由"
             ),
             style_controls,
             preview_card,
@@ -3984,21 +3990,63 @@ impl SettingsApp {
         ))
         .max_width(480.0);
 
+        let make_category_filter_bar = || -> Element<'_, Message> {
+            row![
+                secondary_button(
+                    tokens,
+                    "全部分类",
+                    self.plugin_category_filter.is_none(),
+                    Message::SetPluginCategoryFilter(None),
+                ),
+                secondary_button(
+                    tokens,
+                    "桌面悬浮窗",
+                    self.plugin_category_filter == Some(xz_core::PluginCategory::DesktopWidget),
+                    Message::SetPluginCategoryFilter(Some(xz_core::PluginCategory::DesktopWidget)),
+                ),
+                secondary_button(
+                    tokens,
+                    "灵动岛模块",
+                    self.plugin_category_filter == Some(xz_core::PluginCategory::IslandModule),
+                    Message::SetPluginCategoryFilter(Some(xz_core::PluginCategory::IslandModule)),
+                ),
+                secondary_button(
+                    tokens,
+                    "双栖插件",
+                    self.plugin_category_filter == Some(xz_core::PluginCategory::Hybrid),
+                    Message::SetPluginCategoryFilter(Some(xz_core::PluginCategory::Hybrid)),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
         let body: Element<'_, Message> = match self.plugins_subtab {
             PluginsSubTab::Installed => {
-                let mut plugin_list = column![].spacing(8);
-                if self.plugins.is_empty() {
+                let mut plugin_list = column![make_category_filter_bar()].spacing(8);
+                let visible_plugins: Vec<&PluginCardSnapshot> = self
+                    .plugins
+                    .iter()
+                    .filter(|card| {
+                        self.plugin_category_filter
+                            .is_none_or(|f| card.category() == f)
+                    })
+                    .collect();
+                if visible_plugins.is_empty() {
                     plugin_list = plugin_list.push(grouped_well(
                         tokens,
-                        text(
-                            "暂未发现独立插件，请前往「开源插件市场」一键安装或下方导入本地插件。",
-                        )
+                        text(if self.plugins.is_empty() {
+                            "暂未发现独立插件，请前往「开源插件市场」一键安装或下方导入本地插件。"
+                        } else {
+                            "当前分类下暂无已安装插件，可切换上方分类筛选查看。"
+                        })
                         .size(12.5)
                         .color(tokens.text_secondary)
                         .into(),
                     ));
                 } else {
-                    for card in &self.plugins {
+                    for card in visible_plugins {
                         let id = card.manifest.id.clone();
                         let id_widget = id.clone();
                         let id_uninstall = id.clone();
@@ -4007,6 +4055,7 @@ impl SettingsApp {
                             xz_core::PluginKind::McpBridge => "MCP",
                             xz_core::PluginKind::Wasm => "WASM",
                         };
+                        let cat_label = card.category().label_zh();
                         let mut badge_row = row![
                             text(card.manifest.name.clone())
                                 .size(13.5)
@@ -4021,14 +4070,7 @@ impl SettingsApp {
                                     },
                                     ..Default::default()
                                 }),
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center);
-                        if card.manifest.surfaces.floating_widget.enabled {
-                            badge_row = badge_row.push(
-                                container(
-                                    text("支持悬浮窗").size(10.5).color(tokens.text_secondary),
-                                )
+                            container(text(cat_label).size(10.5).color(tokens.text_secondary))
                                 .padding([2, 8])
                                 .style(move |_| container::Style {
                                     background: Some(Background::Color(tokens.control_bg)),
@@ -4038,8 +4080,9 @@ impl SettingsApp {
                                     },
                                     ..Default::default()
                                 }),
-                            );
-                        }
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center);
                         for perm in card.manifest.permissions.iter().take(2) {
                             badge_row = badge_row.push(
                                 text(permission_tag(*perm))
@@ -4236,17 +4279,22 @@ impl SettingsApp {
                             .plugins
                             .iter()
                             .filter(|p| {
-                                q.is_empty()
+                                let matches_cat = self
+                                    .plugin_category_filter
+                                    .is_none_or(|f| p.resolved_category() == f);
+                                let matches_q = q.is_empty()
                                     || p.name.to_ascii_lowercase().contains(&q)
                                     || p.description.to_ascii_lowercase().contains(&q)
                                     || p.author.to_ascii_lowercase().contains(&q)
-                                    || p.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q))
+                                    || p.tags.iter().any(|t| t.to_ascii_lowercase().contains(&q));
+                                matches_cat && matches_q
                             })
                             .collect();
+                        cards = cards.push(make_category_filter_bar());
                         if filtered.is_empty() {
                             cards = cards.push(grouped_well(
                                 tokens,
-                                text("没有匹配该关键词的插件。")
+                                text("当前分类或关键词下没有匹配的插件。")
                                     .size(12.5)
                                     .color(tokens.text_muted)
                                     .into(),
@@ -4262,7 +4310,8 @@ impl SettingsApp {
                                     xz_core::PluginKind::McpBridge => "MCP",
                                     xz_core::PluginKind::Wasm => "WASM",
                                 };
-                                let mut meta_row = row![
+                                let cat_label = entry.resolved_category().label_zh();
+                                let meta_row = row![
                                     text(entry.name.clone())
                                         .size(14.0)
                                         .color(tokens.text_primary),
@@ -4284,31 +4333,23 @@ impl SettingsApp {
                                             ..Default::default()
                                         }
                                     }),
+                                    container(
+                                        text(cat_label).size(10.5).color(tokens.text_secondary),
+                                    )
+                                    .padding([2, 8])
+                                    .style(move |_| {
+                                        container::Style {
+                                            background: Some(Background::Color(tokens.control_bg)),
+                                            border: Border {
+                                                radius: border::radius(999),
+                                                ..Default::default()
+                                            },
+                                            ..Default::default()
+                                        }
+                                    }),
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center);
-                                if entry.supports_floating_widget {
-                                    meta_row = meta_row.push(
-                                        container(
-                                            text("独立悬浮窗")
-                                                .size(10.5)
-                                                .color(tokens.text_secondary),
-                                        )
-                                        .padding([2, 8])
-                                        .style(move |_| {
-                                            container::Style {
-                                                background: Some(Background::Color(
-                                                    tokens.control_bg,
-                                                )),
-                                                border: Border {
-                                                    radius: border::radius(999),
-                                                    ..Default::default()
-                                                },
-                                                ..Default::default()
-                                            }
-                                        }),
-                                    );
-                                }
                                 let perms_summary = if entry.permissions.is_empty() {
                                     "零特殊权限".to_string()
                                 } else {
@@ -4600,63 +4641,78 @@ impl SettingsApp {
     }
 
     fn view_widgets(&self, tokens: ThemeTokens) -> Element<'_, Message> {
-        let catalog: [(&str, &str, &str, &str); 6] = [
+        let mut catalog: Vec<(String, String, String, String)> = vec![
             (
-                "builtin.file_box",
-                "桌面文件收纳盒（主实例）",
-                "真实本地文件夹视图，支持拖入文件复制收纳、双击打开、右键定位/移入回收站",
-                "收纳整理",
+                "builtin.file_box".into(),
+                "桌面文件收纳盒（主实例）".into(),
+                "DeskBox 风格真实系统图标与图片缩略图、网格/列表切换、子目录导航、拖拽收纳与贴边自动收起".into(),
+                "桌面悬浮窗".into(),
             ),
             (
-                "builtin.file_box:work",
-                "桌面文件收纳盒（工作区实例）",
-                "多实例隔离绑定第二个常用项目目录，与主收纳盒独立主题与尺寸记忆",
-                "多实例",
+                "builtin.file_box:work".into(),
+                "桌面文件收纳盒（工作区实例）".into(),
+                "多实例隔离绑定第二个常用项目目录，独立主题、视图与尺寸记忆".into(),
+                "桌面悬浮窗".into(),
             ),
             (
-                "builtin.notes_todo",
-                "便签与待办清单",
-                "与灵动岛共享 data/todos.toml，支持勾选完成与一键从剪贴板新建待办",
-                "效率便签",
+                "builtin.notes_todo".into(),
+                "便签与待办清单".into(),
+                "与灵动岛共享 data/todos.toml，支持勾选完成与一键从剪贴板新建待办".into(),
+                "桌面悬浮窗".into(),
             ),
             (
-                "builtin.sys_monitor",
-                "硬件性能监控卡片",
-                "CPU / GPU / 内存圆环仪表、实时上下行网速与 24 点趋势折线",
-                "硬件遥测",
+                "builtin.sys_monitor".into(),
+                "硬件性能监控卡片".into(),
+                "CPU / GPU / 内存圆环仪表、实时上下行网速与 24 点趋势折线".into(),
+                "桌面悬浮窗".into(),
             ),
             (
-                "builtin.mini_media",
-                "极简音乐悬浮卡片",
-                "封面缩略图、当前简体中文同步歌词、三键播控与进度条点击拖拽",
-                "音乐卡片",
+                "builtin.mini_media".into(),
+                "极简音乐悬浮卡片".into(),
+                "封面缩略图、当前简体中文同步歌词、三键播控与进度条点击拖拽".into(),
+                "桌面悬浮窗".into(),
             ),
             (
-                "com.xzisland.temp_dns_cleaner",
-                "XzClean 液态清理胶囊",
-                "极简无字胶囊设计，点击后流动展示释放 MB 与 DNS 清理反馈，右下角自由拉伸",
-                "系统清理",
+                "com.xzisland.temp_dns_cleaner".into(),
+                "XzClean 液态清理胶囊".into(),
+                "极简无字胶囊设计，点击后流动展示释放 MB 与 DNS 清理反馈，右下角自由拉伸".into(),
+                "双栖插件".into(),
             ),
         ];
+        // Auto-route all installed external DesktopWidget / Hybrid plugins into this management page.
+        for card in &self.plugins {
+            if card.enabled
+                && card.category().supports_desktop_widget()
+                && !catalog
+                    .iter()
+                    .any(|(cid, _, _, _)| cid == &card.manifest.id)
+            {
+                catalog.push((
+                    card.manifest.id.clone(),
+                    card.manifest.name.clone(),
+                    if card.manifest.description.is_empty() {
+                        card.summary_text.clone()
+                    } else {
+                        card.manifest.description.clone()
+                    },
+                    card.category().label_zh().into(),
+                ));
+            }
+        }
 
         let mut cards = column![].spacing(12);
         for (id, name, desc, badge) in catalog {
-            let cfg = load_widget_config(id);
-            let id_owned = id.to_string();
-            let top_label = if cfg.always_on_top {
-                "置顶：开"
-            } else {
-                "置顶：关"
-            };
+            let cfg = load_widget_config(&id);
+            let id_owned = id.clone();
             let auto_label = if cfg.auto_start {
                 "随岛自启：开"
             } else {
                 "随岛自启：关"
             };
             let snap_label = if cfg.grid_snap {
-                "16dp 网格吸附：开"
+                "松手磁吸：开"
             } else {
-                "16dp 网格吸附：关"
+                "松手磁吸：关"
             };
 
             let theme_label = match cfg.theme {
@@ -4675,6 +4731,16 @@ impl SettingsApp {
                                 .padding([2, 8])
                                 .style(move |_| container::Style {
                                     background: Some(Background::Color(tokens.nav_active_bg)),
+                                    border: Border {
+                                        radius: border::radius(999),
+                                        ..Default::default()
+                                    },
+                                    ..Default::default()
+                                }),
+                            container(text("桌面层驻留").size(10.5).color(tokens.text_secondary))
+                                .padding([2, 8])
+                                .style(move |_| container::Style {
+                                    background: Some(Background::Color(tokens.control_bg)),
                                     border: Border {
                                         radius: border::radius(999),
                                         ..Default::default()
@@ -4702,12 +4768,6 @@ impl SettingsApp {
                         theme_label,
                         false,
                         Message::WidgetCycleTheme(id_owned.clone()),
-                    ),
-                    secondary_button(
-                        tokens,
-                        top_label,
-                        false,
-                        Message::WidgetToggleTopmost(id_owned.clone()),
                     ),
                     secondary_button(
                         tokens,
@@ -4767,8 +4827,8 @@ impl SettingsApp {
         column![
             heading(
                 tokens,
-                "模块化桌面悬浮窗（v4.0 DeskBox 风格）",
-                "100% 纯 Rust DirectComposition 液态玻璃引擎 · 零残留缩放 · 16dp 桌面网格与 12dp 屏幕磁吸",
+                "模块化桌面悬浮窗（v5.0 DeskBox 高度还原）",
+                "100% 纯 Rust 丝滑琉璃引擎 · 严格桌面底层驻留（不遮挡应用）· 真实系统图标与自研动态右键菜单",
             ),
             card_box(
                 tokens,

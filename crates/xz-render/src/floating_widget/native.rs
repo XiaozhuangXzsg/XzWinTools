@@ -1,6 +1,7 @@
 use super::WIDGET_TITLE_PREFIX;
 use crate::{
     backdrop::{exclude_from_capture, BackdropWorker, ScreenRect},
+    context_menu::{show_liuli_context_menu, MenuItem},
     dcomp::Graphics,
     geometry::Rect,
     liuli::resolve_liuli_surface,
@@ -102,6 +103,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         y: (lp.0 >> 16) as i16 as i32,
     };
     let event = match msg {
+        WM_WINDOWPOSCHANGING => {
+            if lp.0 != 0 {
+                let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                pos.hwndInsertAfter = HWND_BOTTOM;
+                pos.flags |= SWP_NOACTIVATE;
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR if lp.0 as u16 == HTCLIENT as u16 && RESIZE_CURSOR.get() => {
             if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_SIZENWSE) } {
@@ -169,12 +178,11 @@ impl Window {
             .clone()?;
         EVENTS.with_borrow_mut(Vec::clear);
         RESIZE_CURSOR.set(false);
-        let mut style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
-        if pinned {
-            style |= WS_EX_TOPMOST;
-        }
+        let _ = pinned;
+        // All non-island desktop plugin widgets stay locked to the desktop bottom layer.
+        let style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
         let title = wide(title);
-        unsafe {
+        let hwnd = unsafe {
             CreateWindowExW(
                 style,
                 CLASS,
@@ -188,9 +196,20 @@ impl Window {
                 None,
                 instance,
                 None,
+            )?
+        };
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             )
-            .map(Self)
-        }
+        };
+        Ok(Self(hwnd))
     }
 }
 
@@ -885,19 +904,20 @@ impl Widget {
             Action::NextTheme => self.set_theme(self.config.theme.next()),
             Action::SetTheme(theme) => self.set_theme(theme),
             Action::Pin => {
-                let pinned = !self.config.always_on_top;
-                unsafe {
+                // Non-island floating widgets remain locked to the desktop layer so they never
+                // cover regular application windows.
+                self.config.always_on_top = false;
+                let _ = unsafe {
                     SetWindowPos(
                         hwnd,
-                        if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST },
+                        HWND_BOTTOM,
                         0,
                         0,
                         0,
                         0,
                         SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    )?;
-                }
-                self.config.always_on_top = pinned;
+                    )
+                };
                 self.save();
             }
             Action::Fold => {
@@ -947,63 +967,93 @@ impl Widget {
             x: self.position.x + self.physical_size.0 / 2,
             y: self.position.y + self.physical_size.1 / 2,
         });
+        let light = self.config.theme == WidgetTheme::LiquidGlassLight;
+        let pure_black = self.config.theme == WidgetTheme::PureBlackGlass;
+        let mut items = Vec::new();
+        let mut actions = Vec::new();
+        let mut push = |item: MenuItem, action: Option<Action>| {
+            items.push(item);
+            if let Some(a) = action {
+                actions.push(a);
+            }
+        };
+
         if let Some(cleaner) = &self.cleaner {
             self.menu = None;
-            self.menu = Some(MenuPopup::new(
-                hwnd,
-                cursor,
-                &self.config,
-                cleaner.can_deep_clean() && !cleaner.busy(),
-            )?);
-            self.hover.target = 0.;
-            self.resize_cursor(false);
-            self.dirty = true;
-            return Ok(true);
+            let deep_enabled = cleaner.can_deep_clean() && !cleaner.busy();
+            push(MenuItem::section("XzClean 清理操作"), None);
+            push(
+                MenuItem::action(1, "常规清理", false),
+                Some(Action::Clean(Operation::Clean)),
+            );
+            push(
+                MenuItem::action_enabled(2, "管理员深度清理", false, deep_enabled),
+                Some(Action::Clean(Operation::Elevated)),
+            );
+            push(MenuItem::Separator, None);
+            push(MenuItem::section("主题与外观"), None);
+            for (i, theme) in WidgetTheme::ALL.into_iter().enumerate() {
+                push(
+                    MenuItem::action(10 + i, theme.label(), theme == self.config.theme),
+                    Some(Action::SetTheme(theme)),
+                );
+            }
+            push(MenuItem::Separator, None);
+            push(
+                MenuItem::action(30, "恢复默认大小", false),
+                Some(Action::ResetSize),
+            );
+            push(MenuItem::danger(31, "关闭悬浮窗"), Some(Action::Close));
+        } else {
+            push(MenuItem::section("悬浮窗控制"), None);
+            push(
+                MenuItem::action(
+                    1,
+                    if self.config.collapsed {
+                        "展开悬浮窗"
+                    } else {
+                        "折叠为胶囊"
+                    },
+                    false,
+                ),
+                Some(Action::Fold),
+            );
+            push(MenuItem::Separator, None);
+            push(MenuItem::section("琉璃主题"), None);
+            for (i, theme) in WidgetTheme::ALL.into_iter().enumerate() {
+                push(
+                    MenuItem::action(10 + i, theme.label(), theme == self.config.theme),
+                    Some(Action::SetTheme(theme)),
+                );
+            }
+            push(MenuItem::Separator, None);
+            push(MenuItem::danger(31, "关闭悬浮窗"), Some(Action::Close));
         }
-        let menu = Menu::new()?;
-        let mut entries = vec![
-            (
-                if self.config.collapsed {
-                    "展开"
-                } else {
-                    "折叠为胶囊"
-                },
-                Action::Fold,
-                false,
-            ),
-            ("始终置顶", Action::Pin, self.config.always_on_top),
-        ];
-        for theme in WidgetTheme::ALL {
-            entries.push((
-                theme.label(),
-                Action::SetTheme(theme),
-                theme == self.config.theme,
-            ));
-        }
-        entries.push(("关闭悬浮窗", Action::Close, false));
-        for (i, (label, _, checked)) in entries.iter().enumerate() {
-            menu.append(i + 1, label, *checked)?;
-        }
-        let selected = unsafe {
-            // The menu itself needs foreground input to dismiss on clicks elsewhere.
-            let _ = SetForegroundWindow(hwnd);
-            let item = TrackPopupMenu(
-                menu.0,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                cursor.x,
-                cursor.y,
-                0,
-                hwnd,
-                None,
-            )
-            .0 as usize;
-            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-            item
-        };
+
         self.hover.target = 0.;
+        self.resize_cursor(false);
         self.dirty = true;
-        if let Some((_, action, _)) = selected.checked_sub(1).and_then(|index| entries.get(index)) {
-            return self.invoke(*action);
+        let selected = show_liuli_context_menu(
+            hwnd,
+            cursor,
+            &items,
+            light,
+            pure_black,
+            &self.app_cfg,
+            &self.wallpaper_palette,
+        )?;
+        let Some(selected_id) = selected else {
+            return Ok(true);
+        };
+        let mut action_iter = actions.into_iter();
+        for item in &items {
+            if let MenuItem::Action { id, .. } = item {
+                if let Some(action) = action_iter.next() {
+                    if *id == selected_id {
+                        return self.invoke(action);
+                    }
+                }
+            }
         }
         Ok(true)
     }
@@ -1257,6 +1307,7 @@ struct MenuPopup {
     hovered: Option<Action>,
 }
 
+#[allow(dead_code)]
 impl MenuPopup {
     fn new(
         owner: HWND,
@@ -1357,26 +1408,6 @@ impl Drop for MenuPopup {
                 let _ = ReleaseCapture();
             }
         }
-    }
-}
-
-struct Menu(HMENU);
-
-impl Menu {
-    fn new() -> Result<Self> {
-        unsafe { CreatePopupMenu().map(Self) }
-    }
-
-    fn append(&self, id: usize, label: &str, checked: bool) -> Result<()> {
-        let label = wide(label);
-        let state = if checked { MF_CHECKED } else { MF_UNCHECKED };
-        unsafe { AppendMenuW(self.0, MF_STRING | state, id, PCWSTR(label.as_ptr())) }
-    }
-}
-
-impl Drop for Menu {
-    fn drop(&mut self) {
-        let _ = unsafe { DestroyMenu(self.0) };
     }
 }
 

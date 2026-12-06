@@ -2,7 +2,7 @@ use crate::{
     dcomp::{color, Font, Graphics, Icon},
     geometry::Rect,
 };
-use std::{cell::Cell, sync::OnceLock};
+use std::{cell::Cell, sync::OnceLock, time::Instant};
 use windows::{
     core::{w, Error, Result, HRESULT},
     Win32::{
@@ -16,7 +16,7 @@ use windows::{
         },
     },
 };
-use xz_core::{AppConfig, FpsMode, IslandStyle, ThemeMode};
+use xz_core::{AppConfig, FpsMode, IslandStyle, SpringChannel, ThemeMode};
 
 pub(crate) const CLASS: windows::core::PCWSTR = w!("XzIsland.Native.TrayPopup");
 // The windows projection gates this ABI on Win32_UI_Controls.
@@ -211,6 +211,8 @@ pub(crate) struct Popup {
     theme: ThemeMode,
     fps: FpsMode,
     visible: bool,
+    open_spring: SpringChannel,
+    last_step: Instant,
 }
 
 impl Popup {
@@ -300,7 +302,10 @@ impl Popup {
                     let _ = DeleteObject(region);
                 }
             }
-            let popup = Self {
+            let mut open_spring = SpringChannel::new(0.0);
+            open_spring.target = 100.0;
+            open_spring.velocity = 240.0;
+            let mut popup = Self {
                 graphics: Graphics::new(
                     hwnd,
                     width as u32,
@@ -321,12 +326,18 @@ impl Popup {
                 theme: config.personalization.theme_mode,
                 fps: config.performance.fps_mode,
                 visible: config.general.island_visible,
+                open_spring,
+                last_step: Instant::now(),
             };
             popup.draw()?;
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
             let _ = SetForegroundWindow(hwnd);
             Ok(popup)
         }
+    }
+
+    pub(crate) fn is_animating(&self) -> bool {
+        self.open_spring.is_moving()
     }
 
     pub(crate) fn update(&mut self) -> Result<(bool, Option<Command>)> {
@@ -336,19 +347,37 @@ impl Popup {
         if input.close || command.is_some() {
             return Ok((true, command));
         }
+        let mut redraw = false;
+        if self.open_spring.is_moving() {
+            let now = Instant::now();
+            let dt = now
+                .saturating_duration_since(self.last_step)
+                .as_secs_f32()
+                .clamp(0.001, 0.04);
+            self.last_step = now;
+            self.open_spring.step_tuned(dt, 440.0, 0.74);
+            redraw = true;
+        }
         let hovered = input
             .pointer
             .map_or(self.hovered, |pointer| pointer.and_then(at));
         // Pointer events invalidate only on a change. Keep the highlight across unrelated wakes.
         if hovered != self.hovered {
             self.hovered = hovered;
+            redraw = true;
+        }
+        if redraw {
             self.draw()?;
         }
         Ok((false, None))
     }
 
-    fn draw(&self) -> Result<()> {
-        let g = &self.graphics;
+    fn draw(&mut self) -> Result<()> {
+        let open_t = (self.open_spring.value / 100.0).clamp(0.0, 1.06);
+        let anim_scale = (0.92 + 0.08 * open_t).clamp(0.90, 1.02);
+        let anim_dy = (1.0 - open_t) * 10.0;
+        let anim_alpha = open_t.clamp(0.0, 1.0);
+        let animated = self.open_spring.is_moving() && anim_alpha < 0.995;
         let ink = color(0xF4F6FA, 1.);
         let secondary = color(0xA1A9B8, 1.);
         let accent = color(0x8CBAFF, 1.);
@@ -356,7 +385,9 @@ impl Popup {
         let highlight = color(0xF4F6FA, 0.10);
         let selected = color(0x3B82F6, 0.25);
         let shell = Rect::xywh(0., 0., self.size.0, self.size.1);
-        g.begin();
+        self.graphics.begin();
+        let use_layer = animated && self.graphics.begin_content_layer()?;
+        let g = &self.graphics;
         g.rounded(
             shell,
             0.,
@@ -469,7 +500,16 @@ impl Popup {
                 g.rounded(Rect::xywh(215., cy - 3., 6., 6.), 3., color(status, 1.));
             }
         }
-        g.present()
+        if use_layer {
+            self.graphics.composite_content_layer_offset(
+                None,
+                (self.size.0 * 0.5, self.size.1 * 0.5),
+                (0., anim_dy),
+                anim_scale,
+                anim_alpha,
+            )?;
+        }
+        self.graphics.present()
     }
 }
 

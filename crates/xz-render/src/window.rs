@@ -2897,6 +2897,8 @@ fn snapshot_for_render(
         active_media_session: s.active_media_session,
         audio_outputs: s.audio_outputs.clone(),
         audio_peak: s.audio_peak,
+        audio_spectrum: s.audio_spectrum,
+        audio_spectrum_active: s.audio_spectrum_active,
         sleep_timer_remaining_sec: s.sleep_timer_remaining_sec,
         lyrics: if show_lyrics {
             let active = xz_bridges::lyrics::active_lyric_index(
@@ -3568,6 +3570,7 @@ pub(crate) fn run(
                             item.enabled && item.kind == xz_core::PeekModuleKind::Clock
                         })));
             let animated = interaction.edit.active
+                || popup.as_ref().is_some_and(Popup::is_animating)
                 || interaction.edit_overlay.is_moving()
                 || interaction.click_bounce.is_moving()
                 || animator.is_animating()
@@ -3769,15 +3772,29 @@ pub(crate) fn run(
             }
             let shape = placement.shape(&animator, motion, interaction.drag_stretch.value);
             if content_state != NotchState::Dormant {
-                let phase = (now - start).as_secs_f32();
+                let (spectrum, spectrum_active, reactivity) = {
+                    let s = runtime_lock(&runtime)?;
+                    (
+                        s.audio_spectrum,
+                        s.audio_spectrum_active,
+                        s.config
+                            .personalization
+                            .media_beat_intensity
+                            .clamp(0.4, 2.2),
+                    )
+                };
                 for (i, bar) in waveform.iter_mut().enumerate() {
                     bar.target = if last_activity.0 {
-                        let i = i as f32;
-                        0.52 + 0.34 * (phase * (5. + i * 0.38) + i * 1.28).sin()
+                        if spectrum_active {
+                            (0.10 + spectrum[i] * reactivity * 0.90).clamp(0.08, 1.0)
+                        } else {
+                            // Waiting for initial WASAPI loopback samples; stay calm instead of faking a loop.
+                            0.14
+                        }
                     } else {
                         0.
                     };
-                    bar.step_tuned(dt, 380., 0.80);
+                    bar.step_tuned(dt, 440., 0.72);
                 }
             }
             if !animator.is_animating() && state == NotchState::Dormant {

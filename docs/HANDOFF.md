@@ -4,7 +4,28 @@
 
 ---
 
-## 当前里程碑状态：v4.2.0 全量交付就绪（Neon + Codex `gpt-6.2-sol` 双工完成，待确认推送）
+## 当前里程碑状态：v5.0.0 全量交付就绪（Neon + Codex `gpt-6.2-sol` 双工完成，待确认推送）
+
+- **Codex `gpt-6.2-sol` (`feat/core`, `9ba4f3b`)**：
+  - 升级工作区版本至 `5.0.0`（零新增外部依赖）；
+  - 落地 `PluginCategory::{DesktopWidget, IslandModule, Hybrid}` 自动分类引擎与市场/加载器对齐（[ui_ast.rs](crates/xz-core/src/ui_ast.rs)、[loader.rs](crates/xz-plugins/src/loader.rs)、[marketplace.rs](crates/xz-plugins/src/marketplace.rs)）；
+  - 扩展 `WidgetInstanceConfig` 向后兼容字段（`FileViewMode`、`FileSortMode`、`auto_dock_edge`）与目录排序函数（[config.rs](crates/xz-core/src/config.rs)、[folder_box.rs](crates/xz-bridges/src/folder_box.rs)）；
+  - 新增纯 Rust WASAPI Loopback 6 频段实时频谱引擎（[audio_spectrum.rs](crates/xz-bridges/src/audio_spectrum.rs)）与 Windows 真实系统图标/图片缩略图提取器（[shell_icons.rs](crates/xz-bridges/src/shell_icons.rs)）。
+- **Antigravity Neon (`feat/ui`)**：
+  - 彻底去除 [dcomp.rs](crates/xz-render/src/dcomp.rs) 悬浮窗顶部 44% 偏粉色 `top_band` 色块，新增拖动旧模糊帧复用防闪烁与 GPU 文件图标位图缓存池；
+  - 新建全仓通用自研丝滑琉璃动态菜单 [context_menu.rs](crates/xz-render/src/context_menu.rs)，彻底清零全仓 `TrackPopupMenu`/`CreatePopupMenu`，并升级 [tray_popup.rs](crates/xz-render/src/tray_popup.rs) Q 弹展开动效；
+  - [desktop_widgets.rs](crates/xz-render/src/desktop_widgets.rs) 与 [floating_widget/native.rs](crates/xz-render/src/floating_widget/native.rs) 落地桌面底层锁底（`WM_WINDOWPOSCHANGING -> HWND_BOTTOM`，仅独立桌面歌词条默认置顶且支持切换）、像素级零闪烁拖拽 + 松手弹簧吸贴，以及 MIT 净室高度还原 DeskBox 文件收纳箱（真实高清图标/图片缩略图、网格/列表切换、子目录导航、排序与贴边自动收起胶囊）；
+  - [main.rs](crates/xz-app/src/main.rs)、[window.rs](crates/xz-render/src/window.rs)、[renderer.rs](crates/xz-render/src/renderer.rs)、[crates/xz-settings/src/window.rs](crates/xz-settings/src/window.rs) 接入真实 WASAPI 频谱律动与插件三类双向路由。
+- **实测验证通过**：
+  - `cargo --offline fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 0 警告；全仓搜索 `TrackPopupMenu`/`CreatePopupMenu`/`MessageBoxW` 0 命中；
+  - `cargo test --workspace --offline`：**202 passed, 0 failed, 2 ignored**（`xz-bridges` 60+1、`xz-core` 64、`xz-plugins` 13、`xz-render` 61+1、`xz-settings` 4）；
+  - `.\scripts\build-release.ps1 -Offline`：`dist\XzIsland-Setup-v5.0.0-x64.exe`（`5,817,804 bytes`，SHA-256 `322bc14f76dd7439cd292b0e2424f5e16fd9efcfa5a6cbc8343763d755af3916`）与 `dist\XzIsland-Portable-v5.0.0-x64.zip`（`5,510,686 bytes`，SHA-256 `392cda861b32b72829357e5521d744d5e5a6485fb1baf4e77175a331a53d233f`）；
+  - 隔离沙箱实机验收（`scratch\qa_v500`）：`xz-island 5.0.0` CLI 校验通过；实机启动 4 类悬浮窗核验 `Topmost=False`（`file_box`/`sys_monitor`/`XzClean` 锁底）与 `Topmost=True`（`desktop_lyrics` 默认置顶），工作集 `52.8–69.7 MB`；实机右键触发自研 `XzIsland.Native.LiuliContextMenu` 40ms 内可见弹出并按 `Esc` 干净销毁，0 崩溃。
+- **待确认 / 物理桌面体验项**：`git push` 与 GitHub Release `v5.0.0` 发布（待用户确认）；真实播放音乐验证 WASAPI 6 频段实时律动条跃动、DeskBox 真实文件图标与贴边自动收起及零闪烁拖拽手感请在物理显示器直接体验确认。
+
+---
+
+## v4.2.0 里程碑归档（已合并）
 
 - **Codex `gpt-6.2-sol` (`feat/core`, `bf4c83f`)**：
   - 升级工作区版本至 `4.2.0`（`Cargo.toml` / `Cargo.lock`，零新增外部依赖）；

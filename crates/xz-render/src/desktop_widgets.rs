@@ -1,8 +1,8 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{mpsc, Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -27,21 +27,23 @@ use xz_bridges::{
     clipboard::write_clipboard_text,
     folder_box::{
         copy_dropped_files_into_folder, list_folder_entries, move_to_recycle_bin,
-        open_path_in_shell, reveal_in_explorer, FolderEntry,
+        open_path_in_shell, reveal_in_explorer, sort_folder_entries, FolderEntry,
     },
     lyrics::{active_lyric_index, start_lyrics_worker, track_key},
     media::{start_media_worker, MediaController},
+    shell_icons::{extract_shell_icon, IconPixels},
     system::{format_rate_bps, start_system_worker},
     MediaCommand, SharedRuntime,
 };
 use xz_core::{
     load_config, load_todos, load_widget_config, save_todos, save_widget_config, unix_time_ms,
-    AppConfig, LyricsStatus, RuntimeSnapshot, SpringChannel, TodoItem, WallpaperPalette,
-    WidgetInstanceConfig, WidgetTheme,
+    AppConfig, DockEdge, FileSortMode, FileViewMode, LyricsStatus, RuntimeSnapshot, SpringChannel,
+    TodoItem, WallpaperPalette, WidgetInstanceConfig, WidgetTheme,
 };
 
 use crate::{
     backdrop::{exclude_from_capture, BackdropWorker, ScreenRect},
+    context_menu::{show_liuli_context_menu, MenuItem},
     dcomp::{color, Font, Graphics, Icon},
     floating_widget::WIDGET_TITLE_PREFIX,
     geometry::Rect,
@@ -134,6 +136,9 @@ pub fn run_builtin_widget(id: &str) -> std::result::Result<(), String> {
 enum HitAction {
     ToggleFold,
     CycleTheme,
+    FileBack,
+    FileToggleView,
+    FileCycleSort,
     FileRefresh,
     FileOpenFolder,
     FileSelect(usize),
@@ -168,6 +173,7 @@ enum Event {
 thread_local! {
     static DW_EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static DW_RESIZE_CURSOR: Cell<bool> = const { Cell::new(false) };
+    static DW_LOCK_DESKTOP: Cell<bool> = const { Cell::new(true) };
 }
 
 unsafe extern "system" fn dw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -176,6 +182,14 @@ unsafe extern "system" fn dw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         y: (lp.0 >> 16) as i16 as i32,
     };
     let ev = match msg {
+        WM_WINDOWPOSCHANGING if DW_LOCK_DESKTOP.get() => {
+            if lp.0 != 0 {
+                let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
+                pos.hwndInsertAfter = HWND_BOTTOM;
+                pos.flags |= SWP_NOACTIVATE;
+            }
+            return LRESULT(0);
+        }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         WM_SETCURSOR if lp.0 as u16 == HTCLIENT as u16 && DW_RESIZE_CURSOR.get() => {
             if let Ok(cur) = unsafe { LoadCursorW(None, IDC_SIZENWSE) } {
@@ -333,9 +347,13 @@ struct DesktopWidgetState {
     // Widget-specific data
     runtime: Option<SharedRuntime>,
     media_ctrl: Option<MediaController>,
+    root_folder_path: PathBuf,
     folder_path: PathBuf,
     folder_entries: Vec<FolderEntry>,
     selected_file: Option<usize>,
+    icon_req_tx: Option<mpsc::Sender<(String, PathBuf, bool)>>,
+    icon_res_rx: Option<mpsc::Receiver<(String, IconPixels)>>,
+    icon_inflight: HashSet<String>,
     todos: Vec<TodoItem>,
     down_history: VecDeque<f32>,
     up_history: VecDeque<f32>,
@@ -344,6 +362,11 @@ struct DesktopWidgetState {
     fold_spring: SpringChannel,
     press_spring: SpringChannel,
     hover_spring: SpringChannel,
+    pos_spring_x: SpringChannel,
+    pos_spring_y: SpringChannel,
+    dock_spring: SpringChannel,
+    dock_edge: Option<DockEdge>,
+    leave_since: Option<Instant>,
     last_step: Instant,
 }
 
@@ -498,8 +521,10 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
     let app_cfg = load_config();
     let click_through =
         kind == BuiltinWidgetKind::DesktopLyrics && app_cfg.personalization.desktop_lyrics_locked;
+    let lock_desktop = kind != BuiltinWidgetKind::DesktopLyrics || !config.always_on_top;
+    DW_LOCK_DESKTOP.set(lock_desktop);
     let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
-    if config.always_on_top || kind == BuiltinWidgetKind::DesktopLyrics {
+    if !lock_desktop {
         ex_style |= WS_EX_TOPMOST;
     }
     if click_through {
@@ -523,6 +548,19 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
             None,
         )?
     };
+    if lock_desktop {
+        let _ = unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+        };
+    }
     if kind == BuiltinWidgetKind::FileBox {
         unsafe { DragAcceptFiles(hwnd, true) };
     }
@@ -559,12 +597,34 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         _ => (None, None),
     };
 
-    let folder_path = default_file_box_dir(&config);
-    let folder_entries = if kind == BuiltinWidgetKind::FileBox {
+    let root_folder_path = default_file_box_dir(&config);
+    let folder_path = root_folder_path.clone();
+    let mut folder_entries = if kind == BuiltinWidgetKind::FileBox {
         list_folder_entries(&folder_path).unwrap_or_default()
     } else {
         Vec::new()
     };
+    sort_folder_entries(&mut folder_entries, config.file_sort_mode);
+
+    let (icon_req_tx, icon_res_rx) = if kind == BuiltinWidgetKind::FileBox {
+        let (req_tx, req_rx) = mpsc::channel::<(String, PathBuf, bool)>();
+        let (res_tx, res_rx) = mpsc::channel::<(String, IconPixels)>();
+        let _ = std::thread::Builder::new()
+            .name("xz-shell-icons".into())
+            .spawn(move || {
+                while let Ok((key, path, is_dir)) = req_rx.recv() {
+                    if let Some(pixels) = extract_shell_icon(&path, is_dir) {
+                        if res_tx.send((key, pixels)).is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        (Some(req_tx), Some(res_rx))
+    } else {
+        (None, None)
+    };
+
     let todos = if kind == BuiltinWidgetKind::NotesTodo {
         load_todos()
     } else {
@@ -576,6 +636,7 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
     } else {
         1.0
     };
+    let initial_dock = detect_dock_edge(pos, phys, work);
     let mut state = DesktopWidgetState {
         kind,
         hwnd,
@@ -597,9 +658,13 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         status: None,
         runtime,
         media_ctrl,
+        root_folder_path,
         folder_path,
         folder_entries,
         selected_file: None,
+        icon_req_tx,
+        icon_res_rx,
+        icon_inflight: HashSet::new(),
         todos,
         down_history: VecDeque::from(vec![0.0; 44]),
         up_history: VecDeque::from(vec![0.0; 44]),
@@ -608,8 +673,14 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         fold_spring: SpringChannel::new(initial_fold),
         press_spring: SpringChannel::new(100.0),
         hover_spring: SpringChannel::new(0.0),
+        pos_spring_x: SpringChannel::new(pos.x as f32),
+        pos_spring_y: SpringChannel::new(pos.y as f32),
+        dock_spring: SpringChannel::new(0.0),
+        dock_edge: initial_dock,
+        leave_since: None,
         last_step: Instant::now(),
     };
+    state.enqueue_missing_icons();
 
     state.draw()?;
     unsafe {
@@ -633,8 +704,17 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
                     DispatchMessageW(&msg);
                 }
             }
-            let events = DW_EVENTS.with_borrow_mut(std::mem::take);
-            let had = !events.is_empty();
+            let raw_events = DW_EVENTS.with_borrow_mut(std::mem::take);
+            let had = !raw_events.is_empty();
+            // Coalesce consecutive mouse moves so high-polling-rate mice never stutter drag frames.
+            let mut events = Vec::with_capacity(raw_events.len());
+            for ev in raw_events {
+                if matches!(ev, Event::Move(_)) && matches!(events.last(), Some(Event::Move(_))) {
+                    *events.last_mut().unwrap() = ev;
+                } else {
+                    events.push(ev);
+                }
+            }
             for ev in events {
                 match state.handle_event(ev) {
                     Ok(true) => dirty = true,
@@ -653,9 +733,13 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
                 break;
             }
         }
+        if state.drain_icons() {
+            dirty = true;
+        }
+        state.check_auto_dock();
         if state.animated() {
-            let size_changed = state.step_springs(Instant::now());
-            if size_changed {
+            let rect_changed = state.step_springs(Instant::now());
+            if rect_changed {
                 let _ = state.sync_window_rect();
             }
             dirty = true;
@@ -676,7 +760,13 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
             state.draw()?;
             dirty = false;
         }
-        let wait_ms = if state.animated() { 8 } else { 240 };
+        let wait_ms = if state.animated() || !state.icon_inflight.is_empty() {
+            8
+        } else if state.leave_since.is_some() {
+            60
+        } else {
+            240
+        };
         timer.wait(Duration::from_millis(wait_ms), false)?;
     }
 }
@@ -690,6 +780,9 @@ impl DesktopWidgetState {
         self.fold_spring.is_moving()
             || self.press_spring.is_moving()
             || self.hover_spring.is_moving()
+            || self.pos_spring_x.is_moving()
+            || self.pos_spring_y.is_moving()
+            || self.dock_spring.is_moving()
     }
 
     fn step_springs(&mut self, now: Instant) -> bool {
@@ -698,17 +791,103 @@ impl DesktopWidgetState {
             .as_secs_f32()
             .clamp(0.001, 0.04);
         self.last_step = now;
-        let was_folding = self.fold_spring.is_moving();
+        let was_geom = self.fold_spring.is_moving()
+            || self.pos_spring_x.is_moving()
+            || self.pos_spring_y.is_moving()
+            || self.dock_spring.is_moving();
         if self.app_cfg.personalization.enable_liquid_motion {
             self.fold_spring.step_tuned(dt, 400.0, 0.72);
             self.press_spring.step_tuned(dt, 480.0, 0.72);
             self.hover_spring.step_tuned(dt, 340.0, 0.82);
+            self.pos_spring_x.step_tuned(dt, 420.0, 0.78);
+            self.pos_spring_y.step_tuned(dt, 420.0, 0.78);
+            self.dock_spring.step_tuned(dt, 380.0, 0.76);
         } else {
             self.fold_spring = SpringChannel::new(self.fold_spring.target);
             self.press_spring = SpringChannel::new(100.0);
             self.hover_spring = SpringChannel::new(self.hover_spring.target);
+            self.pos_spring_x = SpringChannel::new(self.pos_spring_x.target);
+            self.pos_spring_y = SpringChannel::new(self.pos_spring_y.target);
+            self.dock_spring = SpringChannel::new(self.dock_spring.target);
         }
-        was_folding || self.fold_spring.is_moving()
+        if self.drag.is_none()
+            && (was_geom || self.pos_spring_x.is_moving() || self.pos_spring_y.is_moving())
+        {
+            self.pos = POINT {
+                x: self.pos_spring_x.value.round() as i32,
+                y: self.pos_spring_y.value.round() as i32,
+            };
+        }
+        was_geom
+            || self.fold_spring.is_moving()
+            || self.pos_spring_x.is_moving()
+            || self.pos_spring_y.is_moving()
+            || self.dock_spring.is_moving()
+    }
+
+    fn enqueue_missing_icons(&mut self) {
+        let Some(tx) = &self.icon_req_tx else {
+            return;
+        };
+        for entry in &self.folder_entries {
+            let key = entry.path.to_string_lossy().into_owned();
+            if self.graphics.has_cached_icon(&key) || self.icon_inflight.contains(&key) {
+                continue;
+            }
+            self.icon_inflight.insert(key.clone());
+            let _ = tx.send((key, entry.path.clone(), entry.is_dir));
+        }
+    }
+
+    fn drain_icons(&mut self) -> bool {
+        let Some(rx) = &self.icon_res_rx else {
+            return false;
+        };
+        let mut uploaded = false;
+        for _ in 0..16 {
+            let Ok((key, pixels)) = rx.try_recv() else {
+                break;
+            };
+            self.icon_inflight.remove(&key);
+            if self
+                .graphics
+                .cache_icon_bgra(key, pixels.width, pixels.height, &pixels.bgra)
+            {
+                uploaded = true;
+            }
+        }
+        uploaded
+    }
+
+    fn check_auto_dock(&mut self) {
+        if !self.config.auto_dock_edge
+            || self.config.collapsed
+            || self.kind == BuiltinWidgetKind::DesktopLyrics
+            || self.drag.is_some()
+        {
+            if self.dock_spring.target > 0.0 {
+                self.dock_spring.target = 0.0;
+                self.last_step = Instant::now();
+            }
+            return;
+        }
+        if self.pointer.is_some() {
+            self.leave_since = None;
+            if self.dock_spring.target > 0.0 {
+                self.dock_spring.target = 0.0;
+                self.last_step = Instant::now();
+            }
+        } else if let (Some(edge), Some(since)) = (self.dock_edge, self.leave_since) {
+            if since.elapsed() >= Duration::from_millis(450)
+                && matches!(edge, DockEdge::Left | DockEdge::Right | DockEdge::Top)
+            {
+                if self.dock_spring.target < 1.0 {
+                    self.dock_spring.target = 1.0;
+                    self.last_step = Instant::now();
+                }
+                self.leave_since = None;
+            }
+        }
     }
 
     fn trigger_press_bounce(&mut self) {
@@ -746,10 +925,40 @@ impl DesktopWidgetState {
         }
         let t = self.fold_spring.value.clamp(0.0, 1.03);
         let (_, (max_w, max_h)) = self.kind.min_max_size();
-        let w = (210.0 + (self.size_dp.0 - 210.0) * t).clamp(180.0, max_w + 12.0);
-        let h = ((HEADER_H + 4.0) + (self.size_dp.1 - (HEADER_H + 4.0)) * t)
+        let base_w = (210.0 + (self.size_dp.0 - 210.0) * t).clamp(180.0, max_w + 12.0);
+        let base_h = ((HEADER_H + 4.0) + (self.size_dp.1 - (HEADER_H + 4.0)) * t)
             .clamp(HEADER_H + 4.0, max_h + 12.0);
-        (w, h)
+        let dock_t = self.dock_spring.value.clamp(0.0, 1.0);
+        if dock_t > 0.005 {
+            match self.dock_edge {
+                Some(DockEdge::Left | DockEdge::Right) => {
+                    let w = base_w + (12.0 - base_w) * dock_t;
+                    let h = base_h + (88.0 - base_h) * dock_t;
+                    return (w.max(12.0), h.max(64.0));
+                }
+                Some(DockEdge::Top) => {
+                    let w = base_w + (120.0 - base_w) * dock_t;
+                    let h = base_h + (12.0 - base_h) * dock_t;
+                    return (w.max(88.0), h.max(12.0));
+                }
+                _ => {}
+            }
+        }
+        (base_w, base_h)
+    }
+
+    fn effective_window_pos(&self, phys: (i32, i32)) -> POINT {
+        let dock_t = self.dock_spring.value.clamp(0.0, 1.0);
+        if dock_t > 0.005 && matches!(self.dock_edge, Some(DockEdge::Right)) {
+            let sc = self.scale();
+            let full_w = (self.size_dp.0 * sc).ceil() as i32;
+            let right_edge = self.pos.x + full_w;
+            return POINT {
+                x: right_edge - phys.0,
+                y: self.pos.y,
+            };
+        }
+        self.pos
     }
 
     fn in_resize_corner(&self, pt: (f32, f32)) -> bool {
@@ -764,12 +973,13 @@ impl DesktopWidgetState {
         let (w_dp, h_dp) = self.visible_dp();
         let sc = self.scale();
         let phys = ((w_dp * sc).ceil() as i32, (h_dp * sc).ceil() as i32);
+        let pt = self.effective_window_pos(phys);
         unsafe {
             SetWindowPos(
                 self.hwnd,
                 None,
-                self.pos.x,
-                self.pos.y,
+                pt.x,
+                pt.y,
                 phys.0,
                 phys.1,
                 SWP_NOACTIVATE | SWP_NOZORDER,
@@ -783,8 +993,9 @@ impl DesktopWidgetState {
         self.config.y = Some(self.pos.y);
         self.config.width = Some(self.size_dp.0);
         self.config.height = Some(self.size_dp.1);
+        self.config.dock_edge = self.dock_edge;
         if self.kind == BuiltinWidgetKind::FileBox {
-            self.config.folder_path = Some(self.folder_path.to_string_lossy().into_owned());
+            self.config.folder_path = Some(self.root_folder_path.to_string_lossy().into_owned());
         }
         let _ = save_widget_config(&self.config);
     }
@@ -802,8 +1013,10 @@ impl DesktopWidgetState {
         }
         match self.kind {
             BuiltinWidgetKind::FileBox => {
-                if let Ok(entries) = list_folder_entries(&self.folder_path) {
+                if let Ok(mut entries) = list_folder_entries(&self.folder_path) {
+                    sort_folder_entries(&mut entries, self.config.file_sort_mode);
                     self.folder_entries = entries;
+                    self.enqueue_missing_icons();
                 }
             }
             BuiltinWidgetKind::NotesTodo => {
@@ -865,6 +1078,11 @@ impl DesktopWidgetState {
                 let local = (pt.x as f32 / sc, pt.y as f32 / sc);
                 self.pointer = Some(local);
                 self.hover_spring.target = 1.0;
+                self.leave_since = None;
+                if self.dock_spring.target > 0.0 {
+                    self.dock_spring.target = 0.0;
+                    self.last_step = Instant::now();
+                }
                 if !self.tracking {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -906,17 +1124,18 @@ impl DesktopWidgetState {
                                     (origin_size.1 + dy as f32 / sc).clamp(min_h, max_h),
                                 );
                             } else {
+                                // Smooth 1:1 pixel-accurate drag with zero mid-drag 16dp stutter.
                                 let (work, _) = work_area_for(cur);
                                 let (w_dp, h_dp) = self.visible_dp();
                                 let phys = ((w_dp * sc).ceil() as i32, (h_dp * sc).ceil() as i32);
-                                let (nx, ny) = snap_desktop_position(
-                                    origin_pos.x + dx,
-                                    origin_pos.y + dy,
-                                    phys,
-                                    work,
-                                    self.config.grid_snap,
-                                );
+                                let nx = (origin_pos.x + dx)
+                                    .clamp(work.left, (work.right - phys.0).max(work.left));
+                                let ny = (origin_pos.y + dy)
+                                    .clamp(work.top, (work.bottom - phys.1).max(work.top));
                                 self.pos = POINT { x: nx, y: ny };
+                                self.pos_spring_x = SpringChannel::new(nx as f32);
+                                self.pos_spring_y = SpringChannel::new(ny as f32);
+                                self.press_spring = SpringChannel::new(100.0);
                             }
                             self.sync_window_rect()?;
                         }
@@ -927,6 +1146,7 @@ impl DesktopWidgetState {
                 self.pointer = None;
                 self.hover_spring.target = 0.0;
                 self.tracking = false;
+                self.leave_since = Some(Instant::now());
                 DW_RESIZE_CURSOR.set(false);
             }
             Event::Down(pt) => {
@@ -957,6 +1177,26 @@ impl DesktopWidgetState {
                 }
                 let drag = self.drag.take();
                 if drag.as_ref().is_some_and(|d| d.moved) {
+                    if !drag.as_ref().is_some_and(|d| d.resizing) {
+                        let (work, _) = work_area_for(self.pos);
+                        let (w_dp, h_dp) = self.visible_dp();
+                        let sc = self.scale();
+                        let phys = ((w_dp * sc).ceil() as i32, (h_dp * sc).ceil() as i32);
+                        let (sx, sy) = snap_desktop_position(
+                            self.pos.x,
+                            self.pos.y,
+                            phys,
+                            work,
+                            self.config.grid_snap,
+                        );
+                        self.pos_spring_x.value = self.pos.x as f32;
+                        self.pos_spring_x.target = sx as f32;
+                        self.pos_spring_y.value = self.pos.y as f32;
+                        self.pos_spring_y.target = sy as f32;
+                        self.pos = POINT { x: sx, y: sy };
+                        self.dock_edge = detect_dock_edge(self.pos, phys, work);
+                        self.last_step = Instant::now();
+                    }
                     self.persist();
                 } else {
                     let sc = self.scale();
@@ -973,8 +1213,15 @@ impl DesktopWidgetState {
                     self.persist();
                 } else if self.kind == BuiltinWidgetKind::FileBox {
                     if let Some(HitAction::FileSelect(idx)) = self.hit_at(local) {
-                        if let Some(entry) = self.folder_entries.get(idx) {
-                            let _ = open_path_in_shell(&entry.path);
+                        if let Some(entry) = self.folder_entries.get(idx).cloned() {
+                            if entry.is_dir {
+                                self.folder_path = entry.path;
+                                self.selected_file = None;
+                                self.scroll = 0.0;
+                                self.refresh_data();
+                            } else {
+                                let _ = open_path_in_shell(&entry.path);
+                            }
                         }
                     }
                 }
@@ -1027,6 +1274,42 @@ impl DesktopWidgetState {
             }
             HitAction::CycleTheme => {
                 self.config.theme = self.config.theme.next();
+                self.persist();
+            }
+            HitAction::FileBack => {
+                if self.folder_path != self.root_folder_path {
+                    if let Some(parent) = self.folder_path.parent() {
+                        if parent.starts_with(&self.root_folder_path) {
+                            self.folder_path = parent.to_path_buf();
+                        } else {
+                            self.folder_path = self.root_folder_path.clone();
+                        }
+                        self.selected_file = None;
+                        self.scroll = 0.0;
+                        self.refresh_data();
+                    }
+                }
+            }
+            HitAction::FileToggleView => {
+                self.config.file_view_mode = match self.config.file_view_mode {
+                    FileViewMode::Grid => FileViewMode::List,
+                    FileViewMode::List => FileViewMode::Grid,
+                };
+                self.scroll = 0.0;
+                self.persist();
+            }
+            HitAction::FileCycleSort => {
+                self.config.file_sort_mode = match self.config.file_sort_mode {
+                    FileSortMode::Name => FileSortMode::Modified,
+                    FileSortMode::Modified => FileSortMode::Kind,
+                    FileSortMode::Kind => FileSortMode::Name,
+                };
+                sort_folder_entries(&mut self.folder_entries, self.config.file_sort_mode);
+                self.set_status(match self.config.file_sort_mode {
+                    FileSortMode::Name => "排序：按名称",
+                    FileSortMode::Modified => "排序：按修改时间",
+                    FileSortMode::Kind => "排序：按文件类型",
+                });
                 self.persist();
             }
             HitAction::FileRefresh => {
@@ -1100,37 +1383,91 @@ impl DesktopWidgetState {
     }
 
     fn show_context_menu(&mut self, file_idx: Option<usize>) -> Result<bool> {
-        let menu = unsafe { CreatePopupMenu()? };
-        let add = |id: usize, text: &str, checked: bool| {
-            let w = wide(text);
-            let flags = MF_STRING | if checked { MF_CHECKED } else { MF_UNCHECKED };
-            let _ = unsafe { AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr())) };
-        };
+        let mut items = Vec::new();
         if let Some(idx) = file_idx {
             if let Some(entry) = self.folder_entries.get(idx) {
-                add(101, &format!("打开「{}」", entry.name), false);
-                add(102, "在资源管理器中显示", false);
-                add(103, "复制完整路径", false);
-                add(104, "移至回收站", false);
-                let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+                items.push(MenuItem::section(if entry.is_dir {
+                    "文件夹操作"
+                } else {
+                    "文件操作"
+                }));
+                items.push(MenuItem::action(
+                    101,
+                    if entry.is_dir {
+                        format!("进入「{}」", entry.name)
+                    } else {
+                        format!("打开「{}」", entry.name)
+                    },
+                    false,
+                ));
+                items.push(MenuItem::action(102, "在资源管理器中显示", false));
+                items.push(MenuItem::action(103, "复制完整路径", false));
+                items.push(MenuItem::danger(104, "移至回收站"));
+                items.push(MenuItem::Separator);
             }
         }
-        for (i, theme) in WidgetTheme::ALL.into_iter().enumerate() {
-            add(
-                10 + i,
-                &format!("主题 · {}", theme.label()),
-                self.config.theme == theme,
-            );
-        }
-        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
-        add(30, "置顶窗口", self.config.always_on_top);
-        add(31, "16dp 网格磁吸对齐", self.config.grid_snap);
-        add(32, "随主岛启动自动恢复", self.config.auto_start);
         if self.kind == BuiltinWidgetKind::FileBox {
-            add(33, "打开绑定文件夹", false);
+            items.push(MenuItem::section("DeskBox 文件视图"));
+            items.push(MenuItem::action(
+                40,
+                match self.config.file_view_mode {
+                    FileViewMode::Grid => "切换为列表视图",
+                    FileViewMode::List => "切换为图标网格",
+                },
+                false,
+            ));
+            items.push(MenuItem::action(
+                41,
+                "排序 · 按名称",
+                self.config.file_sort_mode == FileSortMode::Name,
+            ));
+            items.push(MenuItem::action(
+                42,
+                "排序 · 按修改时间",
+                self.config.file_sort_mode == FileSortMode::Modified,
+            ));
+            items.push(MenuItem::action(
+                43,
+                "排序 · 按文件类型",
+                self.config.file_sort_mode == FileSortMode::Kind,
+            ));
+            items.push(MenuItem::action(33, "打开当前文件夹", false));
+            items.push(MenuItem::Separator);
         }
+        items.push(MenuItem::section("琉璃主题"));
+        for (i, theme) in WidgetTheme::ALL.into_iter().enumerate() {
+            items.push(MenuItem::action(
+                10 + i,
+                theme.label(),
+                self.config.theme == theme,
+            ));
+        }
+        items.push(MenuItem::Separator);
+        if self.kind == BuiltinWidgetKind::DesktopLyrics {
+            items.push(MenuItem::action(
+                30,
+                "窗口置顶（取消则驻留桌面层）",
+                self.config.always_on_top,
+            ));
+        } else {
+            items.push(MenuItem::action(
+                36,
+                "贴屏幕边缘自动收起胶囊",
+                self.config.auto_dock_edge,
+            ));
+        }
+        items.push(MenuItem::action(
+            31,
+            "16dp 松手磁吸对齐",
+            self.config.grid_snap,
+        ));
+        items.push(MenuItem::action(
+            32,
+            "随主岛启动自动恢复",
+            self.config.auto_start,
+        ));
         if self.kind != BuiltinWidgetKind::DesktopLyrics {
-            add(
+            items.push(MenuItem::action(
                 34,
                 if self.config.collapsed {
                     "展开卡片"
@@ -1138,42 +1475,45 @@ impl DesktopWidgetState {
                     "折叠为胶囊"
                 },
                 self.config.collapsed,
-            );
+            ));
         }
-        add(35, "恢复默认尺寸", false);
-        add(39, "关闭悬浮窗", false);
+        items.push(MenuItem::action(35, "恢复默认尺寸", false));
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::danger(39, "关闭悬浮窗"));
 
         let mut pt = POINT::default();
         let _ = unsafe { GetCursorPos(&mut pt) };
-        let _ = unsafe { SetForegroundWindow(self.hwnd) };
-        let cmd = unsafe {
-            TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                None,
-            )
-            .0 as usize
+        let light = self.config.theme == WidgetTheme::LiquidGlassLight;
+        let pure_black = self.config.theme == WidgetTheme::PureBlackGlass;
+        let Some(cmd) = show_liuli_context_menu(
+            self.hwnd,
+            pt,
+            &items,
+            light,
+            pure_black,
+            &self.app_cfg,
+            &self.wallpaper_palette,
+        )?
+        else {
+            return Ok(true);
         };
-        let _ = unsafe { DestroyMenu(menu) };
 
         match cmd {
             10..=14 => {
                 self.config.theme = WidgetTheme::ALL[cmd - 10];
                 self.persist();
             }
-            30 => {
+            30 if self.kind == BuiltinWidgetKind::DesktopLyrics => {
                 self.config.always_on_top = !self.config.always_on_top;
+                let lock_desktop = !self.config.always_on_top;
+                DW_LOCK_DESKTOP.set(lock_desktop);
                 unsafe {
                     let _ = SetWindowPos(
                         self.hwnd,
                         if self.config.always_on_top {
                             HWND_TOPMOST
                         } else {
-                            HWND_NOTOPMOST
+                            HWND_BOTTOM
                         },
                         0,
                         0,
@@ -1203,13 +1543,45 @@ impl DesktopWidgetState {
             35 => {
                 self.size_dp = self.kind.default_size();
                 self.set_collapsed(false);
+                self.dock_spring.target = 0.0;
                 self.sync_window_rect()?;
                 self.persist();
             }
+            36 => {
+                self.config.auto_dock_edge = !self.config.auto_dock_edge;
+                if !self.config.auto_dock_edge {
+                    self.dock_spring.target = 0.0;
+                }
+                self.persist();
+            }
             39 => return Ok(false),
+            40 => {
+                self.config.file_view_mode = match self.config.file_view_mode {
+                    FileViewMode::Grid => FileViewMode::List,
+                    FileViewMode::List => FileViewMode::Grid,
+                };
+                self.scroll = 0.0;
+                self.persist();
+            }
+            41..=43 => {
+                self.config.file_sort_mode = match cmd {
+                    41 => FileSortMode::Name,
+                    42 => FileSortMode::Modified,
+                    _ => FileSortMode::Kind,
+                };
+                sort_folder_entries(&mut self.folder_entries, self.config.file_sort_mode);
+                self.persist();
+            }
             101 => {
-                if let Some(e) = file_idx.and_then(|i| self.folder_entries.get(i)) {
-                    let _ = open_path_in_shell(&e.path);
+                if let Some(e) = file_idx.and_then(|i| self.folder_entries.get(i)).cloned() {
+                    if e.is_dir {
+                        self.folder_path = e.path;
+                        self.selected_file = None;
+                        self.scroll = 0.0;
+                        self.refresh_data();
+                    } else {
+                        let _ = open_path_in_shell(&e.path);
+                    }
                 }
             }
             102 => {
@@ -1279,19 +1651,26 @@ impl DesktopWidgetState {
             18.0
         };
 
+        let phys = ((w * sc).ceil() as i32, (h * sc).ceil() as i32);
+        let win_pos = self.effective_window_pos(phys);
         let region = ScreenRect {
-            x: self.pos.x,
-            y: self.pos.y,
-            width: (w * sc).ceil() as i32,
-            height: (h * sc).ceil() as i32,
+            x: win_pos.x,
+            y: win_pos.y,
+            width: phys.0,
+            height: phys.1,
         };
-        self.backdrop.configure_liuli(
-            self.can_capture.then_some(region),
-            gp.liuli_blur_strength,
-            gp.liuli_saturation,
-            self.drag.is_some(),
-            true,
-        );
+        let is_dragging = self.drag.as_ref().is_some_and(|d| d.moved);
+        // Pause backdrop recapture churn while mid-drag; dcomp reuses the cached blurred glass
+        // surface smoothly so moving desktop widgets never flickers between glass and opaque fill.
+        if !is_dragging {
+            self.backdrop.configure_liuli(
+                self.can_capture.then_some(region),
+                gp.liuli_blur_strength,
+                gp.liuli_saturation,
+                self.animated(),
+                true,
+            );
+        }
         let backdrop_sample = {
             let guard = self.backdrop.frame.lock().unwrap();
             if let Some(sample) = guard.as_ref().filter(|f| f.region() == region) {
@@ -1354,6 +1733,35 @@ impl DesktopWidgetState {
             liuli.shadow_alpha,
         );
 
+        let dock_t = self.dock_spring.value.clamp(0.0, 1.0);
+        if dock_t > 0.72 {
+            // Sleek docked edge pill indicator (DeskBox edge auto-hide).
+            let bar = if w < h {
+                Rect::xywh(
+                    (w - 4.0) * 0.5,
+                    (h - 32.0).max(8.0) * 0.5,
+                    4.0,
+                    32.0_f32.min(h - 12.0),
+                )
+            } else {
+                Rect::xywh(
+                    (w - 36.0).max(8.0) * 0.5,
+                    (h - 4.0) * 0.5,
+                    36.0_f32.min(w - 12.0),
+                    4.0,
+                )
+            };
+            self.graphics.rounded(
+                bar,
+                2.0,
+                D2D1_COLOR_F {
+                    a: 0.72,
+                    ..p.accent
+                },
+            );
+            return self.graphics.present();
+        }
+
         match self.kind {
             BuiltinWidgetKind::DesktopLyrics => self.draw_desktop_lyrics(w, h, p),
             BuiltinWidgetKind::MiniMedia if fold_t > 0.85 => self.draw_mini_media(w, h, p),
@@ -1408,8 +1816,38 @@ impl DesktopWidgetState {
     }
 
     fn draw_header(&mut self, w: f32, p: Palette) {
+        // DeskBox-inspired ultra-clean translucent header with subtle bottom hairline.
         let header = Rect::xywh(1.0, 1.0, w - 2.0, HEADER_H);
-        self.graphics.rounded(header, 16.0, p.header);
+        self.graphics.rounded(
+            header,
+            16.0,
+            D2D1_COLOR_F {
+                a: if p.light { 0.06 } else { 0.045 },
+                ..p.header
+            },
+        );
+        self.graphics.line(
+            (12.0, HEADER_H),
+            (w - 12.0, HEADER_H),
+            1.0,
+            D2D1_COLOR_F {
+                a: if p.light { 0.08 } else { 0.09 },
+                ..p.ink
+            },
+        );
+        let in_subdir =
+            self.kind == BuiltinWidgetKind::FileBox && self.folder_path != self.root_folder_path;
+        let mut left_x = 14.0;
+        if in_subdir {
+            let back_r = Rect::xywh(10.0, 7.0, 24.0, 20.0);
+            self.graphics.rounded(back_r, 6.0, p.well);
+            self.graphics.text("←", back_r, Font::Small, p.ink, true);
+            self.hits.push(HitZone {
+                rect: back_r,
+                action: HitAction::FileBack,
+            });
+            left_x = 38.0;
+        }
         let title = match self.kind {
             BuiltinWidgetKind::FileBox => {
                 let folder_name = self
@@ -1417,7 +1855,11 @@ impl DesktopWidgetState {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("文件夹");
-                format!("文件收纳箱 · {folder_name}")
+                if in_subdir {
+                    format!("{folder_name}  ({} 项)", self.folder_entries.len())
+                } else {
+                    format!("{folder_name}  ·  {} 项", self.folder_entries.len())
+                }
             }
             BuiltinWidgetKind::NotesTodo => {
                 let done = self.todos.iter().filter(|t| t.done).count();
@@ -1459,22 +1901,52 @@ impl DesktopWidgetState {
         if !self.config.collapsed {
             match self.kind {
                 BuiltinWidgetKind::FileBox => {
-                    let open_r = Rect::xywh(right - 46.0, 7.0, 44.0, 20.0);
+                    let open_r = Rect::xywh(right - 34.0, 7.0, 32.0, 20.0);
                     self.graphics.rounded(open_r, 6.0, p.well);
-                    self.graphics.text("目录", open_r, Font::Small, p.ink, true);
+                    self.graphics.text("打开", open_r, Font::Small, p.ink, true);
                     self.hits.push(HitZone {
                         rect: open_r,
                         action: HitAction::FileOpenFolder,
                     });
-                    right -= 50.0;
-                    let ref_r = Rect::xywh(right - 42.0, 7.0, 40.0, 20.0);
+                    right -= 38.0;
+
+                    let sort_label = match self.config.file_sort_mode {
+                        FileSortMode::Name => "名称",
+                        FileSortMode::Modified => "时间",
+                        FileSortMode::Kind => "类型",
+                    };
+                    let sort_r = Rect::xywh(right - 36.0, 7.0, 34.0, 20.0);
+                    self.graphics.rounded(sort_r, 6.0, p.well);
+                    self.graphics
+                        .text(sort_label, sort_r, Font::Small, p.ink, true);
+                    self.hits.push(HitZone {
+                        rect: sort_r,
+                        action: HitAction::FileCycleSort,
+                    });
+                    right -= 40.0;
+
+                    let view_label = match self.config.file_view_mode {
+                        FileViewMode::Grid => "列表",
+                        FileViewMode::List => "网格",
+                    };
+                    let view_r = Rect::xywh(right - 36.0, 7.0, 34.0, 20.0);
+                    self.graphics.rounded(view_r, 6.0, p.well);
+                    self.graphics
+                        .text(view_label, view_r, Font::Small, p.ink, true);
+                    self.hits.push(HitZone {
+                        rect: view_r,
+                        action: HitAction::FileToggleView,
+                    });
+                    right -= 40.0;
+
+                    let ref_r = Rect::xywh(right - 24.0, 7.0, 22.0, 20.0);
                     self.graphics.rounded(ref_r, 6.0, p.well);
-                    self.graphics.text("刷新", ref_r, Font::Small, p.ink, true);
+                    self.graphics.text("↻", ref_r, Font::Small, p.ink, true);
                     self.hits.push(HitZone {
                         rect: ref_r,
                         action: HitAction::FileRefresh,
                     });
-                    right -= 46.0;
+                    right -= 28.0;
                 }
                 BuiltinWidgetKind::NotesTodo => {
                     let add_r = Rect::xywh(right - 66.0, 7.0, 64.0, 20.0);
@@ -1500,7 +1972,7 @@ impl DesktopWidgetState {
 
         self.graphics.text_crisp(
             &title,
-            Rect::xywh(14.0, 6.0, (right - 18.0).max(40.0), 22.0),
+            Rect::xywh(left_x, 6.0, (right - left_x - 4.0).max(40.0), 22.0),
             Font::Ui,
             p.ink,
             false,
@@ -1520,10 +1992,19 @@ impl DesktopWidgetState {
             );
             return;
         }
-        let cols = ((body.right - body.left) / 112.0).floor().clamp(2.0, 5.0) as usize;
-        let gap = 8.0;
+        match self.config.file_view_mode {
+            FileViewMode::List => self.draw_file_box_list(body, p),
+            FileViewMode::Grid => self.draw_file_box_grid(body, p),
+        }
+    }
+
+    /// DeskBox-inspired clean icon grid: real crisp Windows Shell icons & image thumbnails centered
+    /// directly over the silky Liuli glass (zero clunky box badges), with subtle hover highlight.
+    fn draw_file_box_grid(&mut self, body: Rect, p: Palette) {
+        let cols = ((body.right - body.left) / 86.0).floor().clamp(2.0, 6.0) as usize;
+        let gap = 6.0;
         let cell_w = ((body.right - body.left) - gap * (cols - 1) as f32) / cols as f32;
-        let cell_h = 74.0;
+        let cell_h = 84.0;
         let total_rows = self.folder_entries.len().div_ceil(cols);
         let max_scroll = ((total_rows as f32 * (cell_h + gap)) - (body.bottom - body.top)).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max_scroll);
@@ -1540,38 +2021,146 @@ impl DesktopWidgetState {
                 let card = Rect::xywh(x, y, cell_w, cell_h);
                 let selected = self.selected_file == Some(idx);
                 let hovered = self.pointer.is_some_and(|pt| card.contains(pt.0, pt.1));
-                let fill = if selected {
-                    D2D1_COLOR_F {
-                        a: 0.24,
-                        ..p.accent
-                    }
+                if selected {
+                    self.graphics.rounded(
+                        card,
+                        10.0,
+                        D2D1_COLOR_F {
+                            a: 0.22,
+                            ..p.accent
+                        },
+                    );
+                    self.graphics.border(
+                        card,
+                        10.0,
+                        D2D1_COLOR_F {
+                            a: 0.55,
+                            ..p.accent
+                        },
+                        false,
+                    );
                 } else if hovered {
-                    D2D1_COLOR_F {
-                        a: p.well.a + 0.06,
-                        ..p.well
-                    }
-                } else {
-                    p.well
-                };
-                self.graphics.rounded(card, 11.0, fill);
-                let (badge_hex, badge_txt) = file_badge(entry);
-                let icon_box = Rect::xywh(x + (cell_w - 34.0) * 0.5, y + 8.0, 34.0, 26.0);
-                self.graphics.rounded(icon_box, 7.0, color(badge_hex, 0.24));
-                self.graphics
-                    .border(icon_box, 7.0, color(badge_hex, 0.55), false);
-                self.graphics.text(
-                    badge_txt,
-                    icon_box,
-                    Font::MicroMono,
-                    color(badge_hex, 1.0),
-                    true,
+                    self.graphics.rounded(
+                        card,
+                        10.0,
+                        D2D1_COLOR_F {
+                            a: if p.light { 0.10 } else { 0.11 },
+                            ..p.ink
+                        },
+                    );
+                }
+
+                let icon_size = 40.0;
+                let icon_rect = Rect::xywh(
+                    x + (cell_w - icon_size) * 0.5,
+                    y + (if hovered { 6.0 } else { 8.0 }),
+                    icon_size,
+                    icon_size,
                 );
+                let key = entry.path.to_string_lossy();
+                let is_img = is_image_ext(entry.extension.as_deref());
+                let drawn =
+                    self.graphics
+                        .draw_cached_icon(&key, icon_rect, if is_img { 8.0 } else { 0.0 });
+                if !drawn {
+                    let (badge_hex, badge_txt) = file_badge(entry);
+                    self.graphics
+                        .rounded(icon_rect, 9.0, color(badge_hex, 0.22));
+                    self.graphics.text(
+                        badge_txt,
+                        icon_rect,
+                        Font::MicroMono,
+                        color(badge_hex, 1.0),
+                        true,
+                    );
+                }
+
+                let display_name = truncate_label(&entry.name, 14);
                 self.graphics.text_crisp(
-                    &entry.name,
-                    Rect::xywh(x + 6.0, y + 38.0, cell_w - 12.0, 18.0),
+                    &display_name,
+                    Rect::xywh(x + 3.0, y + 51.0, cell_w - 6.0, 28.0),
                     Font::Small,
                     p.ink,
                     true,
+                    p.light,
+                );
+                self.hits.push(HitZone {
+                    rect: card,
+                    action: HitAction::FileSelect(idx),
+                });
+            }
+        });
+    }
+
+    /// DeskBox compact list view with real 20dp system icons and right-aligned tabular file sizes.
+    fn draw_file_box_list(&mut self, body: Rect, p: Palette) {
+        let row_h = 30.0;
+        let gap = 4.0;
+        let max_scroll = ((self.folder_entries.len() as f32 * (row_h + gap))
+            - (body.bottom - body.top))
+            .max(0.0);
+        self.scroll = self.scroll.clamp(0.0, max_scroll);
+
+        self.graphics.with_clip(body, || {
+            for (idx, entry) in self.folder_entries.iter().enumerate() {
+                let y = body.top + idx as f32 * (row_h + gap) - self.scroll;
+                if y + row_h < body.top || y > body.bottom {
+                    continue;
+                }
+                let row = Rect::xywh(body.left, y, body.right - body.left, row_h);
+                let selected = self.selected_file == Some(idx);
+                let hovered = self.pointer.is_some_and(|pt| row.contains(pt.0, pt.1));
+                if selected {
+                    self.graphics.rounded(
+                        row,
+                        8.0,
+                        D2D1_COLOR_F {
+                            a: 0.22,
+                            ..p.accent
+                        },
+                    );
+                } else if hovered {
+                    self.graphics.rounded(
+                        row,
+                        8.0,
+                        D2D1_COLOR_F {
+                            a: if p.light { 0.09 } else { 0.10 },
+                            ..p.ink
+                        },
+                    );
+                }
+
+                let icon_rect = Rect::xywh(row.left + 8.0, y + 5.0, 20.0, 20.0);
+                let key = entry.path.to_string_lossy();
+                let is_img = is_image_ext(entry.extension.as_deref());
+                if !self
+                    .graphics
+                    .draw_cached_icon(&key, icon_rect, if is_img { 4.0 } else { 0.0 })
+                {
+                    let (badge_hex, badge_txt) = file_badge(entry);
+                    self.graphics
+                        .rounded(icon_rect, 4.0, color(badge_hex, 0.24));
+                    self.graphics.text(
+                        badge_txt,
+                        icon_rect,
+                        Font::MicroMono,
+                        color(badge_hex, 1.0),
+                        true,
+                    );
+                }
+
+                let meta_w = 64.0;
+                self.graphics.text_crisp(
+                    &entry.name,
+                    Rect::xywh(
+                        row.left + 34.0,
+                        y + 5.0,
+                        (row.right - row.left - 38.0 - meta_w).max(40.0),
+                        20.0,
+                    ),
+                    Font::Small,
+                    p.ink,
+                    false,
                     p.light,
                 );
                 let sub = if entry.is_dir {
@@ -1581,13 +2170,13 @@ impl DesktopWidgetState {
                 };
                 self.graphics.text(
                     &sub,
-                    Rect::xywh(x + 6.0, y + 55.0, cell_w - 12.0, 15.0),
+                    Rect::xywh(row.right - meta_w - 6.0, y + 6.0, meta_w, 18.0),
                     Font::MicroMono,
                     p.muted,
                     true,
                 );
                 self.hits.push(HitZone {
-                    rect: card,
+                    rect: row,
                     action: HitAction::FileSelect(idx),
                 });
             }
@@ -2019,6 +2608,43 @@ fn read_clipboard_for_todo() -> Option<String> {
     }
 }
 
+fn detect_dock_edge(pos: POINT, size: (i32, i32), work: RECT) -> Option<DockEdge> {
+    const EDGE_THRESHOLD: i32 = 18;
+    if (pos.x - work.left).abs() <= EDGE_THRESHOLD {
+        Some(DockEdge::Left)
+    } else if (work.right - (pos.x + size.0)).abs() <= EDGE_THRESHOLD {
+        Some(DockEdge::Right)
+    } else if (pos.y - work.top).abs() <= EDGE_THRESHOLD {
+        Some(DockEdge::Top)
+    } else {
+        None
+    }
+}
+
+fn is_image_ext(ext: Option<&str>) -> bool {
+    ext.is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "ico" | "gif"
+        )
+    })
+}
+
+fn truncate_label(name: &str, max_units: usize) -> String {
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in name.chars() {
+        let w = if ch.is_ascii() { 1 } else { 2 };
+        if units + w > max_units {
+            out.push('…');
+            break;
+        }
+        units += w;
+        out.push(ch);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2096,5 +2722,33 @@ mod tests {
         assert!(!fold.is_moving(), "fold spring should settle within 0.8s");
         assert!(!press.is_moving(), "press spring should settle within 0.8s");
         assert!(!hover.is_moving(), "hover spring should settle within 0.8s");
+    }
+
+    #[test]
+    fn dock_edge_detection_and_label_truncation_behave_accurately() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(
+            detect_dock_edge(POINT { x: 4, y: 120 }, (320, 260), work),
+            Some(DockEdge::Left)
+        );
+        assert_eq!(
+            detect_dock_edge(POINT { x: 1598, y: 120 }, (320, 260), work),
+            Some(DockEdge::Right)
+        );
+        assert_eq!(
+            detect_dock_edge(POINT { x: 600, y: 6 }, (320, 260), work),
+            Some(DockEdge::Top)
+        );
+        assert_eq!(
+            detect_dock_edge(POINT { x: 600, y: 300 }, (320, 260), work),
+            None
+        );
+        assert_eq!(truncate_label("notes.md", 14), "notes.md");
+        assert!(truncate_label("一个非常非常长的中文测试文档名称.docx", 14).ends_with('…'));
     }
 }

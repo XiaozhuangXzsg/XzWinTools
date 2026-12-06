@@ -217,6 +217,7 @@ fn main() {
     let runtime = Arc::new(Mutex::new(initial_snapshot));
 
     let media_ctrl = xz_bridges::media::start_media_worker(runtime.clone());
+    xz_bridges::audio_spectrum::start_spectrum_worker(runtime.clone());
     xz_bridges::lyrics::start_lyrics_worker(runtime.clone());
     xz_bridges::system::start_system_worker(runtime.clone());
     xz_bridges::clipboard::start_clipboard_worker(runtime.clone());

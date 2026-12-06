@@ -87,6 +87,7 @@ pub(crate) struct Graphics {
     wic: Option<IWICImagingFactory>,
     artwork: Option<ID2D1Bitmap1>,
     artwork_bytes: Vec<u8>,
+    icon_cache: std::collections::HashMap<String, ID2D1Bitmap1>,
     backdrop: Option<(u64, ID2D1Bitmap1)>,
     target_bitmap: ID2D1Bitmap1,
     surface_size: D2D_SIZE_U,
@@ -302,6 +303,7 @@ impl Graphics {
                 wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok(),
                 artwork: None,
                 artwork_bytes: Vec::new(),
+                icon_cache: std::collections::HashMap::new(),
                 backdrop: None,
                 target_bitmap: bitmap,
                 surface_size: D2D_SIZE_U { width, height },
@@ -537,6 +539,19 @@ impl Graphics {
         bounce_scale: f32,
         opacity: f32,
     ) -> Result<()> {
+        self.composite_content_layer_offset(mask, center, (0., 0.), bounce_scale, opacity)
+    }
+
+    /// Composites the 1:1 offscreen content bitmap with both elastic scale and smooth pixel offset
+    /// (used for animated silky Liuli popups and context menus without glyph split jitter).
+    pub fn composite_content_layer_offset(
+        &self,
+        mask: Option<&ID2D1Geometry>,
+        center: (f32, f32),
+        offset: (f32, f32),
+        bounce_scale: f32,
+        opacity: f32,
+    ) -> Result<()> {
         unsafe {
             self.ctx.SetTransform(&identity());
             self.ctx.EndDraw(None, None)?;
@@ -548,7 +563,7 @@ impl Graphics {
                 if let Some(geom) = mask {
                     self.mask(geom, alpha);
                 }
-                let prior = self.push_anchor_transform(center, (0., 0.), bounce_scale);
+                let prior = self.push_anchor_transform(center, offset, bounce_scale);
                 let size = layer.GetSize();
                 let dest = D2D_RECT_F {
                     left: 0.,
@@ -1061,10 +1076,12 @@ impl Graphics {
             );
         }
 
-        let background = backdrop.and_then(|(requested, region)| {
-            let (seq, bitmap) = self.backdrop.as_ref()?;
-            (*seq == requested).then_some((bitmap, region))
-        });
+        let background = backdrop
+            .and_then(|(requested, region)| {
+                let (seq, bitmap) = self.backdrop.as_ref()?;
+                (*seq == requested).then_some((bitmap, Some(region)))
+            })
+            .or_else(|| self.backdrop.as_ref().map(|(_, bitmap)| (bitmap, None)));
 
         let rrect = rounded(rect, radius);
         let geom = unsafe { self.factory.CreateRoundedRectangleGeometry(&rrect).ok() };
@@ -1072,12 +1089,15 @@ impl Graphics {
             if let Ok(mask_geom) = geom.cast::<ID2D1Geometry>() {
                 self.mask(&mask_geom, 1.);
                 if let Some((bitmap, region)) = background {
-                    let dest = d2rect(Rect::xywh(
-                        region.x as f32 / dpi_scale,
-                        region.y as f32 / dpi_scale,
-                        region.width as f32 / dpi_scale,
-                        region.height as f32 / dpi_scale,
-                    ));
+                    let dest = match region {
+                        Some(region) => d2rect(Rect::xywh(
+                            region.x as f32 / dpi_scale,
+                            region.y as f32 / dpi_scale,
+                            region.width as f32 / dpi_scale,
+                            region.height as f32 / dpi_scale,
+                        )),
+                        None => d2rect(rect),
+                    };
                     unsafe {
                         self.ctx.DrawBitmap(
                             bitmap,
@@ -1094,28 +1114,12 @@ impl Graphics {
                         rect,
                         radius,
                         D2D1_COLOR_F {
-                            a: (tint.a + 0.32).min(0.94),
+                            a: (tint.a + 0.24).min(0.88),
                             ..tint
                         },
                     );
                 }
-                // Soft top ambient glow inside the silky Liuli glass mask.
-                if glow.a > 0.005 {
-                    let top_band = Rect::xywh(
-                        rect.left,
-                        rect.top,
-                        rect.right - rect.left,
-                        (rect.bottom - rect.top) * 0.44,
-                    );
-                    self.rounded(
-                        top_band,
-                        radius,
-                        D2D1_COLOR_F {
-                            a: glow.a * 0.38,
-                            ..glow
-                        },
-                    );
-                }
+                let _ = glow;
                 self.pop();
             } else {
                 self.rounded(rect, radius, tint);
@@ -1671,6 +1675,85 @@ impl Graphics {
                 if i < lit { ink } else { track },
             );
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn has_cached_icon(&self, key: &str) -> bool {
+        self.icon_cache.contains_key(key)
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_icon_cache(&mut self) {
+        self.icon_cache.clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn cache_icon_bgra(&mut self, key: String, width: u32, height: u32, bgra: &[u8]) -> bool {
+        if width == 0 || height == 0 || bgra.len() < (width * height * 4) as usize {
+            return false;
+        }
+        if self.icon_cache.len() >= 256 {
+            self.icon_cache.clear();
+        }
+        let bitmap = unsafe {
+            self.ctx.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                Some(bgra.as_ptr().cast()),
+                width * 4,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: COLOR_FORMAT,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                    ..Default::default()
+                },
+            )
+        };
+        if let Ok(bitmap) = bitmap {
+            self.icon_cache.insert(key, bitmap);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn draw_cached_icon(&self, key: &str, dest: Rect, radius: f32) -> bool {
+        let Some(bitmap) = self.icon_cache.get(key) else {
+            return false;
+        };
+        let target = d2rect(dest);
+        unsafe {
+            if radius > 0.5 {
+                let rrect = rounded(dest, radius);
+                if let Ok(geom) = self.factory.CreateRoundedRectangleGeometry(&rrect) {
+                    if let Ok(mask_geom) = geom.cast::<ID2D1Geometry>() {
+                        self.mask(&mask_geom, 1.);
+                        self.ctx.DrawBitmap(
+                            bitmap,
+                            Some(&target),
+                            1.0,
+                            D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                            None,
+                            None,
+                        );
+                        self.pop();
+                        return true;
+                    }
+                }
+            }
+            self.ctx.DrawBitmap(
+                bitmap,
+                Some(&target),
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            );
+        }
+        true
     }
 
     pub fn artwork_changed(&self, bytes: &[u8]) -> bool {

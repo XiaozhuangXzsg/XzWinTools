@@ -284,3 +284,16 @@
   - 灵动岛全态（含 `ExpandedPanel`）全面恢复点击弹性压弹回弹（`press_recoil`）、切页脉冲（`pulse`）与 Tab 内容入场柔和上浮淡入（`tab_enter`）；
   - 全部全岛弹性缩放动画帧先在 `1:1` 清晰离屏 `ID2D1Bitmap1`（`content_layer`）中渲染完整中英文界面，再以 `HIGH_QUALITY_CUBIC` 整体弹性合成进玻璃遮罩，彻底消除 DirectWrite 变量英文字体与静态中文字体的割裂错位抖动；静态帧零额外拷贝；
   - 6 大内置桌面悬浮微件（文件收纳箱、便签待办、性能监控、音乐微件、独立桌面歌词条等）全面接入 `SpringChannel`（`fold_spring` 展开/折叠平滑伸缩 + 淡入、`press_spring` 整卡 GPU 离屏 Q 弹点击回弹、`hover_spring` 琉璃高光描边与顶光呼吸），动效帧率最高 120Hz，收敛后自动回落 240ms 低功耗等待。
+
+---
+
+## 18. v5.0.0 插件三类架构整改、全自研琉璃动态菜单、WASAPI 实时律动与 DeskBox 高度还原
+
+- **插件三类自动识别与双向路由**：所有插件统一自动归类为 `PluginCategory::{DesktopWidget, IslandModule, Hybrid}`（显式 `category` 优先，缺省依据 `surfaces` 自动推导）；设置中心提供 4 枚分类筛选胶囊，桌面悬浮窗页自动纳管外部桌面/双栖插件，灵动岛展开插件栏仅承载灵动岛模块与双栖插件。
+- **纯净零色块玻璃 + 丝滑零闪烁拖拽 + 严格桌面底层驻留**：
+  - 彻底删除 `draw_liuli_rounded_card` 顶部 44% 硬截断 `top_band` 壁纸主色矩形（根除悬浮窗上半部偏粉色块）；
+  - 拖动过程合并连续 `WM_MOUSEMOVE`、像素级跟手不跳格、复用已缓存模糊玻璃绝不闪回不透明实底、松手后再由 `pos_spring` 平滑磁吸；
+  - 除「独立桌面歌词条（默认置顶且支持右键切换桌面层/置顶）」外，全部桌面悬浮窗与插件悬浮窗拦截 `WM_WINDOWPOSCHANGING` 强锁 `HWND_BOTTOM | SWP_NOACTIVATE`，永不遮挡其他软件窗口。
+- **全仓清零 Windows 原生菜单 — 自研 `LiuliContextMenu`**：彻底删除全部 `CreatePopupMenu` / `TrackPopupMenu`，以 DirectComposition + Direct2D 丝滑琉璃动态浮层菜单（`open_spring` Q 弹缩放微浮 + `hover_y` 水银滑行高亮胶囊）接管全部桌面/插件悬浮窗右键，并同步升级系统托盘弹窗展开动效。
+- **真实 WASAPI Loopback 6 频段频谱律动**：淘汰硬编码 `sin()` 循环动画，纯 Rust WASAPI Loopback 实时采集播放混音 + 6 频段对数 Goertzel 频谱 + AGC 包络驱动灵动岛律动条，静音/暂停自动释放采集流保持 0 CPU。
+- **MIT 净室纯 Rust 高度还原 DeskBox 文件收纳箱**：后台异步通过 Windows `SHGetFileInfoW` + `IImageList`（48×48 超清系统图标）与 WIC（64×64 图片缩略图）渲染真实文件/文件夹图标，支持网格/紧凑列表视图切换、双击子目录进入 & 顶部 `←` 面包屑返回、按名称/时间/类型排序，以及贴屏幕左/右/上边缘自动收起为 12dp 晶透琉璃胶囊。

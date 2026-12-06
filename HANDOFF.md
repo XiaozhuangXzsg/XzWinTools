@@ -1,7 +1,7 @@
 # XzIsland Native（`XzWinTools`）— T3 Code 接手交接单 (`HANDOFF.md`)
 
 > **适用对象**：T3 Code / Codex 接任工程师 & Agent  
-> **当前代码基线**：**`v4.2.0` 全量构建与交互桌面实机验收就绪**（本地 `feat/ui` / `main` / `feat/core` 同步就绪；待用户确认后推送 `origin/main` 与 `v4.2.0` Release）  
+> **当前代码基线**：**`v5.0.0` 全量构建与交互桌面实机验收就绪**（本地 `feat/ui` / `main` / `feat/core` 同步就绪；待用户确认后推送 `origin/main` 与 `v5.0.0` Release）  
 > **协同与设计前置文档**：[AGENTS.md](AGENTS.md) · [docs/SPEC.md](docs/SPEC.md) · [docs/DESIGN.md](docs/DESIGN.md) · [docs/AI_ONBOARDING.md](docs/AI_ONBOARDING.md) · [docs/HANDOFF.md](docs/HANDOFF.md)（历史迭代流水）
 
 ---
@@ -9,10 +9,13 @@
 ## 1. 当前目标与尚未完成的具体功能清单
 
 ### 1.1 当前阶段目标
-1. 已由 **Neon (`feat/ui`) + Codex `gpt-6.2-sol` (`feat/core`)** 双工协同完成 **v4.2.0「丝滑琉璃柔化与全局 Q 弹同步动效」**（100% 纯 Rust / MIT 净室实现 / 零新增外部 Cargo 依赖）：
-   - **纯净零颗粒丝滑琉璃光学**：彻底移除 `128×128` 静态颗粒噪点叠层，将 `BackdropWorker` 降采样由 `4–14×`（默认 `8×`）精细化至 **`2–5×`（默认 `3×`）** 并升级为 **3 遍大半径 `O(W·H)` 滑动窗口高斯近似模糊**（实测中位数 `0.24–0.98 ms`），同时将 Direct2D 背景上采样升级为 **`D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC`**；
-   - **全局 Q 弹物理动效与 GPU 离屏中英文无割裂合成**：灵动岛全态恢复点击压弹（`press_recoil`）、切页脉冲（`pulse`）与 Tab 内容上浮淡入（`tab_enter`），弹性缩放帧采用 `1:1` 离屏 `content_layer` + `HIGH_QUALITY_CUBIC` 整体合成彻底杜绝中英文割裂抖动；全部内置桌面悬浮窗全面接入 `fold_spring` / `press_spring` / `hover_spring` 弹簧物理（最高 120Hz，收敛后回落 240ms 低功耗等待）。
-2. 离线全量门禁（**187 passed, 0 failed, 2 ignored**）、离线发版打包（`XzIsland-Setup-v4.2.0-x64.exe` / `XzIsland-Portable-v4.2.0-x64.zip`）与隔离实机交互事件压测已通过；待用户确认后推送 `main` 与 `v4.2.0` Tag / Release；
+1. 已由 **Neon (`feat/ui`) + Codex `gpt-6.2-sol` (`feat/core`)** 双工协同完成 **v5.0.0「插件三类架构整改、全自研琉璃动态菜单、WASAPI 实时律动与 DeskBox 高度还原」**（100% 纯 Rust / MIT 净室实现 / 零新增外部 Cargo 依赖）：
+   - **插件三类自动识别与双向路由**：`PluginCategory::{DesktopWidget, IslandModule, Hybrid}` 自动按清单 `[surfaces]` 推导（支持显式 `category` 覆盖）；设置中心提供 4 枚分类筛选胶囊，桌面悬浮窗管理页自动纳管外部桌面/双栖插件，灵动岛展开插件栏自动过滤纯桌面插件；
+   - **去偏粉色块 + 零闪烁流畅拖拽 + 桌面底层锁底**：删除 `draw_liuli_rounded_card` 顶部 44% `top_band` 色块；合并 `WM_MOUSEMOVE` + 拖动中 1:1 像素跟手不跳格 + 复用旧模糊帧防闪烁 + 松手 `pos_spring` 平滑磁吸；除独立桌面歌词条默认置顶（支持右键切换桌面层/置顶）外，全部桌面卡片与插件悬浮窗拦截 `WM_WINDOWPOSCHANGING` 强锁 `HWND_BOTTOM`；
+   - **全仓清零 Windows 原生菜单**：自研 `LiuliContextMenu`（DirectComposition 3-pass 高清模糊 + `open_spring` Q 弹缩放滑入 + `hover_y` 水银跟手高亮胶囊）全面接管所有悬浮窗右键，并升级托盘弹窗 Q 弹展开动效（全仓 `TrackPopupMenu`/`CreatePopupMenu` 0 命中）；
+   - **真实 WASAPI Loopback 实时 6 频段频谱律动**：淘汰硬编码 `sin()` 循环动画，纯 Rust WASAPI Loopback + 6 频段对数 Goertzel 频谱 + AGC 包络实时驱动灵动岛律动条，暂停/静音自动释放采集流保持 0 CPU；
+   - **MIT 净室高度还原 DeskBox 文件收纳箱**：后台异步 `SHGetFileInfoW`/`IImageList`（48×48 超清系统图标）+ WIC 64×64 图片缩略图 + GPU 缓存池、网格/列表视图切换、子目录双击下钻与 `←` 面包屑返回、名称/时间/类型排序，以及贴屏幕边缘自动收起为 12dp 晶透琉璃胶囊。
+2. 离线全量门禁（**202 passed, 0 failed, 2 ignored**）、离线发版打包（`XzIsland-Setup-v5.0.0-x64.exe` / `XzIsland-Portable-v5.0.0-x64.zip`）与隔离实机 Z-Order / `LiuliContextMenu` 验收已通过；待用户确认后推送 `main` 与 `v5.0.0` Tag / Release；
 3. 后续继续推进 `TomlCard` 定时 HTTPS 轮询、`McpBridge` 外部代理执行与 `Wasm` 沙箱接入。
 
 ### 1.2 尚未完成的具体清单（按优先级 P0–P3）

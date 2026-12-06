@@ -3,6 +3,8 @@ mod backdrop;
 #[cfg(windows)]
 pub use backdrop::LuminanceTracker;
 #[cfg(windows)]
+mod context_menu;
+#[cfg(windows)]
 mod dcomp;
 #[cfg(windows)]
 mod desktop_widgets;

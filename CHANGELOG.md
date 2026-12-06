@@ -2,6 +2,25 @@
 
 本文档遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范，供用户查阅与 GitHub Actions 自动生成 Release 说明使用。
 
+## [5.0.0] - 2026-12-06
+
+### 架构与新增 (Architecture & Added)
+- **插件三类自动识别与双向路由架构**：
+  - 引入 `PluginCategory::{DesktopWidget, IslandModule, Hybrid}`（桌面悬浮窗 / 灵动岛模块 / 双栖插件），支持 `manifest.toml` 可选显式声明并在缺省时根据 `[surfaces]` 能力自动推导分类（已安装插件、新导入本地插件与开源市场插件均自动识别）；
+  - 设置中心「插件中心」与「开源插件市场」新增 `全部分类 / 桌面悬浮窗 / 灵动岛模块 / 双栖插件` 四枚筛选胶囊；桌面悬浮窗管理页自动纳管所有已安装的桌面悬浮窗与双栖外部插件；灵动岛展开插件栏自动过滤纯桌面悬浮窗插件，不再占栏位。
+- **全仓清零 Windows 原生菜单 — 自研丝滑琉璃动态浮层菜单 (`LiuliContextMenu`)**：
+  - 彻底移除全仓全部 `CreatePopupMenu` / `TrackPopupMenu` 原生菜单，新建纯 Rust DirectComposition + Direct2D 自研琉璃右键菜单（实时 3-pass 高清模糊 + `open_spring` Q 弹缩放滑入 + `hover_y` 水银平滑追踪高亮胶囊 + 多显示器防出界），并同步为系统托盘右键弹窗补齐 Q 弹展开动效。
+- **灵动岛音乐律动条升级为真实 WASAPI Loopback 实时 6 频段频谱**：
+  - 零新增依赖新增 `xz-bridges::audio_spectrum` 后台引擎，实时采集系统播放混音并经 6 频段对数 Goertzel 频谱与自适应 AGC 包络驱动灵动岛律动条（受「WASAPI 音频律动响应强度」设置实时调制），暂停/静音自动释放采集流保持 0 CPU 休眠。
+- **MIT 净室纯 Rust 高度还原 `DeskBox` 文件收纳箱体验**：
+  - 零新增依赖新增 `xz-bridges::shell_icons` 后台异步图标与缩略图提取器（`SHGetFileInfoW` / `SHIL_EXTRALARGE` 48×48 超清系统图标 + WIC 64×64 图片缩略图 + GPU 位图缓存池），彻底告别文字方框图标；
+  - 新增网格 / 紧凑列表一键切换、点击子目录直接进入与顶部 `←` 面包屑返回上级、按名称 / 修改时间 / 文件类型排序，以及贴屏幕左/右/上边缘自动收起为 12dp 晶透琉璃贴边胶囊。
+
+### 修复与优化 (Fixed & Changed)
+- **彻底去除桌面悬浮窗上半部分偏粉色块**：移除 `draw_liuli_rounded_card` 顶部 44% 硬截断 `top_band` 壁纸主色矩形，恢复全局纯净均匀丝滑磨砂玻璃质感。
+- **彻底修复桌面悬浮窗拖动跳跃停顿与闪烁**：合并连续 `WM_MOUSEMOVE`、拖动中 100% 像素级平滑跟手不跳格、松手后由 `pos_spring` 平滑磁吸对齐，且拖动期间复用已缓存模糊位图绝不闪回不透明实底。
+- **桌面悬浮窗严格锁死桌面底层（绝不遮挡其他应用窗口）**：所有内置桌面卡片与全部插件悬浮窗（含 `XzClean`）取消 `WS_EX_TOPMOST` 并拦截 `WM_WINDOWPOSCHANGING` 强锁 `HWND_BOTTOM | SWP_NOACTIVATE`；仅「独立桌面歌词条 (`builtin.desktop_lyrics`)」默认置顶且支持通过自研琉璃右键菜单随时切换桌面层/置顶。
+
 ## [4.2.0] - 2026-12-06
 
 ### 优化与新增 (Changed & Added)
