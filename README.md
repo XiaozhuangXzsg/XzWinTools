@@ -4,7 +4,7 @@
 
 - **底层栈**：Win32 + DirectComposition + Direct2D / DirectWrite（灵动岛主渲染）+ `iced` / `wgpu`（按需启动的独立设置中心）+ TOML / MCP / WASM 插件协议
 - **开源仓库**：`https://github.com/XiaozhuangXzsg/XzWinTools`
-- **当前版本**：`v4.0.0`（MIT License）
+- **当前版本**：`v4.1.0`（MIT License）
 
 ![XzIsland v4.0 Redesign](docs/design-refs/stitch-v40-island-redesign.png)
 ![XzIsland v4.0 DeskBox Modular Widgets](docs/design-refs/stitch-v40-deskbox-widgets.png)

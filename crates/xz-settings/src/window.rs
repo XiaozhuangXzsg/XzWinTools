@@ -22,6 +22,7 @@ use xz_bridges::{
         rotate_lan_sms_token, save_imap_password,
     },
     updater::{check_github_release, ReleaseInfo},
+    wallpaper::sample_current_wallpaper,
 };
 use xz_core::{
     ai_dir, app_data_dir, app_root_dir, config_path, current_clock_datetime, load_config,
@@ -30,8 +31,8 @@ use xz_core::{
     FontPreset, FpsMode, GpuPreference, HomeLayoutConfig, HomeModuleKind, IslandStyle,
     LiquidGlassTone, MediaVisualEffect, ModuleSizeTier, MonitorStrategy, NotchState, PeekBarConfig,
     PeekModuleKind, PluginCardSnapshot, QuickNote, QuickTileKind, SettingsRendererMode,
-    SettingsUiTheme, ThemeMode, GITHUB_RELEASES_URL, GITHUB_REPO, MANUAL_FPS_PRESETS, NOTES_LIMIT,
-    TIMEZONE_PRESETS,
+    SettingsUiTheme, ThemeMode, WallpaperPalette, GITHUB_RELEASES_URL, GITHUB_REPO,
+    MANUAL_FPS_PRESETS, NOTES_LIMIT, TIMEZONE_PRESETS,
 };
 use xz_plugins::{
     fetch_marketplace_index, import_local_plugin_dir, install_marketplace_plugin,
@@ -154,6 +155,12 @@ pub enum Message {
     CornerRadiusChanged(f32),
     GlassOpacityChanged(f32),
     BlurDownscaleChanged(u32),
+    ToggleLiuliDynamicColor(bool),
+    LiuliBlurStrengthChanged(f32),
+    LiuliGlassOpacityChanged(f32),
+    LiuliSaturationChanged(f32),
+    LiuliRimGlowChanged(f32),
+    RefreshWallpaperPalette,
     SetThemeMode(ThemeMode),
     SetIslandStyle(IslandStyle),
     SetMediaVisualEffect(MediaVisualEffect),
@@ -342,6 +349,7 @@ struct SettingsApp {
     imap_user_draft: String,
     imap_pass_draft: String,
     imap_has_saved_password: bool,
+    wallpaper_palette: WallpaperPalette,
 }
 
 impl SettingsApp {
@@ -407,6 +415,7 @@ impl SettingsApp {
         let imap_port_draft = config.notifications.imap_port.to_string();
         let imap_user_draft = config.notifications.imap_user.clone();
         let imap_has_saved_password = load_imap_password().is_some();
+        let wallpaper_palette = sample_current_wallpaper();
         let mut app = Self {
             active_tab: SettingsTab::Personalization,
             preview_state: NotchState::HoverPeek,
@@ -457,6 +466,7 @@ impl SettingsApp {
             imap_user_draft,
             imap_pass_draft: String::new(),
             imap_has_saved_password,
+            wallpaper_palette,
         };
         app.sync_all_toggles();
         (app, Task::none())
@@ -474,6 +484,8 @@ impl SettingsApp {
         self.motion.sync_toggle("bold_text", p.bold_text);
         self.motion
             .sync_toggle("glass_glint", p.glass_specular_glint);
+        self.motion
+            .sync_toggle("liuli_dynamic_color", p.liuli_dynamic_color);
         self.motion.sync_toggle("peek_pinned", p.peek_pinned);
         self.motion
             .sync_toggle("smart_immersive_lyrics", p.smart_immersive_lyrics);
@@ -546,6 +558,7 @@ impl SettingsApp {
             "wheel_resize_island",
             "liquid_motion",
             "glass_glint",
+            "liuli_dynamic_color",
             "wheel_cycle",
             "peek_activity",
             "online_lyrics",
@@ -583,12 +596,35 @@ impl SettingsApp {
 
     fn target_tokens(&self) -> ThemeTokens {
         let p = &self.config.personalization;
-        ThemeTokens::for_settings(
+        let mut tokens = ThemeTokens::for_settings(
             p.settings_ui_theme,
             p.settings_liquid_tone,
             p.settings_glass_opacity,
             self.transparent_backdrop,
-        )
+        );
+        if p.liuli_dynamic_color {
+            let rgb = if tokens.is_light {
+                self.wallpaper_palette.brand_light_rgb
+            } else {
+                self.wallpaper_palette.brand_dark_rgb
+            };
+            let [_, r, g, b] = rgb.to_be_bytes();
+            let brand = Color::from_rgb8(r, g, b);
+            tokens.accent = Color::from_rgba(
+                tokens.accent.r * 0.45 + brand.r * 0.55,
+                tokens.accent.g * 0.45 + brand.g * 0.55,
+                tokens.accent.b * 0.45 + brand.b * 0.55,
+                1.0,
+            );
+            tokens.accent_bright = Color::from_rgba(
+                tokens.accent_bright.r * 0.35 + brand.r * 0.65,
+                tokens.accent_bright.g * 0.35 + brand.g * 0.65,
+                tokens.accent_bright.b * 0.35 + brand.b * 0.65,
+                1.0,
+            );
+            tokens.nav_indicator = tokens.accent_bright;
+        }
+        tokens
     }
 
     fn tokens(&self) -> ThemeTokens {
@@ -957,6 +993,44 @@ impl SettingsApp {
             Message::BlurDownscaleChanged(v) => {
                 self.config.personalization.blur_downscale = v;
                 self.persist_and_broadcast();
+            }
+            Message::ToggleLiuliDynamicColor(v) => {
+                let from = self.tokens();
+                self.config.personalization.liuli_dynamic_color = v;
+                self.persist_and_broadcast();
+                self.transition_settings_palette(from);
+            }
+            Message::LiuliBlurStrengthChanged(v) => {
+                self.config.personalization.liuli_blur_strength = v.round().clamp(4.0, 36.0);
+                self.persist_and_broadcast();
+            }
+            Message::LiuliGlassOpacityChanged(v) => {
+                self.config.personalization.liuli_glass_opacity =
+                    ((v * 100.0).round() / 100.0).clamp(0.18, 0.88);
+                self.persist_and_broadcast();
+            }
+            Message::LiuliSaturationChanged(v) => {
+                self.config.personalization.liuli_saturation =
+                    ((v * 20.0).round() / 20.0).clamp(1.0, 2.2);
+                self.persist_and_broadcast();
+            }
+            Message::LiuliRimGlowChanged(v) => {
+                self.config.personalization.liuli_rim_glow =
+                    ((v * 20.0).round() / 20.0).clamp(0.0, 1.5);
+                self.persist_and_broadcast();
+            }
+            Message::RefreshWallpaperPalette => {
+                let from = self.tokens();
+                self.wallpaper_palette = sample_current_wallpaper();
+                self.transition_settings_palette(from);
+                self.persist_and_broadcast();
+                self.status_banner = Some((
+                    format!(
+                        "已重新提取桌面壁纸琉璃色板（主色 #{:06X}）并同步至灵动岛与所有悬浮窗",
+                        self.wallpaper_palette.source_rgb
+                    ),
+                    true,
+                ));
             }
             Message::SetThemeMode(mode) => {
                 self.config.personalization.theme_mode = mode;
@@ -2760,7 +2834,7 @@ impl SettingsApp {
             heading(
                 tokens,
                 "个性化与外观",
-                "v4.0.0 低延迟简体中文歌词、3-Zone 贴边窄态、模块化多悬浮窗与通知短信聚合"
+                "v4.1.0 全局琉璃磨砂与壁纸动态取色、无色块融腔歌词、Q 弹交互与通知全修复"
             ),
             style_controls,
             preview_card,
@@ -2827,6 +2901,108 @@ impl SettingsApp {
                     ),
                 ]
                 .spacing(12)
+                .into(),
+            ),
+            card_box(
+                tokens,
+                false,
+                column![
+                    row![
+                        column![
+                            text("全局琉璃磨砂质感（Liuli Glass · 灵动岛与全部悬浮窗全局生效）")
+                                .size(14)
+                                .color(tokens.text_primary),
+                            text("单层承载防叠玻璃 · 窗后实时模糊提鲜 · 1px 琉璃高光 · MCU 壁纸动态取色")
+                                .size(11.5)
+                                .color(tokens.text_muted),
+                        ]
+                        .spacing(2),
+                        horizontal_space(),
+                        {
+                            let [_, sr, sg, sb] = self.wallpaper_palette.source_rgb.to_be_bytes();
+                            row![
+                                container(vertical_space().height(0))
+                                    .width(Length::Fixed(18.0))
+                                    .height(Length::Fixed(18.0))
+                                    .style(move |_| container::Style {
+                                        background: Some(Background::Color(Color::from_rgb8(sr, sg, sb))),
+                                        border: Border {
+                                            radius: border::radius(999),
+                                            color: tokens.border_subtle,
+                                            width: 1.0,
+                                        },
+                                        ..Default::default()
+                                    }),
+                                text(format!("#{:06X}", self.wallpaper_palette.source_rgb))
+                                    .size(11.5)
+                                    .color(tokens.text_secondary),
+                                secondary_button(
+                                    tokens,
+                                    "重新取色",
+                                    false,
+                                    Message::RefreshWallpaperPalette,
+                                ),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center)
+                        },
+                    ]
+                    .align_y(Alignment::Center),
+                    grouped_well(
+                        tokens,
+                        self.toggle_item(
+                            tokens,
+                            "liuli_dynamic_color",
+                            "开启桌面壁纸动态取色（自动派生暗/亮柔和琉璃色阶）",
+                            "自动读取当前 Windows 桌面壁纸主色；关闭后回退纯净琉璃蓝 (#1D9BF0)",
+                            p.liuli_dynamic_color,
+                            Message::ToggleLiuliDynamicColor,
+                        ),
+                    ),
+                    row![
+                        thin_slider_row(
+                            tokens,
+                            "琉璃模糊度",
+                            format!("{:.0} px", p.liuli_blur_strength),
+                            4.0..=36.0,
+                            p.liuli_blur_strength,
+                            1.0,
+                            Message::LiuliBlurStrengthChanged,
+                        ),
+                        thin_slider_row(
+                            tokens,
+                            "琉璃不透明度",
+                            format!("{:.0}%", p.liuli_glass_opacity * 100.0),
+                            0.18..=0.88,
+                            p.liuli_glass_opacity,
+                            0.01,
+                            Message::LiuliGlassOpacityChanged,
+                        ),
+                    ]
+                    .spacing(18),
+                    row![
+                        thin_slider_row(
+                            tokens,
+                            "琉璃背景色彩提鲜",
+                            format!("{:.2}x", p.liuli_saturation),
+                            1.0..=2.2,
+                            p.liuli_saturation,
+                            0.05,
+                            Message::LiuliSaturationChanged,
+                        ),
+                        thin_slider_row(
+                            tokens,
+                            "1px 琉璃高光与微光强度",
+                            format!("{:.0}%", p.liuli_rim_glow * 100.0),
+                            0.0..=1.5,
+                            p.liuli_rim_glow,
+                            0.05,
+                            Message::LiuliRimGlowChanged,
+                        ),
+                    ]
+                    .spacing(18),
+                ]
+                .spacing(10)
                 .into(),
             ),
             card_box(

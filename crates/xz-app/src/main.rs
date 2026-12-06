@@ -212,7 +212,9 @@ fn main() {
     let cfg = load_config();
     let auto_desktop_lyrics = cfg.personalization.enable_desktop_lyrics;
     let plugins: SharedPlugins = Arc::new(Mutex::new(load_external_plugins(&cfg.plugins)));
-    let runtime = Arc::new(Mutex::new(RuntimeSnapshot::with_config(cfg)));
+    let mut initial_snapshot = RuntimeSnapshot::with_config(cfg);
+    initial_snapshot.wallpaper_palette = xz_bridges::wallpaper::sample_current_wallpaper();
+    let runtime = Arc::new(Mutex::new(initial_snapshot));
 
     let media_ctrl = xz_bridges::media::start_media_worker(runtime.clone());
     xz_bridges::lyrics::start_lyrics_worker(runtime.clone());
@@ -222,6 +224,27 @@ fn main() {
         runtime.clone(),
         Arc::new(xz_bridges::notifications::wake_notification_render),
     );
+    {
+        let rt = runtime.clone();
+        let _ = std::thread::Builder::new()
+            .name("xz-wallpaper".into())
+            .spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                let last_stamp = rt
+                    .lock()
+                    .ok()
+                    .map(|s| s.wallpaper_palette.wallpaper_stamp)
+                    .unwrap_or(0);
+                if let Some(next_palette) =
+                    xz_bridges::wallpaper::sample_wallpaper_if_changed(last_stamp)
+                {
+                    if let Ok(mut s) = rt.lock() {
+                        s.wallpaper_palette = next_palette;
+                    }
+                    let _ = RenderWakeup::ReloadConfig.post();
+                }
+            });
+    }
     if let Ok(exe) = std::env::current_exe() {
         for widget in xz_core::load_widget_configs() {
             if widget.auto_start && !widget.plugin_id.is_empty() {

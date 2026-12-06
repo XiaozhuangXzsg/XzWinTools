@@ -36,13 +36,16 @@ use xz_bridges::{
 };
 use xz_core::{
     load_config, load_todos, load_widget_config, save_todos, save_widget_config, unix_time_ms,
-    LyricsStatus, RuntimeSnapshot, TodoItem, WidgetInstanceConfig, WidgetTheme,
+    AppConfig, LyricsStatus, RuntimeSnapshot, TodoItem, WallpaperPalette, WidgetInstanceConfig,
+    WidgetTheme,
 };
 
 use crate::{
+    backdrop::{exclude_from_capture, BackdropWorker, ScreenRect},
     dcomp::{color, Font, Graphics, Icon},
     floating_widget::WIDGET_TITLE_PREFIX,
     geometry::Rect,
+    liuli::resolve_liuli_surface,
     window::{ThreadContext, Timer},
 };
 
@@ -224,6 +227,7 @@ unsafe extern "system" fn dw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)]
 struct Palette {
     top: D2D1_COLOR_F,
     bottom: D2D1_COLOR_F,
@@ -311,6 +315,11 @@ struct DesktopWidgetState {
     kind: BuiltinWidgetKind,
     hwnd: HWND,
     graphics: Graphics,
+    backdrop: BackdropWorker,
+    can_capture: bool,
+    last_backdrop_seq: u64,
+    app_cfg: AppConfig,
+    wallpaper_palette: WallpaperPalette,
     config: WidgetInstanceConfig,
     dpi: u32,
     pos: POINT,
@@ -513,6 +522,9 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
     if kind == BuiltinWidgetKind::FileBox {
         unsafe { DragAcceptFiles(hwnd, true) };
     }
+    let can_capture = exclude_from_capture(hwnd);
+    let backdrop = BackdropWorker::new();
+    let wallpaper_palette = xz_bridges::wallpaper::sample_current_wallpaper();
 
     let cap_w = ((max_w + 16.0) * sc).ceil() as u32;
     let cap_h = ((max_h + 16.0) * sc).ceil() as u32;
@@ -530,12 +542,12 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
 
     let (runtime, media_ctrl) = match kind {
         BuiltinWidgetKind::SysMonitor => {
-            let rt = Arc::new(Mutex::new(RuntimeSnapshot::with_config(app_cfg)));
+            let rt = Arc::new(Mutex::new(RuntimeSnapshot::with_config(app_cfg.clone())));
             start_system_worker(rt.clone());
             (Some(rt), None)
         }
         BuiltinWidgetKind::MiniMedia | BuiltinWidgetKind::DesktopLyrics => {
-            let rt = Arc::new(Mutex::new(RuntimeSnapshot::with_config(app_cfg)));
+            let rt = Arc::new(Mutex::new(RuntimeSnapshot::with_config(app_cfg.clone())));
             let ctrl = start_media_worker(rt.clone());
             start_lyrics_worker(rt.clone());
             (Some(rt), Some(ctrl))
@@ -559,6 +571,11 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         kind,
         hwnd,
         graphics,
+        backdrop,
+        can_capture,
+        last_backdrop_seq: 0,
+        app_cfg,
+        wallpaper_palette,
         config,
         dpi,
         pos,
@@ -623,11 +640,21 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
                 break;
             }
         }
+        let latest_seq = state
+            .backdrop
+            .frame
+            .lock()
+            .ok()
+            .and_then(|f| f.as_ref().map(|frame| frame.seq))
+            .unwrap_or(0);
+        if latest_seq != 0 && latest_seq != state.last_backdrop_seq {
+            dirty = true;
+        }
         if dirty {
             state.draw()?;
             dirty = false;
         }
-        timer.wait(Duration::from_millis(500), false)?;
+        timer.wait(Duration::from_millis(240), false)?;
     }
 }
 
@@ -686,6 +713,12 @@ impl DesktopWidgetState {
     }
 
     fn refresh_data(&mut self) {
+        self.app_cfg = load_config();
+        if let Some(next_palette) = xz_bridges::wallpaper::sample_wallpaper_if_changed(
+            self.wallpaper_palette.wallpaper_stamp,
+        ) {
+            self.wallpaper_palette = next_palette;
+        }
         match self.kind {
             BuiltinWidgetKind::FileBox => {
                 if let Ok(entries) = list_folder_entries(&self.folder_path) {
@@ -1123,13 +1156,72 @@ impl DesktopWidgetState {
     fn draw(&mut self) -> Result<()> {
         self.hits.clear();
         let (w, h) = self.visible_dp();
-        let p = Palette::from_theme(self.config.theme, self.config.opacity);
+        let sc = self.scale();
+        let light = self.config.theme == WidgetTheme::LiquidGlassLight;
+        let is_pure_black = self.config.theme == WidgetTheme::PureBlackGlass;
+        let gp = &self.app_cfg.personalization;
+        let base_opacity = if self.kind == BuiltinWidgetKind::DesktopLyrics {
+            (gp.liuli_glass_opacity + 0.08).clamp(0.42, 0.78)
+        } else {
+            ((gp.liuli_glass_opacity + self.config.opacity) * 0.5).clamp(0.24, 0.86)
+        };
+        let liuli = resolve_liuli_surface(
+            light,
+            is_pure_black,
+            base_opacity,
+            gp.liuli_rim_glow,
+            gp.liuli_dynamic_color,
+            &self.wallpaper_palette,
+        );
+        let mut p = Palette::from_theme(self.config.theme, self.config.opacity);
+        p.accent = liuli.brand;
+        p.ink = liuli.ink;
+        p.muted = liuli.secondary;
+        p.well = liuli.sub_surface;
+        p.header = D2D1_COLOR_F {
+            a: if light { 0.14 } else { 0.10 },
+            ..liuli.sub_surface
+        };
+        p.rim = liuli.rim_top;
+
         let radius = if self.kind == BuiltinWidgetKind::DesktopLyrics {
             (h * 0.45).min(24.0)
         } else if self.config.collapsed {
             (h * 0.5).min(19.0)
         } else {
             18.0
+        };
+
+        let region = ScreenRect {
+            x: self.pos.x,
+            y: self.pos.y,
+            width: (w * sc).ceil() as i32,
+            height: (h * sc).ceil() as i32,
+        };
+        self.backdrop.configure_liuli(
+            self.can_capture.then_some(region),
+            gp.liuli_blur_strength,
+            gp.liuli_saturation,
+            self.drag.is_some(),
+            true,
+        );
+        let backdrop_sample = {
+            let guard = self.backdrop.frame.lock().unwrap();
+            if let Some(sample) = guard.as_ref().filter(|f| f.region() == region) {
+                self.graphics.update_backdrop(sample)?;
+                self.last_backdrop_seq = sample.seq;
+                Some((
+                    sample.seq,
+                    ScreenRect {
+                        x: 0,
+                        y: 0,
+                        width: region.width,
+                        height: region.height,
+                    },
+                ))
+            } else {
+                None
+            }
         };
 
         // Pre-update album art outside borrow
@@ -1145,20 +1237,16 @@ impl DesktopWidgetState {
 
         self.graphics.begin();
         let bounds = Rect::xywh(0.0, 0.0, w, h);
-        self.graphics.rounded(bounds, radius, p.bottom);
-        self.graphics.rounded(
-            Rect::xywh(0.0, 0.0, w, (h * 0.48).max(HEADER_H)),
+        self.graphics.draw_liuli_rounded_card(
+            bounds,
             radius,
-            D2D1_COLOR_F {
-                a: p.top.a * 0.55,
-                ..p.top
-            },
-        );
-        self.graphics.border(
-            Rect::xywh(0.5, 0.5, w - 1.0, h - 1.0),
-            (radius - 0.5).max(0.0),
-            p.rim,
-            false,
+            backdrop_sample,
+            sc,
+            liuli.acrylic_tint,
+            liuli.rim_top,
+            liuli.rim_bottom,
+            liuli.glow_color,
+            liuli.shadow_alpha,
         );
 
         match self.kind {

@@ -2,11 +2,11 @@
 ; 由 scripts/build-release.ps1 或 GitHub Actions 调用 ISCC.exe 编译
 
 #ifndef MyAppVersion
-  #define MyAppVersion "4.0.0"
+  #define MyAppVersion "4.1.0"
 #endif
 
 #ifndef StageDir
-  #define StageDir "..\dist\XzIsland-v4.0.0-x64"
+  #define StageDir "..\dist\XzIsland-v4.1.0-x64"
 #endif
 
 #ifndef OutputDir
@@ -14,7 +14,7 @@
 #endif
 
 #ifndef OutputBaseName
-  #define OutputBaseName "XzIsland-Setup-v4.0.0-x64"
+  #define OutputBaseName "XzIsland-Setup-v4.1.0-x64"
 #endif
 
 #define MyAppName "XzIsland Native"

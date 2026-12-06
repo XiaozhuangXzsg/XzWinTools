@@ -671,9 +671,14 @@ impl PressTracker {
         self.tilt = ((point.0 - self.pointer.0) / dt * 0.00015).clamp(-0.05, 0.05);
         let dx = point.0 - self.origin.0;
         let dy = point.1 - self.origin.1;
-        let within_slop = dx.hypot(dy) < CLICK_SLOP;
+        let slop = if self.slot.is_some() {
+            CLICK_SLOP
+        } else {
+            CLICK_SLOP + 4.
+        };
+        let within_slop = dx.hypot(dy) < slop;
         self.within_slop &= within_slop;
-        self.within_click_slop &= within_slop || dx.abs() < CLICK_SLOP && dy.abs() <= 10.;
+        self.within_click_slop &= within_slop || dx.abs() < slop && dy.abs() <= 12.;
 
         self.pointer = point;
         self.sampled_at = now;
@@ -686,9 +691,12 @@ impl PressTracker {
     }
 
     fn clicks(&self, now: Instant) -> bool {
-        self.within_click_slop
-            && !self.dragging
-            && now.saturating_duration_since(self.started_at) < LONG_PRESS
+        if !self.within_click_slop || self.dragging {
+            return false;
+        }
+        // Only slots have a long-press drag gesture; regular buttons (e.g. MarkAllRead)
+        // must never silently drop deliberate clicks held slightly over 360ms.
+        self.slot.is_none() || now.saturating_duration_since(self.started_at) < LONG_PRESS
     }
 
     fn scale_target(&self, now: Instant) -> f32 {
@@ -810,6 +818,7 @@ struct MorphDrag {
     style: IslandStyle,
     active: bool,
     dy: f32,
+    over_control: bool,
 }
 
 impl MorphDrag {
@@ -817,10 +826,13 @@ impl MorphDrag {
         let dx = local.0 - self.origin.0;
         let dy = local.1 - self.origin.1;
         let vertical = dy.abs() > dx.abs() * 1.35;
+        let notch_threshold = if self.over_control { 24. } else { 10. };
         self.active |= !slot_dragging
             && match self.style {
-                IslandStyle::Notch => dy > 10. && vertical,
-                IslandStyle::Capsule => dy < 0. && (dy < -10. && vertical || local.1 <= 14.),
+                IslandStyle::Notch => dy > notch_threshold && vertical,
+                IslandStyle::Capsule => {
+                    dy < 0. && (dy < -notch_threshold && vertical || local.1 <= 14.)
+                }
             };
         self.dy = dy;
     }
@@ -904,8 +916,14 @@ struct Interaction {
     drop_target: Option<Slot>,
     hovered_tip: Option<(&'static str, Rect)>,
     press: [SpringChannel; 7],
+    click_bounce_rect: Option<Rect>,
+    click_bounce: SpringChannel,
+    notification_filter: Option<String>,
     plugin_settings_card: Option<usize>,
     edit: EditState,
+    edit_overlay: SpringChannel,
+    edit_overlay_anchor_x: f32,
+    edit_overlay_is_add: bool,
 }
 
 struct TabScrub {
@@ -1111,17 +1129,31 @@ impl Interaction {
             drop_target: None,
             hovered_tip: None,
             press: std::array::from_fn(|_| SpringChannel::new(100.)),
+            click_bounce_rect: None,
+            click_bounce: SpringChannel::new(100.),
+            notification_filter: None,
             plugin_settings_card: None,
             edit: EditState::default(),
+            edit_overlay: SpringChannel::new(0.),
+            edit_overlay_anchor_x: 280.,
+            edit_overlay_is_add: false,
         }
     }
 
     fn exit_edit_mode(&mut self, s: &mut RuntimeSnapshot) {
         if self.edit.active {
             self.edit = EditState::default();
+            self.edit_overlay.target = 0.;
             persist_personalization(s);
             self.hits.clear();
         }
+    }
+
+    fn trigger_click_bounce(&mut self, rect: Rect) {
+        self.click_bounce_rect = Some(rect);
+        self.click_bounce.value = 94.5;
+        self.click_bounce.target = 100.;
+        self.click_bounce.velocity = -180.;
     }
 
     fn animate_slots(&mut self, now: Instant, dt: f32) {
@@ -1566,11 +1598,24 @@ impl Interaction {
                     content_for(s.state, s.config.personalization.island_style)
                         != NotchState::Dormant
                 });
+                let over_control = self.hits.iter().any(|hit| {
+                    !matches!(hit.action, Action::Slot(_) | Action::AudioList(_))
+                        && hit.rect.contains(local.0, local.1)
+                });
+                if over_control {
+                    if let Some(hit) = self.hits.iter().find(|hit| {
+                        !matches!(hit.action, Action::Slot(_) | Action::AudioList(_))
+                            && hit.rect.contains(local.0, local.1)
+                    }) {
+                        self.trigger_click_bounce(hit.rect);
+                    }
+                }
                 self.morph = Some(MorphDrag {
                     origin: local,
                     style: s.config.personalization.island_style,
                     active: false,
                     dy: 0.,
+                    over_control,
                 });
                 let mut tracker = PressTracker::new(slot, local, (x + pos.x, y + pos.y), now);
                 if let Some(rect) = slot.and_then(|slot| slot_rect(&self.hits, slot)) {
@@ -1869,19 +1914,21 @@ impl Interaction {
                         self.handle_edit_click(s, &hit);
                         return Effect::None;
                     }
-                    if let Some(Action::Slot(Slot::Peek(idx))) = self
-                        .hits
-                        .iter()
-                        .rev()
-                        .find(|hit| {
-                            matches!(hit.action, Action::Slot(Slot::Peek(_)))
-                                && hit.rect.contains(lx, ly)
+                    if let Some((idx, rect)) =
+                        self.hits.iter().rev().find_map(|hit| match hit.action {
+                            Action::Slot(Slot::Peek(idx)) if hit.rect.contains(lx, ly) => {
+                                Some((idx, hit.rect))
+                            }
+                            _ => None,
                         })
-                        .map(|h| &h.action)
                     {
-                        self.edit.selected = Some(EditTarget::Peek(*idx));
+                        self.edit.selected = Some(EditTarget::Peek(idx));
                         self.edit.settings_open = true;
                         self.edit.add_drawer_open = false;
+                        self.edit_overlay_is_add = false;
+                        self.edit_overlay_anchor_x = center(rect).0;
+                        self.edit_overlay.target = 100.;
+                        self.edit_overlay.velocity = 240.;
                         self.hits.clear();
                         return Effect::None;
                     }
@@ -1891,7 +1938,10 @@ impl Interaction {
                 if let Some(hit) = self.hits.iter().find(|hit| {
                     matches!(
                         hit.action,
-                        Action::TogglePeekPin | Action::Media(_) | Action::CopyOtp(_)
+                        Action::TogglePeekPin
+                            | Action::Media(_)
+                            | Action::CopyOtp(_)
+                            | Action::OpenVerifyUrl(_)
                     ) && hit.rect.contains(lx, ly)
                 }) {
                     match &hit.action {
@@ -1901,6 +1951,7 @@ impl Interaction {
                         }
                         Action::Media(cmd) => return Effect::Media(*cmd),
                         Action::CopyOtp(code) => return copy_otp(s, code),
+                        Action::OpenVerifyUrl(url) => return Effect::OpenUrl(url.clone()),
                         _ => {}
                     }
                 }
@@ -1923,19 +1974,21 @@ impl Interaction {
                         self.handle_edit_click(s, &action);
                         return Effect::None;
                     }
-                    if let Some(Action::Slot(Slot::Column(idx))) = self
-                        .hits
-                        .iter()
-                        .rev()
-                        .find(|hit| {
-                            matches!(hit.action, Action::Slot(Slot::Column(_)))
-                                && hit.rect.contains(x, y)
+                    if let Some((idx, rect)) =
+                        self.hits.iter().rev().find_map(|hit| match hit.action {
+                            Action::Slot(Slot::Column(idx)) if hit.rect.contains(x, y) => {
+                                Some((idx, hit.rect))
+                            }
+                            _ => None,
                         })
-                        .map(|h| &h.action)
                     {
-                        self.edit.selected = Some(EditTarget::Home(*idx));
+                        self.edit.selected = Some(EditTarget::Home(idx));
                         self.edit.settings_open = true;
                         self.edit.add_drawer_open = false;
+                        self.edit_overlay_is_add = false;
+                        self.edit_overlay_anchor_x = center(rect).0;
+                        self.edit_overlay.target = 100.;
+                        self.edit_overlay.velocity = 240.;
                         self.hits.clear();
                         return Effect::None;
                     }
@@ -2026,9 +2079,27 @@ impl Interaction {
                         Action::Slot(_) => {}
                         Action::Pin => s.toggles.pinned = !s.toggles.pinned,
                         Action::MarkAllRead => {
-                            for notification in &mut s.notifications {
-                                notification.read = true;
+                            s.mark_all_notifications_read();
+                            self.hits.clear();
+                        }
+                        Action::MarkNotificationRead(id) => {
+                            s.mark_notification_read(id);
+                            self.hits.clear();
+                        }
+                        Action::ClearNotifications => {
+                            s.clear_all_notifications();
+                            self.notification_filter = None;
+                            self.page = 0;
+                            self.hits.clear();
+                        }
+                        Action::FilterNotificationApp(app) => {
+                            if self.notification_filter.as_deref() == Some(app.as_str()) {
+                                self.notification_filter = None;
+                            } else {
+                                self.notification_filter = Some(app.clone());
                             }
+                            self.page = 0;
+                            self.hits.clear();
                         }
                         Action::Settings => return Effect::Settings,
                         Action::Media(cmd) => return Effect::Media(*cmd),
@@ -2423,6 +2494,11 @@ impl Interaction {
                 self.edit.add_drawer_open = !self.edit.add_drawer_open;
                 if self.edit.add_drawer_open {
                     self.edit.settings_open = false;
+                    self.edit_overlay_is_add = true;
+                    self.edit_overlay.target = 100.;
+                    self.edit_overlay.velocity = 240.;
+                } else {
+                    self.edit_overlay.target = 0.;
                 }
                 persist = false;
             }
@@ -2857,6 +2933,7 @@ fn snapshot_for_render(
         privacy: s.privacy.clone(),
         bluetooth_devices: s.bluetooth_devices.clone(),
         display_brightness: s.display_brightness,
+        wallpaper_palette: s.wallpaper_palette,
         perf: s.perf.clone(),
     }
 }
@@ -2953,6 +3030,16 @@ fn frame_signature(
     s.privacy.hash(&mut hash);
     s.bluetooth_devices.hash(&mut hash);
     s.display_brightness.hash(&mut hash);
+    s.wallpaper_palette.wallpaper_stamp.hash(&mut hash);
+    s.wallpaper_palette.source_rgb.hash(&mut hash);
+    (
+        s.config.personalization.liuli_dynamic_color,
+        s.config.personalization.liuli_blur_strength.to_bits(),
+        s.config.personalization.liuli_saturation.to_bits(),
+        s.config.personalization.liuli_glass_opacity.to_bits(),
+        s.config.personalization.liuli_rim_glow.to_bits(),
+    )
+        .hash(&mut hash);
     let sys = &s.system;
     (
         sys.battery_percent,
@@ -3228,7 +3315,7 @@ pub(crate) fn run(
                         let down = matches!(event, Event::Down(..));
                         let effect = interaction.event(event, placement, &mut s, &cards);
                         if s.config.personalization.enable_liquid_motion {
-                            if down {
+                            if down && s.state != NotchState::ExpandedPanel {
                                 animator.trigger_press_recoil();
                             }
                             if previous != (s.active_tab, s.hover_view, interaction.page) {
@@ -3334,7 +3421,8 @@ pub(crate) fn run(
             paused,
             passthrough,
             theme,
-            downscale,
+            liuli_blur,
+            liuli_sat,
             motion,
             specular_glint,
             near_strip,
@@ -3418,16 +3506,23 @@ pub(crate) fn run(
             animator.set_target(s.state, p);
             if interaction.edit.active
                 && interaction.edit.layer == Some(EditLayer::Peek)
-                && (interaction.edit.add_drawer_open || interaction.edit.settings_open)
+                && (interaction.edit.add_drawer_open
+                    || interaction.edit.settings_open
+                    || interaction.edit_overlay.value > 2.)
             {
-                animator.height.target = (p.hover_height + 128.0).min(p.expanded_height);
+                let progress = (interaction.edit_overlay.value / 100.).clamp(0., 1.);
+                animator.height.target = (p.hover_height + 128.0 * progress).min(p.expanded_height);
                 animator.bottom_radius.target = 18.0;
             }
             if content_for(s.state, p.island_style) == NotchState::Dormant
                 && interaction.edit.active
             {
                 interaction.edit = EditState::default();
+                interaction.edit_overlay.target = 0.;
             }
+            let overlay_open = interaction.edit.active
+                && (interaction.edit.add_drawer_open || interaction.edit.settings_open);
+            interaction.edit_overlay.target = if overlay_open { 100. } else { 0. };
             let distance_x = ((x - center).abs() - half_width).max(0.);
             let proximity = (1. - y / 18.).clamp(0., 1.) * (1. - distance_x / 16.).clamp(0., 1.);
             let near_strip = !hidden
@@ -3465,6 +3560,8 @@ pub(crate) fn run(
                             item.enabled && item.kind == xz_core::PeekModuleKind::Clock
                         })));
             let animated = interaction.edit.active
+                || interaction.edit_overlay.is_moving()
+                || interaction.click_bounce.is_moving()
                 || animator.is_animating()
                 || interaction.drag_stretch.is_moving()
                 || interaction.morph.as_ref().is_some_and(|drag| drag.active)
@@ -3518,7 +3615,8 @@ pub(crate) fn run(
                 paused,
                 passthrough,
                 p.theme_mode,
-                p.blur_downscale,
+                p.liuli_blur_strength,
+                p.liuli_saturation,
                 p.enable_liquid_motion,
                 p.glass_specular_glint,
                 near_strip,
@@ -3537,7 +3635,13 @@ pub(crate) fn run(
             && (state != NotchState::Dormant || visible_bar || animator.is_animating()))
         .then(|| placement.screen_rect());
         let liquid = theme == ThemeMode::LiquidGlass;
-        backdrop.configure(blur_region, downscale, animator.is_animating(), liquid);
+        backdrop.configure_liuli(
+            blur_region,
+            liuli_blur,
+            liuli_sat,
+            animator.is_animating(),
+            false,
+        );
         if blur_region != last_region {
             luminance.suspend();
             last_sample = None;
@@ -3622,7 +3726,7 @@ pub(crate) fn run(
         if state != NotchState::Dormant || animator.is_animating() {
             trim_pending = true;
         } else if sleeping && trim_pending {
-            backdrop.configure(None, downscale, false, false);
+            backdrop.configure_liuli(None, liuli_blur, liuli_sat, false, true);
             if let Some(g) = graphics.as_mut() {
                 g.release_backdrop();
             }
@@ -3729,6 +3833,16 @@ pub(crate) fn run(
                     *channel = SpringChannel::new(channel.target);
                 }
             }
+            if motion {
+                interaction.edit_overlay.step_tuned(dt, 380., 0.66);
+                interaction.click_bounce.step_tuned(dt, 460., 0.70);
+            } else {
+                interaction.edit_overlay = SpringChannel::new(interaction.edit_overlay.target);
+                interaction.click_bounce = SpringChannel::new(100.);
+            }
+            if !interaction.click_bounce.is_moving() {
+                interaction.click_bounce_rect = None;
+            }
             let frame = Frame {
                 immersive_music,
                 peek_pinned,
@@ -3764,6 +3878,8 @@ pub(crate) fn run(
                 audio_pane: interaction.audio_pane,
                 aurora_phase: (now - start).as_secs_f32() * 1.45,
                 press: std::array::from_fn(|i| interaction.press[i].value / 100.),
+                click_bounce_rect: interaction.click_bounce_rect,
+                click_bounce_scale: (interaction.click_bounce.value / 100.).clamp(0.88, 1.04),
                 edit: EditFrame {
                     active: interaction.edit.active,
                     layer: interaction.edit.layer,
@@ -3771,6 +3887,9 @@ pub(crate) fn run(
                     selected: interaction.edit.selected,
                     add_drawer_open: interaction.edit.add_drawer_open,
                     settings_open: interaction.edit.settings_open,
+                    overlay_progress: (interaction.edit_overlay.value / 100.).clamp(0., 1.05),
+                    overlay_anchor_x: interaction.edit_overlay_anchor_x,
+                    overlay_is_add: interaction.edit_overlay_is_add,
                 },
                 state: content_state,
                 bounds: shape.bounds,
@@ -3873,6 +3992,7 @@ pub(crate) fn run(
                         page: frame.page.min(renderer::pages(&snapshot, &cards) - 1),
                         ..frame
                     },
+                    interaction.notification_filter.as_deref(),
                 )
                 .map(|hits| Some((hits, signature)))
             };
@@ -5093,5 +5213,129 @@ mod tests {
         assert!(!s.config.personalization.clock.show_seconds);
         interaction.handle_edit_click(&mut s, &Action::EditDone);
         assert!(!interaction.edit.active);
+    }
+
+    #[test]
+    fn notifications_actions_and_deliberate_button_clicks_work_reliably() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.state = NotchState::ExpandedPanel;
+        s.active_tab = NotchTab::Notifications;
+        s.notifications = vec![
+            xz_core::NotificationEntry {
+                id: "n1".into(),
+                app_name: "QQ".into(),
+                title: "登录验证码 482910".into(),
+                body: "验证码 482910".into(),
+                timestamp_ms: 1000,
+                read: false,
+            },
+            xz_core::NotificationEntry {
+                id: "n2".into(),
+                app_name: "微信".into(),
+                title: "新消息".into(),
+                body: "你好".into(),
+                timestamp_ms: 2000,
+                read: false,
+            },
+        ];
+        let pos = panel_placement();
+        let mut interaction = Interaction::new();
+        // Deliberate click held > 360ms on a non-slot button (MarkAllRead) must NOT be dropped.
+        let t0 = Instant::now();
+        interaction.hits = vec![
+            Hit {
+                rect: Rect::xywh(440., 123., 94., 24.),
+                action: Action::MarkAllRead,
+            },
+            Hit {
+                rect: Rect::xywh(540., 123., 78., 24.),
+                action: Action::ClearNotifications,
+            },
+            Hit {
+                rect: Rect::xywh(18., 52., 180., 66.),
+                action: Action::FilterNotificationApp("QQ".into()),
+            },
+            Hit {
+                rect: Rect::xywh(18., 153., 600., 22.),
+                action: Action::MarkNotificationRead("n1".into()),
+            },
+        ];
+        let _ = interaction.event(Event::Down(460, 130, t0), pos, &mut s, &[]);
+        let _ = interaction.event(
+            Event::Release(462, 132, t0 + Duration::from_millis(520)),
+            pos,
+            &mut s,
+            &[],
+        );
+        assert!(s.notifications.iter().all(|n| n.read));
+
+        // Reset unread and test single-row mark-read, app filter toggle, and clear-all.
+        s.notifications[0].read = false;
+        s.notifications[1].read = false;
+        interaction.hits = vec![
+            Hit {
+                rect: Rect::xywh(18., 153., 600., 22.),
+                action: Action::MarkNotificationRead("n1".into()),
+            },
+            Hit {
+                rect: Rect::xywh(18., 52., 180., 66.),
+                action: Action::FilterNotificationApp("QQ".into()),
+            },
+            Hit {
+                rect: Rect::xywh(540., 123., 78., 24.),
+                action: Action::ClearNotifications,
+            },
+        ];
+        let _ = interaction.event(Event::Click(60, 160), pos, &mut s, &[]);
+        assert!(s.notifications[0].read);
+        assert!(!s.notifications[1].read);
+
+        interaction.hits = vec![Hit {
+            rect: Rect::xywh(18., 52., 180., 66.),
+            action: Action::FilterNotificationApp("QQ".into()),
+        }];
+        let _ = interaction.event(Event::Click(40, 80), pos, &mut s, &[]);
+        assert_eq!(interaction.notification_filter.as_deref(), Some("QQ"));
+        interaction.hits = vec![Hit {
+            rect: Rect::xywh(18., 52., 180., 66.),
+            action: Action::FilterNotificationApp("QQ".into()),
+        }];
+        let _ = interaction.event(Event::Click(40, 80), pos, &mut s, &[]);
+        assert_eq!(interaction.notification_filter, None);
+
+        interaction.hits = vec![Hit {
+            rect: Rect::xywh(540., 123., 78., 24.),
+            action: Action::ClearNotifications,
+        }];
+        let _ = interaction.event(Event::Click(560, 130), pos, &mut s, &[]);
+        assert!(s.notifications.is_empty());
+
+        // HoverPeek OpenVerifyUrl must open the URL instead of expanding the island.
+        s.state = NotchState::HoverPeek;
+        interaction.hits = vec![Hit {
+            rect: Rect::xywh(200., 10., 48., 20.),
+            action: Action::OpenVerifyUrl("https://example.com/verify".into()),
+        }];
+        let effect = interaction.event(Event::Click(220, 18), pos, &mut s, &[]);
+        assert!(matches!(effect, Effect::OpenUrl(ref u) if u == "https://example.com/verify"));
+        assert_eq!(s.state, NotchState::HoverPeek);
+    }
+
+    #[test]
+    fn edit_overlay_spring_overshoots_on_open_and_settles_on_close() {
+        let mut interaction = Interaction::new();
+        interaction.edit_overlay.target = 100.;
+        interaction.edit_overlay.velocity = 240.;
+        let mut peak = 0.0_f32;
+        for _ in 0..80 {
+            interaction.edit_overlay.step_tuned(1. / 120., 380., 0.66);
+            peak = peak.max(interaction.edit_overlay.value);
+        }
+        assert!(peak > 100.5, "expected tactile overshoot, got {peak}");
+        interaction.edit_overlay.target = 0.;
+        for _ in 0..160 {
+            interaction.edit_overlay.step_tuned(1. / 120., 380., 0.66);
+        }
+        assert!(interaction.edit_overlay.value < 1.0);
     }
 }

@@ -37,6 +37,11 @@
         "force_simplified_chinese_lyrics": { "type": "boolean", "description": "v4.0.0 强制简体中文歌词（纯 Rust 繁转简）" },
         "enable_desktop_lyrics": { "type": "boolean", "description": "v4.0.0 开启独立桌面歌词悬浮条" },
         "desktop_lyrics_locked": { "type": "boolean", "description": "v4.0.0 桌面歌词鼠标穿透锁定" },
+        "liuli_dynamic_color": { "type": "boolean", "description": "v4.1.0 全局琉璃壁纸动态取色" },
+        "liuli_blur_strength": { "type": "number", "minimum": 4, "maximum": 36, "description": "v4.1.0 全局琉璃模糊半径 (px)" },
+        "liuli_saturation": { "type": "number", "minimum": 1.0, "maximum": 2.2, "description": "v4.1.0 全局琉璃色彩提鲜倍率" },
+        "liuli_glass_opacity": { "type": "number", "minimum": 0.18, "maximum": 0.88, "description": "v4.1.0 全局琉璃玻璃不透明度" },
+        "liuli_rim_glow": { "type": "number", "minimum": 0.0, "maximum": 1.5, "description": "v4.1.0 全局 1px 琉璃高光与微光强度" },
         "clock": {
           "type": "object",
           "description": "v3.1.0 多时区与格式配置",

@@ -69,6 +69,9 @@ pub(crate) enum Action {
     Pin,
     Settings,
     MarkAllRead,
+    MarkNotificationRead(String),
+    ClearNotifications,
+    FilterNotificationApp(String),
     Media(MediaCommand),
     Seek,
     SeekTo(f64),
@@ -127,6 +130,9 @@ impl Action {
             Self::Tab(NotchTab::Workbench) => Some("效率工作台"),
             Self::Pin => Some("置顶固定"),
             Self::Settings => Some("打开设置"),
+            Self::MarkAllRead => Some("全部标为已读"),
+            Self::ClearNotifications => Some("清空全部通知"),
+            Self::FilterNotificationApp(_) => Some("点击按此应用筛选"),
             Self::CopyOtp(_) => Some("点击复制验证码"),
             Self::OpenVerifyUrl(_) => Some("安全打开验证链接"),
             Self::LyricOffsetStep(_) => Some("微调歌词时间偏移"),
@@ -298,6 +304,9 @@ pub(crate) struct EditFrame {
     pub selected: Option<EditTarget>,
     pub add_drawer_open: bool,
     pub settings_open: bool,
+    pub overlay_progress: f32,
+    pub overlay_anchor_x: f32,
+    pub overlay_is_add: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -338,6 +347,8 @@ pub(crate) struct Frame {
     pub lyric_pop: f32,
     pub aurora_phase: f32,
     pub press: [f32; 7],
+    pub click_bounce_rect: Option<Rect>,
+    pub click_bounce_scale: f32,
     pub handle_hover: bool,
     pub plugin_settings_card: Option<usize>,
     pub edit: EditFrame,
@@ -358,14 +369,14 @@ enum Semantic {
 impl Semantic {
     fn colors(self, light_surface: bool) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
         let (dark, light, dark_ink, light_ink) = match self {
-            Self::Home => (0x4F8BFF, 0x2563EB, 0x91BBFF, 0x1D4ED8),
-            Self::Cpu => (0x38BDF8, 0x0284C7, 0x67D0FF, 0x075985),
-            Self::Gpu => (0x818CF8, 0x4F46E5, 0xAAB1FF, 0x4338CA),
-            Self::Memory => (0x60A5FA, 0x2563EB, 0x99C7FF, 0x1D4ED8),
-            Self::Battery => (0x34D399, 0x059669, 0x56E0AD, 0x065F46),
-            Self::Network => (0xFBBF24, 0xD97706, 0xFBBF24, 0x854D0E),
-            Self::Disk => (0x2DD4BF, 0x0D9488, 0x5EEAD4, 0x115E59),
-            Self::Notification => (0xFB7185, 0xE11D48, 0xFFA4B1, 0x9F1239),
+            Self::Home => (0x4F8BFF, 0x2563EB, 0x91BBFF, 0x1E3A8A),
+            Self::Cpu => (0x38BDF8, 0x0284C7, 0x67D0FF, 0x0C4A6E),
+            Self::Gpu => (0x818CF8, 0x4F46E5, 0xAAB1FF, 0x312E81),
+            Self::Memory => (0x60A5FA, 0x2563EB, 0x99C7FF, 0x1E3A8A),
+            Self::Battery => (0x34D399, 0x059669, 0x56E0AD, 0x064E3B),
+            Self::Network => (0xFBBF24, 0xD97706, 0xFBBF24, 0x713F12),
+            Self::Disk => (0x2DD4BF, 0x0D9488, 0x5EEAD4, 0x134E4A),
+            Self::Notification => (0xFB7185, 0xE11D48, 0xFFA4B1, 0x881337),
         };
         if light_surface {
             (color(light, 1.), color(light_ink, 1.))
@@ -388,114 +399,72 @@ struct Palette {
 impl Palette {
     fn new(s: &RuntimeSnapshot, theme: ThemeMode, liquid_light: bool) -> Self {
         let p = &s.config.personalization;
-        let accent = p
-            .accent_hex
-            .strip_prefix('#')
-            .filter(|s| s.len() == 6)
-            .and_then(|s| u32::from_str_radix(s, 16).ok())
-            .unwrap_or(0x3B82F6);
-        if theme == ThemeMode::LiquidGlass {
-            let (tint, rim_top, rim_bottom, bevel_top, glint, well, ink, secondary) =
-                if liquid_light {
-                    (
-                        color(0xF4F8FF, (p.glass_opacity * 0.62).clamp(0.32, 0.68)),
-                        0.94,
-                        0.45,
-                        color(0x38BDF8, 0.30),
-                        0.32,
-                        0.58,
-                        0x0B1220,
-                        0x1E293B,
-                    )
-                } else {
-                    (
-                        color(0x0F1522, (p.glass_opacity * 0.58).clamp(0.28, 0.62)),
-                        0.78,
-                        0.24,
-                        color(0xBAE6FD, 0.42),
-                        0.20,
-                        0.11,
-                        0xF8FAFC,
-                        0xCBD5E1,
-                    )
-                };
-            Self {
-                glass: GlassStyle {
-                    is_liquid: true,
-                    light: liquid_light,
-                    refraction: p.glass_refraction,
-                    tint,
-                    outline: color(0x101218, if liquid_light { 0.16 } else { 0.28 }),
-                    rim_top: color(0xFFFFFF, rim_top),
-                    rim_bottom: color(0xFFFFFF, rim_bottom),
-                    bevel_top,
-                    bevel_bottom: D2D1_COLOR_F {
-                        a: 0.06,
-                        ..bevel_top
-                    },
-                    glint_color: color(0xFFFFFF, glint),
-                },
-                light: liquid_light,
-                border: color(if liquid_light { 0x0F172A } else { 0xFFFFFF }, 0.12),
-                well: color(0xFFFFFF, well),
-                ink: color(ink, 1.),
-                secondary: color(secondary, 1.),
-                accent: color(accent, 1.),
-            }
-        } else if theme == ThemeMode::Light {
-            Self {
-                light: true,
-                glass: GlassStyle {
-                    light: true,
-                    tint: color(0xEEF0F5, (p.glass_opacity + 0.10).min(0.98)),
-                    outline: color(0x101218, 0.16),
-                    rim_top: color(0xFFFFFF, 0.78),
-                    rim_bottom: color(0xFFFFFF, 0.24),
-                    ..GlassStyle::default()
-                },
-                border: color(0x0F172A, 0.12),
-                well: color(0xFFFFFF, 0.62),
-                ink: color(0x101218, 1.),
-                secondary: color(0x334155, 1.),
-                accent: color(accent, 1.),
-            }
+        let light = match theme {
+            ThemeMode::Light => true,
+            ThemeMode::LiquidGlass => liquid_light,
+            _ => false,
+        };
+        let is_pure_black = matches!(theme, ThemeMode::PureBlack | ThemeMode::PureBlackGlass);
+        let liuli = crate::liuli::resolve_liuli_surface(
+            light,
+            is_pure_black,
+            p.liuli_glass_opacity,
+            p.liuli_rim_glow,
+            p.liuli_dynamic_color,
+            &s.wallpaper_palette,
+        );
+        let accent = if p.liuli_dynamic_color {
+            liuli.brand
         } else {
-            let (tint, opacity, rim_top, rim_bottom, well) = match theme {
-                ThemeMode::PureBlack => (0x000000, 1., 0.06, 0.02, color(0x161922, 0.72)),
-                ThemeMode::PureBlackGlass => {
-                    (0x000000, p.glass_opacity, 0.18, 0.04, color(0x161922, 0.72))
-                }
-                ThemeMode::Auto | ThemeMode::Dark => (
-                    0x1C1C22,
-                    (p.glass_opacity + 0.10).min(0.98),
-                    0.24,
-                    0.05,
-                    color(0xFFFFFF, 0.085),
-                ),
-                ThemeMode::Light | ThemeMode::LiquidGlass => unreachable!(),
-            };
-            Self {
+            let rgb = p
+                .accent_hex
+                .strip_prefix('#')
+                .filter(|s| s.len() == 6)
+                .and_then(|s| u32::from_str_radix(s, 16).ok())
+                .unwrap_or(0x3B82F6);
+            color(rgb, 1.)
+        };
+        if theme == ThemeMode::PureBlack {
+            return Self {
                 light: false,
                 glass: GlassStyle {
-                    tint: color(tint, opacity),
+                    tint: color(0x000000, 1.),
                     outline: color(0x101218, 0.28),
-                    rim_top: color(0xFFFFFF, rim_top),
-                    rim_bottom: color(0xFFFFFF, rim_bottom),
+                    rim_top: color(0xFFFFFF, 0.08 * p.liuli_rim_glow),
+                    rim_bottom: color(0xFFFFFF, 0.02 * p.liuli_rim_glow),
                     ..GlassStyle::default()
                 },
-                border: color(
-                    0xFFFFFF,
-                    if matches!(theme, ThemeMode::Auto | ThemeMode::Dark) {
-                        0.12
-                    } else {
-                        0.07
-                    },
-                ),
-                well,
+                border: color(0xFFFFFF, 0.08),
+                well: color(0x161922, 0.72),
                 ink: color(0xF6F8FC, 1.),
                 secondary: color(0xC2CBD9, 1.),
-                accent: color(accent, 1.),
-            }
+                accent,
+            };
+        }
+        let is_liquid = theme == ThemeMode::LiquidGlass;
+        let glint = if light { 0.30 } else { 0.20 } * p.liuli_rim_glow.clamp(0., 1.5);
+        Self {
+            glass: GlassStyle {
+                is_liquid,
+                light,
+                refraction: if is_liquid { p.glass_refraction } else { 0.0 },
+                tint: liuli.acrylic_tint,
+                outline: color(0x101218, if light { 0.14 } else { 0.26 }),
+                rim_top: liuli.rim_top,
+                rim_bottom: liuli.rim_bottom,
+                bevel_top: liuli.glow_color,
+                bevel_bottom: D2D1_COLOR_F {
+                    a: liuli.glow_color.a * 0.22,
+                    ..liuli.glow_color
+                },
+                glint_color: color(0xFFFFFF, glint),
+            },
+            light,
+            border: liuli.border_hairline,
+            well: liuli.sub_surface,
+            ink: liuli.ink,
+            secondary: liuli.secondary,
+            accent,
         }
     }
 
@@ -527,6 +496,7 @@ pub(crate) fn draw(
     plugins: &[PluginCardSnapshot],
     geom: &NotchGeometry,
     frame: Frame,
+    notification_filter: Option<&str>,
 ) -> Result<Vec<Hit>> {
     let p = Palette::new(s, frame.theme, frame.liquid_light);
     let rect = frame.bounds;
@@ -565,7 +535,11 @@ pub(crate) fn draw(
         let (canvas_w, canvas_h) = if frame.state == NotchState::HoverPeek {
             (
                 geom.width,
-                if frame.edit.active && (frame.edit.add_drawer_open || frame.edit.settings_open) {
+                if frame.edit.active
+                    && (frame.edit.add_drawer_open
+                        || frame.edit.settings_open
+                        || frame.edit.overlay_progress > 0.01)
+                {
                     geom.height.max(42.)
                 } else {
                     42.
@@ -574,13 +548,14 @@ pub(crate) fn draw(
         } else {
             (s.config.personalization.island_width.max(520.), 276.)
         };
+        // Avoid fractional full-canvas pulse scaling so static Chinese/English labels never jitter.
         let scale = (geom.width / canvas_w).min(geom.height / canvas_h).min(
             if frame.state == NotchState::HoverPeek {
                 1.
             } else {
                 1.55
             },
-        ) * (1. + 0.012 * frame.pulse);
+        );
         let center_y = if frame.state == NotchState::HoverPeek {
             (geom.height - canvas_h * scale).max(0.) * 0.5
         } else {
@@ -618,9 +593,22 @@ pub(crate) fn draw(
                         ),
                     )
                 }),
+                click_bounce_rect: frame.click_bounce_rect.map(|rect| {
+                    Rect::xywh(
+                        (rect.left - origin.left) / scale,
+                        (rect.top - origin.top) / scale,
+                        (rect.right - rect.left) / scale,
+                        (rect.bottom - rect.top) / scale,
+                    )
+                }),
+                edit: EditFrame {
+                    overlay_anchor_x: (frame.edit.overlay_anchor_x - origin.left) / scale,
+                    ..frame.edit
+                },
                 ..frame
             },
             scale,
+            notification_filter,
         };
         if frame.state == NotchState::HoverPeek {
             canvas.peek(s, plugins);
@@ -675,6 +663,7 @@ struct Canvas<'a> {
     height: f32,
     frame: Frame,
     scale: f32,
+    notification_filter: Option<&'a str>,
 }
 
 impl Canvas<'_> {
@@ -706,6 +695,32 @@ impl Canvas<'_> {
         }
     }
 
+    fn bounce_scale_for(&self, rect: Rect) -> f32 {
+        let Some(target) = self.frame.click_bounce_rect else {
+            return 1.0;
+        };
+        if (self.frame.click_bounce_scale - 1.0).abs() < 0.001 {
+            return 1.0;
+        }
+        let (cx, cy) = center(rect);
+        if target.contains(cx, cy) {
+            self.frame.click_bounce_scale
+        } else {
+            1.0
+        }
+    }
+
+    fn with_bounce(&self, rect: Rect, draw: impl FnOnce()) {
+        let s = self.bounce_scale_for(rect);
+        if (s - 1.0).abs() < 0.001 {
+            draw();
+            return;
+        }
+        let prior = self.g.push_anchor_transform(center(rect), (0., 0.), s);
+        draw();
+        self.g.restore_transform(&prior);
+    }
+
     fn button(&mut self, label: &str, rect: Rect, active: bool, action: Action) {
         let fill = if active {
             D2D1_COLOR_F {
@@ -715,8 +730,10 @@ impl Canvas<'_> {
         } else {
             self.p.well
         };
-        self.g.rounded(rect, 10., fill);
-        self.text(label, rect, Font::Ui, true);
+        self.with_bounce(rect, || {
+            self.g.rounded(rect, 10., fill);
+            self.text(label, rect, Font::Ui, true);
+        });
         self.hits.push(Hit { rect, action });
     }
 
@@ -982,34 +999,17 @@ impl Canvas<'_> {
             let pop = self.frame.lyric_pop;
             let text_left = 54.;
             let text_w = (controls_left - text_left - 10.).max(40.);
-            let pill_rect = Rect::xywh(text_left - 6., 6., text_w + 12., 30.);
-            self.g.rounded(
-                pill_rect,
-                11.,
-                color(
-                    if self.p.light { 0xFFFFFF } else { 0x0B101A },
-                    if self.p.light { 0.42 } else { 0.36 },
-                ),
-            );
-            self.g.border(
-                pill_rect,
-                11.,
-                color(
-                    if self.p.light { 0x0F172A } else { 0xFFFFFF },
-                    if self.p.light { 0.10 } else { 0.08 },
-                ),
-                false,
-            );
+            // Seamless pure-typography lyrics integrated into the glass cavity (no background pill).
             self.g.text_scaled_crisp(
                 label,
                 Rect::xywh(text_left, 5. + (1. - pop) * 1.2, text_w, 32.),
                 Font::LyricPeek,
                 D2D1_COLOR_F {
-                    a: (0.95 + 0.05 * pop).clamp(0., 1.),
+                    a: (0.96 + 0.04 * pop).clamp(0., 1.),
                     ..self.p.ink
                 },
                 true,
-                1.0 + 0.025 * pop,
+                1.0 + 0.03 * pop,
                 self.p.light,
             );
             return;
@@ -1084,7 +1084,10 @@ impl Canvas<'_> {
                 );
             }
             self.draw_edit_toolbar(Rect::xywh(self.width - 92., 8., 80., 26.), EditLayer::Peek);
-            if self.frame.edit.add_drawer_open || self.frame.edit.settings_open {
+            if self.frame.edit.overlay_progress > 0.01
+                || self.frame.edit.add_drawer_open
+                || self.frame.edit.settings_open
+            {
                 self.draw_edit_overlay(
                     s,
                     Rect::xywh(12., 46., self.width - 24., self.height - 52.),
@@ -1762,20 +1765,17 @@ impl Canvas<'_> {
                 Rect::xywh(self.width - 102., self.height - 32., 88., 24.),
                 EditLayer::Home,
             );
-            if self.frame.edit.add_drawer_open || self.frame.edit.settings_open {
+            if self.frame.edit.overlay_progress > 0.01
+                || self.frame.edit.add_drawer_open
+                || self.frame.edit.settings_open
+            {
+                let is_add = self.frame.edit.add_drawer_open
+                    || (!self.frame.edit.settings_open && self.frame.edit.overlay_is_add);
                 let overlay = Rect::xywh(
                     16.,
-                    if self.frame.edit.add_drawer_open {
-                        self.height - 102.
-                    } else {
-                        58.
-                    },
+                    if is_add { self.height - 102. } else { 58. },
                     self.width - 32.,
-                    if self.frame.edit.add_drawer_open {
-                        64.
-                    } else {
-                        self.height - 96.
-                    },
+                    if is_add { 64. } else { self.height - 96. },
                 );
                 self.draw_edit_overlay(s, overlay);
             }
@@ -2180,54 +2180,39 @@ impl Canvas<'_> {
                     }
                     let y = cy - row * 0.5 + delta * row;
                     let current = Some(i) == active;
-                    let fade = (1. - (abs_d / 3.2)).clamp(0.32, 1.0).powf(1.25);
+                    let fade = (1. - (abs_d / 3.2)).clamp(0.22, 1.0).powf(1.35);
                     let ink = if current {
                         D2D1_COLOR_F {
                             a: 1.0,
                             ..self.p.ink
                         }
                     } else {
-                        let base = self.p.lyric_ink(if abs_d < 1.35 { 0.56 } else { 0.28 });
+                        let emphasis = if abs_d < 1.25 { 0.42 } else { 0.16 };
+                        let base = self.p.lyric_ink(emphasis);
                         D2D1_COLOR_F {
-                            a: (base.a * fade).clamp(0.36, 0.92),
+                            a: (base.a * fade).clamp(0.22, 0.72),
                             ..base
                         }
                     };
                     let row_rect = r(y, row);
-                    if current {
-                        let pill = Rect::xywh(
-                            row_rect.left + 6.,
-                            row_rect.top + 1.,
-                            row_rect.right - row_rect.left - 12.,
-                            row - 2.,
-                        );
-                        self.g.rounded(
-                            pill,
-                            11.,
-                            D2D1_COLOR_F {
-                                a: (0.13 + 0.04 * self.frame.lyric_pop).clamp(0., 0.20),
-                                ..self.p.ink
-                            },
-                        );
-                        self.g.border(
-                            pill,
-                            11.,
-                            color(
-                                if self.p.light { 0x0F172A } else { 0xFFFFFF },
-                                if self.p.light { 0.12 } else { 0.14 },
-                            ),
-                            false,
-                        );
-                    }
-                    let scale = if abs_d < 0.75 {
-                        1.0 + 0.08 * (1. - abs_d / 0.75) * (0.76 + 0.24 * self.frame.lyric_pop)
+                    // Pure typography emphasis: active line leads via larger weight/size & full ink,
+                    // seamlessly integrated into the Liuli glass shell with zero color-block pill.
+                    let font = if current {
+                        Font::LyricHero
+                    } else if abs_d < 1.35 {
+                        Font::Ui
                     } else {
-                        (1.0 - (abs_d - 0.75) * 0.035).clamp(0.90, 1.0)
+                        Font::Small
+                    };
+                    let scale = if abs_d < 0.75 {
+                        1.0 + 0.095 * (1. - abs_d / 0.75) * (0.78 + 0.22 * self.frame.lyric_pop)
+                    } else {
+                        (0.95 - (abs_d - 0.75) * 0.045).clamp(0.84, 0.95)
                     };
                     self.g.text_scaled_crisp(
                         &line.text,
                         row_rect,
-                        if current { Font::LyricHero } else { Font::Ui },
+                        font,
                         ink,
                         true,
                         scale,
@@ -2968,27 +2953,61 @@ impl Canvas<'_> {
     }
 
     fn draw_edit_overlay(&mut self, s: &RuntimeSnapshot, box_rect: Rect) {
+        let p = self.frame.edit.overlay_progress;
+        if p <= 0.01 {
+            return;
+        }
+        let alpha = p.clamp(0., 1.);
+        let scale = (0.86 + 0.14 * p).clamp(0.84, 1.045);
+        let dy = (1.0 - p) * -9.0;
+        let anchor_x = self
+            .frame
+            .edit
+            .overlay_anchor_x
+            .clamp(box_rect.left + 26., box_rect.right - 26.);
+        let anchor = (anchor_x, box_rect.top + 6.);
+
         let bg = color(
-            if self.p.light { 0xF1F5F9 } else { 0x111824 },
-            if self.p.light { 0.94 } else { 0.92 },
+            if self.p.light { 0xEEF3F8 } else { 0x171F2B },
+            if self.p.light { 0.92 } else { 0.90 },
         );
+        self.g.fade_layer(outset(box_rect, 20.), alpha);
+        let prior = self.g.push_anchor_transform(anchor, (0., dy), scale);
         self.g
-            .rounded(outset(box_rect, 2.), 15., color(0x000000, 0.22));
+            .rounded(outset(box_rect, 2.5), 15.5, color(0x000000, 0.26));
         self.g.rounded(box_rect, 13., bg);
         self.g.border(
             box_rect,
             13.,
             D2D1_COLOR_F {
-                a: if self.p.light { 0.14 } else { 0.12 },
+                a: if self.p.light { 0.22 } else { 0.18 },
                 ..self.p.ink
             },
             false,
         );
-        if self.frame.edit.add_drawer_open {
+        // Subtle tactile anchor bar linking the popover visually to the clicked module.
+        self.g.rounded(
+            Rect::xywh(anchor_x - 14., box_rect.top + 3., 28., 2.5),
+            1.25,
+            D2D1_COLOR_F {
+                a: 0.48,
+                ..self.p.accent
+            },
+        );
+        let interactive = self.frame.edit.add_drawer_open || self.frame.edit.settings_open;
+        let hit_start = self.hits.len();
+        if self.frame.edit.add_drawer_open
+            || (!self.frame.edit.settings_open && self.frame.edit.overlay_is_add)
+        {
             self.draw_add_module_drawer(s, box_rect);
-        } else if self.frame.edit.settings_open {
+        } else {
             self.draw_module_settings_popover(s, box_rect);
         }
+        if !interactive {
+            self.hits.truncate(hit_start);
+        }
+        self.g.restore_transform(&prior);
+        self.g.pop();
     }
 
     fn draw_add_module_drawer(&mut self, s: &RuntimeSnapshot, r: Rect) {
@@ -3347,67 +3366,150 @@ impl Canvas<'_> {
             self.empty("暂无通知");
             return;
         }
-        let mut recent: Vec<_> = s.notifications.iter().collect();
-        recent.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_ms));
+        let mut all_recent: Vec<_> = s.notifications.iter().collect();
+        all_recent.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_ms));
         let width = (self.width - 52.) / 3.;
-        for (i, (entry, count)) in notification_groups(&recent)
+        for (i, (entry, count)) in notification_groups(&all_recent)
             .into_iter()
             .flatten()
             .enumerate()
         {
             let x = 18. + i as f32 * (width + 8.);
+            let card = Rect::xywh(x, 52., width, 66.);
             let (badge, semantic, icon) = notification_style(&entry.app_name);
-            self.well(Rect::xywh(x, 52., width, 66.), 14.);
-            self.g
-                .rounded(Rect::xywh(x + 8., 60., 24., 24.), 12., color(badge, 1.));
-            self.g.symbol(icon, x + 20., 72., 0.84, color(0x101218, 1.));
-            self.text(
-                &entry.app_name,
-                Rect::xywh(x + 38., 60., width - 44., 24.),
-                Font::Ui,
-                false,
+            let active_filter = self.notification_filter == Some(entry.app_name.as_str());
+            self.with_bounce(card, || {
+                self.well(card, 14.);
+                if active_filter {
+                    self.g.border(
+                        outset(card, -0.5),
+                        13.5,
+                        D2D1_COLOR_F {
+                            a: 0.72,
+                            ..self.p.accent
+                        },
+                        false,
+                    );
+                }
+                self.g
+                    .rounded(Rect::xywh(x + 8., 60., 24., 24.), 12., color(badge, 1.));
+                self.g.symbol(icon, x + 20., 72., 0.84, color(0x101218, 1.));
+                self.text(
+                    &entry.app_name,
+                    Rect::xywh(x + 38., 60., width - 44., 24.),
+                    Font::Ui,
+                    false,
+                );
+                self.g.text(
+                    &count.to_string(),
+                    Rect::xywh(x + 10., 88., width - 62., 25.),
+                    Font::Title,
+                    self.semantic(semantic).1,
+                    false,
+                );
+                self.g.text_right(
+                    &notification_time(entry.timestamp_ms),
+                    Rect::xywh(x + width - 58., 88., 48., 25.),
+                    Font::Small,
+                    self.p.secondary,
+                );
+            });
+            self.hits.push(Hit {
+                rect: card,
+                action: Action::FilterNotificationApp(entry.app_name.clone()),
+            });
+        }
+        let filtered: Vec<_> = match self.notification_filter {
+            Some(app) => all_recent
+                .iter()
+                .copied()
+                .filter(|entry| entry.app_name == app)
+                .collect(),
+            None => all_recent.clone(),
+        };
+        let recent = if filtered.is_empty() {
+            &all_recent
+        } else {
+            &filtered
+        };
+
+        if let Some(app) = self.notification_filter {
+            let chip = Rect::xywh(
+                18.,
+                123.,
+                (app.chars().count() as f32 * 10. + 54.).clamp(82., 180.),
+                24.,
             );
-            self.g.text(
-                &count.to_string(),
-                Rect::xywh(x + 10., 88., width - 62., 25.),
-                Font::Title,
-                self.semantic(semantic).1,
-                false,
-            );
-            self.g.text_right(
-                &notification_time(entry.timestamp_ms),
-                Rect::xywh(x + width - 58., 88., 48., 25.),
+            self.with_bounce(chip, || {
+                self.g.rounded(
+                    chip,
+                    12.,
+                    D2D1_COLOR_F {
+                        a: 0.22,
+                        ..self.p.accent
+                    },
+                );
+                self.text(&format!("筛选：{app} ×"), chip, Font::Small, true);
+            });
+            self.hits.push(Hit {
+                rect: chip,
+                action: Action::FilterNotificationApp(app.to_owned()),
+            });
+        } else {
+            let unread = s.notifications.iter().filter(|n| !n.read).count();
+            self.secondary(
+                &if unread > 0 {
+                    format!("{unread} 条未读 · 点击单条标为已读")
+                } else {
+                    format!("共 {} 条通知 · 已全部阅读", s.notifications.len())
+                },
+                Rect::xywh(20., 123., (self.width - 236.).max(80.), 24.),
                 Font::Small,
-                self.p.secondary,
             );
         }
-        let button = Rect::xywh(self.width - 120., 123., 102., 24.);
-        self.well(button, 12.);
-        self.g
-            .symbol(Icon::Check, button.left + 17., 135., 0.8, self.p.ink);
-        self.text(
-            "全部已读",
-            Rect::xywh(button.left + 30., 123., 66., 24.),
-            Font::Small,
-            false,
-        );
+
+        let mark_btn = Rect::xywh(self.width - 196., 123., 94., 24.);
+        self.with_bounce(mark_btn, || {
+            self.well(mark_btn, 12.);
+            self.g
+                .symbol(Icon::Check, mark_btn.left + 16., 135., 0.8, self.p.ink);
+            self.text(
+                "全部已读",
+                Rect::xywh(mark_btn.left + 28., 123., 62., 24.),
+                Font::Small,
+                false,
+            );
+        });
         self.hits.push(Hit {
-            rect: button,
+            rect: mark_btn,
             action: Action::MarkAllRead,
         });
 
+        let clear_btn = Rect::xywh(self.width - 96., 123., 78., 24.);
+        self.with_bounce(clear_btn, || {
+            self.well(clear_btn, 12.);
+            self.text("清空全部", clear_btn, Font::Small, true);
+        });
+        self.hits.push(Hit {
+            rect: clear_btn,
+            action: Action::ClearNotifications,
+        });
+
         let app_width = (self.width * 0.22).clamp(68., 140.);
-        for (i, entry) in recent.iter().skip(page * 4).take(4).enumerate() {
+        let total_pages = recent.len().div_ceil(4).max(1);
+        let safe_page = page.min(total_pages - 1);
+        for (i, entry) in recent.iter().skip(safe_page * 4).take(4).enumerate() {
             let y = 153. + i as f32 * 23.;
+            let row_rect = Rect::xywh(18., y, self.width - 36., 22.);
             let (badge, _, _) = notification_style(&entry.app_name);
             let details = s.notification_item(&entry.id);
             let otp = details.as_ref().and_then(|d| d.otp_code.clone());
             let verify_url = details.as_ref().and_then(|d| d.verify_url.clone());
-            self.well(Rect::xywh(18., y, self.width - 36., 22.), 8.);
+            self.well(row_rect, 8.);
             self.g.rounded(
                 Rect::xywh(26., y + 8., 6., 6.),
                 3.,
-                color(badge, if entry.read { 0.42 } else { 1. }),
+                color(badge, if entry.read { 0.32 } else { 1. }),
             );
             self.text(
                 &entry.app_name,
@@ -3418,16 +3520,18 @@ impl Canvas<'_> {
             let mut right_edge = self.width - 74.;
             if let Some(url) = verify_url {
                 let link_rect = Rect::xywh(right_edge - 52., y + 2., 48., 18.);
-                self.g.rounded(
-                    link_rect,
-                    6.,
-                    D2D1_COLOR_F {
-                        a: 0.22,
-                        ..self.semantic(Semantic::Home).0
-                    },
-                );
-                self.g
-                    .text("链接", link_rect, Font::Small, self.p.ink, true);
+                self.with_bounce(link_rect, || {
+                    self.g.rounded(
+                        link_rect,
+                        6.,
+                        D2D1_COLOR_F {
+                            a: 0.22,
+                            ..self.semantic(Semantic::Home).0
+                        },
+                    );
+                    self.g
+                        .text("链接", link_rect, Font::Small, self.p.ink, true);
+                });
                 self.hits.push(Hit {
                     rect: link_rect,
                     action: Action::OpenVerifyUrl(url),
@@ -3437,24 +3541,26 @@ impl Canvas<'_> {
             if let Some(code) = otp {
                 let otp_w = (code.len() as f32 * 8.2 + 16.).clamp(58., 96.);
                 let otp_rect = Rect::xywh(right_edge - otp_w, y + 2., otp_w, 18.);
-                self.g.rounded(
-                    otp_rect,
-                    6.,
-                    D2D1_COLOR_F {
-                        a: 0.22,
-                        ..self.semantic(Semantic::Battery).0
-                    },
-                );
-                self.g.text(
-                    &code,
-                    otp_rect,
-                    Font::MicroMono,
-                    self.semantic(Semantic::Battery).1,
-                    true,
-                );
+                self.with_bounce(otp_rect, || {
+                    self.g.rounded(
+                        otp_rect,
+                        6.,
+                        D2D1_COLOR_F {
+                            a: 0.22,
+                            ..self.semantic(Semantic::Battery).0
+                        },
+                    );
+                    self.g.text(
+                        &code,
+                        otp_rect,
+                        Font::MicroMono,
+                        self.semantic(Semantic::Battery).1,
+                        true,
+                    );
+                });
                 self.hits.push(Hit {
                     rect: otp_rect,
-                    action: Action::Copy(code),
+                    action: Action::CopyOtp(code),
                 });
                 right_edge -= otp_w + 4.;
             }
@@ -3485,6 +3591,11 @@ impl Canvas<'_> {
                 Font::Small,
                 self.p.secondary,
             );
+            // Push row-level mark-read AFTER sub-buttons (link/otp) so sub-buttons get first refusal.
+            self.hits.push(Hit {
+                rect: row_rect,
+                action: Action::MarkNotificationRead(entry.id.clone()),
+            });
         }
     }
 

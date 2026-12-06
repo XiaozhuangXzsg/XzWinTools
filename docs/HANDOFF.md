@@ -4,7 +4,23 @@
 
 ---
 
-## 当前里程碑状态：v4.0.0 全量交付就绪（本地 feat/ui · main · feat/core 同步，待确认推送）
+## 当前里程碑状态：v4.1.0 全量交付就绪（Neon + Codex `gpt-6.2-sol` 双工完成，待确认推送）
+
+- **Codex `gpt-6.2-sol` (`feat/core`, `9dc1c92`)**：落地 5 项全局琉璃配置（`liuli_dynamic_color` / `liuli_blur_strength` / `liuli_saturation` / `liuli_glass_opacity` / `liuli_rim_glow`）、`WallpaperPalette` + 原子通知读写方法、`xz-bridges::wallpaper` 原生 Win32 WIC `64×64` MCU 取色引擎、`BackdropWorker::configure_liuli` 多遍模糊与 `1.6×` 提鲜低功耗采样、以及 `xz-render::liuli::resolve_liuli_surface` 统一琉璃光学令牌。
+- **Antigravity Neon (`feat/ui`)**：
+  - 将全局琉璃实时模糊与壁纸动态取色全量接入灵动岛主岛（[dcomp.rs](crates/xz-render/src/dcomp.rs)、[renderer.rs](crates/xz-render/src/renderer.rs)、[window.rs](crates/xz-render/src/window.rs)）、全部 6 大内置桌面悬浮窗（[desktop_widgets.rs](crates/xz-render/src/desktop_widgets.rs)）、插件悬浮窗（[floating_widget/native.rs](crates/xz-render/src/floating_widget/native.rs) & [paint.rs](crates/xz-render/src/floating_widget/paint.rs)）以及设置中心实时调参面板（[crates/xz-settings/src/window.rs](crates/xz-settings/src/window.rs)）；
+  - 修复并补强消息通知中心全部交互键（`MarkAllRead`、`MarkNotificationRead`、`ClearNotifications`、`FilterNotificationApp`、通知行 `CopyOtp`、悬停 `OpenVerifyUrl`、防普通按钮 `>360ms` 丢点击与 `MorphDrag` 误吞）；
+  - 灵动岛悬停/展开歌词彻底去色块融入琉璃；模块唤出设置浮层接入 Q 弹锚点弹簧动画；DirectWrite 动画帧自动启用 `NO_SNAP + GRAYSCALE` 根治中英文点击错位抖动并补齐局部按钮点击弹性回弹。
+- **实测验证通过**：
+  - `cargo --offline fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 0 警告；
+  - `cargo test --workspace --offline`：**183 passed, 0 failed, 2 ignored**（`xz-bridges` 52+1、`xz-core` 62、`xz-plugins` 11、`xz-render` 54+1、`xz-settings` 4）；
+  - `.\scripts\build-release.ps1 -Offline`：`dist\XzIsland-Setup-v4.1.0-x64.exe`（`5,772,426 bytes`，SHA-256 `4194b96b4a36aa5994662c91b9408101b90469244b6f16a299540d487686650f`）与 `dist\XzIsland-Portable-v4.1.0-x64.zip`（`5,440,667 bytes`，SHA-256 `a80c77cc4bf8495a77531715fdaa3598d8235acf0f7870da3bc912fd35292694`）；
+  - 交互桌面 `cua-driver` 实机验收（隔离 `scratch\qa_v410`）：验证设置中心实时提取当前桌面壁纸主色 `#BA8799`、全局琉璃 4 枚无级滑块与动态配色生效（内存 `15.5 MB`），以及 4 类悬浮窗无崩溃稳定运行（`64–77 MB`）。
+- **待确认 / 物理桌面体验项**：`git push` 与 GitHub Release `v4.1.0` 发布（待用户确认）；各悬浮窗与主岛启用了 `WDA_EXCLUDEFROMCAPTURE`（供无闪烁实时采样窗后背景），真实物理显示器上的琉璃通透质感、灵动岛无色块歌词、模块设置页 Q 弹手感与中英文点击弹性同步效果请用户在物理桌面直接体验确认。
+
+---
+
+## v4.0.0 里程碑归档（已合并）
 
 - **Stitch v4.0 设计定稿**：归档于 `docs/design-refs/stitch-v40-island-redesign.png`、`docs/design-refs/stitch-v40-deskbox-widgets.png` 与 `docs/DESIGN.md` 第 15 节。
 - **Phase A（灵动岛核心重塑、低延迟简体中文歌词、字体清晰度、3-Zone 贴边与三路通知/短信聚合）**：

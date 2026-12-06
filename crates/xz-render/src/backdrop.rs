@@ -50,6 +50,7 @@ impl BackdropFrame {
     }
 }
 
+#[allow(dead_code)]
 const LEGACY_VIBRANCY: f32 = 1.25;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -113,6 +114,7 @@ impl BackdropWorker {
         }
     }
 
+    #[allow(dead_code)]
     pub fn configure(
         &self,
         region: Option<ScreenRect>,

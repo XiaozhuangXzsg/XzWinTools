@@ -1,7 +1,9 @@
 use super::WIDGET_TITLE_PREFIX;
 use crate::{
+    backdrop::{exclude_from_capture, BackdropWorker, ScreenRect},
     dcomp::Graphics,
     geometry::Rect,
+    liuli::resolve_liuli_surface,
     window::{ThreadContext, Timer},
 };
 use std::{
@@ -27,9 +29,9 @@ use windows::{
     },
 };
 use xz_core::{
-    clamp_widget_size, load_widget_config, save_widget_config, validate_public_https_url,
-    FontPreset, PluginCardSnapshot, SpringChannel, UiNode, WidgetInstanceConfig, WidgetTheme,
-    DEFAULT_IDLE_CLEANER,
+    clamp_widget_size, load_config, load_widget_config, save_widget_config,
+    validate_public_https_url, AppConfig, FontPreset, PluginCardSnapshot, SpringChannel, UiNode,
+    WallpaperPalette, WidgetInstanceConfig, WidgetTheme, DEFAULT_IDLE_CLEANER,
 };
 
 #[path = "cleaner.rs"]
@@ -297,6 +299,11 @@ struct Drag {
 
 struct Widget {
     painter: Option<Painter>,
+    backdrop: BackdropWorker,
+    can_capture: bool,
+    last_backdrop_seq: u64,
+    app_cfg: AppConfig,
+    wallpaper_palette: WallpaperPalette,
     menu: Option<MenuPopup>,
     window: Window,
     plugin: PluginCardSnapshot,
@@ -368,12 +375,21 @@ impl Widget {
             plugin.manifest.name, plugin.manifest.id
         );
         let window = Window::new(&title, position, physical_size, config.always_on_top)?;
+        let can_capture = exclude_from_capture(window.0);
+        let backdrop = BackdropWorker::new();
+        let app_cfg = load_config();
+        let wallpaper_palette = xz_bridges::wallpaper::sample_current_wallpaper();
         let previous_colors = ThemeColors::for_widget(config.theme, is_cleaner);
         // Opening settles on the saved shape without moving the saved anchor.
         let mut morph = SpringChannel::new(if config.collapsed { -0.12 } else { 0.73 });
         morph.target = if config.collapsed { 0. } else { 1. };
         let mut widget = Self {
             painter: None,
+            backdrop,
+            can_capture,
+            last_backdrop_seq: 0,
+            app_cfg,
+            wallpaper_palette,
             menu: None,
             window,
             plugin,
@@ -559,11 +575,61 @@ impl Widget {
         }
         let colors = self.colors();
         let layout = paint::Layout::new(width, height, radius, self.morph.value);
+        let region = ScreenRect {
+            x: self.position.x,
+            y: self.position.y,
+            width: self.physical_size.0.max(1),
+            height: self.physical_size.1.max(1),
+        };
+        let gp = &self.app_cfg.personalization;
+        let light = self.config.theme == WidgetTheme::LiquidGlassLight;
+        let is_pure_black = self.config.theme == WidgetTheme::PureBlackGlass;
+        let liuli = resolve_liuli_surface(
+            light,
+            is_pure_black,
+            ((gp.liuli_glass_opacity + self.config.opacity) * 0.5).clamp(0.24, 0.86),
+            gp.liuli_rim_glow,
+            gp.liuli_dynamic_color,
+            &self.wallpaper_palette,
+        );
+        self.backdrop.configure_liuli(
+            self.can_capture.then_some(region),
+            gp.liuli_blur_strength,
+            gp.liuli_saturation,
+            self.animated() || self.drag.is_some(),
+            true,
+        );
         let Some(mut painter) = self.painter.take() else {
             return Ok(());
         };
+        let backdrop_sample = {
+            let guard = self.backdrop.frame.lock().unwrap();
+            if let Some(sample) = guard.as_ref().filter(|f| f.region() == region) {
+                painter.update_backdrop(sample)?;
+                self.last_backdrop_seq = sample.seq;
+                Some((
+                    sample.seq,
+                    ScreenRect {
+                        x: 0,
+                        y: 0,
+                        width: region.width,
+                        height: region.height,
+                    },
+                ))
+            } else {
+                None
+            }
+        };
         self.hits.clear();
-        let result = painter.draw(&layout, self, colors, now);
+        let result = painter.draw(
+            &layout,
+            self,
+            colors,
+            liuli,
+            backdrop_sample,
+            scale(self.dpi),
+            now,
+        );
         self.painter = Some(painter);
         self.dirty = false;
         result
@@ -1377,6 +1443,16 @@ pub(super) fn run(plugin: PluginCardSnapshot) -> Result<()> {
                 break;
             }
         }
+        let latest_seq = widget
+            .backdrop
+            .frame
+            .lock()
+            .ok()
+            .and_then(|f| f.as_ref().map(|frame| frame.seq))
+            .unwrap_or(0);
+        if latest_seq != 0 && latest_seq != widget.last_backdrop_seq {
+            widget.dirty = true;
+        }
         let now = Instant::now();
         let elapsed = now - last_frame;
         if elapsed >= FRAME && (widget.dirty || widget.animated()) {
@@ -1389,8 +1465,10 @@ pub(super) fn run(plugin: PluginCardSnapshot) -> Result<()> {
             FRAME
                 .saturating_sub(last_frame.elapsed())
                 .max(Duration::from_micros(50))
+        } else if widget.can_capture && widget.last_backdrop_seq == 0 {
+            Duration::from_millis(80)
         } else {
-            Duration::MAX
+            Duration::from_millis(450)
         };
         timer.wait(wait, needs_frame)?;
     }

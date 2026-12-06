@@ -136,12 +136,8 @@ impl Layout {
     }
 }
 
-type GlassBrush = (D2D1_COLOR_F, D2D1_COLOR_F, ID2D1LinearGradientBrush);
-
 pub(super) struct Painter {
     graphics: Graphics,
-    glass: Option<GlassBrush>,
-    rim: ID2D1LinearGradientBrush,
     nodal_light: ID2D1RadialGradientBrush,
     sweep: ID2D1LinearGradientBrush,
 }
@@ -150,7 +146,6 @@ impl Painter {
     pub(super) fn new(graphics: Graphics) -> Result<Self> {
         let ctx = &graphics.ctx;
         let ice = color(0xCEF3F8, 0.13);
-        let rim = linear(ctx, color(0xDCEEF5, 0.45), color(0xDCEEF5, 0.))?;
         let peak = color(0x81EAC4, 0.28);
         let nodal_light = unsafe {
             ctx.CreateRadialGradientBrush(
@@ -195,63 +190,47 @@ impl Painter {
         };
         Ok(Self {
             graphics,
-            glass: None,
-            rim,
             nodal_light,
             sweep,
         })
     }
 
+    pub(super) fn update_backdrop(&mut self, frame: &crate::backdrop::BackdropFrame) -> Result<()> {
+        self.graphics.update_backdrop(frame)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
         layout: &Layout,
         widget: &mut Widget,
         theme: ThemeColors,
+        liuli: crate::liuli::LiuliSurface,
+        backdrop: Option<(u64, crate::backdrop::ScreenRect)>,
+        dpi_scale: f32,
         now: Instant,
     ) -> Result<()> {
         let Self {
             graphics: g,
-            glass,
-            rim,
             nodal_light,
             sweep,
         } = self;
-        let alpha = widget.config.opacity;
-        let top = D2D1_COLOR_F {
-            a: (alpha * 0.85).clamp(0., 1.),
-            ..theme.top
-        };
-        let bottom = D2D1_COLOR_F {
-            a: alpha,
-            ..theme.bottom
-        };
-        if glass
-            .as_ref()
-            .is_none_or(|(a, b, _)| (*a, *b) != (top, bottom))
-        {
-            *glass = Some((top, bottom, linear(&g.ctx, top, bottom)?));
-        }
-        let glass = &glass.as_ref().expect("initialized gradient").2;
         let bounds = layout.bounds;
         let shell = rounded(bounds, layout.radius);
         let mask: ID2D1Geometry =
             unsafe { g.factory.CreateRoundedRectangleGeometry(&shell) }?.cast()?;
         g.begin();
-        unsafe {
-            glass.SetStartPoint(point(0., bounds.top));
-            glass.SetEndPoint(point(0., bounds.bottom));
-            g.ctx.FillRoundedRectangle(&shell, glass);
-            rim.SetOpacity(theme.rim.a);
-            rim.SetStartPoint(point(0., 0.));
-            rim.SetEndPoint(point(0., (layout.height * 0.45).min(44.)));
-            let inset = Rect::xywh(0.48, 0.48, layout.width - 0.96, layout.height - 0.96);
-            g.ctx.DrawRoundedRectangle(
-                &rounded(inset, (layout.radius - 0.48).max(0.)),
-                &*rim,
-                0.85,
-                None,
-            );
-        }
+        g.draw_liuli_rounded_card(
+            bounds,
+            layout.radius,
+            backdrop,
+            dpi_scale,
+            liuli.acrylic_tint,
+            liuli.rim_top,
+            liuli.rim_bottom,
+            liuli.glow_color,
+            liuli.shadow_alpha,
+        );
 
         g.mask(&mask, 1.);
         if let Some(cleaner) = &widget.cleaner {
