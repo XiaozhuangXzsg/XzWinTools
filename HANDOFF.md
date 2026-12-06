@@ -17,8 +17,9 @@
    - **MIT 净室高度还原 DeskBox 文件收纳箱**：后台异步 `SHGetFileInfoW`/`IImageList`（48×48 超清系统图标）+ WIC 64×64 图片缩略图 + GPU 缓存池、网格/列表视图切换、子目录双击下钻与 `←` 面包屑返回、名称/时间/类型排序，以及贴屏幕边缘自动收起为 12dp 晶透琉璃胶囊。
 2. 并在 **v5.0.1** 完成全软件人性化交互精修：刘海已固定/胶囊模式彻底隐藏右侧固定图标；自研 `LiuliContextMenu` 引入 `SetCapture` + 全局鼠标按键边沿检测 + `MenuOutcome::ReopenAt`，实现点击任意外部/桌面瞬间关闭、首次左键悬浮窗按钮仅关闭不误触、右键新部位自动关旧开新；禁用桌面悬浮窗 `Esc` 误关、`Event::Up` 严格按下配对防误触、文件盒右键自动高亮 + 悬停完整提示 + `Backspace`/侧键返回上级，以及托盘弹窗与灵动岛大面板外部左右键点击干脆收起；
 3. 并在 **v5.0.2** 完成贴顶浏览器刘海模式交互升级：在「贴顶刘海 + 未固定待机微刘海态 + 前台为最大化/左右半屏贴顶浏览器（20 款主流浏览器）」时，待机微刘海强制 `WS_EX_TRANSPARENT` 点击穿透并禁用悬停误唤出与顶边磁吸晃动；穿透态下按需挂载无锁 `WH_MOUSE_LL` 低级滚轮钩子，在刘海热区向下滚轮自动拦截消费（不滚网页）并逐级唤出 `Dormant → HoverPeek → ExpandedPanel`，向上滚逐级收回后自动恢复穿透（固定窄条与胶囊模式保持原有点击交互）；
-4. 离线全量门禁（**207 passed, 0 failed, 2 ignored**）、离线发版打包（`XzIsland-Setup-v5.0.2-x64.exe` / `XzIsland-Portable-v5.0.2-x64.zip`）与成品 CLI 冒烟已通过；待用户确认后推送 `main` 与 `v5.0.2` Tag / Release；
-5. 后续继续推进 `TomlCard` 定时 HTTPS 轮询、`McpBridge` 外部代理执行与 `Wasm` 沙箱接入。
+4. 同时修复「显示桌面 (Win+D)」后桌面悬浮窗与副屏任务栏消失：新增 `desktop_layer.rs` 安全桌面层锚定（只读识别 `Progman`/`WorkerW(SHELLDLL_DefView)` + `EVENT_SYSTEM_FOREGROUND` 实时跟随），彻底移除 `WM_WINDOWPOSCHANGING` 强塞 `HWND_BOTTOM` 与 `SetForegroundWindow` 抢焦点；
+5. 离线全量门禁（**211 passed, 0 failed, 2 ignored**）、离线发版打包（`XzIsland-Setup-v5.0.2-x64.exe` / `XzIsland-Portable-v5.0.2-x64.zip`）与成品 CLI 冒烟已通过；待用户确认后推送 `main` 与 `v5.0.2` Tag / Release；
+6. 后续继续推进 `TomlCard` 定时 HTTPS 轮询、`McpBridge` 外部代理执行与 `Wasm` 沙箱接入。
 
 ### 1.2 尚未完成的具体清单（按优先级 P0–P3）
 

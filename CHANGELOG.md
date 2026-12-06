@@ -9,6 +9,9 @@
   - 在「贴顶刘海 (`IslandStyle::Notch`) + 待机微刘海态 (`Dormant`, 未固定 `peek_pinned`)」下，当最前台为贴顶或与刘海水平重合的浏览器窗口（支持最大化及左右半屏贴顶分屏，覆盖 20 款主流浏览器）时，微刘海自动保持 `WS_EX_TRANSPARENT` 点击穿透并禁用悬停误唤出与顶边磁吸晃动，点击、中键关闭或拖拽浏览器顶部标签页 100% 零延迟直达；
   - 穿透态下按需挂载无锁 `WH_MOUSE_LL` 低级滚轮钩子（RAII 自动卸载，平时零钩子开销）：鼠标位于顶部刘海热区**向下滚轮**即可拦截消费该次滚轮（不滚到底层网页）并瞬间唤出窄条（`HoverPeek`）恢复正常交互，继续向下滚展开大面板（`ExpandedPanel`），向上滚逐级收回后自动恢复点击穿透；手动固定窄条与胶囊模式保持原有直接点击交互；
   - 同步升级设置中心「浏览器换标签页智能防误触」开关说明文案（TOML 保留旧字段完全向后兼容）。
+- **彻底修复「显示桌面 (Win+D)」后桌面悬浮窗与副屏任务栏消失**：
+  - 新增纯 Rust 桌面层安全锚定模块 `desktop_layer.rs`，彻底移除 `WM_WINDOWPOSCHANGING` 中强塞 `HWND_BOTTOM` 并吞掉 `DefWindowProcW` 的旧实现以及插件悬浮窗拖拽时的 `SetForegroundWindow` 抢焦点调用；
+  - 只读识别 Win10 / Win11 23H2 / Win11 24H2 的桌面宿主（`Progman` 或携带 `SHELLDLL_DefView` 的 `WorkerW`），结合 `EVENT_SYSTEM_FOREGROUND` 实时钩子与 `SWP_NOOWNERZORDER` 精准将所有非置顶桌面悬浮窗锚定在桌面宿主正上方、所有普通软件窗口与主/副屏任务栏（`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`）正下方，点击「显示桌面」后悬浮窗与副屏任务栏均稳如磐石。
 
 ## [5.0.1] - 2026-12-06
 

@@ -11,9 +11,12 @@
   - 仅在 `IslandStyle::Notch && state == Dormant && !peek_pinned && browser_smart_guard && browser_at_notch` 时强制 `WS_EX_TRANSPARENT` 穿透、禁用悬停误唤出与 `near_strip` 磁吸下探（手动固定窄条 `HoverPeek` 与胶囊模式保持原有直接点击）；
   - 通过 RAII `BrowserWheelHook` 按需挂卸无锁 `WH_MOUSE_LL` 低级滚轮钩子：鼠标在顶部刘海热区向下滚轮时拦截消费（不滚底层网页）并 `PostMessageW(BROWSER_WHEEL_WAKE)` 唤醒 `Dormant -> HoverPeek`，随后继续向下滚展开 `ExpandedPanel`、向上滚逐级收回至 `Dormant` 自动恢复穿透（即使关闭 `wheel_resize_island` 也不死锁）。
 - **设置中心文案同步（[crates/xz-settings/src/window.rs](crates/xz-settings/src/window.rs)）**：更新「浏览器换标签页智能防误触」为点击穿透 + 滚轮唤出说明并精简旧驻留延时滑块（`DisplayConfig::browser_dwell_ms` 保持 TOML 向后兼容）。
+- **修复「显示桌面 (Win+D)」后桌面悬浮窗与副屏任务栏消失（[desktop_layer.rs](crates/xz-render/src/desktop_layer.rs)、[desktop_widgets.rs](crates/xz-render/src/desktop_widgets.rs)、[floating_widget/native.rs](crates/xz-render/src/floating_widget/native.rs)）**：
+  - 彻底移除 `WM_WINDOWPOSCHANGING` 强塞 `HWND_BOTTOM` 并吞掉 `DefWindowProcW` 的旧逻辑，移除插件悬浮窗拖拽时的 `SetForegroundWindow` 抢焦点；
+  - 通过只读识别 `Progman`/`WorkerW(SHELLDLL_DefView)` + `EVENT_SYSTEM_FOREGROUND` 实时跟随 + `plan_desktop_zorder` 连续区间判定，始终将桌面悬浮窗精准锚定在桌面图标宿主正上方、所有普通应用与主/副屏任务栏正下方。
 - **实测验证通过**：
-  - `cargo --offline fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 0 警告；`cargo test --workspace --offline`：**207 passed, 0 failed, 2 ignored**（`xz-bridges` 61+1、`xz-core` 64、`xz-plugins` 13、`xz-render` 65+1、`xz-settings` 4）；
-  - `.\scripts\build-release.ps1 -Offline`：`dist\XzIsland-Setup-v5.0.2-x64.exe`（`5,822,229 bytes`，SHA-256 `5c1c1ed7b0e6ad5dd544b92ff4971691a99c1339cf75562f0650fd606af7a312`）与 `dist\XzIsland-Portable-v5.0.2-x64.zip`（`5,515,982 bytes`，SHA-256 `bd69cb13f959769aacb03b73e10dec085c551e4016f85de7c4453ceec1b2c275`）；
+  - `cargo --offline fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 0 警告；`cargo test --workspace --offline`：**211 passed, 0 failed, 2 ignored**（`xz-bridges` 61+1、`xz-core` 64、`xz-plugins` 13、`xz-render` 69+1、`xz-settings` 4）；
+  - `.\scripts\build-release.ps1 -Offline`：`dist\XzIsland-Setup-v5.0.2-x64.exe`（`5,825,689 bytes`，SHA-256 `3367ee2d212bf87b1a30331787cef7dbfaf51c51612ad58738ef452bb0e741b3`）与 `dist\XzIsland-Portable-v5.0.2-x64.zip`（`5,518,115 bytes`，SHA-256 `96a565ba63a3d8129cfca228673032a2a387b8e1878edd09f98cf067561313bf`）；
   - 打包成品 CLI 冒烟：`xz-island.exe --version` → `xz-island 5.0.2`，`--check-config` → 退出码 `0`。
 
 ---

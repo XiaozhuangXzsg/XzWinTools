@@ -7,6 +7,8 @@ mod context_menu;
 #[cfg(windows)]
 mod dcomp;
 #[cfg(windows)]
+mod desktop_layer;
+#[cfg(windows)]
 mod desktop_widgets;
 #[cfg(windows)]
 pub use desktop_widgets::{builtin_window_title, run_builtin_widget, BuiltinWidgetKind};

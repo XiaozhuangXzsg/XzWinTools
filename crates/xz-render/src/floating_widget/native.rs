@@ -3,6 +3,10 @@ use crate::{
     backdrop::{exclude_from_capture, BackdropWorker, ScreenRect},
     context_menu::{show_liuli_context_menu, MenuItem, MenuOutcome},
     dcomp::Graphics,
+    desktop_layer::{
+        filter_windowposchanging, sync_desktop_layer, ForegroundDesktopWatcher,
+        WM_SYNC_DESKTOP_LAYER,
+    },
     geometry::Rect,
     liuli::resolve_liuli_surface,
     window::{ThreadContext, Timer},
@@ -47,6 +51,8 @@ const CLASS: PCWSTR = w!("XzIsland.Native.Widget");
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 240);
 const RESCAN: usize = 1;
 const SAVE_POSITION: usize = 2;
+const DESKTOP_RECHECK: usize = 3;
+const DESKTOP_GUARD: usize = 4;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const WORK_READY: u32 = WM_APP + 1;
 const EXPANSION: f32 = 112.;
@@ -104,11 +110,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     };
     let event = match msg {
         WM_WINDOWPOSCHANGING => {
-            if lp.0 != 0 {
-                let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
-                pos.hwndInsertAfter = HWND_BOTTOM;
-                pos.flags |= SWP_NOACTIVATE;
-            }
+            filter_windowposchanging(lp);
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+        WM_SYNC_DESKTOP_LAYER => {
+            sync_desktop_layer(hwnd);
+            let _ = unsafe { SetTimer(hwnd, DESKTOP_RECHECK, 80, None) };
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == DESKTOP_RECHECK => {
+            let _ = unsafe { KillTimer(hwnd, DESKTOP_RECHECK) };
+            sync_desktop_layer(hwnd);
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == DESKTOP_GUARD => {
+            sync_desktop_layer(hwnd);
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -198,17 +214,6 @@ impl Window {
                 instance,
                 None,
             )?
-        };
-        let _ = unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
         };
         Ok(Self(hwnd))
     }
@@ -326,6 +331,7 @@ struct Widget {
     wallpaper_palette: WallpaperPalette,
     menu: Option<MenuPopup>,
     window: Window,
+    _desktop_watcher: ForegroundDesktopWatcher,
     plugin: PluginCardSnapshot,
     config: WidgetInstanceConfig,
     cleaner: Option<Cleaner>,
@@ -403,6 +409,7 @@ impl Widget {
         // Opening settles on the saved shape without moving the saved anchor.
         let mut morph = SpringChannel::new(if config.collapsed { -0.12 } else { 0.73 });
         morph.target = if config.collapsed { 0. } else { 1. };
+        let desktop_watcher = ForegroundDesktopWatcher::start(window.0);
         let mut widget = Self {
             painter: None,
             backdrop,
@@ -412,6 +419,7 @@ impl Widget {
             wallpaper_palette,
             menu: None,
             window,
+            _desktop_watcher: desktop_watcher,
             plugin,
             config,
             cleaner,
@@ -444,7 +452,9 @@ impl Widget {
         widget.render(Instant::now())?;
         unsafe {
             let _ = ShowWindow(widget.window.0, SW_SHOWNOACTIVATE);
+            let _ = SetTimer(widget.window.0, DESKTOP_GUARD, 600, None);
         }
+        sync_desktop_layer(widget.window.0);
         if let Some(cleaner) = &mut widget.cleaner {
             let hwnd = widget.window.0;
             if cleaner.can_scan() {
@@ -839,9 +849,8 @@ impl Widget {
                 resize_from,
                 click: resize_from.is_none(),
             });
-            // Taking foreground lets capture continue after the pointer leaves the pill.
+            // Never steal foreground focus from desktop/taskbar while dragging a desktop widget.
             unsafe {
-                let _ = SetForegroundWindow(self.window.0);
                 let _ = SetCapture(self.window.0);
             }
             if resize_from.is_none() {
@@ -865,9 +874,8 @@ impl Widget {
                 resize_from: None,
                 click: false,
             });
-            // A background window loses capture when the pointer leaves its bounds.
+            // Keep widget non-activating so dragging never perturbs desktop or taskbar Z-order.
             unsafe {
-                let _ = SetForegroundWindow(hwnd);
                 let _ = SetCapture(hwnd);
             }
         }
@@ -905,20 +913,10 @@ impl Widget {
             Action::NextTheme => self.set_theme(self.config.theme.next()),
             Action::SetTheme(theme) => self.set_theme(theme),
             Action::Pin => {
-                // Non-island floating widgets remain locked to the desktop layer so they never
-                // cover regular application windows.
+                // Non-island floating widgets remain anchored directly above the desktop layer
+                // without interfering with Win+D or multi-monitor taskbars.
                 self.config.always_on_top = false;
-                let _ = unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        HWND_BOTTOM,
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                    )
-                };
+                sync_desktop_layer(hwnd);
                 self.save();
             }
             Action::Fold => {

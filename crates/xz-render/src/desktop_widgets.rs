@@ -45,6 +45,10 @@ use crate::{
     backdrop::{exclude_from_capture, BackdropWorker, ScreenRect},
     context_menu::{show_liuli_context_menu, MenuItem, MenuOutcome},
     dcomp::{color, Font, Graphics, Icon},
+    desktop_layer::{
+        filter_windowposchanging, sync_desktop_layer, ForegroundDesktopWatcher,
+        WM_SYNC_DESKTOP_LAYER,
+    },
     floating_widget::WIDGET_TITLE_PREFIX,
     geometry::Rect,
     liuli::resolve_liuli_surface,
@@ -58,6 +62,8 @@ const GRID_STEP: i32 = 16;
 const EDGE_SNAP: i32 = 12;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_TICK: usize = 10;
+const TIMER_DESKTOP_RECHECK: usize = 11;
+const TIMER_DESKTOP_GUARD: usize = 12;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BuiltinWidgetKind {
@@ -185,10 +191,26 @@ unsafe extern "system" fn dw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     };
     let ev = match msg {
         WM_WINDOWPOSCHANGING if DW_LOCK_DESKTOP.get() => {
-            if lp.0 != 0 {
-                let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
-                pos.hwndInsertAfter = HWND_BOTTOM;
-                pos.flags |= SWP_NOACTIVATE;
+            filter_windowposchanging(lp);
+            return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+        WM_SYNC_DESKTOP_LAYER => {
+            if DW_LOCK_DESKTOP.get() {
+                sync_desktop_layer(hwnd);
+                let _ = unsafe { SetTimer(hwnd, TIMER_DESKTOP_RECHECK, 80, None) };
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_DESKTOP_RECHECK => {
+            let _ = unsafe { KillTimer(hwnd, TIMER_DESKTOP_RECHECK) };
+            if DW_LOCK_DESKTOP.get() {
+                sync_desktop_layer(hwnd);
+            }
+            return LRESULT(0);
+        }
+        WM_TIMER if wp.0 == TIMER_DESKTOP_GUARD => {
+            if DW_LOCK_DESKTOP.get() {
+                sync_desktop_layer(hwnd);
             }
             return LRESULT(0);
         }
@@ -552,19 +574,6 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
             None,
         )?
     };
-    if lock_desktop {
-        let _ = unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-        };
-    }
     if kind == BuiltinWidgetKind::FileBox {
         unsafe { DragAcceptFiles(hwnd, true) };
     }
@@ -687,9 +696,14 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
     state.enqueue_missing_icons();
 
     state.draw()?;
+    let _desktop_watcher = ForegroundDesktopWatcher::start(hwnd);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetTimer(hwnd, TIMER_TICK, kind.tick_ms(), None);
+        let _ = SetTimer(hwnd, TIMER_DESKTOP_GUARD, 600, None);
+    }
+    if lock_desktop {
+        sync_desktop_layer(hwnd);
     }
 
     let timer = Timer::new();
@@ -1560,20 +1574,20 @@ impl DesktopWidgetState {
                     self.config.always_on_top = !self.config.always_on_top;
                     let lock_desktop = !self.config.always_on_top;
                     DW_LOCK_DESKTOP.set(lock_desktop);
-                    unsafe {
-                        let _ = SetWindowPos(
-                            self.hwnd,
-                            if self.config.always_on_top {
-                                HWND_TOPMOST
-                            } else {
-                                HWND_BOTTOM
-                            },
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                        );
+                    if self.config.always_on_top {
+                        unsafe {
+                            let _ = SetWindowPos(
+                                self.hwnd,
+                                HWND_TOPMOST,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+                            );
+                        }
+                    } else {
+                        sync_desktop_layer(self.hwnd);
                     }
                     self.persist();
                 }
