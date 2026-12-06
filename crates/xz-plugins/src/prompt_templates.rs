@@ -1,8 +1,11 @@
+use std::path::Path;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentPromptKind {
     TomlCard,
     McpBridge,
     WasmPlugin,
+    RepoMaintenance,
 }
 
 impl AgentPromptKind {
@@ -11,6 +14,7 @@ impl AgentPromptKind {
             Self::TomlCard => "TOML 卡片",
             Self::McpBridge => "MCP 工具接入",
             Self::WasmPlugin => "WASM 插件",
+            Self::RepoMaintenance => "源码维护 / 发版",
         }
     }
 
@@ -19,21 +23,28 @@ impl AgentPromptKind {
             "toml" | "toml-card" => Some(Self::TomlCard),
             "mcp" | "mcp-bridge" => Some(Self::McpBridge),
             "wasm" | "wasm-plugin" => Some(Self::WasmPlugin),
+            "repo" | "source" | "maintain" | "maintenance" => Some(Self::RepoMaintenance),
             _ => None,
         }
     }
 }
 
-pub fn render_agent_prompt(kind: AgentPromptKind) -> &'static str {
-    match kind {
+pub fn render_agent_prompt(kind: AgentPromptKind) -> String {
+    render_agent_prompt_with_dir(kind, &xz_core::plugins_dir())
+}
+
+pub fn render_agent_prompt_with_dir(kind: AgentPromptKind, plugins_root: &Path) -> String {
+    let template = match kind {
         AgentPromptKind::TomlCard => TOML_CARD_PROMPT,
         AgentPromptKind::McpBridge => MCP_BRIDGE_PROMPT,
         AgentPromptKind::WasmPlugin => WASM_PLUGIN_PROMPT,
-    }
+        AgentPromptKind::RepoMaintenance => REPO_MAINTENANCE_PROMPT,
+    };
+    template.replace("{plugins_root}", &plugins_root.to_string_lossy())
 }
 
 const TOML_CARD_PROMPT: &str = r#"请为我的 Windows 纯 Rust 灵动岛软件 XzIsland Native 开发一个零编译 TOML 插件，并直接写入：
-%APPDATA%\XzIsland\plugins\<plugin-slug>\manifest.toml
+{plugins_root}\<plugin-slug>\manifest.toml
 
 规范要求：
 1. 基础字段：
@@ -76,7 +87,7 @@ const TOML_CARD_PROMPT: &str = r#"请为我的 Windows 纯 Rust 灵动岛软件 
 我的需求：<在此填入你想要的插件功能>"#;
 
 const MCP_BRIDGE_PROMPT: &str = r#"请为我的 Windows 纯 Rust 灵动岛软件 XzIsland Native 配置一个 MCP 桥接插件，生成文件：
-%APPDATA%\XzIsland\plugins\<mcp-slug>\manifest.toml
+{plugins_root}\<mcp-slug>\manifest.toml
 
 规范要求：
 1. 基础字段：
@@ -121,7 +132,7 @@ const MCP_BRIDGE_PROMPT: &str = r#"请为我的 Windows 纯 Rust 灵动岛软件
 我的需求：<在此填入你想挂载到灵动岛的 MCP Server 与工具功能>"#;
 
 const WASM_PLUGIN_PROMPT: &str = r#"请为我的 Windows 纯 Rust 灵动岛软件 XzIsland Native 编写一个 WASM 沙箱插件，目录：
-%APPDATA%\XzIsland\plugins\<wasm-slug>\
+{plugins_root}\<wasm-slug>\
 
 规范要求：
 1. manifest.toml：
@@ -147,6 +158,15 @@ const WASM_PLUGIN_PROMPT: &str = r#"请为我的 Windows 纯 Rust 灵动岛软�
 
 我的需求：<在此填入你的高阶交互插件需求>"#;
 
+const REPO_MAINTENANCE_PROMPT: &str = r#"请维护 XzIsland Native（XiaozhuangXzsg/XzWinTools），Windows 10/11 纯 Rust 原生灵动岛与插件平台。
+
+1. 开工前运行 git status，核对所在 worktree、目标分支和已有修改。阅读 AGENTS.md、docs/HANDOFF.md 与对应规格；打包、设置中心和渲染按各自目录所有权协作。当前运行实例的插件目录为 {plugins_root}，源码修改应在仓库中完成。
+2. PowerShell 编译前设置 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"。使用 cargo --offline fmt --check、cargo clippy --offline --workspace --all-targets -- -D warnings、cargo test --workspace --offline。用 cargo build --offline --release -p xz-app 生成 target\release\xz-island.exe；在隔离目录验证 --version、--check-config、--ai-context 和 --print-prompt repo。升级验证要覆盖保留 data/ 和 plugins/。
+3. 在拥有打包文件的 worktree 阅读 docs/RELEASE_GUIDE.md。同步 Cargo.toml、Cargo.lock、packaging/installer.iss 的版本及 CHANGELOG.md 对应版本段；配置或插件契约变化时同步 packaging/bundle/ai/。安装机使用 Inno Setup 6 的 ISCC.exe 编译；在离线缓存就绪时运行 .\scripts\release.ps1 -Version X.Y.Z -Offline，核对 dist/ 中的 XzIsland-Setup-vX.Y.Z-x64.exe、XzIsland-Portable-vX.Y.Z-x64.zip 和 SHA256SUMS.txt。
+4. 在获准发布后，为已验证的发布提交创建 vX.Y.Z 标签并按仓库发布流程推送。核对 GitHub Actions 产物，或用 gh release create vX.Y.Z <installer.exe> <portable.zip> <SHA256SUMS.txt> --notes-file <notes.md> 手动发布。确认 https://github.com/XiaozhuangXzsg/XzWinTools/releases 页面上的版本、说明、下载资产和校验和匹配。
+
+我的需求：<填写需要维护的功能或目标版本>"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,13 +178,33 @@ mod tests {
             AgentPromptKind::McpBridge,
             AgentPromptKind::WasmPlugin,
         ] {
-            let text = render_agent_prompt(kind);
-            assert!(text.contains(r"%APPDATA%\XzIsland\plugins\"));
+            let plugins = Path::new(r"D:\Custom Plugins");
+            let text = render_agent_prompt_with_dir(kind, plugins);
+            assert!(text.contains(r"D:\Custom Plugins\"));
+            assert!(!text.contains("%APPDATA%"));
             assert!(text.contains("api_version = \"1\""));
         }
         assert_eq!(
             AgentPromptKind::from_cli_arg("mcp"),
             Some(AgentPromptKind::McpBridge)
         );
+    }
+
+    #[test]
+    fn repo_prompt_covers_build_package_and_publish() {
+        let kind = AgentPromptKind::RepoMaintenance;
+        for arg in ["repo", "source", "maintain", "maintenance"] {
+            assert_eq!(AgentPromptKind::from_cli_arg(arg), Some(kind));
+        }
+        assert_eq!(kind.label(), "源码维护 / 发版");
+        let text = render_agent_prompt_with_dir(kind, Path::new(r"C:\Portable\plugins"));
+        for value in [
+            r"C:\Portable\plugins",
+            "cargo build --offline --release -p xz-app",
+            "Inno Setup",
+            "gh release create",
+        ] {
+            assert!(text.contains(value));
+        }
     }
 }

@@ -5,8 +5,8 @@ use std::sync::{
     Arc, Mutex,
 };
 use xz_bridges::environment::{acquire_single_instance, focus_window_by_title};
-use xz_core::{load_config, RuntimeSnapshot};
-use xz_plugins::{load_external_plugins, render_agent_prompt, AgentPromptKind};
+use xz_core::{load_config, RuntimeSnapshot, GITHUB_RELEASES_URL, GITHUB_REPO};
+use xz_plugins::{load_external_plugins, render_agent_prompt, scan_plugins_dir, AgentPromptKind};
 use xz_render::{NotchCallbacks, RenderWakeup};
 use xz_settings::{
     apply_tray_fps_mode, apply_tray_island_style, apply_tray_theme_mode, run_settings_window,
@@ -26,10 +26,86 @@ fn spawn_settings_subprocess() {
     }
 }
 
+fn ai_context() -> serde_json::Value {
+    let config = load_config();
+    let plugins_dir = xz_core::plugins_dir();
+    let plugins: Vec<_> = scan_plugins_dir(&plugins_dir, &config.plugins)
+        .into_iter()
+        .map(|plugin| {
+            serde_json::json!({
+                "id": plugin.manifest.id,
+                "name": plugin.manifest.name,
+                "kind": plugin.manifest.kind,
+                "enabled": plugin.enabled,
+                "badge_text": plugin.badge_text,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "name": "XzIsland Native",
+        "version": env!("CARGO_PKG_VERSION"),
+        "repository": GITHUB_REPO,
+        "releases_url": GITHUB_RELEASES_URL,
+        "paths": {
+            "app_root": xz_core::app_root_dir().to_string_lossy(),
+            "data_dir": xz_core::app_data_dir().to_string_lossy(),
+            "config_path": xz_core::config_path().to_string_lossy(),
+            "plugins_dir": plugins_dir.to_string_lossy(),
+            "ai_dir": xz_core::ai_dir().to_string_lossy(),
+            "lyrics_dir": xz_core::lyrics_dir().to_string_lossy(),
+        },
+        "plugins": plugins,
+        "cli_commands": {
+            "--version, -V": "Show the application version",
+            "--check-config": "Load the configuration and count external plugins",
+            "--ai-context": "Print application paths, plugins and CLI commands as JSON",
+            "--print-prompt <toml|mcp|wasm|repo>": "Print an AI prompt template",
+            "--settings": "Open the native settings window",
+        },
+    })
+}
+
+#[cfg(windows)]
+fn attach_cli_console() {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(kind: u32) -> *mut c_void;
+        fn AttachConsole(process: u32) -> i32;
+    }
+
+    const STD_OUTPUT_HANDLE: u32 = -11_i32 as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    // A release GUI executable has no console by default. Keep inherited stdout pipes/files.
+    unsafe {
+        let output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if output.is_null() || output.addr() == usize::MAX {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_cli_console() {}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        attach_cli_console();
+        println!("xz-island {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
+    if args.iter().any(|a| a == "--ai-context") {
+        attach_cli_console();
+        println!("{:#}", ai_context());
+        return;
+    }
+
     if args.iter().any(|a| a == "--check-config") {
+        attach_cli_console();
         let cfg = load_config();
         let plugins = load_external_plugins(&cfg.plugins);
         println!(
@@ -41,6 +117,7 @@ fn main() {
     }
 
     if let Some(pos) = args.iter().position(|a| a == "--print-prompt") {
+        attach_cli_console();
         let arg = args.get(pos + 1).map(String::as_str).unwrap_or("toml");
         let kind = AgentPromptKind::from_cli_arg(arg).unwrap_or(AgentPromptKind::TomlCard);
         println!("{}", render_agent_prompt(kind));

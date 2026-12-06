@@ -10,9 +10,12 @@ pub mod media;
 pub mod notifications;
 pub mod privacy;
 pub mod system;
+pub mod updater;
 
 #[cfg(windows)]
 mod registry;
+#[cfg(windows)]
+mod winhttp;
 
 pub type SharedRuntime = Arc<Mutex<RuntimeSnapshot>>;
 

@@ -7,9 +7,9 @@ pub fn start_clipboard_worker(runtime: SharedRuntime) {
     drop(runtime);
 }
 
-pub fn write_clipboard_text(text: &str) -> Result<(), String> {
+pub fn write_clipboard_text(text: impl AsRef<str>) -> Result<(), String> {
     #[cfg(windows)]
-    return native::write(text);
+    return native::write(text.as_ref());
     #[cfg(not(windows))]
     {
         let _ = text;

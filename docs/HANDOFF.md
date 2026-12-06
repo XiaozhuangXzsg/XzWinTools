@@ -4,6 +4,16 @@
 
 ---
 
+## v2.9.0 后端改造（feat/core）
+
+- `Cargo.toml` 与 `Cargo.lock` 将六个工作区 crate 同步到 `2.9.0`。`xz-app` 复用工作区的 `serde_json`。
+- `xz-core` 统一解析自包含根目录及 `data/`、`plugins/`、`ai/`。启动读取配置时，从旧漫游 AppData 复制缺失的配置、文件架、速记、歌词和插件，保留旧目录以及新目标中的现有文件。`XZISLAND_HOME` 与 `XZISLAND_PLUGINS_DIR` 可覆盖运行时目录。
+- `xz-bridges` 将歌词缓存切到 `data/lyrics/`，复用动态 WinHTTP 实现 GitHub Releases 检查，并让剪贴板接口兼容动态 Prompt。`xz-plugins` 按当前插件目录渲染模板，增加源码维护和发版模板。`xz-app` 提供 `--version` / `-V`、`--ai-context` 与 `--print-prompt repo`。
+- 离线格式检查、四个目标 crate 和全仓严格 Clippy 均通过。目标 crate 共 64 项测试通过，全仓 102 项通过、0 项失败、1 项依赖交互桌面的 DirectComposition 测试按默认配置跳过。Cargo 对相同的 `homepage` 和 `repository` 保留一条清单提示。
+- Windows Release 产物已离线构建。隔离目录验证了两个版本参数、配置检查、便携默认路径、环境变量覆盖、禁用插件的 JSON 字段和四类 Prompt。GitHub 更新检查的版本比较与响应解析已离线验证，实时请求留待联机验收。
+
+---
+
 ## 当前里程碑状态：v2.9 交付完成（feat/ui / main / feat/core 同步）
 
 - **Batch 0（Stitch 设计定稿）**：完成 v2.9 Desktop Showcase 生成（Screen ID `36e40607e04847d2a88fe1f89e368111`），成果归档于 `docs/design-refs/stitch-v29-showcase.png` 与 `docs/DESIGN.md` 第 12 节。

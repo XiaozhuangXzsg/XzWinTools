@@ -1,5 +1,12 @@
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+pub const GITHUB_REPO: &str = "XiaozhuangXzsg/XzWinTools";
+pub const GITHUB_RELEASES_URL: &str = "https://github.com/XiaozhuangXzsg/XzWinTools/releases";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -730,10 +737,82 @@ fn v27_media_intensity_sanitizes_out_of_range_and_non_finite_values() {
     }
 }
 
+pub fn resolve_app_root(
+    env_home: Option<&Path>,
+    exe_path: Option<&Path>,
+    exe_dir_writable: bool,
+    local_appdata: Option<&Path>,
+) -> PathBuf {
+    if let Some(home) = env_home.filter(|path| !path.as_os_str().is_empty()) {
+        return home.to_path_buf();
+    }
+    if let Some(dir) = app_exe_dir(exe_path).filter(|_| exe_dir_writable) {
+        return dir.to_path_buf();
+    }
+    local_appdata
+        .filter(|path| !path.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), |path| path.join("XzIsland"))
+}
+
+fn app_exe_dir(exe_path: Option<&Path>) -> Option<&Path> {
+    exe_path
+        .and_then(Path::parent)
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.file_name() != Some("deps".as_ref()))
+}
+
+fn path_override(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+pub fn app_root_dir() -> PathBuf {
+    static DEFAULT_ROOT: OnceLock<PathBuf> = OnceLock::new();
+    path_override("XZISLAND_HOME").unwrap_or_else(|| {
+        DEFAULT_ROOT
+            .get_or_init(|| {
+                let exe = std::env::current_exe().ok();
+                let writable = app_exe_dir(exe.as_deref()).is_some_and(probe_writable);
+                let local = dirs::data_local_dir();
+                resolve_app_root(None, exe.as_deref(), writable, local.as_deref())
+            })
+            .clone()
+    })
+}
+
+fn probe_writable(dir: &Path) -> bool {
+    let path = dir.join(temp_filename());
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.attributes(0x2); // FILE_ATTRIBUTE_HIDDEN
+    }
+    let Ok(file) = options.open(&path) else {
+        return false;
+    };
+    drop(file);
+    fs::remove_file(path).is_ok()
+}
+
+fn temp_filename() -> String {
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+    format!(".xzisland-{}-{stamp}-{sequence}.tmp", std::process::id())
+}
+
 pub fn app_data_dir() -> PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("XzIsland")
+    app_root_dir().join("data")
 }
 
 pub fn config_path() -> PathBuf {
@@ -741,7 +820,182 @@ pub fn config_path() -> PathBuf {
 }
 
 pub fn plugins_dir() -> PathBuf {
-    app_data_dir().join("plugins")
+    path_override("XZISLAND_PLUGINS_DIR").unwrap_or_else(|| app_root_dir().join("plugins"))
+}
+
+pub fn ai_dir() -> PathBuf {
+    app_root_dir().join("ai")
+}
+
+pub fn lyrics_dir() -> PathBuf {
+    app_data_dir().join("lyrics")
+}
+
+pub fn legacy_appdata_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("XzIsland"))
+}
+
+pub fn migrate_legacy_appdata_if_needed() {
+    let exe = std::env::current_exe().ok();
+    if cfg!(test)
+        || exe
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            == Some("deps".as_ref())
+    {
+        return;
+    }
+    if let Some(legacy) = legacy_appdata_dir() {
+        migrate_legacy_dir(&legacy, &app_root_dir());
+    }
+}
+
+pub fn migrate_legacy_dir(legacy_root: &Path, new_root: &Path) -> bool {
+    static MIGRATION: Mutex<()> = Mutex::new(());
+    let _guard = MIGRATION.lock().unwrap_or_else(|error| error.into_inner());
+
+    let data = new_root.join("data");
+    let config = data.join("config.toml");
+    if config.is_file()
+        || !legacy_root.is_dir()
+        || data
+            .symlink_metadata()
+            .is_ok_and(|metadata| is_linked_directory(&metadata))
+    {
+        return false;
+    }
+    let Ok(legacy_root) = legacy_root.canonicalize() else {
+        return false;
+    };
+    if new_root
+        .canonicalize()
+        .is_ok_and(|root| root == legacy_root)
+    {
+        return false;
+    }
+
+    let mut copied = false;
+    let mut complete = true;
+    for (source, target) in [
+        (legacy_root.join("shelf.toml"), data.join("shelf.toml")),
+        (legacy_root.join("notes.toml"), data.join("notes.toml")),
+        (legacy_root.join("lyrics"), data.join("lyrics")),
+        (legacy_root.join("plugins"), new_root.join("plugins")),
+    ] {
+        complete &= copy_legacy_entry(&source, &target, &mut copied).is_ok();
+    }
+    // Publish config last so an interrupted migration can fill any remaining gaps.
+    if complete {
+        let _ = copy_legacy_entry(&legacy_root.join("config.toml"), &config, &mut copied);
+    }
+    copied
+}
+
+fn copy_legacy_entry(source: &Path, target: &Path, copied: &mut bool) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if metadata.is_file() {
+        *copied |= copy_legacy_file(source, target)?;
+    } else if metadata.is_dir() && !is_linked_directory(&metadata) {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let created = match fs::create_dir(target) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(error),
+        };
+        let metadata = fs::symlink_metadata(target)?;
+        if !metadata.is_dir() || is_linked_directory(&metadata) {
+            return Err(io::Error::other(
+                "Migration destination is not a regular directory",
+            ));
+        }
+        let target = target.canonicalize()?;
+        let source = source.canonicalize()?;
+        if target.starts_with(&source) {
+            return Err(io::Error::other(
+                "Migration destination overlaps the source",
+            ));
+        }
+        *copied |= created;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_legacy_entry(&entry.path(), &target.join(entry.file_name()), copied)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_linked_directory(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
+fn copy_legacy_file(source: &Path, target: &Path) -> io::Result<bool> {
+    if target.symlink_metadata().is_ok() {
+        return Ok(false);
+    }
+    let mut input = fs::File::open(source)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::other("Missing migration destination parent"))?;
+    fs::create_dir_all(parent)?;
+    if is_linked_directory(&fs::symlink_metadata(parent)?) {
+        return Err(io::Error::other("Migration destination is a link"));
+    }
+    let parent = parent.canonicalize()?;
+    let target = parent.join(
+        target
+            .file_name()
+            .ok_or_else(|| io::Error::other("Missing migration destination name"))?,
+    );
+    let temp = parent.join(temp_filename());
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    drop(output);
+    let result = result.and_then(|()| publish_legacy_file(&temp, &target));
+    let _ = fs::remove_file(temp);
+    match result {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(windows))]
+fn publish_legacy_file(temp: &Path, target: &Path) -> io::Result<()> {
+    fs::hard_link(temp, target)
+}
+
+#[cfg(windows)]
+fn publish_legacy_file(temp: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileW(existing: *const u16, new: *const u16) -> i32;
+    }
+
+    // MoveFileW publishes the complete file atomically without replacing an existing target.
+    let temp: Vec<_> = temp.as_os_str().encode_wide().chain([0]).collect();
+    let target: Vec<_> = target.as_os_str().encode_wide().chain([0]).collect();
+    if unsafe { MoveFileW(temp.as_ptr(), target.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub const SHELF_LIMIT: usize = 32;
@@ -833,6 +1087,7 @@ fn save_store(path: PathBuf, value: &impl Serialize) -> Result<(), String> {
 }
 
 pub fn load_config() -> AppConfig {
+    migrate_legacy_appdata_if_needed();
     let path = config_path();
     let Ok(raw) = fs::read_to_string(&path) else {
         return AppConfig::default();
@@ -857,6 +1112,148 @@ pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_root_prefers_override_then_writable_executable_dir() {
+        let home = std::path::Path::new("custom");
+        let exe = std::path::Path::new("portable/xz-island.exe");
+        let local = std::path::Path::new("local");
+        assert_eq!(
+            resolve_app_root(Some(home), Some(exe), false, Some(local)),
+            home
+        );
+        assert_eq!(
+            resolve_app_root(Some(std::path::Path::new("")), Some(exe), true, Some(local)),
+            PathBuf::from("portable")
+        );
+    }
+
+    #[test]
+    fn app_root_falls_back_for_read_only_and_cargo_test_directories() {
+        let local = std::path::Path::new("local");
+        for (exe, writable) in [
+            ("protected/xz-island.exe", false),
+            ("target/debug/deps/test.exe", true),
+        ] {
+            assert_eq!(
+                resolve_app_root(None, Some(std::path::Path::new(exe)), writable, Some(local)),
+                local.join("XzIsland")
+            );
+        }
+        assert_eq!(
+            resolve_app_root(None, None, false, None),
+            PathBuf::from(".")
+        );
+    }
+
+    #[test]
+    fn data_and_plugin_paths_use_the_app_root() {
+        assert_eq!(app_data_dir(), app_root_dir().join("data"));
+        assert_eq!(config_path(), app_data_dir().join("config.toml"));
+        assert_eq!(shelf_path(), app_data_dir().join("shelf.toml"));
+        assert_eq!(notes_path(), app_data_dir().join("notes.toml"));
+        assert_eq!(lyrics_dir(), app_data_dir().join("lyrics"));
+        assert_eq!(ai_dir(), app_root_dir().join("ai"));
+        let expected_plugins = std::env::var_os("XZISLAND_PLUGINS_DIR")
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| app_root_dir().join("plugins"), PathBuf::from);
+        assert_eq!(plugins_dir(), expected_plugins);
+    }
+
+    #[test]
+    fn migration_copies_nested_files_and_preserves_existing_and_legacy_data() {
+        let roots = migration_test_dir("copy");
+        let legacy = roots.join("legacy");
+        let new = roots.join("new");
+        fs::create_dir_all(legacy.join("lyrics")).unwrap();
+        fs::create_dir_all(legacy.join("plugins/demo/assets")).unwrap();
+        fs::create_dir_all(new.join("data")).unwrap();
+        fs::write(legacy.join("config.toml"), "config").unwrap();
+        fs::write(legacy.join("shelf.toml"), "old shelf").unwrap();
+        fs::write(legacy.join("notes.toml"), "notes").unwrap();
+        fs::write(legacy.join("lyrics/song.lrc"), "lyrics").unwrap();
+        fs::write(legacy.join("plugins/demo/assets/sample"), "asset").unwrap();
+        fs::write(new.join("data/shelf.toml"), "new shelf").unwrap();
+        assert!(migrate_legacy_dir(&legacy, &new));
+        assert_eq!(
+            fs::read_to_string(new.join("data/config.toml")).unwrap(),
+            "config"
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("data/shelf.toml")).unwrap(),
+            "new shelf"
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("data/notes.toml")).unwrap(),
+            "notes"
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("data/lyrics/song.lrc")).unwrap(),
+            "lyrics"
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("plugins/demo/assets/sample")).unwrap(),
+            "asset"
+        );
+        assert_eq!(
+            fs::read_to_string(legacy.join("shelf.toml")).unwrap(),
+            "old shelf"
+        );
+        fs::write(legacy.join("plugins/demo/new-file"), "late").unwrap();
+        assert!(!migrate_legacy_dir(&legacy, &new));
+        assert!(!new.join("plugins/demo/new-file").exists());
+        std::fs::remove_dir_all(roots).unwrap();
+    }
+
+    #[test]
+    fn migration_skips_missing_and_equivalent_roots() {
+        let roots = migration_test_dir("skip");
+        fs::create_dir_all(&roots).unwrap();
+        fs::write(roots.join("config.toml"), "config").unwrap();
+        assert!(!migrate_legacy_dir(&roots, &roots.join(".")));
+        assert!(!migrate_legacy_dir(
+            &roots.join("missing"),
+            &roots.join("new")
+        ));
+        assert!(!roots.join("data").exists());
+        std::fs::remove_dir_all(roots).unwrap();
+    }
+
+    #[test]
+    fn migration_can_retry_when_a_target_directory_is_blocked() {
+        let roots = migration_test_dir("retry");
+        let legacy = roots.join("legacy");
+        let new = roots.join("new");
+        fs::create_dir_all(legacy.join("lyrics")).unwrap();
+        fs::create_dir_all(new.join("data")).unwrap();
+        fs::write(legacy.join("config.toml"), "config").unwrap();
+        fs::write(legacy.join("lyrics/song.lrc"), "lyrics").unwrap();
+        fs::write(new.join("data/lyrics"), "obstruction").unwrap();
+        assert!(!migrate_legacy_dir(&legacy, &new));
+        assert!(!new.join("data/config.toml").exists());
+        fs::remove_file(new.join("data/lyrics")).unwrap();
+        assert!(migrate_legacy_dir(&legacy, &new));
+        assert_eq!(
+            fs::read_to_string(new.join("data/config.toml")).unwrap(),
+            "config"
+        );
+        assert_eq!(
+            fs::read_to_string(new.join("data/lyrics/song.lrc")).unwrap(),
+            "lyrics"
+        );
+        std::fs::remove_dir_all(roots).unwrap();
+    }
+
+    fn migration_test_dir(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "xz-core-migration-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
 
     #[test]
     fn batch_one_toolbox_and_fonts_migrate_and_round_trip() {
