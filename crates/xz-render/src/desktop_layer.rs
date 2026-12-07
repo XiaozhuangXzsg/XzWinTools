@@ -7,18 +7,25 @@
 //! `WM_WINDOWPOSCHANGING` (which breaks Win+D / Show Desktop and multi-monitor
 //! secondary taskbars).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use windows::{
     core::w,
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
-        UI::WindowsAndMessaging::{
-            FindWindowExW, FindWindowW, GetClassNameW, GetWindow, GetWindowLongPtrW,
-            IsWindowVisible, PostMessageW, SetWindowPos, GWL_EXSTYLE, GW_HWNDPREV, HWND_BOTTOM,
-            HWND_NOTOPMOST, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-            SWP_NOZORDER, WINDOWPOS, WM_APP, WS_EX_TOPMOST,
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        System::SystemInformation::GetTickCount64,
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::{
+                FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetWindow,
+                GetWindowLongPtrW, IsIconic, IsWindowVisible, PostMessageW, SetWindowLongPtrW,
+                SetWindowPos, ShowWindow, GA_ROOT, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV,
+                GW_OWNER, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+                SW_SHOWNOACTIVATE, WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY, WM_NCDESTROY,
+                WM_WINDOWPOSCHANGING, WS_EX_TOPMOST,
+            },
         },
     },
 };
@@ -26,8 +33,25 @@ use windows::{
 pub(crate) const WM_SYNC_DESKTOP_LAYER: u32 = WM_APP + 0x51;
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_MOVESIZEEND: u32 = 0x000B;
+const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
+const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const EVENT_OBJECT_HIDE: u32 = 0x8003;
+const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
+const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
+const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
+const OBJID_WINDOW: i32 = 0;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+const WATCH_EVENTS: [(u32, u32); 6] = [
+    (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+    (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+    (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+    (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+    (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+];
 
 type WinEventProc = unsafe extern "system" fn(
     h_win_event_hook: *mut c_void,
@@ -55,63 +79,181 @@ unsafe extern "system" {
 
 thread_local! {
     static SYNCING_ZORDER: Cell<bool> = const { Cell::new(false) };
+    // Out-of-context hooks are delivered on the thread that registered them.
+    static WINDOW_WATCHES: RefCell<Vec<WindowWatch>> = const { RefCell::new(Vec::new()) };
 }
 
-static WATCHED_WIDGET_HWND: AtomicIsize = AtomicIsize::new(0);
+struct WindowWatch {
+    hwnd: HWND,
+    hooks: [*mut c_void; WATCH_EVENTS.len()],
+    last_location_ms: AtomicU64,
+    pending_sync: bool,
+    closing: bool,
+    subclassed: bool,
+    attempted_owner: Option<HWND>,
+}
+
+fn with_window_watch<T>(hwnd: HWND, f: impl FnOnce(&mut WindowWatch) -> T) -> Option<T> {
+    WINDOW_WATCHES.with(|watches| {
+        watches
+            .borrow_mut()
+            .iter_mut()
+            .find(|w| w.hwnd == hwnd)
+            .map(f)
+    })
+}
 
 unsafe extern "system" fn foreground_event_proc(
-    _hook: *mut c_void,
-    _event: u32,
-    _hwnd: HWND,
-    _id_object: i32,
-    _id_child: i32,
+    hook: *mut c_void,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
     _id_event_thread: u32,
     _dwms_event_time: u32,
 ) {
-    let raw = WATCHED_WIDGET_HWND.load(Ordering::Relaxed);
-    if raw != 0 {
-        let _ = PostMessageW(
-            HWND(raw as *mut _),
-            WM_SYNC_DESKTOP_LAYER,
-            WPARAM(0),
-            LPARAM(0),
-        );
+    if event >= EVENT_OBJECT_SHOW
+        && (id_object != OBJID_WINDOW || id_child != 0 || hwnd.0.is_null())
+    {
+        return;
     }
+    WINDOW_WATCHES.with(|watches| {
+        let mut watches = watches.borrow_mut();
+        let Some(watch) = watches.iter_mut().find(|watch| watch.hooks.contains(&hook)) else {
+            return;
+        };
+        if watch.closing || watch.pending_sync {
+            return;
+        }
+        if event == EVENT_OBJECT_LOCATIONCHANGE {
+            let now = GetTickCount64().max(1);
+            let last = watch.last_location_ms.load(Ordering::Relaxed);
+            if (last != 0 && now.saturating_sub(last) < 25)
+                || watch
+                    .last_location_ms
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_err()
+            {
+                return;
+            }
+        }
+        let posted = PostMessageW(watch.hwnd, WM_SYNC_DESKTOP_LAYER, WPARAM(0), LPARAM(0)).is_ok();
+        watch.pending_sync = watch.subclassed && posted;
+    });
 }
 
-/// RAII foreground change hook that notifies the desktop widget immediately when
-/// Windows raises or lowers the desktop host (e.g. Win+D / Show Desktop).
+unsafe extern "system" fn desktop_watch_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_CLOSE | WM_DESTROY | WM_NCDESTROY => {
+            with_window_watch(hwnd, |watch| watch.closing = true);
+            if msg == WM_NCDESTROY {
+                let _ = RemoveWindowSubclass(hwnd, Some(desktop_watch_subclass), id);
+            }
+        }
+        WM_SYNC_DESKTOP_LAYER => {
+            if with_window_watch(hwnd, |watch| {
+                watch.pending_sync = false;
+                watch.closing
+            }) == Some(true)
+            {
+                return LRESULT(0);
+            }
+        }
+        WM_WINDOWPOSCHANGING if lp.0 != 0 && !SYNCING_ZORDER.get() => {
+            let pos = unsafe { &*(lp.0 as *const WINDOWPOS) };
+            if !pos.flags.contains(SWP_NOZORDER) && pos.hwndInsertAfter == HWND_TOPMOST {
+                let attempted =
+                    with_window_watch(hwnd, |watch| watch.attempted_owner.take()).flatten();
+                if attempted.is_some() && GetWindow(hwnd, GW_OWNER).ok() == attempted {
+                    detach_desktop_owner(hwnd);
+                }
+            }
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
+/// WinEvent registrations and visibility tracking for one desktop widget.
 pub(crate) struct ForegroundDesktopWatcher {
-    hook: *mut c_void,
+    hwnd: HWND,
 }
 
 impl ForegroundDesktopWatcher {
     pub(crate) fn start(hwnd: HWND) -> Self {
-        WATCHED_WIDGET_HWND.store(hwnd.0 as isize, Ordering::Release);
-        let hook = unsafe {
+        let hooks = WATCH_EVENTS.map(|(first, last)| unsafe {
             SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
+                first,
+                last,
                 std::ptr::null_mut(),
                 foreground_event_proc,
                 0,
                 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
             )
-        };
-        Self { hook }
+        });
+        let subclassed =
+            unsafe { SetWindowSubclass(hwnd, Some(desktop_watch_subclass), 0, 0) }.as_bool();
+        WINDOW_WATCHES.with(|watches| {
+            watches.borrow_mut().push(WindowWatch {
+                hwnd,
+                hooks,
+                last_location_ms: AtomicU64::new(0),
+                pending_sync: false,
+                closing: false,
+                subclassed,
+                attempted_owner: None,
+            })
+        });
+        Self { hwnd }
     }
 }
 
 impl Drop for ForegroundDesktopWatcher {
     fn drop(&mut self) {
-        WATCHED_WIDGET_HWND.store(0, Ordering::Release);
-        if !self.hook.is_null() {
-            unsafe {
-                let _ = UnhookWinEvent(self.hook);
+        let watch = WINDOW_WATCHES.with(|watches| {
+            let mut watches = watches.borrow_mut();
+            let index = watches.iter().position(|w| w.hwnd == self.hwnd)?;
+            Some(watches.swap_remove(index))
+        });
+        if let Some(watch) = watch {
+            for hook in watch.hooks.into_iter().filter(|hook| !hook.is_null()) {
+                let _ = unsafe { UnhookWinEvent(hook) };
             }
-            self.hook = std::ptr::null_mut();
+            if watch.subclassed {
+                let _ = unsafe { RemoveWindowSubclass(self.hwnd, Some(desktop_watch_subclass), 0) };
+            }
         }
+    }
+}
+
+/// Assign only the persistent shell window as owner of the top-level widget.
+pub(crate) fn attach_desktop_owner(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+        return false;
+    }
+    if let Ok(progman) = unsafe { FindWindowW(w!("Progman"), None) } {
+        if unsafe { GetWindow(hwnd, GW_OWNER) }.ok() != Some(progman) {
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, progman.0 as isize) };
+        }
+        if unsafe { GetWindow(hwnd, GW_OWNER) }.ok() == Some(progman) {
+            return true;
+        }
+    }
+    detach_desktop_owner(hwnd);
+    false
+}
+
+pub(crate) fn detach_desktop_owner(hwnd: HWND) {
+    if !hwnd.0.is_null() && unsafe { GetAncestor(hwnd, GA_ROOT) } == hwnd {
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0) };
     }
 }
 
@@ -259,7 +401,10 @@ pub(crate) fn is_desktop_raised() -> bool {
 /// Keep a non-topmost desktop widget anchored directly above `desktop_host` and below
 /// all normal application windows and primary/secondary taskbars.
 pub(crate) fn sync_desktop_layer(hwnd: HWND) {
-    if hwnd.0.is_null() {
+    if hwnd.0.is_null()
+        || SYNCING_ZORDER.get()
+        || with_window_watch(hwnd, |watch| watch.closing) == Some(true)
+    {
         return;
     }
     struct SyncGuard;
@@ -270,6 +415,19 @@ pub(crate) fn sync_desktop_layer(hwnd: HWND) {
     }
     SYNCING_ZORDER.set(true);
     let _guard = SyncGuard;
+
+    let progman = unsafe { FindWindowW(w!("Progman"), None) }.ok();
+    if with_window_watch(hwnd, |watch| {
+        let changed = watch.subclassed && watch.attempted_owner != progman;
+        watch.attempted_owner = progman;
+        changed
+    }) == Some(true)
+    {
+        attach_desktop_owner(hwnd);
+    }
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() || unsafe { IsIconic(hwnd) }.as_bool() {
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    }
 
     if is_topmost(hwnd) {
         let _ = unsafe {
@@ -286,17 +444,6 @@ pub(crate) fn sync_desktop_layer(hwnd: HWND) {
     }
 
     let Some(host) = find_desktop_host() else {
-        let _ = unsafe {
-            SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-            )
-        };
         return;
     };
 
@@ -342,7 +489,10 @@ pub(crate) fn filter_windowposchanging(lp: LPARAM) {
         return;
     }
     let pos = unsafe { &mut *(lp.0 as *mut WINDOWPOS) };
-    pos.flags |= SWP_NOACTIVATE;
+    let closing = with_window_watch(pos.hwnd, |watch| watch.closing).unwrap_or(false);
+    sanitize_desktop_windowpos(pos, closing);
+    // ShowWindow also issues window-position changes. Keep its owner in place.
+    pos.flags |= SWP_NOOWNERZORDER;
     if SYNCING_ZORDER.get() {
         return;
     }
@@ -354,9 +504,60 @@ pub(crate) fn filter_windowposchanging(lp: LPARAM) {
     }
 }
 
+fn sanitize_desktop_windowpos(pos: &mut WINDOWPOS, closing: bool) {
+    pos.flags |= SWP_NOACTIVATE;
+    if !closing && pos.flags.contains(SWP_HIDEWINDOW) {
+        pos.flags = (pos.flags & !SWP_HIDEWINDOW) | SWP_SHOWWINDOW;
+    }
+    if !pos.flags.contains(SWP_NOMOVE) && (pos.x <= -30000 || pos.y <= -30000) {
+        pos.flags |= SWP_NOMOVE;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passive_hide_is_replaced_with_nonactivating_show() {
+        let mut pos = WINDOWPOS {
+            flags: SWP_HIDEWINDOW | SWP_NOSIZE,
+            ..Default::default()
+        };
+        sanitize_desktop_windowpos(&mut pos, false);
+        assert_eq!(pos.flags, SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOACTIVATE);
+
+        pos.flags = SWP_HIDEWINDOW;
+        sanitize_desktop_windowpos(&mut pos, true);
+        assert_eq!(pos.flags, SWP_HIDEWINDOW | SWP_NOACTIVATE);
+    }
+
+    #[test]
+    fn offscreen_minimize_coordinates_are_rejected_on_either_axis() {
+        for (x, y) in [(-32000, 40), (40, -32000)] {
+            let mut pos = WINDOWPOS {
+                x,
+                y,
+                ..Default::default()
+            };
+            sanitize_desktop_windowpos(&mut pos, false);
+            assert_eq!(pos.flags, SWP_NOMOVE | SWP_NOACTIVATE);
+        }
+    }
+
+    #[test]
+    fn normal_moves_and_show_desktop_raises_remain_available() {
+        let mut pos = WINDOWPOS {
+            hwndInsertAfter: HWND_TOP,
+            x: -1920,
+            y: 60,
+            flags: SWP_SHOWWINDOW,
+            ..Default::default()
+        };
+        sanitize_desktop_windowpos(&mut pos, false);
+        assert_eq!(pos.flags, SWP_SHOWWINDOW | SWP_NOACTIVATE);
+        assert_eq!((pos.x, pos.y, pos.hwndInsertAfter), (-1920, 60, HWND_TOP));
+    }
 
     fn node(id: isize, visible: bool, topmost: bool, desktop_widget: bool) -> ZNode {
         ZNode {

@@ -15,7 +15,11 @@ pub use desktop_widgets::{builtin_window_title, run_builtin_widget, BuiltinWidge
 mod floating_widget;
 pub use floating_widget::{run_floating_widget, WIDGET_TITLE_PREFIX};
 pub mod geometry;
+#[cfg(windows)]
+pub(crate) mod gpu_backdrop;
 pub mod island_edit;
+#[cfg(windows)]
+pub(crate) mod liquid_shader;
 #[cfg(windows)]
 pub(crate) mod liuli;
 #[cfg(windows)]
