@@ -3,6 +3,8 @@ mod panel_icons;
 use crate::{
     backdrop::{BackdropFrame, ScreenRect},
     geometry::{flush_notch, radii, Rect, KAPPA},
+    gpu_backdrop::GpuBackdrop,
+    liquid_shader::{LiquidGlassParams, LiquidGlassPipeline},
 };
 pub(crate) use panel_icons::Icon;
 use panel_icons::PanelIcons;
@@ -15,8 +17,8 @@ use windows::{
             Direct2D::{Common::*, *},
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP},
             Direct3D11::{
-                D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                D3D11_SDK_VERSION,
+                D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11RenderTargetView,
+                ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
             },
             DirectComposition::{
                 DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
@@ -61,10 +63,21 @@ pub(crate) struct GlassStyle {
     pub rim_bottom: D2D1_COLOR_F,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GpuLiquidFeedback {
+    pub luminance: f32,
+    pub live_blend: f32,
+}
+
 pub(crate) struct Graphics {
     pub active_gpu_name: String,
     pub ctx: ID2D1DeviceContext,
     pub factory: ID2D1Factory,
+    d3d_device: ID3D11Device,
+    d3d_ctx: ID3D11DeviceContext,
+    target_rtv: ID3D11RenderTargetView,
+    gpu_backdrop: GpuBackdrop,
+    liquid_pipeline: Option<LiquidGlassPipeline>,
     brush: ID2D1SolidColorBrush,
     icons: PanelIcons,
     shell: Option<ShellPaths>,
@@ -215,11 +228,17 @@ impl Graphics {
             target.SetRoot(&visual)?;
             composition.Commit()?;
 
+            let d3d_ctx = device.GetImmediateContext()?;
+            let backbuffer: ID3D11Texture2D = swap.GetBuffer(0)?;
+            let mut target_rtv: Option<ID3D11RenderTargetView> = None;
+            device.CreateRenderTargetView(&backbuffer, None, Some(&mut target_rtv))?;
+            let target_rtv = target_rtv.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            let liquid_pipeline = LiquidGlassPipeline::new(&device).ok();
             let d2d = D2D1CreateDevice(&dxgi, None)?;
             let ctx = d2d.CreateDeviceContext(
                 D2D1_DEVICE_CONTEXT_OPTIONS_ENABLE_MULTITHREADED_OPTIMIZATIONS,
             )?;
-            let surface: IDXGISurface = swap.GetBuffer(0)?;
+            let surface: IDXGISurface = backbuffer.cast()?;
             let bitmap = ctx.CreateBitmapFromDxgiSurface(
                 &surface,
                 Some(&D2D1_BITMAP_PROPERTIES1 {
@@ -278,6 +297,11 @@ impl Graphics {
                 active_gpu_name,
                 ctx,
                 factory,
+                d3d_device: device,
+                d3d_ctx,
+                target_rtv,
+                gpu_backdrop: GpuBackdrop::new(),
+                liquid_pipeline,
                 brush,
                 icons,
                 shell: None,
@@ -489,6 +513,55 @@ impl Graphics {
             self.ctx.SetTransform(&identity());
             self.ctx.Clear(None);
         }
+    }
+
+    /// Starts Direct2D drawing directly over the premultiplied D3D11 liquid glass pass
+    /// without clearing the swapchain backbuffer.
+    pub fn begin_over_gpu(&self) {
+        unsafe {
+            self.ctx.SetTarget(&self.target_bitmap);
+            self.ctx.BeginDraw();
+            self.ctx.SetTransform(&identity());
+        }
+    }
+
+    /// Renders physical HLSL liquid glass (GPU Gaussian blur, Snell refraction, RGB dispersion,
+    /// and Gitee 45-degree opposing diagonal bevel highlights) directly to the composition
+    /// swapchain. Must be called BEFORE `begin_over_gpu()`. Returns `None` if unavailable.
+    pub(crate) fn render_gpu_liquid_glass(
+        &mut self,
+        widget_phys_rect: [i32; 4],
+        want_live: bool,
+        dt: f32,
+        mut params: LiquidGlassParams,
+    ) -> Option<GpuLiquidFeedback> {
+        let pipeline = self.liquid_pipeline.as_mut()?;
+        let sample = self.gpu_backdrop.acquire(
+            &self.d3d_device,
+            &self.d3d_ctx,
+            widget_phys_rect,
+            want_live,
+            dt,
+        );
+        params.surface_size_px = [self.surface_size.width, self.surface_size.height];
+        params.monitor_rect = sample.monitor_rect;
+        pipeline
+            .render(
+                &self.d3d_device,
+                &self.d3d_ctx,
+                &self.target_rtv,
+                &sample,
+                &params,
+            )
+            .ok()?;
+        Some(GpuLiquidFeedback {
+            luminance: sample.luminance,
+            live_blend: sample.live_blend,
+        })
+    }
+
+    pub(crate) fn release_gpu_backdrop(&mut self) {
+        self.gpu_backdrop.release_live();
     }
 
     /// Switches rendering to a 1:1 crisp offscreen bitmap so whole-surface elastic bounce can be

@@ -4,8 +4,8 @@ use crate::{
     context_menu::{show_liuli_context_menu, MenuItem, MenuOutcome},
     dcomp::Graphics,
     desktop_layer::{
-        filter_windowposchanging, sync_desktop_layer, ForegroundDesktopWatcher,
-        WM_SYNC_DESKTOP_LAYER,
+        attach_desktop_owner, filter_windowposchanging, sync_desktop_layer,
+        ForegroundDesktopWatcher, WM_SYNC_DESKTOP_LAYER,
     },
     geometry::Rect,
     liuli::resolve_liuli_surface,
@@ -112,6 +112,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_WINDOWPOSCHANGING => {
             filter_windowposchanging(lp);
             return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+        WM_SHOWWINDOW if wp.0 == 0 => {
+            // Reject passive hide notifications triggered during Win+D / Show Desktop.
+            return LRESULT(0);
         }
         WM_SYNC_DESKTOP_LAYER => {
             sync_desktop_layer(hwnd);
@@ -450,6 +454,7 @@ impl Widget {
         };
         widget.init_graphics()?;
         widget.render(Instant::now())?;
+        let _ = attach_desktop_owner(widget.window.0);
         unsafe {
             let _ = ShowWindow(widget.window.0, SW_SHOWNOACTIVATE);
             let _ = SetTimer(widget.window.0, DESKTOP_GUARD, 600, None);
@@ -622,17 +627,89 @@ impl Widget {
             gp.liuli_dynamic_color,
             &self.wallpaper_palette,
         );
-        self.backdrop.configure_liuli(
-            self.can_capture.then_some(region),
-            gp.liuli_blur_strength,
-            gp.liuli_saturation,
-            self.animated() || self.drag.is_some(),
-            true,
-        );
         let Some(mut painter) = self.painter.take() else {
             return Ok(());
         };
-        let backdrop_sample = {
+        let want_live_gpu =
+            self.can_capture && !is_pure_black && (self.animated() || self.drag.is_some());
+        let sc = scale(self.dpi);
+        let blur_sigma = ((gp.liuli_blur_strength - 4.0) / 32.0 * 4.8 + 1.8).clamp(1.6, 7.2);
+        let gpu_params = (!is_pure_black).then(|| crate::liquid_shader::LiquidGlassParams {
+            bounds_px: [
+                layout.bounds.left * sc,
+                layout.bounds.top * sc,
+                layout.bounds.right * sc,
+                layout.bounds.bottom * sc,
+            ],
+            widget_screen_pos_px: [self.position.x, self.position.y],
+            dpi_scale: sc,
+            corner_radius_px: layout.radius * sc,
+            ear_radius_px: 0.0,
+            shape_mode: 0,
+            top_offset_px: 0.0,
+            blur_strength: blur_sigma,
+            saturation: gp.liuli_saturation.clamp(1.12, 2.05),
+            ior: 1.48,
+            dispersion: 0.15,
+            bezel_width_dp: 9.5,
+            tint_rgba: [
+                liuli.acrylic_tint.r,
+                liuli.acrylic_tint.g,
+                liuli.acrylic_tint.b,
+                (liuli.acrylic_tint.a * 0.36).clamp(0.05, 0.18),
+            ],
+            rim_top_rgba: [
+                liuli.rim_top.r,
+                liuli.rim_top.g,
+                liuli.rim_top.b,
+                liuli.rim_top.a.max(0.76),
+            ],
+            rim_bottom_rgba: [
+                liuli.rim_bottom.r,
+                liuli.rim_bottom.g,
+                liuli.rim_bottom.b,
+                liuli.rim_bottom.a.max(0.56),
+            ],
+            shadow_alpha: liuli.shadow_alpha.clamp(0.14, 0.34),
+            adaptive_light: 0.56,
+            pointer_px: self
+                .pointer
+                .map(|(px, py)| [px * sc, py * sc])
+                .unwrap_or([0.0, 0.0]),
+            glint_strength: if self.pointer.is_some() { 0.32 } else { 0.0 },
+            live_blend: 1.0,
+            ..crate::liquid_shader::LiquidGlassParams::default()
+        });
+        let gpu_drawn = if let Some(params) = gpu_params {
+            let widget_rect = [
+                self.position.x,
+                self.position.y,
+                self.position.x + self.physical_size.0.max(1),
+                self.position.y + self.physical_size.1.max(1),
+            ];
+            painter
+                .render_gpu_liquid(widget_rect, want_live_gpu, 0.016, params)
+                .is_some()
+        } else {
+            false
+        };
+        let backdrop_sample = if gpu_drawn {
+            self.backdrop.configure_liuli(
+                None,
+                gp.liuli_blur_strength,
+                gp.liuli_saturation,
+                false,
+                true,
+            );
+            None
+        } else {
+            self.backdrop.configure_liuli(
+                self.can_capture.then_some(region),
+                gp.liuli_blur_strength,
+                gp.liuli_saturation,
+                self.animated() || self.drag.is_some(),
+                true,
+            );
             let guard = self.backdrop.frame.lock().unwrap();
             if let Some(sample) = guard.as_ref().filter(|f| f.region() == region) {
                 painter.update_backdrop(sample)?;
@@ -657,7 +734,8 @@ impl Widget {
             colors,
             liuli,
             backdrop_sample,
-            scale(self.dpi),
+            gpu_drawn,
+            sc,
             now,
         );
         self.painter = Some(painter);

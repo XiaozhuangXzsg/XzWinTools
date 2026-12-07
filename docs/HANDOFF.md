@@ -4,7 +4,24 @@
 
 ---
 
-## 当前里程碑状态：v5.0.2 贴顶浏览器刘海穿透与滚轮唤出就绪（待确认推送）
+## 当前里程碑状态：v5.1.0 原生 D3D11 HLSL 物理液态玻璃、GPU 实时流光与交互彻底修复就绪（待确认推送）
+
+- **Codex `gpt-6.2-sol` (`feat/core`, `10b25b8`)**：
+  - 新建 [gpu_backdrop.rs](crates/xz-render/src/gpu_backdrop.rs)：DXGI Desktop Duplication 零拷贝 GPU 桌面采集 + WIC 常驻 GPU 壁纸回退 + 220ms 双路平滑交叉淡入淡出 + 多屏/旋转/高 DPI 物理像素 1:1 UV 对齐 + 平滑背景亮度滤波；
+  - 新建 [liquid_shader.rs](crates/xz-render/src/liquid_shader.rs)：100% MIT 净室 3-Pass D3D11 HLSL `ps_5_0` 物理液态玻璃管线（`d3dcompiler_47` 编译、SDF + `fwidth` 抗锯齿、物理 Snell 折射 + RGB 色散、融合 Gitee 45° 双对角白金内棱高光/4.5dp 内环折射壁/厚度微暗边、严格 Premultiplied Alpha，含真实 `d3dcompiler_47` 与 WARP 渲染测试）；
+  - 升级 [desktop_layer.rs](crates/xz-render/src/desktop_layer.rs)：常驻 `Progman` Owner 绑定（失败优雅回退）+ 6 类 `SetWinEventHook` + `WM_WINDOWPOSCHANGING` 拦截 `SWP_HIDEWINDOW` 与 `-32000` 最小化坐标。
+- **Antigravity Neon (`feat/ui`)**：
+  - 彻底修复浏览器全屏/最大化左键误展微刘海（[window.rs](crates/xz-render/src/window.rs) 配对 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 跨进程真穿透 + 全屏/浏览器左键双守卫）；
+  - 重构灵动岛「插件」页为像素级平滑上下滑动一级列表（所有启用插件）+ 平滑滑入二级详情设置页（[renderer.rs](crates/xz-render/src/renderer.rs)、[window.rs](crates/xz-render/src/window.rs)，100% 拦截消费滚轮、右键优先退回一级列表）；
+  - 将 GPU HLSL 物理液态玻璃与原生显示器刷新率（60–240Hz）实时拖动流光无缝接入 [dcomp.rs](crates/xz-render/src/dcomp.rs)、[desktop_widgets.rs](crates/xz-render/src/desktop_widgets.rs)、[floating_widget/native.rs](crates/xz-render/src/floating_widget/native.rs)、[floating_widget/paint.rs](crates/xz-render/src/floating_widget/paint.rs)、[window.rs](crates/xz-render/src/window.rs)，并为 [tray_popup.rs](crates/xz-render/src/tray_popup.rs) 补齐 `WDA_EXCLUDEFROMCAPTURE`。
+- **实测验证通过**：
+  - `cargo fmt --check`、`cargo clippy --offline --workspace --all-targets -- -D warnings` 0 警告；`cargo test --workspace --offline`：**223 passed, 0 failed, 2 ignored**（`xz-bridges` 61+1、`xz-core` 64、`xz-plugins` 13、`xz-render` 81+1、`xz-settings` 4）；
+  - `.\scripts\build-release.ps1 -Offline`：`dist\XzIsland-Setup-v5.1.0-x64.exe`（`5,846,113 bytes`，SHA-256 `c6588536722f646b2e1f97d724df1f6ba0d41e7e9b8f034e8d179054ab6336a4`）与 `dist\XzIsland-Portable-v5.1.0-x64.zip`（`5,543,477 bytes`，SHA-256 `a89f9fa5c42d862290b210e9c51d372f345df184875f8397385405bdf019a936`）；
+  - 隔离沙箱成品验收：`xz-island 5.1.0` CLI `--version` / `--check-config` 通过，`builtin.file_box` 实机拉起 `FileBoxAlive=True WorkingSetMB=80.8`。
+
+---
+
+## v5.0.2 里程碑归档（已发布 GitHub）
 
 - **贴顶浏览器精准识别与多屏/分屏适配（[environment.rs](crates/xz-bridges/src/environment.rs)）**：新增 `window_overlaps_top_notch` 与 `is_foreground_browser_at_notch(notch_rect)`，覆盖最大化及左右半屏贴顶分屏浏览器（扩充至 20 款主流浏览器），多显示器精准按刘海所在显示器判定不误触发。
 - **待机微刘海全点击穿透 + 按需无锁 `WH_MOUSE_LL` 滚轮唤出（[window.rs](crates/xz-render/src/window.rs)）**：

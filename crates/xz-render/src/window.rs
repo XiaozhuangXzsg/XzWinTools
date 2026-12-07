@@ -2969,7 +2969,6 @@ enum Effect {
 enum WidgetQuickOp {
     SetTheme(xz_core::WidgetTheme),
     SetOpacity(f32),
-    TogglePin,
     ToggleAutoStart,
     ResetSize,
 }
@@ -3013,7 +3012,6 @@ impl Effect {
                 match op {
                     WidgetQuickOp::SetTheme(theme) => cfg.theme = theme,
                     WidgetQuickOp::SetOpacity(opacity) => cfg.opacity = opacity,
-                    WidgetQuickOp::TogglePin => cfg.always_on_top = !cfg.always_on_top,
                     WidgetQuickOp::ToggleAutoStart => cfg.auto_start = !cfg.auto_start,
                     WidgetQuickOp::ResetSize => {
                         cfg.width = None;
@@ -4102,6 +4100,7 @@ pub(crate) fn run(
             backdrop.configure_liuli(None, liuli_blur, liuli_sat, false, true);
             if let Some(g) = graphics.as_mut() {
                 g.release_backdrop();
+                g.release_gpu_backdrop();
             }
             environment::trim_working_set();
             trim_pending = false;
@@ -4294,6 +4293,14 @@ pub(crate) fn run(
                 bounds: shape.bounds,
                 opacity: animator.content_opacity.value,
                 dpi_scale: placement.scale(),
+                window_screen_pos_px: [placement.x, placement.y],
+                blur_strength: liuli_blur,
+                saturation: liuli_sat,
+                frame_dt: dt.clamp(0.001, 0.1),
+                want_live_gpu: can_capture
+                    && !hidden
+                    && !paused
+                    && content_state != NotchState::Dormant,
                 theme,
                 liquid_light,
                 specular_glint,

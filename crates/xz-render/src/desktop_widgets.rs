@@ -46,11 +46,12 @@ use crate::{
     context_menu::{show_liuli_context_menu, MenuItem, MenuOutcome},
     dcomp::{color, Font, Graphics, Icon},
     desktop_layer::{
-        filter_windowposchanging, sync_desktop_layer, ForegroundDesktopWatcher,
-        WM_SYNC_DESKTOP_LAYER,
+        attach_desktop_owner, detach_desktop_owner, filter_windowposchanging, sync_desktop_layer,
+        ForegroundDesktopWatcher, WM_SYNC_DESKTOP_LAYER,
     },
     floating_widget::WIDGET_TITLE_PREFIX,
     geometry::Rect,
+    liquid_shader::LiquidGlassParams,
     liuli::resolve_liuli_surface,
     window::{ThreadContext, Timer},
 };
@@ -193,6 +194,10 @@ unsafe extern "system" fn dw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_WINDOWPOSCHANGING if DW_LOCK_DESKTOP.get() => {
             filter_windowposchanging(lp);
             return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
+        }
+        WM_SHOWWINDOW if wp.0 == 0 && DW_LOCK_DESKTOP.get() => {
+            // Reject passive hide notifications triggered during Win+D / Show Desktop.
+            return LRESULT(0);
         }
         WM_SYNC_DESKTOP_LAYER => {
             if DW_LOCK_DESKTOP.get() {
@@ -394,10 +399,38 @@ struct DesktopWidgetState {
     dock_edge: Option<DockEdge>,
     leave_since: Option<Instant>,
     last_step: Instant,
+    last_gpu_draw: Instant,
+    gpu_crossfading: bool,
+    adaptive_luma_light: bool,
 }
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+
+fn monitor_refresh_hz(pt: POINT) -> u32 {
+    unsafe {
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool() {
+            let mut mode = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if EnumDisplaySettingsW(
+                PCWSTR(info.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode,
+            )
+            .as_bool()
+                && mode.dmDisplayFrequency > 1
+            {
+                return mode.dmDisplayFrequency.clamp(60, 240);
+            }
+        }
+        xz_bridges::environment::primary_monitor_refresh_hz().clamp(60, 240)
+    }
 }
 
 fn work_area_for(pt: POINT) -> (RECT, u32) {
@@ -650,6 +683,7 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         1.0
     };
     let initial_dock = detect_dock_edge(pos, phys, work);
+    let initial_light = config.theme == WidgetTheme::LiquidGlassLight;
     let mut state = DesktopWidgetState {
         kind,
         hwnd,
@@ -692,10 +726,16 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         dock_edge: initial_dock,
         leave_since: None,
         last_step: Instant::now(),
+        last_gpu_draw: Instant::now(),
+        gpu_crossfading: false,
+        adaptive_luma_light: initial_light,
     };
     state.enqueue_missing_icons();
 
     state.draw()?;
+    if lock_desktop {
+        let _ = attach_desktop_owner(hwnd);
+    }
     let _desktop_watcher = ForegroundDesktopWatcher::start(hwnd);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -774,18 +814,27 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         if latest_seq != 0 && latest_seq != state.last_backdrop_seq {
             dirty = true;
         }
+        let is_dragging = state.drag.as_ref().is_some_and(|d| d.moved);
+        if is_dragging || state.gpu_crossfading {
+            dirty = true;
+        }
         if dirty {
             state.draw()?;
             dirty = false;
         }
-        let wait_ms = if state.animated() || !state.icon_inflight.is_empty() {
-            8
+        let high_rate = state.animated()
+            || is_dragging
+            || state.gpu_crossfading
+            || !state.icon_inflight.is_empty();
+        let wait = if high_rate {
+            let hz = u64::from(monitor_refresh_hz(state.pos).clamp(60, 240));
+            Duration::from_nanos(1_000_000_000 / hz)
         } else if state.leave_since.is_some() {
-            60
+            Duration::from_millis(60)
         } else {
-            240
+            Duration::from_millis(240)
         };
-        timer.wait(Duration::from_millis(wait_ms), false)?;
+        timer.wait(wait, high_rate)?;
     }
 }
 
@@ -1575,6 +1624,7 @@ impl DesktopWidgetState {
                     let lock_desktop = !self.config.always_on_top;
                     DW_LOCK_DESKTOP.set(lock_desktop);
                     if self.config.always_on_top {
+                        detach_desktop_owner(self.hwnd);
                         unsafe {
                             let _ = SetWindowPos(
                                 self.hwnd,
@@ -1587,6 +1637,7 @@ impl DesktopWidgetState {
                             );
                         }
                     } else {
+                        let _ = attach_desktop_owner(self.hwnd);
                         sync_desktop_layer(self.hwnd);
                     }
                     self.persist();
@@ -1728,47 +1779,6 @@ impl DesktopWidgetState {
             height: phys.1,
         };
         let is_dragging = self.drag.as_ref().is_some_and(|d| d.moved);
-        // Pause backdrop recapture churn while mid-drag; dcomp reuses the cached blurred glass
-        // surface smoothly so moving desktop widgets never flickers between glass and opaque fill.
-        if !is_dragging {
-            self.backdrop.configure_liuli(
-                self.can_capture.then_some(region),
-                gp.liuli_blur_strength,
-                gp.liuli_saturation,
-                self.animated(),
-                true,
-            );
-        }
-        let backdrop_sample = {
-            let guard = self.backdrop.frame.lock().unwrap();
-            if let Some(sample) = guard.as_ref().filter(|f| f.region() == region) {
-                self.graphics.update_backdrop(sample)?;
-                self.last_backdrop_seq = sample.seq;
-                Some((
-                    sample.seq,
-                    ScreenRect {
-                        x: 0,
-                        y: 0,
-                        width: region.width,
-                        height: region.height,
-                    },
-                ))
-            } else {
-                None
-            }
-        };
-
-        // Pre-update album art outside borrow
-        if self.kind == BuiltinWidgetKind::MiniMedia {
-            if let Some(rt) = &self.runtime {
-                if let Ok(s) = rt.lock() {
-                    if self.graphics.artwork_changed(&s.media.thumbnail_bytes) {
-                        self.graphics.update_artwork(&s.media.thumbnail_bytes);
-                    }
-                }
-            }
-        }
-
         let hover_t = self.hover_spring.value.clamp(0.0, 1.0);
         let fold_t = if self.kind == BuiltinWidgetKind::DesktopLyrics {
             1.0
@@ -1785,21 +1795,144 @@ impl DesktopWidgetState {
             ..liuli.glow_color
         };
 
-        self.graphics.begin();
+        // Pre-update album art outside borrow
+        if self.kind == BuiltinWidgetKind::MiniMedia {
+            if let Some(rt) = &self.runtime {
+                if let Ok(s) = rt.lock() {
+                    if self.graphics.artwork_changed(&s.media.thumbnail_bytes) {
+                        self.graphics.update_artwork(&s.media.thumbnail_bytes);
+                    }
+                }
+            }
+        }
+
+        let now_draw = Instant::now();
+        let gpu_dt = now_draw
+            .saturating_duration_since(self.last_gpu_draw)
+            .as_secs_f32()
+            .clamp(0.001, 0.1);
+        self.last_gpu_draw = now_draw;
+
+        // Real-time GPU HLSL physical liquid glass (DXGI Desktop Duplication + resident GPU
+        // wallpaper fallback): updates light/refraction at native display Hz WHILE dragging,
+        // and gracefully releases live DXGI capture when idle for near-0% GPU usage.
+        let want_live = self.can_capture && (is_dragging || self.animated() || hover_t > 0.05);
+        let gpu_drawn = if !is_pure_black {
+            let blur_sigma = ((gp.liuli_blur_strength - 4.0) / 32.0 * 4.8 + 1.8).clamp(1.6, 7.2);
+            let tint_a = (liuli.acrylic_tint.a * 0.36).clamp(0.05, 0.18);
+            let ptr_px = self
+                .pointer
+                .map(|(px, py)| [px * sc, py * sc])
+                .unwrap_or([0.0, 0.0]);
+            let params = LiquidGlassParams {
+                bounds_px: [0.0, 0.0, w * sc, h * sc],
+                widget_screen_pos_px: [win_pos.x, win_pos.y],
+                dpi_scale: sc,
+                corner_radius_px: radius * sc,
+                ear_radius_px: 0.0,
+                shape_mode: 0,
+                top_offset_px: 0.0,
+                blur_strength: blur_sigma,
+                saturation: gp.liuli_saturation.clamp(1.12, 2.05),
+                ior: 1.48,
+                dispersion: 0.15,
+                bezel_width_dp: 9.5,
+                tint_rgba: [
+                    liuli.acrylic_tint.r,
+                    liuli.acrylic_tint.g,
+                    liuli.acrylic_tint.b,
+                    tint_a,
+                ],
+                rim_top_rgba: [rim_top.r, rim_top.g, rim_top.b, rim_top.a.max(0.76)],
+                rim_bottom_rgba: [
+                    liuli.rim_bottom.r,
+                    liuli.rim_bottom.g,
+                    liuli.rim_bottom.b,
+                    liuli.rim_bottom.a.max(0.56),
+                ],
+                shadow_alpha: liuli.shadow_alpha.clamp(0.14, 0.34),
+                adaptive_light: 0.56,
+                pointer_px: ptr_px,
+                glint_strength: if self.pointer.is_some() { 0.32 } else { 0.0 },
+                live_blend: 1.0,
+                ..LiquidGlassParams::default()
+            };
+            let widget_rect = [win_pos.x, win_pos.y, win_pos.x + phys.0, win_pos.y + phys.1];
+            if let Some(fb) =
+                self.graphics
+                    .render_gpu_liquid_glass(widget_rect, want_live, gpu_dt, params)
+            {
+                self.gpu_crossfading = fb.live_blend > 0.01 && fb.live_blend < 0.99;
+                // Hysteresis over smoothed GPU luminance prevents text flicker across edges.
+                if fb.luminance > 0.58 {
+                    self.adaptive_luma_light = true;
+                } else if fb.luminance < 0.42 {
+                    self.adaptive_luma_light = false;
+                }
+                true
+            } else {
+                self.gpu_crossfading = false;
+                false
+            }
+        } else {
+            self.gpu_crossfading = false;
+            false
+        };
+
+        // Keep CPU fallback worker asleep whenever GPU HLSL liquid glass is active.
+        if gpu_drawn {
+            self.backdrop.configure_liuli(
+                None,
+                gp.liuli_blur_strength,
+                gp.liuli_saturation,
+                false,
+                true,
+            );
+            self.graphics.begin_over_gpu();
+        } else {
+            if !is_dragging {
+                self.backdrop.configure_liuli(
+                    self.can_capture.then_some(region),
+                    gp.liuli_blur_strength,
+                    gp.liuli_saturation,
+                    self.animated(),
+                    true,
+                );
+            }
+            let backdrop_sample = {
+                let guard = self.backdrop.frame.lock().unwrap();
+                if let Some(sample) = guard.as_ref().filter(|f| f.region() == region) {
+                    self.graphics.update_backdrop(sample)?;
+                    self.last_backdrop_seq = sample.seq;
+                    Some((
+                        sample.seq,
+                        ScreenRect {
+                            x: 0,
+                            y: 0,
+                            width: region.width,
+                            height: region.height,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            };
+            self.graphics.begin();
+            let bounds = Rect::xywh(0.0, 0.0, w, h);
+            self.graphics.draw_liuli_rounded_card(
+                bounds,
+                radius,
+                backdrop_sample,
+                sc,
+                liuli.acrylic_tint,
+                rim_top,
+                liuli.rim_bottom,
+                glow_color,
+                liuli.shadow_alpha,
+            );
+        }
         let use_content_layer =
             (press_scale - 1.0).abs() > 0.0015 && self.graphics.begin_content_layer()?;
-        let bounds = Rect::xywh(0.0, 0.0, w, h);
-        self.graphics.draw_liuli_rounded_card(
-            bounds,
-            radius,
-            backdrop_sample,
-            sc,
-            liuli.acrylic_tint,
-            rim_top,
-            liuli.rim_bottom,
-            glow_color,
-            liuli.shadow_alpha,
-        );
 
         let dock_t = self.dock_spring.value.clamp(0.0, 1.0);
         if dock_t > 0.72 {

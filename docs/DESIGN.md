@@ -308,3 +308,13 @@
 - **右侧固定图标智能显隐与零误触右键菜单（v5.0.1）**：
   - 右侧固定图标仅在 `Notch && !peek_pinned` 显示，已固定与胶囊模式彻底隐藏且不占热区；
   - `LiuliContextMenu` 支持点击任意外部/桌面瞬间关闭、首次左键悬浮窗按钮不触发误交互、右键另一部位自动关旧开新。
+
+---
+
+## 20. v5.1.0 原生 D3D11 HLSL 物理液态玻璃、GPU 实时流光拖动与插件列表重构
+
+- **纯 Rust 原生 D3D11 + HLSL 物理液态玻璃引擎（[gpu_backdrop.rs](crates/xz-render/src/gpu_backdrop.rs)、[liquid_shader.rs](crates/xz-render/src/liquid_shader.rs)、[dcomp.rs](crates/xz-render/src/dcomp.rs)）**：
+  - 采用与现有 DirectComposition 共享同一 `ID3D11Device` 的 3-Pass HLSL `ps_5_0` 管线（`d3dcompiler_47` 编译，零新外部依赖）：Pass 1–2 GPU 可分离高斯模糊与饱和度增强；Pass 3 基于圆角/贴顶凹弧 SDF + `fwidth` 抗锯齿实现物理 Snell 折射 (`refract`)、边缘 RGB 色散，融合 Gitee「纯CSS液态玻璃」45° 双对角白金内棱高光、4.5dp 缩进内环折射壁、内凹微暗厚度边与柔和悬浮底影，严格输出 Premultiplied Alpha；
+  - 双路 GPU 背景引擎（DXGI Desktop Duplication 零拷贝桌面纹理 + WIC 常驻壁纸纹理 220ms 平滑交叉淡入淡出）按物理显示器坐标与真实刷新率（60–240Hz）实时驱动拖动光变，静止自动降频近 0% GPU；全仓窗口统一启用 `WDA_EXCLUDEFROMCAPTURE` 防套娃。
+- **灵动岛「插件」页上下平滑滚动列表 + 二级详情设置页（[renderer.rs](crates/xz-render/src/renderer.rs)、[window.rs](crates/xz-render/src/window.rs)）**：像素级弹簧阻尼滚动、内框裁剪不切外框高光与阴影、100% 拦截消费滚轮、点击滑入二级设置页、右键优先退回一级列表。
+- **跨进程点击穿透与 Win+D 桌面层加固（[window.rs](crates/xz-render/src/window.rs)、[desktop_layer.rs](crates/xz-render/src/desktop_layer.rs)）**：主岛穿透配对 `WS_EX_LAYERED | WS_EX_TRANSPARENT` + 全屏/浏览器左键防御守卫；桌面悬浮窗挂靠常驻 `Progman` Owner + 6 类 `SetWinEventHook` + 拦截 `SWP_HIDEWINDOW`/`WM_SHOWWINDOW`/`-32000` 最小化。

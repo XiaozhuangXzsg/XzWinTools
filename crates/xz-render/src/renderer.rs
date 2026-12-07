@@ -316,6 +316,11 @@ pub(crate) struct Frame {
     pub bounds: Rect,
     pub opacity: f32,
     pub dpi_scale: f32,
+    pub window_screen_pos_px: [i32; 2],
+    pub blur_strength: f32,
+    pub saturation: f32,
+    pub frame_dt: f32,
+    pub want_live_gpu: bool,
     pub theme: ThemeMode,
     pub liquid_light: bool,
     pub specular_glint: bool,
@@ -508,14 +513,86 @@ pub(crate) fn draw(
     let rect = frame.bounds;
     let (path, rim) = graphics.shell_paths(rect, geom, frame.tilt)?;
     let mask: ID2D1Geometry = path.cast()?;
-    graphics.glass_layered(
-        (&path, &rim),
-        &p.glass,
-        rect,
-        frame.pointer.filter(|_| frame.specular_glint),
-        frame.dpi_scale,
-        frame.backdrop,
-    )?;
+    let gpu_drawn = if frame.theme == ThemeMode::LiquidGlass && frame.state != NotchState::Dormant {
+        let sc = frame.dpi_scale.max(0.5);
+        let flush = crate::geometry::flush_notch(rect, geom);
+        let blur_sigma = ((frame.blur_strength - 4.0) / 32.0 * 4.8 + 1.8).clamp(1.6, 7.2);
+        let ptr_px = frame
+            .pointer
+            .filter(|_| frame.specular_glint)
+            .map(|(px, py)| [px * sc, py * sc])
+            .unwrap_or([0.0, 0.0]);
+        let params = crate::liquid_shader::LiquidGlassParams {
+            bounds_px: [
+                rect.left * sc,
+                rect.top * sc,
+                rect.right * sc,
+                rect.bottom * sc,
+            ],
+            widget_screen_pos_px: frame.window_screen_pos_px,
+            dpi_scale: sc,
+            corner_radius_px: geom.bottom_radius * sc,
+            ear_radius_px: if flush { geom.ear_radius * sc } else { 0.0 },
+            shape_mode: u32::from(flush),
+            top_offset_px: 0.0,
+            blur_strength: blur_sigma,
+            saturation: frame.saturation.clamp(1.12, 2.05),
+            ior: 1.48,
+            dispersion: 0.14,
+            bezel_width_dp: 9.0,
+            tint_rgba: [
+                p.glass.tint.r,
+                p.glass.tint.g,
+                p.glass.tint.b,
+                (p.glass.tint.a * 0.42).clamp(0.06, 0.22),
+            ],
+            rim_top_rgba: [
+                p.glass.rim_top.r,
+                p.glass.rim_top.g,
+                p.glass.rim_top.b,
+                p.glass.rim_top.a.max(0.76),
+            ],
+            rim_bottom_rgba: [
+                p.glass.rim_bottom.r,
+                p.glass.rim_bottom.g,
+                p.glass.rim_bottom.b,
+                p.glass.rim_bottom.a.max(0.56),
+            ],
+            shadow_alpha: if p.light { 0.16 } else { 0.28 },
+            adaptive_light: 0.54,
+            pointer_px: ptr_px,
+            glint_strength: if frame.pointer.is_some() && frame.specular_glint {
+                0.35
+            } else {
+                0.0
+            },
+            live_blend: 1.0,
+            ..crate::liquid_shader::LiquidGlassParams::default()
+        };
+        let widget_rect = [
+            frame.window_screen_pos_px[0] + (rect.left * sc).floor() as i32,
+            frame.window_screen_pos_px[1] + (rect.top * sc).floor() as i32,
+            frame.window_screen_pos_px[0] + (rect.right * sc).ceil() as i32,
+            frame.window_screen_pos_px[1] + (rect.bottom * sc).ceil() as i32,
+        ];
+        graphics
+            .render_gpu_liquid_glass(widget_rect, frame.want_live_gpu, frame.frame_dt, params)
+            .is_some()
+    } else {
+        false
+    };
+    if gpu_drawn {
+        graphics.begin_over_gpu();
+    } else {
+        graphics.glass_layered(
+            (&path, &rim),
+            &p.glass,
+            rect,
+            frame.pointer.filter(|_| frame.specular_glint),
+            frame.dpi_scale,
+            frame.backdrop,
+        )?;
+    }
     let mut hits = Vec::new();
     if frame.state == NotchState::Dormant {
         if s.media.is_playing || frame.unread > 0 {

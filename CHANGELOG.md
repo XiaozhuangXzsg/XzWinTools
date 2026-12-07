@@ -2,6 +2,22 @@
 
 本文档遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范，供用户查阅与 GitHub Actions 自动生成 Release 说明使用。
 
+## [5.1.0] - 2026-12-07
+
+### 渲染架构升级与重磅新增 (Architecture & Added)
+- **纯 Rust 原生 D3D11 + HLSL 物理液态玻璃着色器与双路 GPU 实时流光（零新增依赖，安装包仅 ~5.6 MB）**：
+  - 经对比 Skia D3D12（+10–15 MB 膨胀且破坏离线编译），采用 **100% MIT 净室纯 Rust 原生 D3D11 + HLSL `ps_5_0`（系统内置 `d3dcompiler_47.dll` 编译）+ Direct2D/DirectComposition** 架构；
+  - 新增 `gpu_backdrop.rs` 双路 GPU 背景引擎：优先使用 `IDXGIOutput1::DuplicateOutput` 零拷贝 D3D11 桌面纹理，辅以 WIC GPU 常驻壁纸纹理回退与 220ms 平滑交叉淡入淡出，彻底解决桌面悬浮窗拖动时窗后光线定格不动的问题；按当前显示器真实物理坐标与刷新率（60–240Hz）实时流动折射，静止自动降频释放捕获近 0% GPU；
+  - 新增 `liquid_shader.rs` 3-Pass 物理液态玻璃管线：Pass 1–2 为 GPU 半分辨率可分离高斯模糊 + 饱和度增强，Pass 3 基于圆角/凹弧 SDF + `fwidth` 抗锯齿实现**真实 Snell 折射定律 + 边缘 RGB 色散 + 融合 Gitee「纯CSS液态玻璃」5 层立体光学（高通透低雾底、45° 双对角白金锐利/柔和内棱高光、缩进 4.5dp 内环折射壁、内凹微暗厚度边与柔和底影）**，全通道严格遵循 DirectComposition Premultiplied Alpha 规范并内置平滑迟滞自适应护字对比度；
+  - 全仓所有窗口（主岛、内置桌面悬浮窗、插件悬浮窗、自研右键菜单、托盘弹窗）100% 启用 `WDA_EXCLUDEFROMCAPTURE`，彻底杜绝 DXGI 自采样套娃鬼影。
+- **灵动岛「插件」页重构为像素级平滑上下滑动列表 + 二级详情设置页**：
+  - 废弃旧版分页模式，一级列表以紧凑液态玻璃卡片展示所有已启用插件（灵动岛模块 + 双栖 + 桌面悬浮窗插件），支持像素级弹簧阻尼滚轮与拖拽上下滑动；
+  - 点击任意插件行平滑滑入二级详情设置页（顶部固定 `← 返回` 与快捷弹出悬浮窗，下方上下滑动呈现完整实时节点与拓展插件材质主题、不透明度、自启、重置尺寸设置），右键优先退回一级列表；滚轮在灵动岛内 100% 拦截消费不穿透底层软件。
+
+### 核心修复 (Fixed)
+- **彻底修复浏览器全屏/最大化时左键依旧误展开微刘海**：主岛 `Host::passthrough` 配对启用 `WS_EX_LAYERED | WS_EX_TRANSPARENT` 实现真正的 Win32 跨进程点击穿透，并在事件循环中对浏览器穿透态与全屏态施加双重防御守卫。
+- **彻底加固「显示桌面 (Win+D)」防桌面悬浮窗隐藏与多屏任务栏保护**：`desktop_layer.rs` 新增稳定常驻 `Progman` Owner 挂靠（失败优雅回退，不调用 `SetParent`）、6 类 `SetWinEventHook` 实时监听与 `WM_WINDOWPOSCHANGING`/`WM_SHOWWINDOW` 被动隐藏和 `-32000` 最小化坐标拦截，同步保护多屏主/副任务栏。
+
 ## [5.0.2] - 2026-12-06
 
 ### 交互体验优化 (Improved)

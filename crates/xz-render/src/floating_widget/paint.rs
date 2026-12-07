@@ -116,10 +116,10 @@ impl ThemeColors {
 }
 
 pub(super) struct Layout {
-    bounds: Rect,
+    pub(super) bounds: Rect,
     width: f32,
     height: f32,
-    radius: f32,
+    pub(super) radius: f32,
     open: f32,
 }
 
@@ -199,6 +199,17 @@ impl Painter {
         self.graphics.update_backdrop(frame)
     }
 
+    pub(super) fn render_gpu_liquid(
+        &mut self,
+        widget_phys_rect: [i32; 4],
+        want_live: bool,
+        dt: f32,
+        params: crate::liquid_shader::LiquidGlassParams,
+    ) -> Option<crate::dcomp::GpuLiquidFeedback> {
+        self.graphics
+            .render_gpu_liquid_glass(widget_phys_rect, want_live, dt, params)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw(
         &mut self,
@@ -207,6 +218,7 @@ impl Painter {
         theme: ThemeColors,
         liuli: crate::liuli::LiuliSurface,
         backdrop: Option<(u64, crate::backdrop::ScreenRect)>,
+        gpu_drawn: bool,
         dpi_scale: f32,
         now: Instant,
     ) -> Result<()> {
@@ -219,18 +231,22 @@ impl Painter {
         let shell = rounded(bounds, layout.radius);
         let mask: ID2D1Geometry =
             unsafe { g.factory.CreateRoundedRectangleGeometry(&shell) }?.cast()?;
-        g.begin();
-        g.draw_liuli_rounded_card(
-            bounds,
-            layout.radius,
-            backdrop,
-            dpi_scale,
-            liuli.acrylic_tint,
-            liuli.rim_top,
-            liuli.rim_bottom,
-            liuli.glow_color,
-            liuli.shadow_alpha,
-        );
+        if gpu_drawn {
+            g.begin_over_gpu();
+        } else {
+            g.begin();
+            g.draw_liuli_rounded_card(
+                bounds,
+                layout.radius,
+                backdrop,
+                dpi_scale,
+                liuli.acrylic_tint,
+                liuli.rim_top,
+                liuli.rim_bottom,
+                liuli.glow_color,
+                liuli.shadow_alpha,
+            );
+        }
 
         g.mask(&mask, 1.);
         if let Some(cleaner) = &widget.cleaner {

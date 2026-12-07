@@ -1,7 +1,7 @@
 # XzIsland Native（`XzWinTools`）— T3 Code 接手交接单 (`HANDOFF.md`)
 
 > **适用对象**：T3 Code / Codex 接任工程师 & Agent  
-> **当前代码基线**：**`v5.0.2` 贴顶浏览器刘海穿透与滚轮唤出就绪**（本地 `feat/ui` / `main` / `feat/core` 同步就绪；待用户确认后推送 `origin/main` 与 `v5.0.2` Release）  
+> **当前代码基线**：**`v5.1.0` 原生 D3D11 HLSL 物理液态玻璃、GPU 实时流光与交互重构就绪**（本地 `feat/ui` / `main` / `feat/core` 同步就绪；待用户确认后推送 `origin/main` 与 `v5.1.0` Release）  
 > **协同与设计前置文档**：[AGENTS.md](AGENTS.md) · [docs/SPEC.md](docs/SPEC.md) · [docs/DESIGN.md](docs/DESIGN.md) · [docs/AI_ONBOARDING.md](docs/AI_ONBOARDING.md) · [docs/HANDOFF.md](docs/HANDOFF.md)（历史迭代流水）
 
 ---
@@ -18,8 +18,12 @@
 2. 并在 **v5.0.1** 完成全软件人性化交互精修：刘海已固定/胶囊模式彻底隐藏右侧固定图标；自研 `LiuliContextMenu` 引入 `SetCapture` + 全局鼠标按键边沿检测 + `MenuOutcome::ReopenAt`，实现点击任意外部/桌面瞬间关闭、首次左键悬浮窗按钮仅关闭不误触、右键新部位自动关旧开新；禁用桌面悬浮窗 `Esc` 误关、`Event::Up` 严格按下配对防误触、文件盒右键自动高亮 + 悬停完整提示 + `Backspace`/侧键返回上级，以及托盘弹窗与灵动岛大面板外部左右键点击干脆收起；
 3. 并在 **v5.0.2** 完成贴顶浏览器刘海模式交互升级：在「贴顶刘海 + 未固定待机微刘海态 + 前台为最大化/左右半屏贴顶浏览器（20 款主流浏览器）」时，待机微刘海强制 `WS_EX_TRANSPARENT` 点击穿透并禁用悬停误唤出与顶边磁吸晃动；穿透态下按需挂载无锁 `WH_MOUSE_LL` 低级滚轮钩子，在刘海热区向下滚轮自动拦截消费（不滚网页）并逐级唤出 `Dormant → HoverPeek → ExpandedPanel`，向上滚逐级收回后自动恢复穿透（固定窄条与胶囊模式保持原有点击交互）；
 4. 同时修复「显示桌面 (Win+D)」后桌面悬浮窗与副屏任务栏消失：新增 `desktop_layer.rs` 安全桌面层锚定（只读识别 `Progman`/`WorkerW(SHELLDLL_DefView)` + `EVENT_SYSTEM_FOREGROUND` 实时跟随），彻底移除 `WM_WINDOWPOSCHANGING` 强塞 `HWND_BOTTOM` 与 `SetForegroundWindow` 抢焦点；
-5. 离线全量门禁（**211 passed, 0 failed, 2 ignored**）、离线发版打包（`XzIsland-Setup-v5.0.2-x64.exe` / `XzIsland-Portable-v5.0.2-x64.zip`）与成品 CLI 冒烟已通过；待用户确认后推送 `main` 与 `v5.0.2` Tag / Release；
-6. 后续继续推进 `TomlCard` 定时 HTTPS 轮询、`McpBridge` 外部代理执行与 `Wasm` 沙箱接入。
+5. 并在 **v5.1.0** 由 **Neon (`feat/ui`) + Codex `gpt-6.2-sol` (`feat/core`)** 双工完成原生 D3D11 + HLSL `ps_5_0` 物理液态玻璃与全栈交互重构：
+   - **原生 D3D11 HLSL 物理液态玻璃 + DXGI/壁纸双路 GPU 实时流光**：无需引入臃肿 Skia（安装包保持 `5.57 MB`），零新增外部依赖，实现基于 SDF + `fwidth` 抗锯齿的物理 Snell 折射、边缘 RGB 色散与 Gitee 5 层 45° 双对角白金高光，严格 Premultiplied Alpha，按显示器原生刷新率（60–240Hz）在拖动桌面悬浮窗时实时折射流光，静止近 0% GPU；
+   - **灵动岛插件页像素级平滑上下滚动列表 + 二级详情设置页**：100% 消费滚轮不穿透底层软件，支持拖动/滚轮平滑滑动与右键退回一级列表；
+   - **彻底修复浏览器全屏/最大化左键穿透（`WS_EX_LAYERED | WS_EX_TRANSPARENT` + 双守卫）与 Win+D 显示桌面悬浮窗隐藏（`Progman` Owner + 6-Hook + 拦截被动隐藏/最小化）**；
+6. 离线全量门禁（**223 passed, 0 failed, 2 ignored**）、离线发版打包（`XzIsland-Setup-v5.1.0-x64.exe` / `XzIsland-Portable-v5.1.0-x64.zip`）与成品隔离沙箱 GPU 悬浮窗冒烟已通过；待用户确认后推送 `main` 与 `v5.1.0` Tag / Release；
+7. 后续继续推进 `TomlCard` 定时 HTTPS 轮询、`McpBridge` 外部代理执行与 `Wasm` 沙箱接入。
 
 ### 1.2 尚未完成的具体清单（按优先级 P0–P3）
 
