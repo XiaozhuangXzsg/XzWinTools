@@ -95,11 +95,11 @@ pub(crate) enum Action {
     OpenVerifyUrl(String),
     LyricOffsetStep(i32),
     ToggleDesktopLyrics,
-    PluginToggleSettings(usize),
+    PluginOpenDetail(String),
+    PluginBackToList,
     PluginLaunchWidget(String),
     PluginSetTheme(String, WidgetTheme),
     PluginSetOpacity(String, f32),
-    PluginTogglePin(String),
     PluginToggleAutoStart(String),
     PluginResetSize(String),
     EditDone,
@@ -137,7 +137,8 @@ impl Action {
             Self::OpenVerifyUrl(_) => Some("安全打开验证链接"),
             Self::LyricOffsetStep(_) => Some("微调歌词时间偏移"),
             Self::ToggleDesktopLyrics => Some("独立桌面悬浮歌词条"),
-            Self::PluginToggleSettings(_) => Some("插件常用设置"),
+            Self::PluginOpenDetail(_) => Some("查看插件详情与设置"),
+            Self::PluginBackToList => Some("返回插件列表"),
             Self::PluginLaunchWidget(_) => Some("打开独立悬浮窗"),
             Self::PomodoroStartPause => Some("开始 / 暂停"),
             Self::PomodoroReset => Some("重置计时"),
@@ -343,6 +344,9 @@ pub(crate) struct Frame {
     pub seek_preview: Option<f32>,
     pub audio_scroll: f32,
     pub clipboard_scroll: f32,
+    pub plugin_list_scroll: f32,
+    pub plugin_detail_scroll: f32,
+    pub plugin_detail_slide: f32,
     pub audio_drag_index: Option<usize>,
     pub lyric_index: Option<usize>,
     pub lyric_scroll: f32,
@@ -352,7 +356,6 @@ pub(crate) struct Frame {
     pub click_bounce_rect: Option<Rect>,
     pub click_bounce_scale: f32,
     pub handle_hover: bool,
-    pub plugin_settings_card: Option<usize>,
     pub edit: EditFrame,
 }
 
@@ -499,6 +502,7 @@ pub(crate) fn draw(
     geom: &NotchGeometry,
     frame: Frame,
     notification_filter: Option<&str>,
+    plugin_detail_id: Option<&str>,
 ) -> Result<Vec<Hit>> {
     let p = Palette::new(s, frame.theme, frame.liquid_light);
     let rect = frame.bounds;
@@ -617,6 +621,7 @@ pub(crate) fn draw(
             },
             scale,
             notification_filter,
+            plugin_detail_id,
         };
         if frame.state == NotchState::HoverPeek {
             canvas.peek(s, plugins);
@@ -651,18 +656,43 @@ pub(crate) fn draw(
 const AUDIO_VISIBLE_ROWS: usize = 4;
 const AUDIO_ROW_HEIGHT: f32 = 36.;
 
+pub(crate) const PLUGIN_ROW_HEIGHT: f32 = 52.;
+pub(crate) const PLUGIN_ROW_GAP: f32 = 6.;
+pub(crate) const PLUGIN_LIST_VIEWPORT_H: f32 = 188.;
+pub(crate) const PLUGIN_DETAIL_VIEWPORT_H: f32 = 148.;
+
 pub(crate) fn max_audio_scroll(s: &RuntimeSnapshot) -> f32 {
     s.audio_outputs.len().saturating_sub(AUDIO_VISIBLE_ROWS) as f32
 }
 
-pub(crate) fn pages(s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) -> usize {
+pub(crate) fn max_plugin_list_scroll(cards: &[PluginCardSnapshot]) -> f32 {
+    let count = cards.iter().filter(|c| c.enabled).count();
+    if count == 0 {
+        return 0.;
+    }
+    let content_h = count as f32 * PLUGIN_ROW_HEIGHT + (count - 1) as f32 * PLUGIN_ROW_GAP;
+    (content_h - PLUGIN_LIST_VIEWPORT_H).max(0.)
+}
+
+pub(crate) fn max_plugin_detail_scroll(card: &PluginCardSnapshot) -> f32 {
+    let nodes_h = if card.nodes.is_empty() {
+        0.
+    } else {
+        18. + card.nodes.len() as f32 * 26. + 10.
+    };
+    let settings_h = if card.category().supports_desktop_widget() {
+        152.
+    } else {
+        118.
+    };
+    let gap = if nodes_h > 0. { 10. } else { 0. };
+    (nodes_h + gap + settings_h - PLUGIN_DETAIL_VIEWPORT_H).max(0.)
+}
+
+pub(crate) fn pages(s: &RuntimeSnapshot, _cards: &[PluginCardSnapshot]) -> usize {
     match s.active_tab {
         NotchTab::Notifications => s.notifications.len().div_ceil(4),
-        NotchTab::Plugins => cards
-            .iter()
-            .filter(|c| c.enabled && c.category().supports_island_module())
-            .map(|c| c.nodes.len().max(1).div_ceil(4))
-            .sum(),
+        NotchTab::Plugins => 1,
         _ => 1,
     }
     .max(1)
@@ -677,6 +707,7 @@ struct Canvas<'a> {
     frame: Frame,
     scale: f32,
     notification_filter: Option<&'a str>,
+    plugin_detail_id: Option<&'a str>,
 }
 
 impl Canvas<'_> {
@@ -1573,7 +1604,7 @@ impl Canvas<'_> {
                 NotchTab::Notifications => c.notifications(s, page),
                 NotchTab::System => c.system(s),
                 NotchTab::Clipboard => c.clipboard(s),
-                NotchTab::Plugins => c.plugins(cards, page),
+                NotchTab::Plugins => c.plugins(cards),
                 NotchTab::Workbench => c.workbench(s),
             }
         });
@@ -4069,75 +4100,273 @@ impl Canvas<'_> {
         }
     }
 
-    fn plugins(&mut self, cards: &[PluginCardSnapshot], mut page: usize) {
-        for (card_idx, card) in cards
-            .iter()
-            .filter(|card| card.enabled && card.category().supports_island_module())
-            .enumerate()
+    fn plugins(&mut self, cards: &[PluginCardSnapshot]) {
+        let enabled: Vec<&PluginCardSnapshot> = cards.iter().filter(|c| c.enabled).collect();
+        if enabled.is_empty() {
+            self.empty("暂无已启用的拓展插件");
+            return;
+        }
+        if let Some(detail_card) = self
+            .plugin_detail_id
+            .and_then(|id| enabled.iter().copied().find(|c| c.manifest.id == id))
         {
-            let count = card.nodes.len().max(1).div_ceil(4);
-            if page >= count {
-                page -= count;
-                continue;
-            }
-            let panel = self.legacy_rect(18., 56., 604., 190.);
-            self.well(panel, 14.);
-            let category = card.category();
-            let has_widget = category.supports_desktop_widget();
-            let settings_open = has_widget && self.frame.plugin_settings_card == Some(card_idx);
-            let title_w = if has_widget { 386. } else { 565. };
-            self.text(
-                &format!("{} · {}", card.manifest.name, category.label_zh()),
-                self.legacy_rect(31., 63., title_w, 28.),
-                Font::Title,
-                false,
-            );
-            self.secondary(
-                &card.summary_text,
-                self.legacy_rect(31., 90., title_w, 22.),
-                Font::Small,
-            );
-            if has_widget {
-                let id = card.manifest.id.clone();
-                self.button(
-                    "悬浮窗",
-                    self.legacy_rect(438., 66., 76., 26.),
+            self.plugin_detail(detail_card);
+            return;
+        }
+        self.plugin_list(&enabled);
+    }
+
+    fn plugin_list(&mut self, enabled: &[&PluginCardSnapshot]) {
+        let viewport = self.legacy_rect(18., 56., 604., PLUGIN_LIST_VIEWPORT_H);
+        let content_h = enabled.len() as f32 * PLUGIN_ROW_HEIGHT
+            + enabled.len().saturating_sub(1) as f32 * PLUGIN_ROW_GAP;
+        let max_scroll = (content_h - PLUGIN_LIST_VIEWPORT_H).max(0.);
+        let scroll = self.frame.plugin_list_scroll.clamp(0., max_scroll);
+        let bar_gap = if max_scroll > 0.5 { 10. } else { 0. };
+        let row_w = 604. - bar_gap;
+        let slide_dx = -self.frame.plugin_detail_slide.clamp(0., 1.) * 18.;
+
+        self.g.with_clip(viewport, || {
+            for (i, card) in enabled.iter().enumerate() {
+                let y = 56. + i as f32 * (PLUGIN_ROW_HEIGHT + PLUGIN_ROW_GAP) - scroll;
+                if y + PLUGIN_ROW_HEIGHT < 54. || y > 56. + PLUGIN_LIST_VIEWPORT_H + 4. {
+                    continue;
+                }
+                let rect = self.legacy_rect(18. + slide_dx, y, row_w, PLUGIN_ROW_HEIGHT);
+                let hit = Rect {
+                    top: rect.top.max(viewport.top),
+                    bottom: rect.bottom.min(viewport.bottom),
+                    ..rect
+                };
+                if hit.bottom <= hit.top {
+                    continue;
+                }
+                let hovered = self
+                    .frame
+                    .pointer
+                    .is_some_and(|(px, py)| hit.contains(px, py));
+                let fill = if hovered {
+                    D2D1_COLOR_F {
+                        a: (self.p.well.a + 0.065).min(0.28),
+                        ..self.p.well
+                    }
+                } else {
+                    self.p.well
+                };
+                self.well_fill(rect, 11., fill);
+                let category = card.category();
+                let has_widget = category.supports_desktop_widget();
+                let text_w = if has_widget {
+                    row_w - 138.
+                } else {
+                    row_w - 52.
+                };
+                self.text(
+                    &format!("{} · {}", card.manifest.name, category.label_zh()),
+                    self.legacy_rect(31. + slide_dx, y + 6., text_w, 22.),
+                    Font::Title,
                     false,
-                    Action::PluginLaunchWidget(id.clone()),
                 );
-                self.button(
-                    if settings_open {
-                        "收起设置"
+                let subtitle = if card.summary_text.trim().is_empty() {
+                    card.manifest.description.as_str()
+                } else {
+                    card.summary_text.as_str()
+                };
+                self.secondary(
+                    subtitle,
+                    self.legacy_rect(31. + slide_dx, y + 28., text_w, 18.),
+                    Font::Small,
+                );
+                // Register row click first; nested launch button sits on top via reverse hit check
+                let open_hit = if has_widget {
+                    Rect {
+                        right: (rect.right - 96.).max(rect.left + 40.),
+                        ..hit
+                    }
+                } else {
+                    hit
+                };
+                self.hits.push(Hit {
+                    rect: open_hit,
+                    action: Action::PluginOpenDetail(card.manifest.id.clone()),
+                });
+                if has_widget {
+                    let launch_rect =
+                        self.legacy_rect(18. + slide_dx + row_w - 102., y + 13., 70., 26.);
+                    if launch_rect.bottom > viewport.top && launch_rect.top < viewport.bottom {
+                        self.button(
+                            "悬浮窗",
+                            launch_rect,
+                            false,
+                            Action::PluginLaunchWidget(card.manifest.id.clone()),
+                        );
+                    }
+                }
+                self.g.text(
+                    "›",
+                    self.legacy_rect(18. + slide_dx + row_w - 26., y + 10., 20., 30.),
+                    Font::Title,
+                    if hovered {
+                        self.p.ink
                     } else {
-                        "常用设置"
+                        self.p.secondary
                     },
-                    self.legacy_rect(522., 66., 84., 26.),
-                    settings_open,
-                    Action::PluginToggleSettings(card_idx),
+                    true,
                 );
             }
-            if settings_open {
-                let id = card.manifest.id.clone();
-                let cfg = load_widget_config(&id);
-                let drawer = self.legacy_rect(28., 116., 584., 122.);
+            if max_scroll > 0.5 {
+                let track_h = viewport.bottom - viewport.top - 8.;
+                let thumb_h =
+                    ((PLUGIN_LIST_VIEWPORT_H / content_h.max(1.)) * track_h).clamp(22., track_h);
+                let ratio = (scroll / max_scroll).clamp(0., 1.);
+                let thumb_y = viewport.top + 4. + (track_h - thumb_h) * ratio;
                 self.g.rounded(
-                    drawer,
-                    12.,
+                    Rect::xywh(viewport.right - 3.5, thumb_y, 3.0, thumb_h),
+                    1.5,
                     color(
-                        if self.p.light { 0xFFFFFF } else { 0x0B101A },
-                        if self.p.light { 0.44 } else { 0.46 },
+                        if self.p.light { 0x182940 } else { 0xFFFFFF },
+                        if self.p.light { 0.34 } else { 0.38 },
                     ),
                 );
-                self.g.border(drawer, 12., self.p.border, false);
-                // Row 1: 5 independent widget theme swatches
+            }
+        });
+    }
+
+    fn plugin_detail(&mut self, card: &PluginCardSnapshot) {
+        let slide = self.frame.plugin_detail_slide.clamp(0., 1.);
+        let dx = (1.0 - slide) * 24.0;
+        let category = card.category();
+        let has_widget = category.supports_desktop_widget();
+        let id = card.manifest.id.clone();
+
+        // Fixed header bar inside expanded content area (does not scroll)
+        self.button(
+            "← 返回",
+            self.legacy_rect(18. + dx, 56., 74., 28.),
+            false,
+            Action::PluginBackToList,
+        );
+        let header_w = if has_widget { 404. } else { 516. };
+        self.text(
+            &format!("{} · {}", card.manifest.name, category.label_zh()),
+            self.legacy_rect(102. + dx, 57., header_w, 26.),
+            Font::Title,
+            false,
+        );
+        if has_widget {
+            self.button(
+                "弹出悬浮窗",
+                self.legacy_rect(518. + dx, 56., 104., 28.),
+                false,
+                Action::PluginLaunchWidget(id.clone()),
+            );
+        }
+
+        // Smooth pixel-scrolled detail & settings body
+        let viewport = self.legacy_rect(18., 92., 604., PLUGIN_DETAIL_VIEWPORT_H);
+        let max_scroll = max_plugin_detail_scroll(card);
+        let scroll = self.frame.plugin_detail_scroll.clamp(0., max_scroll);
+        let bar_gap = if max_scroll > 0.5 { 10. } else { 0. };
+        let body_w = 604. - bar_gap;
+
+        self.g.with_clip(viewport, || {
+            let mut cursor_y = 92. - scroll;
+
+            // Section 1: Live plugin nodes (when present)
+            if !card.nodes.is_empty() {
+                let nodes_h = 18. + card.nodes.len() as f32 * 26. + 10.;
+                let panel = self.legacy_rect(18. + dx, cursor_y, body_w, nodes_h);
+                if panel.bottom > viewport.top && panel.top < viewport.bottom {
+                    self.well(panel, 12.);
+                    for (i, node) in card.nodes.iter().enumerate() {
+                        let y = cursor_y + 10. + i as f32 * 26.;
+                        let r = self.legacy_rect(30. + dx, y, body_w - 24., 24.);
+                        if r.bottom < viewport.top || r.top > viewport.bottom {
+                            continue;
+                        }
+                        match node {
+                            UiNode::Text { text, role } => match role {
+                                TextRole::Title => self.text(text, r, Font::Title, false),
+                                TextRole::Body => self.text(text, r, Font::Ui, false),
+                                TextRole::Muted => self.secondary(text, r, Font::Ui),
+                                TextRole::Mono => self.text(text, r, Font::Mono, false),
+                            },
+                            UiNode::Metric { label, value, unit } => {
+                                self.text(
+                                    label,
+                                    self.legacy_rect(30. + dx, y, (body_w - 24.) * 0.48, 24.),
+                                    Font::Ui,
+                                    false,
+                                );
+                                self.text(
+                                    &format!("{value} {unit}"),
+                                    self.legacy_rect(
+                                        30. + dx + (body_w - 24.) * 0.50,
+                                        y,
+                                        (body_w - 24.) * 0.50,
+                                        24.,
+                                    ),
+                                    Font::Mono,
+                                    false,
+                                );
+                            }
+                            UiNode::Progress { label, percent } => {
+                                self.text(
+                                    label,
+                                    self.legacy_rect(30. + dx, y, (body_w - 24.) * 0.44, 24.),
+                                    Font::Ui,
+                                    false,
+                                );
+                                self.progress(
+                                    self.legacy_rect(
+                                        30. + dx + (body_w - 24.) * 0.46,
+                                        y + 10.,
+                                        (body_w - 24.) * 0.38,
+                                        4.,
+                                    ),
+                                    percent / 100.,
+                                );
+                                self.text(
+                                    &format!("{percent:.0}%"),
+                                    self.legacy_rect(
+                                        30. + dx + (body_w - 24.) * 0.86,
+                                        y,
+                                        (body_w - 24.) * 0.14,
+                                        24.,
+                                    ),
+                                    Font::Mono,
+                                    false,
+                                );
+                            }
+                            UiNode::Action { label, .. } => self.secondary(label, r, Font::Ui),
+                        }
+                    }
+                }
+                cursor_y += nodes_h + 10.;
+            }
+
+            // Section 2: Extension plugin settings card
+            let cfg = load_widget_config(&id);
+            let settings_h = if has_widget { 152. } else { 118. };
+            let drawer = self.legacy_rect(18. + dx, cursor_y, body_w, settings_h);
+            if drawer.bottom > viewport.top && drawer.top < viewport.bottom {
+                self.well(drawer, 12.);
+                self.text(
+                    "拓展插件设置",
+                    self.legacy_rect(30. + dx, cursor_y + 8., body_w - 24., 20.),
+                    Font::Small,
+                    false,
+                );
+                // Row 1: 5 independent liquid-glass themes
+                let r1_y = cursor_y + 34.;
                 self.secondary(
                     "灵动材质主题",
-                    self.legacy_rect(40., 124., 112., 26.),
+                    self.legacy_rect(30. + dx, r1_y, 112., 26.),
                     Font::Ui,
                 );
                 let swatches = [0x242F43, 0xCED4DF, 0x31A6CC, 0x2FB794, 0xD9A623];
                 for (i, theme) in WidgetTheme::ALL.into_iter().enumerate() {
-                    let slot = self.legacy_rect(164. + i as f32 * 38., 124., 26., 26.);
+                    let slot = self.legacy_rect(154. + dx + i as f32 * 38., r1_y, 26., 26.);
                     let (cx, cy) = center(slot);
                     let r = 9.0;
                     self.g.rounded(
@@ -4149,15 +4378,23 @@ impl Canvas<'_> {
                         self.g
                             .ring((cx, cy), r + 2.8, 0., self.p.accent, self.p.accent);
                     }
-                    self.hits.push(Hit {
-                        rect: outset(slot, 3.),
-                        action: Action::PluginSetTheme(id.clone(), theme),
-                    });
+                    let clipped = Rect {
+                        top: outset(slot, 3.).top.max(viewport.top),
+                        bottom: outset(slot, 3.).bottom.min(viewport.bottom),
+                        ..outset(slot, 3.)
+                    };
+                    if clipped.bottom > clipped.top {
+                        self.hits.push(Hit {
+                            rect: clipped,
+                            action: Action::PluginSetTheme(id.clone(), theme),
+                        });
+                    }
                 }
                 // Row 2: Opacity presets
+                let r2_y = cursor_y + 70.;
                 self.secondary(
                     &format!("不透明度 {:.0}%", cfg.opacity * 100.),
-                    self.legacy_rect(40., 160., 128., 26.),
+                    self.legacy_rect(30. + dx, r2_y, 122., 26.),
                     Font::Ui,
                 );
                 for (i, (label, val)) in
@@ -4166,83 +4403,71 @@ impl Canvas<'_> {
                         .enumerate()
                 {
                     let active = (cfg.opacity - val).abs() < 0.05;
-                    self.button(
-                        label,
-                        self.legacy_rect(176. + i as f32 * 96., 160., 88., 26.),
-                        active,
-                        Action::PluginSetOpacity(id.clone(), val),
+                    let btn = self.legacy_rect(158. + dx + i as f32 * 96., r2_y, 88., 26.);
+                    if btn.bottom > viewport.top && btn.top < viewport.bottom {
+                        self.button(
+                            label,
+                            btn,
+                            active,
+                            Action::PluginSetOpacity(id.clone(), val),
+                        );
+                    }
+                }
+                // Row 3: Widget runtime toggles (auto-start, reset size, layer info)
+                if has_widget {
+                    let r3_y = cursor_y + 108.;
+                    let b1 = self.legacy_rect(30. + dx, r3_y, 118., 28.);
+                    let b2 = self.legacy_rect(156. + dx, r3_y, 124., 28.);
+                    let b3 = self.legacy_rect(288. + dx, r3_y, 118., 28.);
+                    if b1.bottom > viewport.top && b1.top < viewport.bottom {
+                        self.button(
+                            if cfg.auto_start {
+                                "开机自启 · 开"
+                            } else {
+                                "开机自启 · 关"
+                            },
+                            b1,
+                            cfg.auto_start,
+                            Action::PluginToggleAutoStart(id.clone()),
+                        );
+                        self.button(
+                            "恢复默认尺寸",
+                            b2,
+                            false,
+                            Action::PluginResetSize(id.clone()),
+                        );
+                        self.button(
+                            "弹出悬浮窗",
+                            b3,
+                            false,
+                            Action::PluginLaunchWidget(id.clone()),
+                        );
+                    }
+                    self.secondary(
+                        "层级：桌面底层",
+                        self.legacy_rect(416. + dx, r3_y + 3., 160., 22.),
+                        Font::Small,
                     );
                 }
-                // Row 3: Pin, auto-start, reset size, launch
-                self.button(
-                    if cfg.always_on_top {
-                        "置顶 · 开"
-                    } else {
-                        "置顶 · 关"
-                    },
-                    self.legacy_rect(40., 198., 116., 28.),
-                    cfg.always_on_top,
-                    Action::PluginTogglePin(id.clone()),
-                );
-                self.button(
-                    if cfg.auto_start {
-                        "自启 · 开"
-                    } else {
-                        "自启 · 关"
-                    },
-                    self.legacy_rect(164., 198., 116., 28.),
-                    cfg.auto_start,
-                    Action::PluginToggleAutoStart(id.clone()),
-                );
-                self.button(
-                    "恢复默认尺寸",
-                    self.legacy_rect(288., 198., 124., 28.),
-                    false,
-                    Action::PluginResetSize(id.clone()),
-                );
-                self.button(
-                    "弹出悬浮窗",
-                    self.legacy_rect(420., 198., 112., 28.),
-                    false,
-                    Action::PluginLaunchWidget(id),
-                );
-                return;
             }
-            for (i, node) in card.nodes.iter().skip(page * 4).take(4).enumerate() {
-                let y = 122. + i as f32 * 29.;
-                let r = self.legacy_rect(31., y, 575., 27.);
-                match node {
-                    UiNode::Text { text, role } => match role {
-                        TextRole::Title => self.text(text, r, Font::Title, false),
-                        TextRole::Body => self.text(text, r, Font::Ui, false),
-                        TextRole::Muted => self.secondary(text, r, Font::Ui),
-                        TextRole::Mono => self.text(text, r, Font::Mono, false),
-                    },
-                    UiNode::Metric { label, value, unit } => {
-                        self.text(label, self.legacy_rect(31., y, 273., 27.), Font::Ui, false);
-                        self.text(
-                            &format!("{value} {unit}"),
-                            self.legacy_rect(316., y, 290., 27.),
-                            Font::Mono,
-                            false,
-                        );
-                    }
-                    UiNode::Progress { label, percent } => {
-                        self.text(label, self.legacy_rect(31., y, 273., 27.), Font::Ui, false);
-                        self.progress(self.legacy_rect(316., y + 11., 215., 4.), percent / 100.);
-                        self.text(
-                            &format!("{percent:.0}%"),
-                            self.legacy_rect(544., y, 62., 27.),
-                            Font::Mono,
-                            false,
-                        );
-                    }
-                    UiNode::Action { label, .. } => self.secondary(label, r, Font::Ui),
-                }
+
+            if max_scroll > 0.5 {
+                let total_h = PLUGIN_DETAIL_VIEWPORT_H + max_scroll;
+                let track_h = viewport.bottom - viewport.top - 8.;
+                let thumb_h =
+                    ((PLUGIN_DETAIL_VIEWPORT_H / total_h.max(1.)) * track_h).clamp(22., track_h);
+                let ratio = (scroll / max_scroll).clamp(0., 1.);
+                let thumb_y = viewport.top + 4. + (track_h - thumb_h) * ratio;
+                self.g.rounded(
+                    Rect::xywh(viewport.right - 3.5, thumb_y, 3.0, thumb_h),
+                    1.5,
+                    color(
+                        if self.p.light { 0x182940 } else { 0xFFFFFF },
+                        if self.p.light { 0.34 } else { 0.38 },
+                    ),
+                );
             }
-            return;
-        }
-        self.empty("暂无启用的面板插件");
+        });
     }
 
     fn empty(&self, label: &str) {
@@ -4648,10 +4873,10 @@ mod tests {
     }
 
     #[test]
-    fn island_plugin_pages_exclude_desktop_only_widgets() {
+    fn plugin_list_includes_all_enabled_plugins_and_computes_pixel_scroll_bounds() {
         let mut s = RuntimeSnapshot::with_config(xz_core::AppConfig::default());
         s.active_tab = NotchTab::Plugins;
-        let mk = |id: &str, category: xz_core::PluginCategory| PluginCardSnapshot {
+        let mk = |id: &str, category: xz_core::PluginCategory, enabled: bool| PluginCardSnapshot {
             manifest: xz_core::PluginManifest {
                 id: id.into(),
                 name: id.into(),
@@ -4664,17 +4889,23 @@ mod tests {
                 surfaces: xz_core::PluginSurfaces::default(),
                 category: Some(category),
             },
-            enabled: true,
+            enabled,
             badge_text: String::new(),
             summary_text: String::new(),
             nodes: Vec::new(),
         };
         let cards = vec![
-            mk("pure.desktop", xz_core::PluginCategory::DesktopWidget),
-            mk("pure.island", xz_core::PluginCategory::IslandModule),
-            mk("both.hybrid", xz_core::PluginCategory::Hybrid),
+            mk("pure.desktop", xz_core::PluginCategory::DesktopWidget, true),
+            mk("pure.island", xz_core::PluginCategory::IslandModule, true),
+            mk("both.hybrid", xz_core::PluginCategory::Hybrid, true),
+            mk("extra.four", xz_core::PluginCategory::Hybrid, true),
+            mk("disabled.one", xz_core::PluginCategory::Hybrid, false),
         ];
-        assert_eq!(pages(&s, &cards), 2);
+        // Plugins tab uses continuous vertical scrolling instead of legacy pagination.
+        assert_eq!(pages(&s, &cards), 1);
+        // 4 enabled rows: 4 * 52 + 3 * 6 = 226dp > 188dp viewport -> 38dp scroll range.
+        assert_eq!(max_plugin_list_scroll(&cards), 38.);
+        assert_eq!(max_plugin_detail_scroll(&cards[0]), 4.);
     }
 
     #[test]

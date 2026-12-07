@@ -168,6 +168,14 @@ impl Drop for BrowserWheelHook {
     }
 }
 
+fn should_block_dormant_pointer_input(s: &RuntimeSnapshot, browser_at_notch: bool) -> bool {
+    let p = &s.config.personalization;
+    if p.island_style != IslandStyle::Notch || s.state != NotchState::Dormant || p.peek_pinned {
+        return false;
+    }
+    s.fullscreen_active || (s.config.display.browser_smart_guard && browser_at_notch)
+}
+
 fn should_passthrough_for_browser(
     hidden: bool,
     paused: bool,
@@ -537,6 +545,7 @@ impl Host {
                     | WS_EX_TOOLWINDOW
                     | WS_EX_TOPMOST
                     | WS_EX_NOREDIRECTIONBITMAP
+                    | WS_EX_LAYERED
                     | WS_EX_TRANSPARENT,
                 CLASS,
                 w!("XzIsland"),
@@ -574,8 +583,15 @@ impl Host {
     fn passthrough(&self, enable: bool) {
         unsafe {
             let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
-            let flag = WS_EX_TRANSPARENT.0 as isize;
-            let updated = if enable { style | flag } else { style & !flag };
+            let layered = WS_EX_LAYERED.0 as isize;
+            let transparent = WS_EX_TRANSPARENT.0 as isize;
+            // Win32 requires WS_EX_LAYERED paired with WS_EX_TRANSPARENT for true
+            // cross-process mouse click-through (e.g. clicking browser tabs behind notch).
+            let updated = if enable {
+                style | layered | transparent
+            } else {
+                (style | layered) & !transparent
+            };
             if style != updated {
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, updated);
             }
@@ -1008,6 +1024,12 @@ enum SurfaceDrag {
         scroll: f32,
         moved: bool,
     },
+    Plugins {
+        origin_y: f32,
+        scroll: f32,
+        detail: bool,
+        moved: bool,
+    },
     Workbench,
 }
 
@@ -1016,6 +1038,9 @@ struct Interaction {
     seek_preview: SpringChannel,
     audio_scroll: SpringChannel,
     clipboard_scroll: SpringChannel,
+    plugin_list_scroll: SpringChannel,
+    plugin_detail_scroll: SpringChannel,
+    plugin_detail_slide: SpringChannel,
     pomodoro_deadline: Option<Instant>,
     pomodoro_paused: Option<Duration>,
     audio_drag_index: Option<usize>,
@@ -1052,7 +1077,7 @@ struct Interaction {
     click_bounce_rect: Option<Rect>,
     click_bounce: SpringChannel,
     notification_filter: Option<String>,
-    plugin_settings_card: Option<usize>,
+    plugin_detail_id: Option<String>,
     edit: EditState,
     edit_overlay: SpringChannel,
     edit_overlay_anchor_x: f32,
@@ -1234,6 +1259,9 @@ impl Interaction {
             seek_preview: SpringChannel::new(0.),
             audio_scroll: SpringChannel::new(0.),
             clipboard_scroll: SpringChannel::new(0.),
+            plugin_list_scroll: SpringChannel::new(0.),
+            plugin_detail_scroll: SpringChannel::new(0.),
+            plugin_detail_slide: SpringChannel::new(0.),
             pomodoro_deadline: None,
             pomodoro_paused: None,
             audio_drag_index: None,
@@ -1267,7 +1295,7 @@ impl Interaction {
             click_bounce_rect: None,
             click_bounce: SpringChannel::new(100.),
             notification_filter: None,
-            plugin_settings_card: None,
+            plugin_detail_id: None,
             edit: EditState::default(),
             edit_overlay: SpringChannel::new(0.),
             edit_overlay_anchor_x: 280.,
@@ -1380,6 +1408,12 @@ impl Interaction {
         let changed_tab = s.active_tab != tab;
         if changed_tab && tab == NotchTab::Clipboard {
             self.clipboard_scroll = SpringChannel::new(0.);
+        }
+        if changed_tab && tab == NotchTab::Plugins {
+            self.plugin_list_scroll = SpringChannel::new(0.);
+            self.plugin_detail_scroll = SpringChannel::new(0.);
+            self.plugin_detail_id = None;
+            self.plugin_detail_slide = SpringChannel::new(0.);
         }
         if tab != NotchTab::Home && self.edit.layer == Some(EditLayer::Home) {
             self.edit = EditState::default();
@@ -1720,6 +1754,27 @@ impl Interaction {
                                         moved: false,
                                     })
                                 }
+                                NotchTab::Plugins => {
+                                    let detail = self.plugin_detail_id.is_some();
+                                    if detail && local.1 <= 90. {
+                                        return None;
+                                    }
+                                    let scroll = if detail {
+                                        self.plugin_detail_scroll =
+                                            SpringChannel::new(self.plugin_detail_scroll.value);
+                                        self.plugin_detail_scroll.value
+                                    } else {
+                                        self.plugin_list_scroll =
+                                            SpringChannel::new(self.plugin_list_scroll.value);
+                                        self.plugin_list_scroll.value
+                                    };
+                                    Some(SurfaceDrag::Plugins {
+                                        origin_y: local.1,
+                                        scroll,
+                                        detail,
+                                        moved: false,
+                                    })
+                                }
                                 NotchTab::Workbench => Some(SurfaceDrag::Workbench),
                                 _ => None,
                             }
@@ -1859,6 +1914,52 @@ impl Interaction {
                             }
                             Effect::None
                         }
+                        SurfaceDrag::Plugins {
+                            origin_y,
+                            scroll,
+                            detail,
+                            moved,
+                        } => {
+                            let press = self
+                                .tracker
+                                .as_ref()
+                                .map_or(local, |tracker| tracker.origin);
+                            let moved = moved
+                                || (local.0 - press.0).hypot(local.1 - origin_y) * pos.scale() > 5.;
+                            if moved {
+                                if detail {
+                                    let max_scroll = self
+                                        .plugin_detail_id
+                                        .as_deref()
+                                        .and_then(|id| {
+                                            cards.iter().find(|c| c.enabled && c.manifest.id == id)
+                                        })
+                                        .map_or(0., renderer::max_plugin_detail_scroll);
+                                    self.plugin_detail_scroll.target =
+                                        (scroll + (origin_y - local.1)).clamp(0., max_scroll);
+                                } else {
+                                    self.plugin_list_scroll.target = (scroll
+                                        + (origin_y - local.1))
+                                        .clamp(0., renderer::max_plugin_list_scroll(cards));
+                                }
+                                self.surface_drag = Some(SurfaceDrag::Plugins {
+                                    origin_y,
+                                    scroll,
+                                    detail,
+                                    moved,
+                                });
+                            } else if released {
+                                let (x, y) = self.tracker.as_ref().map_or((x, y), |tracker| {
+                                    (
+                                        tracker.screen_origin.0 - pos.x,
+                                        tracker.screen_origin.1 - pos.y,
+                                    )
+                                });
+                                self.finish_press(s);
+                                return self.event(Event::Click(x, y), pos, s, cards);
+                            }
+                            Effect::None
+                        }
                         SurfaceDrag::Workbench => {
                             if released {
                                 let origin = self
@@ -1958,6 +2059,10 @@ impl Interaction {
                 } else if self.lyrics_mode {
                     self.lyrics_mode = false;
                     self.lyrics_blend.target = 0.;
+                } else if s.active_tab == NotchTab::Plugins && self.plugin_detail_id.is_some() {
+                    self.plugin_detail_id = None;
+                    self.plugin_detail_slide.target = 0.;
+                    self.plugin_detail_scroll = SpringChannel::new(0.);
                 } else if s.active_tab != NotchTab::Home {
                     self.select_tab(s, NotchTab::Home);
                 } else {
@@ -2009,6 +2114,25 @@ impl Interaction {
                         .clamp(0., renderer::max_clipboard_scroll(s));
                     return Effect::None;
                 }
+                if s.state == NotchState::ExpandedPanel && s.active_tab == NotchTab::Plugins {
+                    // Always consume wheel inside the Plugins tab with pixel-smooth scrolling
+                    // so scrolling never leaks to underlying apps or collapses the island.
+                    let delta_dp = f32::from(delta) / 120. * 42.0;
+                    if let Some(detail_card) = self
+                        .plugin_detail_id
+                        .as_deref()
+                        .and_then(|id| cards.iter().find(|c| c.enabled && c.manifest.id == id))
+                    {
+                        let max_scroll = renderer::max_plugin_detail_scroll(detail_card);
+                        self.plugin_detail_scroll.target =
+                            (self.plugin_detail_scroll.target - delta_dp).clamp(0., max_scroll);
+                    } else {
+                        let max_scroll = renderer::max_plugin_list_scroll(cards);
+                        self.plugin_list_scroll.target =
+                            (self.plugin_list_scroll.target - delta_dp).clamp(0., max_scroll);
+                    }
+                    return Effect::None;
+                }
                 self.wheel += i32::from(delta);
                 let steps = self.wheel / 120;
                 self.wheel %= 120;
@@ -2024,9 +2148,7 @@ impl Interaction {
                 if scrollable && self.audio_pane {
                     self.audio_scroll.target = (self.audio_scroll.target - steps as f32)
                         .clamp(0., renderer::max_audio_scroll(s));
-                } else if scrollable
-                    && matches!(s.active_tab, NotchTab::Notifications | NotchTab::Plugins)
-                {
+                } else if scrollable && s.active_tab == NotchTab::Notifications {
                     self.page = self
                         .page
                         .saturating_add_signed(-steps as isize)
@@ -2348,12 +2470,17 @@ impl Interaction {
                             }
                             return Effect::CloseWidget("builtin.desktop_lyrics".into());
                         }
-                        Action::PluginToggleSettings(idx) => {
-                            self.plugin_settings_card = if self.plugin_settings_card == Some(*idx) {
-                                None
-                            } else {
-                                Some(*idx)
-                            };
+                        Action::PluginOpenDetail(id) => {
+                            self.plugin_detail_id = Some(id.clone());
+                            self.plugin_detail_scroll = SpringChannel::new(0.);
+                            self.plugin_detail_slide.value = 0.;
+                            self.plugin_detail_slide.target = 1.;
+                            self.hits.clear();
+                        }
+                        Action::PluginBackToList => {
+                            self.plugin_detail_id = None;
+                            self.plugin_detail_scroll = SpringChannel::new(0.);
+                            self.plugin_detail_slide.target = 0.;
                             self.hits.clear();
                         }
                         Action::PluginLaunchWidget(id) => {
@@ -2370,9 +2497,6 @@ impl Interaction {
                                 id.clone(),
                                 WidgetQuickOp::SetOpacity(*opacity),
                             );
-                        }
-                        Action::PluginTogglePin(id) => {
-                            return Effect::UpdateWidget(id.clone(), WidgetQuickOp::TogglePin);
                         }
                         Action::PluginToggleAutoStart(id) => {
                             return Effect::UpdateWidget(
@@ -3468,6 +3592,21 @@ pub(crate) fn run(
                     }
                     let effect = {
                         let mut s = runtime_lock(&runtime)?;
+                        if matches!(
+                            event,
+                            Event::Down(..)
+                                | Event::Click(..)
+                                | Event::RightClick(..)
+                                | Event::MiddleClick(..)
+                        ) && should_block_dormant_pointer_input(
+                            &s,
+                            interaction.hover.browser_maximized,
+                        ) {
+                            if unsafe { GetCapture() } == host.hwnd {
+                                let _ = unsafe { ReleaseCapture() };
+                            }
+                            continue;
+                        }
                         let cards = plugins
                             .lock()
                             .map_err(|_| Error::new(E_FAIL, "XzIsland plugin lock was poisoned"))?;
@@ -3689,6 +3828,30 @@ pub(crate) fn run(
                 .audio_scroll
                 .target
                 .min(renderer::max_audio_scroll(&s));
+            let max_plugin_list = plugins
+                .lock()
+                .map(|cards| renderer::max_plugin_list_scroll(&cards))
+                .unwrap_or(0.);
+            interaction.plugin_list_scroll.target = interaction
+                .plugin_list_scroll
+                .target
+                .clamp(0., max_plugin_list);
+            let max_plugin_detail = interaction
+                .plugin_detail_id
+                .as_deref()
+                .and_then(|id| {
+                    plugins.lock().ok().and_then(|cards| {
+                        cards
+                            .iter()
+                            .find(|c| c.enabled && c.manifest.id == id)
+                            .map(renderer::max_plugin_detail_scroll)
+                    })
+                })
+                .unwrap_or(0.);
+            interaction.plugin_detail_scroll.target = interaction
+                .plugin_detail_scroll
+                .target
+                .clamp(0., max_plugin_detail);
             interaction.clipboard_scroll.target = interaction
                 .clipboard_scroll
                 .target
@@ -3765,6 +3928,9 @@ pub(crate) fn run(
                 || [
                     &interaction.audio_scroll,
                     &interaction.clipboard_scroll,
+                    &interaction.plugin_list_scroll,
+                    &interaction.plugin_detail_scroll,
+                    &interaction.plugin_detail_slide,
                     &interaction.lyric_scroll,
                     &interaction.lyric_pop,
                 ]
@@ -3797,6 +3963,7 @@ pub(crate) fn run(
             let passthrough = hidden
                 || paused
                 || browser_notch_passthrough
+                || should_block_dormant_pointer_input(&s, interaction.hover.browser_maximized)
                 || !inside
                     && interaction.tracker.is_none()
                     && s.config.display.click_through_when_dormant
@@ -4039,12 +4206,20 @@ pub(crate) fn run(
                 &mut interaction.seek_preview,
                 &mut interaction.audio_scroll,
                 &mut interaction.clipboard_scroll,
+                &mut interaction.plugin_list_scroll,
+                &mut interaction.plugin_detail_scroll,
             ] {
                 if motion {
-                    channel.step_tuned(dt, 210., 0.78);
+                    channel.step_tuned(dt, 230., 0.80);
                 } else {
                     *channel = SpringChannel::new(channel.target);
                 }
+            }
+            if motion {
+                interaction.plugin_detail_slide.step_tuned(dt, 360., 0.82);
+            } else {
+                interaction.plugin_detail_slide =
+                    SpringChannel::new(interaction.plugin_detail_slide.target);
             }
             for channel in [&mut interaction.lyric_scroll, &mut interaction.lyric_pop] {
                 if motion {
@@ -4072,6 +4247,9 @@ pub(crate) fn run(
                     .then(|| (interaction.seek_preview.value / 100.).clamp(0., 1.)),
                 audio_scroll: interaction.audio_scroll.value,
                 clipboard_scroll: interaction.clipboard_scroll.value,
+                plugin_list_scroll: interaction.plugin_list_scroll.value,
+                plugin_detail_scroll: interaction.plugin_detail_scroll.value,
+                plugin_detail_slide: interaction.plugin_detail_slide.value.clamp(0., 1.),
                 audio_drag_index: interaction.audio_drag_index,
                 lyric_index: interaction.lyric_index,
                 lyric_scroll: interaction.lyric_scroll.value,
@@ -4093,7 +4271,6 @@ pub(crate) fn run(
                 }),
                 drop_target: interaction.drop_target,
                 handle_hover: matches!(hovered, Some(Action::Collapse)),
-                plugin_settings_card: interaction.plugin_settings_card,
                 tab_slide: interaction.tab_slide.value / 100.,
                 lyrics_mode: interaction.lyrics_mode,
                 lyrics_blend: (interaction.lyrics_blend.value / 100.).clamp(0., 1.),
@@ -4225,6 +4402,7 @@ pub(crate) fn run(
                         ..frame
                     },
                     interaction.notification_filter.as_deref(),
+                    interaction.plugin_detail_id.as_deref(),
                 )
                 .map(|hits| Some((hits, signature)))
             };
@@ -4291,13 +4469,15 @@ pub(crate) fn run(
             next_frame = now + interval.unwrap_or(DORMANT_POLL);
         }
 
+        let open_poll =
+            Duration::from_millis((1000 / placement.refresh.clamp(60, 240)).max(4).into());
         let cadence = if interaction.tracker.is_none()
             && !near_strip
             && (state == NotchState::Dormant || hidden || paused)
         {
             DORMANT_POLL
         } else {
-            OPEN_POLL
+            open_poll.min(OPEN_POLL)
         };
         let elapsed = Instant::now();
         let remaining = if sleeping {
@@ -5042,6 +5222,88 @@ mod tests {
         };
         let rect = browser_wheel_wake_rect(pos, &shape);
         assert_eq!(rect, [192, 0, 368, 24]);
+    }
+
+    #[test]
+    fn fullscreen_and_browser_guard_block_dormant_notch_pointer_clicks() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.config.personalization.island_style = IslandStyle::Notch;
+        s.config.personalization.peek_pinned = false;
+        s.state = NotchState::Dormant;
+
+        // Fullscreen blocks left-click expansion even when hide_in_fullscreen is disabled
+        s.config.display.hide_in_fullscreen = false;
+        s.fullscreen_active = true;
+        assert!(should_block_dormant_pointer_input(&s, false));
+
+        // Non-fullscreen browser at notch blocks left-click expansion when guard is on
+        s.fullscreen_active = false;
+        s.config.display.browser_smart_guard = true;
+        assert!(should_block_dormant_pointer_input(&s, true));
+        assert!(!should_block_dormant_pointer_input(&s, false));
+
+        // Pinned peek or Capsule mode keeps direct pointer clicks
+        s.config.personalization.peek_pinned = true;
+        assert!(!should_block_dormant_pointer_input(&s, true));
+    }
+
+    #[test]
+    fn plugins_tab_supports_pixel_smooth_scroll_detail_navigation_and_wheel_consumption() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.state = NotchState::ExpandedPanel;
+        s.active_tab = NotchTab::Plugins;
+        let mk = |id: &str| xz_core::PluginCardSnapshot {
+            manifest: xz_core::PluginManifest {
+                id: id.into(),
+                name: id.into(),
+                description: "desc".into(),
+                version: "1.0.0".into(),
+                api_version: "1".into(),
+                kind: xz_core::PluginKind::TomlCard,
+                entry: "manifest.toml".into(),
+                permissions: Vec::new(),
+                surfaces: xz_core::PluginSurfaces::default(),
+                category: Some(xz_core::PluginCategory::Hybrid),
+            },
+            enabled: true,
+            badge_text: String::new(),
+            summary_text: "summary".into(),
+            nodes: vec![
+                xz_core::UiNode::Text {
+                    text: "a".into(),
+                    role: xz_core::TextRole::Body,
+                };
+                5
+            ],
+        };
+        let cards = vec![mk("p1"), mk("p2"), mk("p3"), mk("p4"), mk("p5")];
+        let mut ui = Interaction::new();
+        let pos = panel_placement();
+
+        // Wheel inside Plugins tab smoothly scrolls pixel target without collapsing island
+        ui.event(Event::Wheel(-120, 280, 120), pos, &mut s, &cards);
+        assert_eq!(s.state, NotchState::ExpandedPanel);
+        assert_eq!(ui.plugin_list_scroll.target, 42.);
+
+        // Opening detail transitions into plugin settings view
+        ui.hits.push(Hit {
+            rect: Rect::xywh(20., 60., 200., 50.),
+            action: Action::PluginOpenDetail("p1".into()),
+        });
+        ui.event(Event::Click(60, 80), pos, &mut s, &cards);
+        assert_eq!(ui.plugin_detail_id.as_deref(), Some("p1"));
+        assert_eq!(ui.plugin_detail_slide.target, 1.);
+
+        // Wheel inside detail view scrolls detail body smoothly and stays expanded
+        ui.event(Event::Wheel(-120, 280, 140), pos, &mut s, &cards);
+        assert_eq!(s.state, NotchState::ExpandedPanel);
+        assert!(ui.plugin_detail_scroll.target > 0.);
+
+        // Right-click inside detail returns to plugin list first instead of collapsing
+        ui.event(Event::RightClick(280, 140), pos, &mut s, &cards);
+        assert_eq!(s.state, NotchState::ExpandedPanel);
+        assert_eq!(s.active_tab, NotchTab::Plugins);
+        assert!(ui.plugin_detail_id.is_none());
     }
 
     #[test]

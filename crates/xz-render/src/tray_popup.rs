@@ -279,6 +279,7 @@ impl Popup {
                 None,
             )?;
             let window = PopupWindow(hwnd);
+            let _ = crate::backdrop::exclude_from_capture(hwnd);
             let set = |attribute, value: i32| {
                 DwmSetWindowAttribute(
                     hwnd,
