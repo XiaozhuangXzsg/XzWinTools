@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="zh-CN"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>XzIsland 鈥?Windows 11 Liquid Glass Dynamic Island</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&amp;family=JetBrains+Mono:wght@400;500;600&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "primary": "#c2c6d6",
+            "outline": "#6f7589",
+            "on-primary-fixed": "#3a3f4c",
+            "background": "#0c0e14",
+            "outline-variant": "#414859",
+            "secondary-fixed-dim": "#d4d4db",
+            "surface-container-low": "#10131b",
+            "on-secondary-fixed-variant": "#5a5b61",
+            "on-tertiary-fixed": "#34314b",
+            "on-tertiary": "#504d68",
+            "error-dim": "#bb5551",
+            "surface-bright": "#242c3f",
+            "on-secondary-fixed": "#3e3f45",
+            "primary-dim": "#b4b8c8",
+            "surface-container-highest": "#1f2536",
+            "on-tertiary-container": "#47445f",
+            "on-tertiary-fixed-variant": "#504e69",
+            "inverse-primary": "#5a5f6c",
+            "error": "#ee7d77",
+            "tertiary-dim": "#c5c0e0",
+            "secondary-dim": "#9d9da4",
+            "on-surface": "#dfe5fb",
+            "on-background": "#dfe5fb",
+            "tertiary-fixed-dim": "#c5c0e0",
+            "secondary-fixed": "#e2e2e9",
+            "inverse-surface": "#faf8ff",
+            "on-error-container": "#ff9993",
+            "surface-container-lowest": "#000000",
+            "secondary": "#9d9da4",
+            "surface-variant": "#1f2536",
+            "tertiary-fixed": "#d3ceef",
+            "tertiary": "#e1dcfd",
+            "on-secondary": "#1e2025",
+            "primary-fixed-dim": "#d0d4e4",
+            "surface-tint": "#c2c6d6",
+            "on-primary-container": "#ccd0e0",
+            "on-primary": "#3b404d",
+            "error-container": "#7f2927",
+            "surface-container-high": "#1a1f2d",
+            "inverse-on-surface": "#53555c",
+            "primary-fixed": "#dee2f2",
+            "surface-dim": "#0c0e14",
+            "on-secondary-container": "#bebfc5",
+            "on-surface-variant": "#a5aac0",
+            "surface": "#0c0e14",
+            "secondary-container": "#3a3b41",
+            "on-error": "#490106",
+            "surface-container": "#151924",
+            "on-primary-fixed-variant": "#565b69",
+            "tertiary-container": "#d3ceef",
+            "primary-container": "#424753"
+          },
+          "borderRadius": {
+            "DEFAULT": "1rem",
+            "lg": "2rem",
+            "xl": "3rem",
+            "full": "9999px"
+          },
+          "spacing": {},
+          "fontFamily": {
+            "headline": [
+              "Geist"
+            ],
+            "display": [
+              "Geist"
+            ],
+            "body": [
+              "Geist"
+            ],
+            "label": [
+              "JetBrains Mono"
+            ]
+          },
+          "fontSize": {}
+        },
+      },
+    }
+  </script>
+<style>
+    .obsidian-glass {
+      background: rgba(18, 20, 26, 0.64);
+      backdrop-filter: blur(28px) saturate(180%);
+      -webkit-backdrop-filter: blur(28px) saturate(180%);
+      box-shadow:
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.24),
+        inset 0 0 0 1px rgba(255, 255, 255, 0.06),
+        0 28px 60px -12px rgba(0, 0, 0, 0.65),
+        0 8px 24px -4px rgba(0, 0, 0, 0.45);
+    }
+
+    .obsidian-glass-popover {
+      background: rgba(22, 25, 34, 0.78);
+      backdrop-filter: blur(32px) saturate(190%);
+      -webkit-backdrop-filter: blur(32px) saturate(190%);
+      box-shadow:
+        inset 0 1px 0 0 rgba(255, 255, 255, 0.28),
+        inset 0 0 0 1px rgba(255, 255, 255, 0.08),
+        0 20px 44px -8px rgba(0, 0, 0, 0.7);
+    }
+
+    .win11-taskbar {
+      background: rgba(16, 19, 27, 0.72);
+      backdrop-filter: blur(24px) saturate(160%);
+      -webkit-backdrop-filter: blur(24px) saturate(160%);
+      box-shadow: inset 0 1px 0 0 rgba(255, 255, 255, 0.12);
+    }
+
+    @keyframes eq-bar-1 {
+      0%, 100% { height: 28%; }
+      50% { height: 85%; }
+    }
+    @keyframes eq-bar-2 {
+      0%, 100% { height: 65%; }
+      50% { height: 32%; }
+    }
+    @keyframes eq-bar-3 {
+      0%, 100% { height: 42%; }
+      50% { height: 96%; }
+    }
+    @keyframes eq-bar-4 {
+      0%, 100% { height: 78%; }
+      50% { height: 24%; }
+    }
+    @keyframes eq-bar-5 {
+      0%, 100% { height: 36%; }
+      50% { height: 72%; }
+    }
+
+    .eq-playing .bar-1 { animation: eq-bar-1 1.1s ease-in-out infinite; }
+    .eq-playing .bar-2 { animation: eq-bar-2 0.85s ease-in-out infinite; }
+    .eq-playing .bar-3 { animation: eq-bar-3 1.25s ease-in-out infinite; }
+    .eq-playing .bar-4 { animation: eq-bar-4 0.95s ease-in-out infinite; }
+    .eq-playing .bar-5 { animation: eq-bar-5 1.15s ease-in-out infinite; }
+
+    .eq-paused .eq-bar {
+      animation: none !important;
+      height: 22% !important;
+      opacity: 0.45;
+    }
+
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface font-body antialiased min-h-screen flex flex-col justify-between overflow-x-hidden relative selection:bg-primary/20 selection:text-on-surface">
+<!-- Clean Dark Abstract Windows 11 Wallpaper Backdrop -->
+<div class="fixed inset-0 -z-10 overflow-hidden pointer-events-none">
+<div class="absolute inset-0 bg-background"></div>
+<!-- Subtle ambient obsidian light gradients -->
+<div class="absolute -top-48 left-1/2 -translate-x-1/2 w-[900px] h-[520px] rounded-full bg-surface-bright/35 blur-[130px]"></div>
+<div class="absolute top-1/3 -left-32 w-[560px] h-[560px] rounded-full bg-primary-container/20 blur-[140px]"></div>
+<div class="absolute bottom-0 right-1/4 w-[640px] h-[420px] rounded-full bg-tertiary/5 blur-[140px]"></div>
+</div>
+<!-- Main Desktop Canvas -->
+<main class="flex-1 flex flex-col items-center pt-6 pb-20 px-4 sm:px-8 w-full max-w-5xl mx-auto">
+<!-- 1. EXPANDED FLOATING DYNAMIC ISLAND (XzIsland Home) -->
+<section aria-label="XzIsland Expanded Dynamic Island" class="w-full max-w-[780px] obsidian-glass rounded-[28px] p-4 sm:p-5 transition-all duration-300">
+<!-- Top Navigation Strip: Minimal compact pill tab bar -->
+<nav aria-label="Primary Island Navigation" class="flex items-center justify-between gap-2 pb-3.5">
+<div class="flex items-center gap-1 bg-surface-container-low/60 p-1 rounded-full">
+<!-- Active Tab: 涓婚〉 -->
+<button class="flex items-center gap-1.5 px-3 py-1 rounded-full bg-primary-container/80 text-on-surface text-xs font-medium transition-all duration-200 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[15px]" style="font-variation-settings: 'FILL' 1;">home</span>
+<span>涓婚〉</span>
+</button>
+<!-- Inactive Tabs -->
+<button class="flex items-center gap-1.5 px-3 py-1 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/50 text-xs font-medium transition-all duration-200 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[15px]">notifications</span>
+<span>娑堟伅</span>
+</button>
+<button class="flex items-center gap-1.5 px-3 py-1 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/50 text-xs font-medium transition-all duration-200 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[15px]">memory</span>
+<span>绯荤粺</span>
+</button>
+<button class="flex items-center gap-1.5 px-3 py-1 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/50 text-xs font-medium transition-all duration-200 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[15px]">content_paste</span>
+<span>鍓创鏉縗u003c/span>
+</button>
+<button class="flex items-center gap-1.5 px-3 py-1 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/50 text-xs font-medium transition-all duration-200 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[15px]">extension</span>
+<span>鎻掍欢</span>
+</button>
+<button class="flex items-center gap-1.5 px-3 py-1 rounded-full text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/50 text-xs font-medium transition-all duration-200 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[15px]">workspaces</span>
+<span>宸ヤ綔鍙癨u003c/span>
+</button>
+</div>
+<!-- Subtle Island Status / Settings Trigger -->
+<div class="hidden sm:flex items-center gap-1.5">
+<span class="text-[11px] font-label tabular-nums text-on-surface-variant/70 px-2">XzIsland</span>
+<button aria-label="Island Settings" class="w-7 h-7 rounded-full flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/50 transition-all duration-200 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[16px]">tune</span>
+</button>
+</div>
+</nav>
+<!-- Ultra-thin horizontal hairline -->
+<div class="h-px w-full bg-gradient-to-r from-transparent via-outline-variant/40 to-transparent mb-4"></div>
+<!-- 2. PRIMARY TWO-COLUMN BALANCED BODY (~62% Left / ~38% Right) -->
+<div class="flex flex-col md:flex-row items-stretch gap-5">
+<!-- LEFT COLUMN (~62%): Expanded Media Player Module -->
+<div class="w-full md:w-[62%] flex flex-col justify-between gap-4">
+<!-- Top Row: Album Art + Metadata + Animated Audio Visualizer -->
+<div class="flex items-center justify-between gap-3.5">
+<div class="flex items-center gap-3.5 min-w-0">
+<!-- Rounded Album Artwork -->
+<div class="relative w-14 h-14 rounded-2xl overflow-hidden shrink-0 ring-1 ring-white/15 shadow-lg">
+<img class="w-full h-full object-cover" data-alt="Minimalist obsidian and silver abstract album cover art featuring soft nocturnal light refractions through frosted glass prisms, deep slate and cool alabaster tones, restrained modern electronic music aesthetic, clean geometric composition." src="https://lh3.googleusercontent.com/aida-public/AB6AXuDPDY-Krdhe-IMKq4HSNuc0qjCspSK-8erTV3E9B5VM_VYrd6AKB1mxGeKqzVFlO265G05SW06-4Jtrm3EjICq7443JLykFH-iQsa0csweTOvEXoFqV0sHauAwI28i7r1YcLTTSgdhnye_M1YhkO7vunCzRmaTl4cq6rLXsg_l6UWPSZ3FzVIbZnjqb2dmZlVcSDOllE0-ykMXPYeMwWCd6_1WmO4XZ9Ne96IRhOC1s6NPsRe68clpOIvEwPViSKVc"/>
+</div>
+<!-- Song Title & Artist Metadata -->
+<div class="min-w-0">
+<h2 class="text-sm font-semibold text-on-surface tracking-tight truncate">Midnight Glass (Ambient Mix)</h2>
+<p class="text-xs text-on-surface-variant truncate mt-0.5">Kiasmos 路 Blurred EP</p>
+</div>
+</div>
+<!-- Animated Vertical Audio Visualizer Waveform Bars -->
+<div aria-hidden="true" class="eq-playing flex items-end gap-[3px] h-7 px-2 shrink-0" id="visualizer">
+<span class="eq-bar bar-1 w-[3px] rounded-full bg-primary/90"></span>
+<span class="eq-bar bar-2 w-[3px] rounded-full bg-tertiary/90"></span>
+<span class="eq-bar bar-3 w-[3px] rounded-full bg-primary"></span>
+<span class="eq-bar bar-4 w-[3px] rounded-full bg-primary/80"></span>
+<span class="eq-bar bar-5 w-[3px] rounded-full bg-tertiary/80"></span>
+</div>
+</div>
+<!-- Interactive Timeline Scrubber Bar -->
+<div class="flex flex-col gap-1.5">
+<div class="group relative h-1.5 w-full rounded-full bg-surface-container-highest/90 cursor-pointer overflow-hidden">
+<div class="absolute inset-y-0 left-0 w-[42%] rounded-full bg-gradient-to-r from-primary/80 to-tertiary transition-all duration-150"></div>
+</div>
+<div class="flex items-center justify-between text-[11px] font-label tabular-nums text-on-surface-variant">
+<span>01:48</span>
+<span>-02:26</span>
+</div>
+</div>
+<!-- Media Control Row: Lyrics, Sleep Timer, Transport Controls, Output, Mute/Volume (with Floating Popover) -->
+<div class="relative flex items-center justify-between pt-0.5">
+<!-- Left Utility Controls -->
+<div class="flex items-center gap-1">
+<button class="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/50 transition-all duration-200 active:scale-95" title="Lyrics" type="button">
+<span class="material-symbols-outlined text-[18px]">lyrics</span>
+</button>
+<button class="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/50 transition-all duration-200 active:scale-95" title="Sleep Timer" type="button">
+<span class="material-symbols-outlined text-[18px]">bedtime</span>
+</button>
+</div>
+<!-- Centered Playback Transport Controls -->
+<div class="flex items-center gap-2">
+<button aria-label="Previous Track" class="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/50 transition-all duration-200 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[20px]" style="font-variation-settings: 'FILL' 1;">skip_previous</span>
+</button>
+<button aria-label="Play or Pause" class="w-10 h-10 rounded-full flex items-center justify-center bg-on-surface text-surface-container-lowest hover:bg-primary-fixed transition-all duration-200 active:scale-95 shadow-md" id="playPauseBtn" type="button">
+<span class="material-symbols-outlined text-[22px]" id="playPauseIcon" style="font-variation-settings: 'FILL' 1;">pause</span>
+</button>
+<button aria-label="Next Track" class="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/50 transition-all duration-200 active:scale-95" type="button">
+<span class="material-symbols-outlined text-[20px]" style="font-variation-settings: 'FILL' 1;">skip_next</span>
+</button>
+</div>
+<!-- Right Utility Controls: Audio Output + Mute/Volume -->
+<div class="relative flex items-center gap-1">
+<button class="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-surface-variant/50 transition-all duration-200 active:scale-95" title="Audio Output" type="button">
+<span class="material-symbols-outlined text-[18px]">headphones</span>
+</button>
+<!-- Mute / Volume Button (Anchor for Floating Volume Scrub Popover) -->
+<button class="w-8 h-8 rounded-full flex items-center justify-center bg-primary-container/70 text-on-surface hover:bg-primary-container transition-all duration-200 active:scale-95 ring-1 ring-white/15" id="volumeBtn" title="Volume / Long-press to scrub" type="button">
+<span class="material-symbols-outlined text-[18px]" id="volumeIcon" style="font-variation-settings: 'FILL' 1;">volume_up</span>
+</button>
+<!-- FLOATING VOLUME SCRUB POPOVER (Active Long-Press State Showcase) -->
+<div class="absolute bottom-11 right-0 z-30 w-64 obsidian-glass-popover rounded-full px-3.5 py-2.5 flex items-center gap-2.5 transition-all duration-200" id="volumePopover">
+<!-- Left Decrease Affordance -->
+<button aria-label="Decrease Volume" class="text-on-surface-variant hover:text-on-surface transition-colors shrink-0" id="volDownBtn" type="button">
+<span class="material-symbols-outlined text-[16px]">volume_mute</span>
+</button>
+<!-- Horizontal Scrub Track with Tick Marks & 64% Marker -->
+<div class="relative flex-1 h-5 flex items-center cursor-pointer select-none" id="volTrack">
+<!-- Subtle Tick Marks -->
+<div class="absolute inset-x-0 flex justify-between px-0.5 pointer-events-none">
+<span class="w-px h-1.5 bg-outline-variant/40"></span>
+<span class="w-px h-1.5 bg-outline-variant/40"></span>
+<span class="w-px h-1.5 bg-outline-variant/40"></span>
+<span class="w-px h-1.5 bg-outline-variant/40"></span>
+<span class="w-px h-1.5 bg-outline-variant/40"></span>
+</div>
+<!-- Track Background -->
+<div class="relative w-full h-1.5 rounded-full bg-surface-container-highest overflow-hidden">
+<!-- Smooth Glowing Fill Bar -->
+<div class="h-full rounded-full bg-gradient-to-r from-primary/80 to-tertiary shadow-[0_0_12px_rgba(225,220,253,0.45)]" id="volFill" style="width: 64%;"></div>
+</div>
+<!-- Current Volume Marker Thumb (64%) -->
+<div class="absolute w-3 h-3 rounded-full bg-on-surface shadow-md ring-2 ring-surface-container pointer-events-none -translate-x-1/2" id="volThumb" style="left: 64%;"></div>
+</div>
+<!-- Right Increase Affordance -->
+<button aria-label="Increase Volume" class="text-on-surface-variant hover:text-on-surface transition-colors shrink-0" id="volUpBtn" type="button">
+<span class="material-symbols-outlined text-[16px]">volume_up</span>
+</button>
+<!-- Tabular-nums Percentage Readout -->
+<span class="text-[11px] font-label tabular-nums font-medium text-on-surface w-8 text-right shrink-0" id="volReadout">64%</span>
+<!-- Subtle Anchor Caret directly above Volume Button -->
+<div class="absolute -bottom-1.5 right-3 w-3 h-3 rotate-45 bg-surface-container-high border-r border-b border-white/10"></div>
+</div>
+</div>
+</div>
+</div>
+<!-- Ultra-thin Hairline Glass Divider -->
+<div class="hidden md:block w-px self-stretch bg-gradient-to-b from-transparent via-outline-variant/45 to-transparent"></div>
+<div class="md:hidden h-px w-full bg-gradient-to-r from-transparent via-outline-variant/45 to-transparent"></div>
+<!-- RIGHT COLUMN (~38%): Refined Clock & Ambient Status Module -->
+<div class="w-full md:w-[38%] flex flex-col justify-between py-1 px-1">
+<div class="flex flex-col">
+<!-- Subtle System Status Pill -->
+<div class="flex items-center justify-between mb-2">
+<span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-surface-container-high/80 text-[11px] font-label tabular-nums text-on-surface-variant ring-1 ring-white/5">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+<span>FOCUS 路 24掳C</span>
+</span>
+<span class="text-[11px] font-label tabular-nums text-on-surface-variant/75">鏅碶u003c/span>
+</div>
+<!-- Generous Tabular-Nums Digital Clock -->
+<div class="text-4xl sm:text-[42px] leading-none font-label tabular-nums font-semibold tracking-tight text-on-surface mt-1" id="clockTime">
+              21:42
+            </div>
+<!-- Date, Weekday & Lunar Info -->
+<div class="flex items-center gap-2 mt-2.5 text-xs text-on-surface-variant">
+<span class="font-medium text-on-surface/90">10鏈?4鏃u003c/span>
+<span>路</span>
+<span>鏄熸湡鍥沑u003c/span>
+<span>路</span>
+<span class="text-on-surface-variant/80">鍐滃巻涔濇湀寤夸簩</span>
+</div>
+</div>
+<!-- Clean Ambient Footer Metric -->
+<div class="flex items-center justify-between pt-4 mt-2 border-t border-outline-variant/20 text-[11px] font-label tabular-nums text-on-surface-variant/80">
+<span class="flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]">wifi</span>
+<span>5GHz</span>
+</span>
+<span class="flex items-center gap-1">
+<span class="material-symbols-outlined text-[14px]">battery_charging_full</span>
+<span>88%</span>
+</span>
+</div>
+</div>
+</div>
+</section>
+<!-- 3. SECOND PREVIEW BELOW: Compact Docked / Capsule Idle State -->
+<div class="mt-10 flex flex-col items-center gap-2.5">
+<span class="text-[11px] font-label uppercase tracking-widest text-on-surface-variant/60">Compact Capsule Idle State</span>
+<section aria-label="Compact Docked Capsule Preview" class="obsidian-glass rounded-full px-3 py-1.5 flex items-center gap-3.5 shadow-xl">
+<!-- Left: Active Media Cover Art + Tiny Eq -->
+<div class="flex items-center gap-2.5">
+<div class="w-6 h-6 rounded-full overflow-hidden ring-1 ring-white/20 shrink-0">
+<img class="w-full h-full object-cover" data-alt="Minimalist obsidian and silver abstract album cover art featuring soft nocturnal light refractions through frosted glass prisms, deep slate and cool alabaster tones, restrained modern electronic music aesthetic." src="https://lh3.googleusercontent.com/aida-public/AB6AXuD8ROhx_EjwXfy5L3lVlzEWP7hJ3-1Yr4YVKBMHba0hdMdHN0QPHFYlytcd-0JbBKzyJpUYTvquZ_GMeRIS8JV_rSy5Cr238vLoV2xHSoHdOXCYLaMKMLLsNMxewOHjiUX_1nImCsDOhmmBGUnR61seXvsx2zRFiKm-tn-E-sR3-HlnkHLBHgOtr4gg7_z8wyBvQ2AATRFYXUjXC7DBmu3Bp8UU3ptVaC02JI2D4kf5pZKST-mzZpxVxSIxrFdm11g"/>
+</div>
+<span class="text-xs font-medium text-on-surface/95 max-w-[120px] truncate">Midnight Glass</span>
+</div>
+<!-- Subtle Hairline -->
+<span class="w-px h-3.5 bg-outline-variant/40"></span>
+<!-- Right: Crisp Tabular-Nums Clock -->
+<span class="text-xs font-label tabular-nums font-medium text-on-surface pr-1">21:42</span>
+</section>
+</div>
+</main>
+<!-- Minimal Windows 11 Taskbar at Bottom -->
+<footer class="fixed bottom-0 inset-x-0 h-11 win11-taskbar flex items-center justify-between px-4 z-40">
+<!-- Left Weather / Widget Placeholder -->
+<div class="hidden sm:flex items-center gap-2 text-xs text-on-surface-variant">
+<span class="material-symbols-outlined text-[16px] text-tertiary">partly_cloudy_day</span>
+<span class="font-label tabular-nums">24掳C</span>
+</div>
+<!-- Centered Windows 11 App Icons -->
+<div class="flex items-center gap-1.5 mx-auto">
+<button aria-label="Start" class="w-8 h-8 rounded-lg flex items-center justify-center text-on-surface hover:bg-white/10 transition-colors" type="button">
+<span class="material-symbols-outlined text-[19px]">grid_view</span>
+</button>
+<button aria-label="Search" class="w-8 h-8 rounded-lg flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-white/10 transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">search</span>
+</button>
+<button aria-label="File Explorer" class="w-8 h-8 rounded-lg flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-white/10 transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">folder</span>
+</button>
+<button aria-label="Terminal" class="w-8 h-8 rounded-lg flex items-center justify-center text-on-surface-variant hover:text-on-surface hover:bg-white/10 transition-colors" type="button">
+<span class="material-symbols-outlined text-[18px]">terminal</span>
+</button>
+</div>
+<!-- Right System Tray -->
+<div class="hidden sm:flex items-center gap-3 text-[11px] font-label tabular-nums text-on-surface-variant">
+<div class="flex items-center gap-1.5">
+<span class="material-symbols-outlined text-[15px]">wifi</span>
+<span class="material-symbols-outlined text-[15px]">volume_up</span>
+</div>
+<div class="text-right leading-tight">
+<div class="text-on-surface">21:42</div>
+<div class="text-[10px] text-on-surface-variant/75">2024/10/24</div>
+</div>
+</div>
+</footer>
+<script>
+    // Play / Pause Toggle
+    const playPauseBtn = document.getElementById('playPauseBtn');
+    const playPauseIcon = document.getElementById('playPauseIcon');
+    const visualizer = document.getElementById('visualizer');
+    let isPlaying = true;
+
+    playPauseBtn.addEventListener('click', () => {
+      isPlaying = !isPlaying;
+      playPauseIcon.textContent = isPlaying ? 'pause' : 'play_arrow';
+      if (isPlaying) {
+        visualizer.classList.remove('eq-paused');
+        visualizer.classList.add('eq-playing');
+      } else {
+        visualizer.classList.remove('eq-playing');
+        visualizer.classList.add('eq-paused');
+      }
+    });
+
+    // Volume Scrub Popover Interaction
+    const volumeBtn = document.getElementById('volumeBtn');
+    const volumeIcon = document.getElementById('volumeIcon');
+    const volumePopover = document.getElementById('volumePopover');
+    const volTrack = document.getElementById('volTrack');
+    const volFill = document.getElementById('volFill');
+    const volThumb = document.getElementById('volThumb');
+    const volReadout = document.getElementById('volReadout');
+    const volDownBtn = document.getElementById('volDownBtn');
+    const volUpBtn = document.getElementById('volUpBtn');
+
+    let currentVolume = 64;
+    let isMuted = false;
+
+    function updateVolumeUI(val) {
+      currentVolume = Math.max(0, Math.min(100, Math.round(val)));
+      volFill.style.width = currentVolume + '%';
+      volThumb.style.left = currentVolume + '%';
+      volReadout.textContent = currentVolume + '%';
+
+      if (currentVolume === 0 || isMuted) {
+        volumeIcon.textContent = 'volume_off';
+      } else if (currentVolume < 45) {
+        volumeIcon.textContent = 'volume_down';
+      } else {
+        volumeIcon.textContent = 'volume_up';
+      }
+    }
+
+    volumeBtn.addEventListener('click', () => {
+      volumePopover.classList.toggle('opacity-0');
+      volumePopover.classList.toggle('pointer-events-none');
+      volumePopover.classList.toggle('translate-y-1');
+    });
+
+    volDownBtn.addEventListener('click', () => {
+      isMuted = false;
+      updateVolumeUI(currentVolume - 8);
+    });
+
+    volUpBtn.addEventListener('click', () => {
+      isMuted = false;
+      updateVolumeUI(currentVolume + 8);
+    });
+
+    function scrubFromEvent(e) {
+      const rect = volTrack.getBoundingClientRect();
+      const pct = ((e.clientX - rect.left) / rect.width) * 100;
+      isMuted = false;
+      updateVolumeUI(pct);
+    }
+
+    let isDragging = false;
+    volTrack.addEventListener('mousedown', (e) => {
+      isDragging = true;
+      scrubFromEvent(e);
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (isDragging) scrubFromEvent(e);
+    });
+    window.addEventListener('mouseup', () => {
+      isDragging = false;
+    });
+  </script>
+</body></html>

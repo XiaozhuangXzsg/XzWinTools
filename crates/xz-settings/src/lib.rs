@@ -1,5 +1,5 @@
+pub mod native_ui;
 pub mod tray;
-mod ui;
 pub mod window;
 
 pub use tray::*;

@@ -5,8 +5,10 @@ use crate::{
     island_edit::{
         adjust_divider_weights, DividerDrag, EditLayer, EditState, EditTarget, ResizeDrag,
     },
+    ole_dnd::{self, OleDropEvent, OleDropGuard, WM_OLE_DND_NOTIFY},
     renderer::{
         self, center, home_modules_or_legacy, Action, EditFrame, Frame, Hit, Slot, SlotVisual,
+        VolumeScrubFrame,
     },
     tray_popup::{self, Popup},
     NotchCallbacks, RenderWakeup, SharedPlugins,
@@ -29,9 +31,11 @@ use windows::{
             RPC_E_CHANGED_MODE, WAIT_FAILED, WPARAM,
         },
         Graphics::Gdi::*,
+        Media::{timeBeginPeriod, timeEndPeriod},
         System::{
             Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED},
             LibraryLoader::GetModuleHandleW,
+            Ole::{OleInitialize, OleUninitialize},
             Threading::{
                 CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                 TIMER_ALL_ACCESS,
@@ -42,7 +46,10 @@ use windows::{
                 GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
             },
-            Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_ESCAPE,
+                VK_LEFT, VK_RIGHT,
+            },
             Shell::{
                 DragAcceptFiles, DragFinish, DragQueryFileW, SHOpenFolderAndSelectItems,
                 SHParseDisplayName, ShellExecuteW, HDROP,
@@ -86,6 +93,7 @@ enum Event {
     Click(i32, i32),
     Move(i32, i32, Instant),
     Release(i32, i32, Instant),
+    KeyDown(VIRTUAL_KEY),
     Cancel,
     DropFiles(Vec<PathBuf>),
 }
@@ -323,10 +331,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
             queue(Event::Wheel((wp.0 >> 16) as i16, x, y));
             LRESULT(0)
         }
+        WM_KEYDOWN if matches!(VIRTUAL_KEY(wp.0 as u16), VK_ESCAPE | VK_LEFT | VK_RIGHT) => {
+            queue(Event::KeyDown(VIRTUAL_KEY(wp.0 as u16)));
+            LRESULT(0)
+        }
         WM_DROPFILES => {
             queue(Event::DropFiles(dropped_paths(HDROP(wp.0 as *mut _))));
             LRESULT(0)
         }
+        WM_OLE_DND_NOTIFY => LRESULT(0),
         WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
             queue(Event::Display);
             LRESULT(0)
@@ -451,7 +464,7 @@ impl Placement {
             .as_bool()
                 && mode.dmDisplayFrequency > 1
             {
-                mode.dmDisplayFrequency.clamp(30, 240)
+                mode.dmDisplayFrequency.clamp(30, 360)
             } else {
                 environment::primary_monitor_refresh_hz()
             };
@@ -686,6 +699,7 @@ impl Drop for Host {
 pub(crate) struct ThreadContext {
     dpi: DPI_AWARENESS_CONTEXT,
     uninitialize: bool,
+    ole: bool,
 }
 
 impl ThreadContext {
@@ -698,6 +712,22 @@ impl ThreadContext {
             Ok(Self {
                 dpi: SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2),
                 uninitialize: com.is_ok(),
+                ole: false,
+            })
+        }
+    }
+
+    pub(crate) fn enter_ole() -> Result<Self> {
+        unsafe {
+            let initialized = match OleInitialize(None) {
+                Ok(()) => true,
+                Err(ref e) if e.code() == RPC_E_CHANGED_MODE => false,
+                Err(e) => return Err(e),
+            };
+            Ok(Self {
+                dpi: SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2),
+                uninitialize: initialized,
+                ole: initialized,
             })
         }
     }
@@ -710,9 +740,33 @@ impl Drop for ThreadContext {
                 SetThreadDpiAwarenessContext(self.dpi);
             }
             if self.uninitialize {
-                CoUninitialize();
+                if self.ole {
+                    OleUninitialize();
+                } else {
+                    CoUninitialize();
+                }
             }
         }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TimerResolution(bool);
+
+impl TimerResolution {
+    pub(crate) fn set_active(&mut self, active: bool) {
+        if active && !self.0 {
+            self.0 = unsafe { timeBeginPeriod(1) } == 0;
+        } else if !active && self.0 {
+            unsafe { timeEndPeriod(1) };
+            self.0 = false;
+        }
+    }
+}
+
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        self.set_active(false);
     }
 }
 
@@ -1030,6 +1084,18 @@ enum SurfaceDrag {
         detail: bool,
         moved: bool,
     },
+    VolumeScrub {
+        anchor_x: f32,
+        anchor_y: f32,
+        anchor_volume: f32,
+        preview_volume: f32,
+        started_at: Instant,
+        active: bool,
+    },
+    ShelfDragOut {
+        index: usize,
+        origin: (f32, f32),
+    },
     Workbench,
 }
 
@@ -1082,6 +1148,11 @@ struct Interaction {
     edit_overlay: SpringChannel,
     edit_overlay_anchor_x: f32,
     edit_overlay_is_add: bool,
+    volume_scrub_open: SpringChannel,
+    last_volume_scrub: Option<VolumeScrubFrame>,
+    widgets_popover: bool,
+    open_widgets: Vec<String>,
+    last_widget_probe: Instant,
 }
 
 struct TabScrub {
@@ -1300,6 +1371,42 @@ impl Interaction {
             edit_overlay: SpringChannel::new(0.),
             edit_overlay_anchor_x: 280.,
             edit_overlay_is_add: false,
+            volume_scrub_open: SpringChannel::new(0.),
+            last_volume_scrub: None,
+            widgets_popover: false,
+            open_widgets: Vec::new(),
+            last_widget_probe: Instant::now() - Duration::from_secs(2),
+        }
+    }
+
+    fn refresh_open_widgets(&mut self, cards: &[xz_core::PluginCardSnapshot]) -> bool {
+        let mut next = Vec::new();
+        for id in [
+            "builtin.file_box",
+            "builtin.file_box:work",
+            "builtin.sys_monitor",
+            "builtin.notes_todo",
+            "builtin.mini_media",
+            "builtin.desktop_lyrics",
+        ] {
+            if environment::is_window_open_by_suffix(&format!("[{id}]")) {
+                next.push(id.to_string());
+            }
+        }
+        for card in cards {
+            if card.enabled
+                && card.manifest.surfaces.floating_widget.enabled
+                && environment::is_window_open_by_suffix(&format!("[{}]", card.manifest.id))
+            {
+                next.push(card.manifest.id.clone());
+            }
+        }
+        self.last_widget_probe = Instant::now();
+        if next != self.open_widgets {
+            self.open_widgets = next;
+            true
+        } else {
+            false
         }
     }
 
@@ -1353,6 +1460,30 @@ impl Interaction {
     }
 
     fn track_drag(&mut self, now: Instant, s: &mut RuntimeSnapshot) -> bool {
+        if let Some(SurfaceDrag::VolumeScrub {
+            anchor_x,
+            anchor_y,
+            anchor_volume,
+            preview_volume,
+            started_at,
+            active,
+        }) = &mut self.surface_drag
+        {
+            if !*active && now.saturating_duration_since(*started_at) >= Duration::from_millis(160)
+            {
+                *active = true;
+                self.volume_scrub_open.target = 1.0;
+                self.last_volume_scrub = Some(VolumeScrubFrame {
+                    anchor_x: *anchor_x,
+                    anchor_y: *anchor_y,
+                    anchor_volume: *anchor_volume,
+                    volume: *preview_volume,
+                    open: self.volume_scrub_open.value,
+                });
+                return true;
+            }
+            return false;
+        }
         let Some(tracker) = &mut self.tracker else {
             return false;
         };
@@ -1577,6 +1708,10 @@ impl Interaction {
             }
         }
         let p = &s.config.personalization;
+        let shelf_locked = s.state == NotchState::ExpandedPanel
+            && s.active_tab == NotchTab::Workbench
+            && s.workbench_view == WorkbenchView::FileShelf
+            && s.config.toolbox.enable_file_shelf;
         if s.state == NotchState::Dormant {
             self.leave = None;
             if p.peek_pinned && p.island_style == IslandStyle::Notch {
@@ -1602,10 +1737,10 @@ impl Interaction {
             }
         {
             let since = self.leave.get_or_insert(now);
-            if outside_click
-                || now.duration_since(*since)
-                    >= Duration::from_millis(u64::from(p.collapse_delay_ms))
-            {
+            let timed_out = !shelf_locked
+                && now.duration_since(*since)
+                    >= Duration::from_millis(u64::from(p.collapse_delay_ms));
+            if outside_click || timed_out {
                 self.hover.since = None;
                 return if p.peek_pinned && p.island_style == IslandStyle::Notch {
                     NotchState::HoverPeek
@@ -1681,6 +1816,34 @@ impl Interaction {
     ) -> Effect {
         match event {
             Event::Cancel => self.finish_press(s),
+            Event::KeyDown(VK_ESCAPE)
+                if self.edit.active
+                    || self.widgets_popover
+                    || s.state == NotchState::ExpandedPanel =>
+            {
+                self.finish_press(s);
+                if self.edit.active {
+                    self.exit_edit_mode(s);
+                } else if self.widgets_popover {
+                    self.widgets_popover = false;
+                    self.hits.clear();
+                } else {
+                    self.collapse_to_peek(s);
+                }
+            }
+            Event::KeyDown(key @ (VK_LEFT | VK_RIGHT))
+                if s.state == NotchState::ExpandedPanel && !self.edit.active =>
+            {
+                let tabs = renderer::visible_tabs(s.config.toolbox.enable_workbench_tab);
+                let tab = if let Some(index) = tabs.iter().position(|&tab| tab == s.active_tab) {
+                    let offset = if key == VK_LEFT { tabs.len() - 1 } else { 1 };
+                    tabs[(index + offset) % tabs.len()]
+                } else {
+                    NotchTab::Home
+                };
+                self.select_tab(s, tab);
+                self.hits.clear();
+            }
             Event::Down(x, y, now) => {
                 let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
                 if self.edit.active {
@@ -1729,6 +1892,28 @@ impl Interaction {
                                     self.seek_preview =
                                         SpringChannel::new(seek_percent(hit.rect, local.0));
                                     Some(SurfaceDrag::Seek(hit.rect))
+                                }
+                                Action::Mute => {
+                                    let anchor_vol = if s.toggles.muted {
+                                        0.0
+                                    } else {
+                                        f32::from(s.system.volume_percent) / 100.0
+                                    };
+                                    let (cx, _) = center(hit.rect);
+                                    Some(SurfaceDrag::VolumeScrub {
+                                        anchor_x: cx,
+                                        anchor_y: hit.rect.top,
+                                        anchor_volume: anchor_vol,
+                                        preview_volume: anchor_vol,
+                                        started_at: now,
+                                        active: false,
+                                    })
+                                }
+                                Action::ShelfOpen(idx) if s.config.toolbox.enable_file_shelf => {
+                                    Some(SurfaceDrag::ShelfDragOut {
+                                        index: idx,
+                                        origin: local,
+                                    })
                                 }
                                 Action::AudioList(row_height) if self.audio_pane => {
                                     Some(SurfaceDrag::Audio {
@@ -1960,6 +2145,82 @@ impl Interaction {
                             }
                             Effect::None
                         }
+                        SurfaceDrag::VolumeScrub {
+                            anchor_x,
+                            anchor_y,
+                            anchor_volume,
+                            preview_volume,
+                            started_at,
+                            active,
+                        } => {
+                            let dx = local.0 - anchor_x;
+                            let activated = active
+                                || dx.abs() >= 4.0
+                                || now.saturating_duration_since(started_at)
+                                    >= Duration::from_millis(160);
+                            if released {
+                                self.volume_scrub_open.target = 0.0;
+                                if !activated {
+                                    Effect::Mute
+                                } else {
+                                    Effect::None
+                                }
+                            } else if activated {
+                                const VOLUME_TRACK_W: f32 = 152.0;
+                                let next_vol =
+                                    (anchor_volume + dx / VOLUME_TRACK_W).clamp(0.0, 1.0);
+                                self.volume_scrub_open.target = 1.0;
+                                self.surface_drag = Some(SurfaceDrag::VolumeScrub {
+                                    anchor_x,
+                                    anchor_y,
+                                    anchor_volume,
+                                    preview_volume: next_vol,
+                                    started_at,
+                                    active: true,
+                                });
+                                self.last_volume_scrub = Some(VolumeScrubFrame {
+                                    anchor_x,
+                                    anchor_y,
+                                    anchor_volume,
+                                    volume: next_vol,
+                                    open: self.volume_scrub_open.value,
+                                });
+                                let prev_pct = (preview_volume * 100.0).round() as u8;
+                                let next_pct = (next_vol * 100.0).round() as u8;
+                                if next_pct != prev_pct || !active {
+                                    s.system.volume_percent = next_pct;
+                                    s.system.muted = next_pct == 0;
+                                    s.toggles.muted = next_pct == 0;
+                                    Effect::SetVolume(next_pct)
+                                } else {
+                                    Effect::None
+                                }
+                            } else {
+                                Effect::None
+                            }
+                        }
+                        SurfaceDrag::ShelfDragOut { index, origin } => {
+                            let dist = (local.0 - origin.0).hypot(local.1 - origin.1);
+                            if released {
+                                if dist < 6.0 {
+                                    if let Some(item) = s.shelf.get(index) {
+                                        Effect::OpenShelf(item.path.clone(), false)
+                                    } else {
+                                        Effect::None
+                                    }
+                                } else {
+                                    Effect::None
+                                }
+                            } else if dist >= 6.0 {
+                                if let Some(item) = s.shelf.get(index) {
+                                    Effect::DragOutShelf(item.path.clone())
+                                } else {
+                                    Effect::None
+                                }
+                            } else {
+                                Effect::None
+                            }
+                        }
                         SurfaceDrag::Workbench => {
                             if released {
                                 let origin = self
@@ -1970,11 +2231,14 @@ impl Interaction {
                                 self.finish_press(s);
                                 if dx.abs() >= 32. && dx.abs() > dy.abs() {
                                     let views = [
-                                        WorkbenchView::Pomodoro,
                                         WorkbenchView::FileShelf,
                                         WorkbenchView::Scratchpad,
+                                        WorkbenchView::Widgets,
                                     ];
-                                    let index = s.workbench_view as usize;
+                                    let index = views
+                                        .iter()
+                                        .position(|&v| v == s.workbench_view)
+                                        .unwrap_or(0);
                                     let next = if dx < 0. {
                                         views[index + 1..]
                                             .iter()
@@ -1997,6 +2261,12 @@ impl Interaction {
                     };
                     if released {
                         self.finish_press(s);
+                        return effect;
+                    }
+                    if matches!(effect, Effect::SetVolume(_) | Effect::DragOutShelf(_)) {
+                        if matches!(effect, Effect::DragOutShelf(_)) {
+                            self.finish_press(s);
+                        }
                         return effect;
                     }
                     return Effect::None;
@@ -2288,6 +2558,44 @@ impl Interaction {
                     self.exit_edit_mode(s);
                     return Effect::None;
                 }
+                if self.widgets_popover {
+                    let pop_hit = self
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|hit| {
+                            matches!(
+                                hit.action,
+                                Action::ToggleWidgetsPopover
+                                    | Action::ToggleWidget(_)
+                                    | Action::CloseAllWidgets
+                            ) && hit.rect.contains(x, y)
+                        })
+                        .map(|h| h.action.clone());
+                    match pop_hit {
+                        Some(Action::ToggleWidgetsPopover) | None => {
+                            self.widgets_popover = false;
+                            self.hits.clear();
+                            return Effect::None;
+                        }
+                        Some(Action::ToggleWidget(id)) => {
+                            let is_open = self.open_widgets.iter().any(|w| w == &id);
+                            if is_open {
+                                self.open_widgets.retain(|w| w != &id);
+                            } else {
+                                self.open_widgets.push(id.clone());
+                            }
+                            self.hits.clear();
+                            return Effect::ToggleWidget(id);
+                        }
+                        Some(Action::CloseAllWidgets) => {
+                            self.open_widgets.clear();
+                            self.hits.clear();
+                            return Effect::CloseAllWidgets;
+                        }
+                        _ => {}
+                    }
+                }
                 if let Some(hit) = self.hits.iter().find(|hit| {
                     !matches!(hit.action, Action::Slot(_) | Action::AudioList(_))
                         && hit.rect.contains(x, y)
@@ -2362,6 +2670,29 @@ impl Interaction {
                         }
                         Action::Slot(_) => {}
                         Action::Pin => s.toggles.pinned = !s.toggles.pinned,
+                        Action::ToggleWidgetsPopover => {
+                            self.widgets_popover = !self.widgets_popover;
+                            if self.widgets_popover {
+                                self.refresh_open_widgets(cards);
+                            }
+                            self.hits.clear();
+                        }
+                        Action::ToggleWidget(id) => {
+                            let id = id.clone();
+                            let is_open = self.open_widgets.iter().any(|w| w == &id);
+                            if is_open {
+                                self.open_widgets.retain(|w| w != &id);
+                            } else {
+                                self.open_widgets.push(id.clone());
+                            }
+                            self.hits.clear();
+                            return Effect::ToggleWidget(id);
+                        }
+                        Action::CloseAllWidgets => {
+                            self.open_widgets.clear();
+                            self.hits.clear();
+                            return Effect::CloseAllWidgets;
+                        }
                         Action::MarkAllRead => {
                             s.mark_all_notifications_read();
                             self.hits.clear();
@@ -2543,9 +2874,10 @@ impl Interaction {
 fn workbench_view_enabled(s: &RuntimeSnapshot, view: WorkbenchView) -> bool {
     let toolbox = &s.config.toolbox;
     match view {
-        WorkbenchView::Pomodoro => toolbox.enable_pomodoro,
+        WorkbenchView::Pomodoro => false,
         WorkbenchView::FileShelf => toolbox.enable_file_shelf,
         WorkbenchView::Scratchpad => toolbox.enable_scratchpad,
+        WorkbenchView::Widgets => true,
     }
 }
 
@@ -2957,12 +3289,16 @@ enum Effect {
     Settings,
     Media(MediaCommand),
     Mute,
+    SetVolume(u8),
     SetOutputDevice(String),
     Copy(String),
     OpenShelf(String, bool),
+    DragOutShelf(String),
     OpenUrl(String),
     LaunchWidget(String),
     CloseWidget(String),
+    ToggleWidget(String),
+    CloseAllWidgets,
     UpdateWidget(String, WidgetQuickOp),
 }
 
@@ -2986,6 +3322,9 @@ impl Effect {
             Self::Settings => (callbacks.on_open_settings)(),
             Self::Media(cmd) => (callbacks.on_media_cmd)(cmd),
             Self::Mute => apply_audio_command(runtime, AudioCommand::ToggleMute),
+            Self::SetVolume(percent) => {
+                apply_audio_command(runtime, AudioCommand::SetVolume(percent))
+            }
             Self::SetOutputDevice(id) => {
                 apply_audio_command(runtime, AudioCommand::SetOutputDevice(id))
             }
@@ -2995,6 +3334,12 @@ impl Effect {
                 }
             }
             Self::OpenShelf(path, reveal) => open_shelf_item(&path, reveal),
+            Self::DragOutShelf(path) => {
+                let p = PathBuf::from(path);
+                if p.exists() {
+                    let _ = ole_dnd::start_file_drag_out(&[p]);
+                }
+            }
             Self::OpenUrl(url) => open_public_https_url(&url),
             Self::LaunchWidget(id) => {
                 if let Ok(exe) = std::env::current_exe() {
@@ -3005,7 +3350,20 @@ impl Effect {
             }
             Self::CloseWidget(id) => {
                 let suffix = format!("[{id}]");
-                close_widget_by_suffix(&suffix);
+                let _ = environment::close_window_by_suffix(&suffix);
+            }
+            Self::ToggleWidget(id) => {
+                let suffix = format!("[{id}]");
+                if environment::is_window_open_by_suffix(&suffix) {
+                    let _ = environment::close_window_by_suffix(&suffix);
+                } else if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe)
+                        .args(["--widget", id.as_str()])
+                        .spawn();
+                }
+            }
+            Self::CloseAllWidgets => {
+                environment::close_windows_with_title_prefix(crate::WIDGET_TITLE_PREFIX);
             }
             Self::UpdateWidget(id, op) => {
                 let mut cfg = xz_core::load_widget_config(&id);
@@ -3042,15 +3400,6 @@ fn open_public_https_url(url: &str) {
             PCWSTR::null(),
             SW_SHOWNORMAL,
         );
-    }
-}
-
-fn close_widget_by_suffix(suffix: &str) {
-    let title_prefix = crate::WIDGET_TITLE_PREFIX;
-    if suffix == "[builtin.desktop_lyrics]" {
-        let _ = environment::close_window_by_title(&format!(
-            "{title_prefix}桌面歌词 [builtin.desktop_lyrics]"
-        ));
     }
 }
 
@@ -3218,6 +3567,7 @@ fn snapshot_for_render(
         hud: s.hud.clone(),
         privacy: s.privacy.clone(),
         bluetooth_devices: s.bluetooth_devices.clone(),
+        peripheral_batteries: s.peripheral_batteries.clone(),
         display_brightness: s.display_brightness,
         wallpaper_palette: s.wallpaper_palette,
         perf: s.perf.clone(),
@@ -3263,6 +3613,18 @@ fn frame_signature(
         frame.audio_pane,
         frame.immersive_music,
         frame.handle_hover,
+    )
+        .hash(&mut hash);
+    (
+        frame.file_drag_hovering,
+        frame.shelf_locked,
+        frame.widgets_popover,
+        frame.volume_scrub.map(|v| {
+            (
+                (v.volume * 100.0).round() as u8,
+                (v.open * 100.0).round() as u8,
+            )
+        }),
     )
         .hash(&mut hash);
     (
@@ -3315,6 +3677,7 @@ fn frame_signature(
     s.pomodoro.hash(&mut hash);
     s.privacy.hash(&mut hash);
     s.bluetooth_devices.hash(&mut hash);
+    s.peripheral_batteries.hash(&mut hash);
     s.display_brightness.hash(&mut hash);
     s.wallpaper_palette.wallpaper_stamp.hash(&mut hash);
     s.wallpaper_palette.source_rgb.hash(&mut hash);
@@ -3407,9 +3770,10 @@ pub(crate) fn run(
     plugins: SharedPlugins,
     callbacks: NotchCallbacks,
 ) -> Result<()> {
-    let _thread = ThreadContext::enter()?;
+    let _thread = ThreadContext::enter_ole()?;
     let mut placement = Placement::select(&*runtime_lock(&runtime)?, cursor(), None, true)?;
     let host = Host::create(placement)?;
+    let ole_drop = OleDropGuard::register(host.hwnd).ok();
     let create = |pos: Placement, config: &AppConfig| {
         let p = &config.personalization;
         Graphics::new(
@@ -3439,6 +3803,7 @@ pub(crate) fn run(
     let mut last_glint: Option<(f32, f32)> = None;
     let mut last_region = None;
     let timer = Timer::new();
+    let mut timer_resolution = TimerResolution::default();
     start_clipboard_worker(runtime.clone());
     probe_notifications(runtime.clone());
 
@@ -3458,6 +3823,10 @@ pub(crate) fn run(
     let mut last_signature = None;
     let mut popup: Option<Popup> = None;
     let mut wheel_hook = BrowserWheelHook::default();
+    let mut file_drag_hovering = false;
+    let mut file_drag_restore_state: Option<NotchState> = None;
+    let mut active_backdrop_until: Option<Instant> = None;
+    let mut last_live_poll = start;
 
     while let Some(events) = pump() {
         let now = Instant::now();
@@ -3467,6 +3836,65 @@ pub(crate) fn run(
         let mut inspect_display = now >= next_display;
         let mut force_geometry = false;
         let mut woke_from_browser_wheel = false;
+        if let Some(guard) = &ole_drop {
+            for ole_ev in guard.drain() {
+                match ole_ev {
+                    OleDropEvent::Enter => {
+                        let mut s = runtime_lock(&runtime)?;
+                        if s.config.toolbox.enable_file_shelf {
+                            if !file_drag_hovering {
+                                file_drag_restore_state = Some(s.state);
+                            }
+                            file_drag_hovering = true;
+                            interaction.leave = None;
+                            if s.state == NotchState::Dormant {
+                                s.state = NotchState::HoverPeek;
+                            }
+                            dirty = true;
+                        }
+                    }
+                    OleDropEvent::Leave => {
+                        if file_drag_hovering {
+                            file_drag_hovering = false;
+                            if let Some(prev) = file_drag_restore_state.take() {
+                                let mut s = runtime_lock(&runtime)?;
+                                if prev == NotchState::Dormant {
+                                    s.state = NotchState::Dormant;
+                                }
+                            }
+                            dirty = true;
+                        }
+                    }
+                    OleDropEvent::Drop(paths) => {
+                        file_drag_hovering = false;
+                        file_drag_restore_state = None;
+                        let incoming: Vec<_> = paths.into_iter().filter_map(shelf_item).collect();
+                        if !incoming.is_empty() {
+                            let mut s = runtime_lock(&runtime)?;
+                            if s.config.toolbox.enable_file_shelf {
+                                let mut items = s.shelf.clone();
+                                for item in incoming.into_iter().rev() {
+                                    items.retain(|stored| stored.path != item.path);
+                                    items.insert(0, item);
+                                }
+                                items.truncate(xz_core::SHELF_LIMIT);
+                                if commit_shelf(&mut s, items)
+                                    && s.config.toolbox.enable_workbench_tab
+                                {
+                                    interaction.finish_press(&mut s);
+                                    interaction.select_tab(&mut s, NotchTab::Workbench);
+                                    interaction
+                                        .select_workbench_view(&mut s, WorkbenchView::FileShelf);
+                                    interaction.leave = None;
+                                    s.state = NotchState::ExpandedPanel;
+                                }
+                            }
+                        }
+                        dirty = true;
+                    }
+                }
+            }
+        }
         if let Some(menu) = &mut popup {
             match menu.update() {
                 Ok((true, command)) => {
@@ -3502,6 +3930,7 @@ pub(crate) fn run(
             }
         }
         for event in events {
+            let escape = matches!(event, Event::KeyDown(VK_ESCAPE));
             match event {
                 Event::Move(..) if interaction.tracker.is_none() => continue,
                 Event::Release(..) | Event::Cancel if interaction.tracker.is_none() => continue,
@@ -3636,7 +4065,9 @@ pub(crate) fn run(
                     };
                     let committed_style = matches!(effect, Effect::Style(_));
                     effect.run(&runtime, &callbacks);
-                    if committed_style && unsafe { GetCapture() } == host.hwnd {
+                    if (committed_style || escape && interaction.tracker.is_none())
+                        && unsafe { GetCapture() } == host.hwnd
+                    {
                         let _ = unsafe { ReleaseCapture() };
                     }
                 }
@@ -3644,6 +4075,7 @@ pub(crate) fn run(
             dirty = true;
         }
 
+        inspect_display &= force_geometry || interaction.surface_drag.is_none();
         if inspect_display {
             next_display = now + DISPLAY_CHECK;
             let fullscreen = environment::is_fullscreen_active();
@@ -3723,6 +4155,7 @@ pub(crate) fn run(
                 .flatten();
         dirty |= tip.map(|(label, _)| label) != interaction.hovered_tip.map(|(label, _)| label);
         interaction.hovered_tip = tip;
+        let surface_dragging = interaction.surface_drag.is_some();
         let (
             state,
             style,
@@ -3732,6 +4165,7 @@ pub(crate) fn run(
             passthrough,
             browser_notch_passthrough,
             theme,
+            island_liquid_tone,
             liuli_blur,
             liuli_sat,
             motion,
@@ -3742,9 +4176,11 @@ pub(crate) fn run(
             peek_pinned,
             visible_bar,
             animated,
+            shelf_locked,
         ) = {
             let mut s = runtime_lock(&runtime)?;
-            let toolbox_changed = interaction.tick_toolbox(&mut s, now, now_ms);
+            let toolbox_changed =
+                !surface_dragging && interaction.tick_toolbox(&mut s, now, now_ms);
             s.monitor_refresh_hz = placement.refresh;
             let hidden = !s.config.general.island_visible
                 || s.config.display.hide_in_fullscreen && s.fullscreen_active;
@@ -3768,7 +4204,7 @@ pub(crate) fn run(
                 s.notifications.iter().any(|item| !item.read),
             );
             let activity_changed = active != last_activity;
-            if activity_changed {
+            if activity_changed && !surface_dragging {
                 last_activity = active;
                 dirty = true;
             }
@@ -3781,6 +4217,14 @@ pub(crate) fn run(
             } else if paused {
                 interaction.hover.since = None;
                 s.state
+            } else if file_drag_hovering {
+                interaction.leave = None;
+                interaction.hover.since = None;
+                if s.state == NotchState::Dormant {
+                    NotchState::HoverPeek
+                } else {
+                    s.state
+                }
             } else if woke_from_browser_wheel {
                 interaction.leave = None;
                 interaction.hover.since = None;
@@ -3914,6 +4358,7 @@ pub(crate) fn run(
             let animated = interaction.edit.active
                 || popup.as_ref().is_some_and(Popup::is_animating)
                 || interaction.edit_overlay.is_moving()
+                || interaction.volume_scrub_open.is_moving()
                 || interaction.click_bounce.is_moving()
                 || animator.is_animating()
                 || interaction.drag_stretch.is_moving()
@@ -3958,14 +4403,27 @@ pub(crate) fn run(
                 s.on_battery,
                 visible_bar,
             );
-            let passthrough = hidden
-                || paused
-                || browser_notch_passthrough
-                || should_block_dormant_pointer_input(&s, interaction.hover.browser_maximized)
-                || !inside
-                    && interaction.tracker.is_none()
-                    && s.config.display.click_through_when_dormant
-                    && s.toggles.click_through;
+            let external_file_drag_at_top = s.config.toolbox.enable_file_shelf
+                && !hidden
+                && !paused
+                && interaction.tracker.is_none()
+                && unsafe { GetAsyncKeyState(1) } < 0
+                && (0. ..=52.).contains(&y)
+                && (x - center).abs() <= half_width + 44.;
+            let passthrough = !file_drag_hovering
+                && !external_file_drag_at_top
+                && (hidden
+                    || paused
+                    || browser_notch_passthrough
+                    || should_block_dormant_pointer_input(&s, interaction.hover.browser_maximized)
+                    || !inside
+                        && interaction.tracker.is_none()
+                        && s.config.display.click_through_when_dormant
+                        && s.toggles.click_through);
+            let shelf_locked = s.state == NotchState::ExpandedPanel
+                && s.active_tab == NotchTab::Workbench
+                && s.workbench_view == WorkbenchView::FileShelf
+                && s.config.toolbox.enable_file_shelf;
             (
                 s.state,
                 p.island_style,
@@ -3975,6 +4433,7 @@ pub(crate) fn run(
                 passthrough,
                 browser_notch_passthrough,
                 p.theme_mode,
+                p.island_liquid_tone,
                 p.liuli_blur_strength,
                 p.liuli_saturation,
                 p.enable_liquid_motion,
@@ -3985,6 +4444,7 @@ pub(crate) fn run(
                 p.peek_pinned,
                 visible_bar,
                 animated,
+                shelf_locked,
             )
         };
 
@@ -4009,20 +4469,31 @@ pub(crate) fn run(
             // The final dormant draw drops the capture before the worker is paused.
             dirty |= blur_region.is_some();
         }
-        if !matches!(theme, ThemeMode::Auto | ThemeMode::LiquidGlass) {
+        let needs_luminance = theme == ThemeMode::Auto
+            || (theme == ThemeMode::LiquidGlass
+                && island_liquid_tone == xz_core::LiquidGlassTone::Auto);
+        if !needs_luminance {
             luminance.suspend();
             last_sample = None;
-        } else if let Some(sample) = backdrop.frame.lock().unwrap().as_ref() {
-            if last_sample != Some(sample.seq) {
-                let previous = luminance.theme();
-                luminance.update(sample.luminance, now);
-                dirty |= previous != luminance.theme();
-                last_sample = Some(sample.seq);
+        } else if !surface_dragging {
+            let capture = backdrop.frame.lock().unwrap();
+            if let Some(sample) = capture.as_ref() {
+                if last_sample != Some(sample.seq) {
+                    let previous = luminance.theme();
+                    luminance.update(sample.luminance, now);
+                    dirty |= previous != luminance.theme();
+                    last_sample = Some(sample.seq);
+                }
+            } else if last_sample.take().is_some() {
+                luminance.suspend();
             }
-        } else if last_sample.take().is_some() {
-            luminance.suspend();
         }
-        let liquid_light = liquid && luminance.theme() == ThemeMode::Light;
+        let liquid_light = liquid
+            && match island_liquid_tone {
+                xz_core::LiquidGlassTone::Auto => luminance.theme() == ThemeMode::Light,
+                xz_core::LiquidGlassTone::Dark => false,
+                xz_core::LiquidGlassTone::Light => true,
+            };
         let theme = if theme == ThemeMode::Auto {
             luminance.theme()
         } else {
@@ -4113,7 +4584,10 @@ pub(crate) fn run(
             last_draw = None;
         }
 
-        let render = !hidden && !paused && (dirty || interval.is_some() && now >= next_frame);
+        let render = !hidden
+            && !paused
+            && (dirty
+                || (!surface_dragging || animated) && interval.is_some() && now >= next_frame);
         if render {
             let dt = now.duration_since(last_step).as_secs_f32();
             if interaction.edit.active {
@@ -4166,6 +4640,7 @@ pub(crate) fn run(
                 .iter()
                 .find(|h| !matches!(h.action, Action::Slot(_)) && h.rect.contains(x, y))
                 .map(|h| &h.action);
+            let handle_hover = matches!(hovered, Some(Action::Collapse));
             if content_state == NotchState::ExpandedPanel {
                 let s = runtime_lock(&runtime)?;
                 let slide = &mut interaction.tab_slide;
@@ -4229,15 +4704,38 @@ pub(crate) fn run(
             }
             if motion {
                 interaction.edit_overlay.step_tuned(dt, 380., 0.66);
+                interaction.volume_scrub_open.step_tuned(dt, 420., 0.76);
                 interaction.click_bounce.step_tuned(dt, 460., 0.70);
                 interaction.tab_enter.step_tuned(dt, 380., 0.74);
             } else {
                 interaction.edit_overlay = SpringChannel::new(interaction.edit_overlay.target);
+                interaction.volume_scrub_open =
+                    SpringChannel::new(interaction.volume_scrub_open.target);
                 interaction.click_bounce = SpringChannel::new(100.);
                 interaction.tab_enter = SpringChannel::new(100.);
             }
+            if interaction.volume_scrub_open.value <= 0.01
+                && interaction.volume_scrub_open.target <= 0.01
+            {
+                interaction.last_volume_scrub = None;
+            }
+            let volume_scrub_frame = interaction.last_volume_scrub.map(|mut f| {
+                f.open = interaction.volume_scrub_open.value.clamp(0., 1.);
+                f
+            });
             if !interaction.click_bounce.is_moving() {
                 interaction.click_bounce_rect = None;
+            }
+            if content_state != NotchState::ExpandedPanel {
+                interaction.widgets_popover = false;
+            } else if now.duration_since(interaction.last_widget_probe)
+                >= Duration::from_millis(700)
+            {
+                if let Ok(cards) = plugins.lock() {
+                    if interaction.refresh_open_widgets(&cards) {
+                        dirty = true;
+                    }
+                }
             }
             let frame = Frame {
                 immersive_music,
@@ -4269,7 +4767,11 @@ pub(crate) fn run(
                     }
                 }),
                 drop_target: interaction.drop_target,
-                handle_hover: matches!(hovered, Some(Action::Collapse)),
+                handle_hover,
+                file_drag_hovering,
+                shelf_locked,
+                widgets_popover: interaction.widgets_popover,
+                volume_scrub: volume_scrub_frame,
                 tab_slide: interaction.tab_slide.value / 100.,
                 lyrics_mode: interaction.lyrics_mode,
                 lyrics_blend: (interaction.lyrics_blend.value / 100.).clamp(0., 1.),
@@ -4334,6 +4836,20 @@ pub(crate) fn run(
             };
 
             let draw = |g: &mut Graphics, previous_signature| {
+                let live_changed = !surface_dragging
+                    && !dirty
+                    && frame.theme == ThemeMode::LiquidGlass
+                    && frame.want_live_gpu
+                    && g.poll_gpu_backdrop([
+                        frame.window_screen_pos_px[0]
+                            + (frame.bounds.left * frame.dpi_scale).floor() as i32,
+                        frame.window_screen_pos_px[1]
+                            + (frame.bounds.top * frame.dpi_scale).floor() as i32,
+                        frame.window_screen_pos_px[0]
+                            + (frame.bounds.right * frame.dpi_scale).ceil() as i32,
+                        frame.window_screen_pos_px[1]
+                            + (frame.bounds.bottom * frame.dpi_scale).ceil() as i32,
+                    ]);
                 let (snapshot, artwork, signature, backdrop_sample) = {
                     let s = runtime_lock(&runtime)?;
                     let show_art = (frame.state == NotchState::HoverPeek
@@ -4343,7 +4859,9 @@ pub(crate) fn run(
                             })))
                         || (frame.state == NotchState::ExpandedPanel
                             && (s.active_tab == NotchTab::Home || frame.lyrics_blend > 0.));
-                    let art_changed = show_art && g.artwork_changed(&s.media.thumbnail_bytes);
+                    let art_changed = !surface_dragging
+                        && show_art
+                        && g.artwork_changed(&s.media.thumbnail_bytes);
                     let capture = backdrop.frame.lock().unwrap();
                     let sample = capture.as_ref().filter(|f| {
                         frame.state != NotchState::Dormant
@@ -4363,6 +4881,7 @@ pub(crate) fn run(
                         .then(|| frame_signature(&s, &frame, sample, now_ms));
                     if !dirty
                         && !art_changed
+                        && !live_changed
                         && signature.is_some()
                         && signature == previous_signature
                     {
@@ -4410,6 +4929,7 @@ pub(crate) fn run(
                     },
                     interaction.notification_filter.as_deref(),
                     interaction.plugin_detail_id.as_deref(),
+                    &interaction.open_widgets,
                 )
                 .map(|hits| Some((hits, signature)))
             };
@@ -4476,10 +4996,42 @@ pub(crate) fn run(
             next_frame = now + interval.unwrap_or(DORMANT_POLL);
         }
 
+        let backdrop_live_eligible = liquid
+            && can_capture
+            && !hidden
+            && !paused
+            && !surface_dragging
+            && content_state != NotchState::Dormant;
+        let backdrop_active = active_backdrop_until.is_some_and(|until| now < until);
+        if backdrop_live_eligible
+            && !dirty
+            && (backdrop_active || last_live_poll.elapsed() >= Duration::from_millis(65))
+        {
+            last_live_poll = now;
+            if let Some(g) = graphics.as_mut() {
+                let sc = placement.scale();
+                let cur_shape = placement.shape(&animator, motion, interaction.drag_stretch.value);
+                let rect = cur_shape.bounds;
+                let widget_rect = [
+                    placement.x + (rect.left * sc).floor() as i32,
+                    placement.y + (rect.top * sc).floor() as i32,
+                    placement.x + (rect.right * sc).ceil() as i32,
+                    placement.y + (rect.bottom * sc).ceil() as i32,
+                ];
+                if g.poll_gpu_backdrop(widget_rect) {
+                    dirty = true;
+                    active_backdrop_until = Some(now + Duration::from_millis(450));
+                }
+            }
+        }
         let open_poll =
-            Duration::from_millis((1000 / placement.refresh.clamp(60, 240)).max(4).into());
-        let cadence = if interaction.tracker.is_none()
+            Duration::from_nanos(1_000_000_000 / u64::from(placement.refresh.clamp(60, 360)));
+        let backdrop_active = active_backdrop_until.is_some_and(|until| now < until);
+        let cadence = if backdrop_active && backdrop_live_eligible {
+            open_poll
+        } else if interaction.tracker.is_none()
             && !near_strip
+            && !file_drag_hovering
             && (state == NotchState::Dormant || hidden || paused)
         {
             DORMANT_POLL
@@ -4487,14 +5039,20 @@ pub(crate) fn run(
             open_poll.min(OPEN_POLL)
         };
         let elapsed = Instant::now();
-        let remaining = if sleeping {
+        let remaining = if backdrop_active && backdrop_live_eligible {
+            open_poll
+        } else if sleeping || surface_dragging && !animated && !dirty {
             cadence
         } else {
             next_frame.saturating_duration_since(elapsed).min(cadence)
         };
+        let high_refresh =
+            !sleeping && interval.is_some_and(|interval| interval < Duration::from_millis(20));
+        let live_poll = backdrop_active && backdrop_live_eligible;
+        timer_resolution.set_active(high_refresh || live_poll);
         timer.wait(
             remaining,
-            !sleeping && next_frame.saturating_duration_since(elapsed) <= cadence,
+            live_poll || high_refresh && next_frame.saturating_duration_since(elapsed) <= cadence,
         )?;
     }
     Ok(())
@@ -4727,30 +5285,21 @@ mod tests {
     }
 
     #[test]
-    fn workbench_gestures_skip_disabled_views_and_timer_uses_elapsed_time() {
+    fn workbench_gestures_skip_disabled_views_and_hud_expires_cleanly() {
         let mut s = RuntimeSnapshot::with_config(AppConfig::default());
         let mut ui = Interaction::new();
         let pos = panel_placement();
         let now = Instant::now();
         s.state = NotchState::ExpandedPanel;
         s.active_tab = NotchTab::Workbench;
-        s.config.toolbox.enable_file_shelf = false;
+        assert_eq!(s.workbench_view, WorkbenchView::FileShelf);
+        assert!(!workbench_view_enabled(&s, WorkbenchView::Pomodoro));
         ui.event(Event::Down(150, 100, now), pos, &mut s, &[]);
         ui.event(Event::Release(100, 101, now), pos, &mut s, &[]);
         assert_eq!(s.workbench_view, WorkbenchView::Scratchpad);
-
-        ui.reset_pomodoro(&mut s, Some(1));
-        ui.toggle_pomodoro(&mut s, now);
-        ui.tick_toolbox(&mut s, now + Duration::from_millis(20500), 20500);
-        assert_eq!(s.pomodoro.remaining_sec, 40);
-        ui.toggle_pomodoro(&mut s, now + Duration::from_millis(20500));
-        ui.tick_toolbox(&mut s, now + Duration::from_secs(80), 80000);
-        assert_eq!(s.pomodoro.remaining_sec, 40);
-        ui.toggle_pomodoro(&mut s, now + Duration::from_secs(80));
-        ui.tick_toolbox(&mut s, now + Duration::from_millis(119500), 119500);
-        assert_eq!(s.pomodoro.remaining_sec, 0);
-        assert!(!s.pomodoro.running);
-        assert_eq!(s.pomodoro.completed_flash_until_ms, 121100);
+        ui.event(Event::Down(100, 100, now), pos, &mut s, &[]);
+        ui.event(Event::Release(150, 101, now), pos, &mut s, &[]);
+        assert_eq!(s.workbench_view, WorkbenchView::FileShelf);
 
         s.hud = Some(xz_core::TransientHud {
             kind: HudKind::Otp,
@@ -4760,8 +5309,83 @@ mod tests {
             expires_at_ms: 121100,
         });
         ui.tick_toolbox(&mut s, now + Duration::from_millis(121100), 121100);
-        assert_eq!(s.pomodoro.completed_flash_until_ms, 0);
         assert!(s.hud.is_none());
+    }
+
+    #[test]
+    fn mute_button_short_click_toggles_and_hold_drag_scrubs_volume_around_anchor() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        let mut ui = Interaction::new();
+        let pos = panel_placement();
+        let now = Instant::now();
+        s.state = NotchState::ExpandedPanel;
+        s.active_tab = NotchTab::Home;
+        s.system.volume_percent = 50;
+        s.toggles.muted = false;
+        ui.hits.push(Hit {
+            rect: Rect::xywh(200., 218., 34., 28.),
+            action: Action::Mute,
+        });
+
+        // Short tap without drag toggles mute.
+        ui.event(Event::Down(217, 232, now), pos, &mut s, &[]);
+        let tap = ui.event(
+            Event::Release(217, 232, now + Duration::from_millis(60)),
+            pos,
+            &mut s,
+            &[],
+        );
+        assert!(matches!(tap, Effect::Mute));
+
+        // Hold & drag horizontally around the button anchor (anchor_x = 217 -> 50%).
+        ui.event(Event::Down(217, 232, now), pos, &mut s, &[]);
+        // Drag right by +38dp (~+25% of 152dp track -> ~75%).
+        let up = ui.event(
+            Event::Move(255, 232, now + Duration::from_millis(200)),
+            pos,
+            &mut s,
+            &[],
+        );
+        assert!(matches!(up, Effect::SetVolume(v) if (73..=77).contains(&v)));
+        // Drag far left to 0% automatically sets mute.
+        let zero = ui.event(
+            Event::Move(100, 232, now + Duration::from_millis(240)),
+            pos,
+            &mut s,
+            &[],
+        );
+        assert!(matches!(zero, Effect::SetVolume(0)));
+        assert!(s.toggles.muted);
+        // Releasing after scrub does not double-toggle mute.
+        let release = ui.event(
+            Event::Release(100, 232, now + Duration::from_millis(260)),
+            pos,
+            &mut s,
+            &[],
+        );
+        assert!(matches!(release, Effect::None));
+    }
+
+    #[test]
+    fn workbench_file_shelf_stays_locked_when_pointer_leaves() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        let mut ui = Interaction::new();
+        let now = Instant::now();
+        s.state = NotchState::ExpandedPanel;
+        s.active_tab = NotchTab::Workbench;
+        s.workbench_view = WorkbenchView::FileShelf;
+        let sample = HoverSample {
+            left_down: false,
+            center_offset: 0.,
+            notch_half_width: 100.,
+            speed: 0.,
+            browser_maximized: false,
+        };
+        assert_eq!(ui.update(&s, false, sample, now), NotchState::ExpandedPanel);
+        assert_eq!(
+            ui.update(&s, false, sample, now + Duration::from_secs(5)),
+            NotchState::ExpandedPanel
+        );
     }
 
     #[test]

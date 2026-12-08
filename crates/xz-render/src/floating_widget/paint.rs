@@ -199,6 +199,14 @@ impl Painter {
         self.graphics.update_backdrop(frame)
     }
 
+    pub(super) fn poll_gpu_backdrop(&mut self, widget_phys_rect: [i32; 4]) -> bool {
+        self.graphics.poll_gpu_backdrop(widget_phys_rect)
+    }
+
+    pub(super) fn release_gpu_backdrop(&mut self) {
+        self.graphics.release_gpu_backdrop();
+    }
+
     pub(super) fn render_gpu_liquid(
         &mut self,
         widget_phys_rect: [i32; 4],
@@ -244,7 +252,7 @@ impl Painter {
                 liuli.rim_top,
                 liuli.rim_bottom,
                 liuli.glow_color,
-                liuli.shadow_alpha,
+                0.0,
             );
         }
 
@@ -518,7 +526,13 @@ impl Content<'_> {
         let bottom = layout.height - if status.is_some() { 26. } else { 8. };
         let clip = Rect::xywh(10., 70., width - 20., (bottom - 70.).max(0.));
         if bottom > 70. {
-            g.with_clip(clip, || {
+            let max_scroll =
+                (plugin.nodes.len() as f32 * ROW + 70. + if status.is_some() { 26. } else { 8. }
+                    - layout.height)
+                    .max(0.);
+            let fade_top = (scroll / 18.).clamp(0., 1.) * 18.;
+            let fade_bottom = ((max_scroll - scroll) / 18.).clamp(0., 1.) * 18.;
+            g.with_vertical_fade_clip(clip, fade_top, fade_bottom, || {
                 // Skip rows above the viewport even when the plugin has a long node list.
                 let first = (scroll / ROW).floor() as usize;
                 for (index, node) in plugin.nodes.iter().enumerate().skip(first) {

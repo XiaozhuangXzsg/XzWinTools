@@ -7,9 +7,10 @@ use crate::{
         attach_desktop_owner, filter_windowposchanging, sync_desktop_layer,
         ForegroundDesktopWatcher, WM_SYNC_DESKTOP_LAYER,
     },
+    desktop_widgets::{snap_to_work_area_edges, widget_frame_interval},
     geometry::Rect,
     liuli::resolve_liuli_surface,
-    window::{ThreadContext, Timer},
+    window::{ThreadContext, Timer, TimerResolution},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -25,8 +26,8 @@ use windows::{
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
-                GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
-                TRACKMOUSEEVENT, VK_ESCAPE,
+                GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent,
+                TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_MENU,
             },
             Shell::ShellExecuteW,
             WindowsAndMessaging::*,
@@ -48,7 +49,6 @@ use cleaner::{Cleaner, Operation};
 use paint::{Painter, ThemeColors};
 
 const CLASS: PCWSTR = w!("XzIsland.Native.Widget");
-const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 240);
 const RESCAN: usize = 1;
 const SAVE_POSITION: usize = 2;
 const DESKTOP_RECHECK: usize = 3;
@@ -363,6 +363,10 @@ struct Widget {
     hits: Vec<Hit>,
     scroll: f32,
     status: Option<String>,
+    last_gpu_draw: Instant,
+    last_live_poll: Instant,
+    active_backdrop_until: Option<Instant>,
+    gpu_crossfading: bool,
 }
 
 impl Widget {
@@ -451,6 +455,10 @@ impl Widget {
             hits: Vec::new(),
             scroll: 0.,
             status: None,
+            last_gpu_draw: Instant::now(),
+            last_live_poll: Instant::now(),
+            active_backdrop_until: None,
+            gpu_crossfading: false,
         };
         widget.init_graphics()?;
         widget.render(Instant::now())?;
@@ -630,8 +638,15 @@ impl Widget {
         let Some(mut painter) = self.painter.take() else {
             return Ok(());
         };
-        let want_live_gpu =
-            self.can_capture && !is_pure_black && (self.animated() || self.drag.is_some());
+        let gpu_dt = now
+            .saturating_duration_since(self.last_gpu_draw)
+            .as_secs_f32()
+            .clamp(0.001, 0.1);
+        self.last_gpu_draw = now;
+        let want_live_gpu = self.can_capture && !is_pure_black;
+        if !want_live_gpu {
+            painter.release_gpu_backdrop();
+        }
         let sc = scale(self.dpi);
         let blur_sigma = ((gp.liuli_blur_strength - 4.0) / 32.0 * 4.8 + 1.8).clamp(1.6, 7.2);
         let gpu_params = (!is_pure_black).then(|| crate::liquid_shader::LiquidGlassParams {
@@ -662,21 +677,22 @@ impl Widget {
                 liuli.rim_top.r,
                 liuli.rim_top.g,
                 liuli.rim_top.b,
-                liuli.rim_top.a.max(0.76),
+                (liuli.rim_top.a * 0.65).clamp(0.0, 0.46),
             ],
             rim_bottom_rgba: [
                 liuli.rim_bottom.r,
                 liuli.rim_bottom.g,
                 liuli.rim_bottom.b,
-                liuli.rim_bottom.a.max(0.56),
+                (liuli.rim_bottom.a * 0.60).clamp(0.0, 0.34),
             ],
-            shadow_alpha: liuli.shadow_alpha.clamp(0.14, 0.34),
+            // Zero-margin widget HWND: keep rounded corners strictly Alpha=0 transparent.
+            shadow_alpha: 0.0,
             adaptive_light: 0.56,
             pointer_px: self
                 .pointer
                 .map(|(px, py)| [px * sc, py * sc])
                 .unwrap_or([0.0, 0.0]),
-            glint_strength: if self.pointer.is_some() { 0.32 } else { 0.0 },
+            glint_strength: if self.pointer.is_some() { 0.22 } else { 0.0 },
             live_blend: 1.0,
             ..crate::liquid_shader::LiquidGlassParams::default()
         });
@@ -687,10 +703,17 @@ impl Widget {
                 self.position.x + self.physical_size.0.max(1),
                 self.position.y + self.physical_size.1.max(1),
             ];
-            painter
-                .render_gpu_liquid(widget_rect, want_live_gpu, 0.016, params)
-                .is_some()
+            if let Some(fb) = painter.render_gpu_liquid(widget_rect, want_live_gpu, gpu_dt, params)
+            {
+                self.last_live_poll = now;
+                self.gpu_crossfading = fb.live_blend > 0.01 && fb.live_blend < 0.99;
+                true
+            } else {
+                self.gpu_crossfading = false;
+                false
+            }
         } else {
+            self.gpu_crossfading = false;
             false
         };
         let backdrop_sample = if gpu_drawn {
@@ -847,10 +870,11 @@ impl Widget {
         let Some(drag) = &mut self.drag else {
             return Ok(());
         };
-        let cursor = POINT {
+        let mut cursor = POINT {
             x: self.position.x + client.x,
             y: self.position.y + client.y,
         };
+        let _ = unsafe { GetCursorPos(&mut cursor) };
         let sc = scale(self.dpi);
         let dx = (cursor.x - drag.from.x) as f32 / sc;
         let dy = (cursor.y - drag.from.y) as f32 / sc;
@@ -866,19 +890,31 @@ impl Widget {
         }
         if drag.active || dx.hypot(dy) > 3. {
             drag.active = true;
+            let (work, dpi) = work_area(cursor);
+            let size = if self.cleaner.is_some() {
+                pixels((self.idle_width.value, self.idle_height.value), self.dpi)
+            } else {
+                self.physical_size
+            };
             let position = fit(
                 POINT {
                     x: cursor.x - drag.offset.x,
                     y: cursor.y - drag.offset.y,
                 },
-                work_area(cursor).0,
-                if self.cleaner.is_some() {
-                    pixels((self.idle_width.value, self.idle_height.value), self.dpi)
-                } else {
-                    self.physical_size
-                },
-                (16. * sc).round() as i32,
+                work,
+                size,
+                0,
             );
+            let (x, y) = snap_to_work_area_edges(
+                position.x,
+                position.y,
+                size.0,
+                size.1,
+                work,
+                (16. * scale(dpi)).round() as i32,
+                unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0,
+            );
+            let position = POINT { x, y };
             if self.cleaner.is_some() {
                 self.idle_anchor = position;
             } else {
@@ -1169,7 +1205,9 @@ impl Widget {
                 // The second click on a control is intentionally ignored.
             }
             Event::Up(point) => {
-                if self.cleaner.is_some() && self.drag.is_some() {
+                if self.drag.as_ref().is_some_and(|drag| drag.active)
+                    || self.cleaner.is_some() && self.drag.is_some()
+                {
                     self.move_pointer(point)?;
                 }
                 let click = self.release();
@@ -1535,6 +1573,7 @@ fn plugin_action(
 pub(super) fn run(plugin: PluginCardSnapshot) -> Result<()> {
     let _thread = ThreadContext::enter()?;
     let timer = Timer::new();
+    let mut timer_resolution = TimerResolution::default();
     let mut widget = Widget::new(plugin)?;
     let mut last_frame = Instant::now();
     loop {
@@ -1573,24 +1612,77 @@ pub(super) fn run(plugin: PluginCardSnapshot) -> Result<()> {
         if latest_seq != 0 && latest_seq != widget.last_backdrop_seq {
             widget.dirty = true;
         }
+        let live_backdrop_eligible =
+            widget.can_capture && widget.config.theme != WidgetTheme::PureBlackGlass;
         let now = Instant::now();
-        let elapsed = now - last_frame;
-        if elapsed >= FRAME && (widget.dirty || widget.animated()) {
-            widget.step(elapsed.as_secs_f32().min(0.025), now);
-            widget.render(now)?;
-            last_frame = now;
+        if live_backdrop_eligible && widget.drag.as_ref().is_some_and(|drag| drag.active) {
+            widget.active_backdrop_until = Some(now + Duration::from_millis(450));
         }
-        let needs_frame = widget.dirty || widget.animated();
-        let wait = if needs_frame {
-            FRAME
-                .saturating_sub(last_frame.elapsed())
-                .max(Duration::from_micros(50))
+        let backdrop_active = live_backdrop_eligible
+            && widget
+                .active_backdrop_until
+                .is_some_and(|until| now < until);
+        let was_active =
+            widget.drag.is_some() || widget.animated() || widget.gpu_crossfading || backdrop_active;
+        let frame_interval = if was_active {
+            widget_frame_interval(widget.position)
+        } else {
+            Duration::ZERO
+        };
+        let elapsed = now - last_frame;
+        let poll_due =
+            backdrop_active || widget.last_live_poll.elapsed() >= Duration::from_millis(65);
+        if !widget.dirty && live_backdrop_eligible && poll_due && elapsed >= frame_interval {
+            widget.last_live_poll = now;
+            let widget_rect = [
+                widget.position.x,
+                widget.position.y,
+                widget.position.x + widget.physical_size.0.max(1),
+                widget.position.y + widget.physical_size.1.max(1),
+            ];
+            if widget
+                .painter
+                .as_mut()
+                .is_some_and(|p| p.poll_gpu_backdrop(widget_rect))
+            {
+                widget.dirty = true;
+                widget.active_backdrop_until = Some(now + Duration::from_millis(450));
+            }
+        }
+        if elapsed >= frame_interval {
+            if widget.dirty || widget.animated() || widget.gpu_crossfading {
+                widget.step(elapsed.as_secs_f32().min(0.025), now);
+                widget.render(now)?;
+                last_frame = now;
+            } else if was_active {
+                last_frame = now;
+            }
+        }
+        let high_rate = widget.drag.is_some()
+            || widget.animated()
+            || widget.gpu_crossfading
+            || live_backdrop_eligible
+                && widget
+                    .active_backdrop_until
+                    .is_some_and(|until| now < until);
+        let wait = if high_rate {
+            let interval = if was_active {
+                frame_interval
+            } else {
+                widget_frame_interval(widget.position)
+            };
+            interval.saturating_sub(last_frame.elapsed())
+        } else if live_backdrop_eligible {
+            Duration::from_millis(65)
         } else if widget.can_capture && widget.last_backdrop_seq == 0 {
             Duration::from_millis(80)
-        } else {
+        } else if widget.can_capture {
             Duration::from_millis(450)
+        } else {
+            Duration::MAX
         };
-        timer.wait(wait, needs_frame)?;
+        timer_resolution.set_active(high_rate);
+        timer.wait(wait, high_rate)?;
     }
 }
 

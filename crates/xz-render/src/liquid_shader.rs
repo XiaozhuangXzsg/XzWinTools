@@ -35,9 +35,8 @@ use super::gpu_backdrop::BackdropSample;
 
 const MAX_BLUR_TAPS: f32 = 10.0;
 const MIN_AA_WIDTH_PX: f32 = 0.75;
-const RING_INSET_DP: f32 = 4.5;
 
-pub(crate) struct LiquidGlassParams {
+pub struct LiquidGlassParams {
     pub surface_size_px: [u32; 2],
     /// Local physical [left, top, right, bottom], before ears and shadow.
     pub bounds_px: [f32; 4],
@@ -383,7 +382,7 @@ impl LiquidGlassPipeline {
                 params.pointer_px[0],
                 params.pointer_px[1],
                 MIN_AA_WIDTH_PX,
-                RING_INSET_DP * optics.dpi,
+                0.0,
             ],
             sources: [
                 f32::from(sample.wallpaper_srv.is_some()),
@@ -742,7 +741,7 @@ float4 CompositeGlass(float4 position : SV_Position) : SV_Target {
     float dpi = geometry.x;
 
     float shadow = 0.0;
-    if (sd > 0.0 && sd < 24.0 * dpi) {
+    if (lighting.x > 0.001 && sd > 0.0 && sd < 24.0 * dpi) {
         float offsetSd = signedDistance(p - float2(0, 3.0 * dpi));
         float falloff = max(offsetSd, 0.0) / (5.0 * dpi);
         shadow = lighting.x * exp(-0.5 * falloff * falloff);
@@ -753,10 +752,9 @@ float4 CompositeGlass(float4 position : SV_Position) : SV_Target {
     float inward = max(-sd, 0.0);
     float bezel = geometry.z;
     float lens = saturate(1.0 - inward / bezel);
-    float inside = step(sd, 0.0);
-    float ringDistance = (inward - detail.w) / 0.55;
-    float ring = exp(-0.5 * ringDistance * ringDistance) * inside;
-    float slope = 1.8 * lens * lens * (3.0 - 2.0 * lens) + 0.28 * ringDistance * ring;
+    float aaWidth = max(fwidth(sd), detail.z);
+    float innerMask = smoothstep(-0.25 * aaWidth, 0.75 * aaWidth, -sd);
+    float slope = 1.65 * lens * lens * (3.0 - 2.0 * lens);
     float3 normal = normalize(float3(g * slope, 1.0));
     float3 ray = refract(float3(0, 0, -1), normal, 1.0 / geometry.w);
     float2 displaced = p + ray.xy * (0.72 * bezel / max(-ray.z, 0.25));
@@ -775,22 +773,31 @@ float4 CompositeGlass(float4 position : SV_Position) : SV_Target {
 
     float topLight = saturate(dot(g, normalize(float2(1, -1))));
     float bottomLight = saturate(dot(g, normalize(float2(-1, 1))));
-    // The sub-pixel portion of the shape is composited by coverage, while the
-    // inner optical layers start on the interior side of the signed boundary.
-    float bevel = exp(-inward / (0.83 * dpi)) * inside;
-    float glow = exp(-inward / (3.4 * dpi)) * inside;
+    // Single continuous optical edge-to-interior transition: a broad silky specular lip
+    // seamlessly diffusing into a gentle internal glow and Fresnel curve (no harsh white
+    // razor edge or detached secondary ring).
+    float rimLip = exp(-inward / (2.45 * dpi)) * lens * innerMask;
+    float rimGlow = exp(-inward / (6.0 * dpi)) * lens * innerMask;
+    float fresnel = pow(lens, 2.4) * innerMask;
     float pointer = 0.0;
     if (lighting.w > 0.0) {
-        float2 delta = (p - detail.xy) / (26.0 * dpi);
+        float2 delta = (p - detail.xy) / (30.0 * dpi);
         pointer = lighting.w * exp(-0.5 * dot(delta, delta));
     }
-    float specularTop = rimTop.a * (0.72 * bevel * pow(topLight, 6.0) + 0.15 * glow * topLight);
-    float specularBottom = rimBottom.a * (0.60 * bevel * pow(bottomLight, 6.0) + 0.13 * glow * bottomLight);
-    float thickness = 0.084 * exp(-inward / (0.95 * dpi)) * inside;
+    float specularTop = rimTop.a * (
+        0.21 * rimLip * pow(topLight, 2.2)
+        + 0.11 * rimGlow * pow(topLight, 1.35)
+        + 0.045 * fresnel * topLight
+    );
+    float specularBottom = rimBottom.a * (
+        0.15 * rimLip * pow(bottomLight, 2.2)
+        + 0.08 * rimGlow * pow(bottomLight, 1.35)
+        + 0.032 * fresnel * bottomLight
+    );
+    float thickness = 0.035 * exp(-inward / (1.35 * dpi)) * innerMask;
     body *= 1.0 - thickness;
-    body = lerp(body, linearize(rimTop.rgb), saturate(specularTop + 0.28 * pointer * bevel));
+    body = lerp(body, linearize(rimTop.rgb), saturate(specularTop + 0.14 * pointer * rimLip));
     body = lerp(body, linearize(rimBottom.rgb), saturate(specularBottom));
-    body = lerp(body, float3(0.90, 0.93, 0.98), ring * (0.08 + 0.15 * max(topLight, bottomLight)));
 
     // Black ambient shadow underneath the glass contributes alpha only.
     // Multiply by glass coverage, then express the resulting color against
@@ -989,6 +996,209 @@ mod tests {
         assert_eq!(optics.bezel, 12.0);
         assert_eq!(optics.ior.recip(), 2.0 / 3.0);
         assert_eq!(MIN_AA_WIDTH_PX, 0.75);
-        assert_eq!(RING_INSET_DP * optics.dpi, 6.75);
+    }
+
+    #[test]
+    fn zero_margin_card_corners_are_strictly_transparent() -> Result<()> {
+        const SIDE: u32 = 64;
+        let mut device = None;
+        let mut ctx = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )?;
+        }
+        let device = device.ok_or(E_FAIL)?;
+        let ctx = ctx.ok_or(E_FAIL)?;
+        let mut pipeline = LiquidGlassPipeline::new(&device)?;
+        let target_desc = D3D11_TEXTURE2D_DESC {
+            Width: SIDE,
+            Height: SIDE,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let mut target = None;
+        let mut staging = None;
+        let mut rtv = None;
+        unsafe {
+            device.CreateTexture2D(&target_desc, None, Some(&mut target))?;
+            let target = target.ok_or(E_FAIL)?;
+            device.CreateRenderTargetView(&target, None, Some(&mut rtv))?;
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..target_desc
+                },
+                None,
+                Some(&mut staging),
+            )?;
+            let staging = staging.ok_or(E_FAIL)?;
+            let rtv = rtv.ok_or(E_FAIL)?;
+            let sample = BackdropSample {
+                live_srv: None,
+                wallpaper_srv: None,
+                live_blend: 0.0,
+                monitor_rect: [0, 0, 1920, 1080],
+                has_new_frame: false,
+                luminance: 0.25,
+                live_rotation: DXGI_MODE_ROTATION_IDENTITY,
+            };
+            let params = LiquidGlassParams {
+                surface_size_px: [SIDE, SIDE],
+                bounds_px: [0.0, 0.0, SIDE as f32, SIDE as f32],
+                corner_radius_px: 18.0,
+                shape_mode: 0,
+                shadow_alpha: 0.0,
+                ..Default::default()
+            };
+            pipeline.render(&device, &ctx, &rtv, &sample, &params)?;
+            ctx.CopyResource(&staging, &target);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let mut bytes = Vec::new();
+            for y in 0..SIDE as usize {
+                let start = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                bytes.extend_from_slice(slice::from_raw_parts(start, SIDE as usize * 4));
+            }
+            ctx.Unmap(&staging, 0);
+            let pixel = |x, y| -> [u8; 4] {
+                let idx = (y * SIDE as usize + x) * 4;
+                bytes[idx..idx + 4].try_into().unwrap()
+            };
+            for (x, y) in [(0, 0), (63, 0), (0, 63), (63, 63), (2, 2), (61, 61)] {
+                assert_eq!(
+                    pixel(x, y),
+                    [0, 0, 0, 0],
+                    "zero-margin widget corner ({x},{y}) must stay strictly transparent"
+                );
+            }
+            assert_eq!(pixel(32, 32)[3], 255);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glass_edge_highlight_is_smooth_without_double_white_ring() -> Result<()> {
+        const SIDE: u32 = 80;
+        let mut device = None;
+        let mut ctx = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )?;
+        }
+        let device = device.ok_or(E_FAIL)?;
+        let ctx = ctx.ok_or(E_FAIL)?;
+        let mut pipeline = LiquidGlassPipeline::new(&device)?;
+        let target_desc = D3D11_TEXTURE2D_DESC {
+            Width: SIDE,
+            Height: SIDE,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let mut target = None;
+        let mut staging = None;
+        let mut rtv = None;
+        unsafe {
+            device.CreateTexture2D(&target_desc, None, Some(&mut target))?;
+            let target = target.ok_or(E_FAIL)?;
+            device.CreateRenderTargetView(&target, None, Some(&mut rtv))?;
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..target_desc
+                },
+                None,
+                Some(&mut staging),
+            )?;
+            let staging = staging.ok_or(E_FAIL)?;
+            let rtv = rtv.ok_or(E_FAIL)?;
+            let sample = BackdropSample {
+                live_srv: None,
+                wallpaper_srv: None,
+                live_blend: 0.0,
+                monitor_rect: [0, 0, 1920, 1080],
+                has_new_frame: false,
+                luminance: 0.18,
+                live_rotation: DXGI_MODE_ROTATION_IDENTITY,
+            };
+            let params = LiquidGlassParams {
+                surface_size_px: [SIDE, SIDE],
+                bounds_px: [8.0, 8.0, 72.0, 72.0],
+                corner_radius_px: 16.0,
+                shape_mode: 0,
+                shadow_alpha: 0.0,
+                ..Default::default()
+            };
+            pipeline.render(&device, &ctx, &rtv, &sample, &params)?;
+            ctx.CopyResource(&staging, &target);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let mut bytes = Vec::new();
+            for y in 0..SIDE as usize {
+                let start = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
+                bytes.extend_from_slice(slice::from_raw_parts(start, SIDE as usize * 4));
+            }
+            ctx.Unmap(&staging, 0);
+            // Scan inward along the top edge (x = 40, y = 9..24 -> inward = 1..16 px).
+            let lumas: Vec<u16> = (9..24)
+                .map(|y| {
+                    let idx = (y * SIDE as usize + 40) * 4;
+                    u16::from(bytes[idx]) + u16::from(bytes[idx + 1]) + u16::from(bytes[idx + 2])
+                })
+                .collect();
+            // After the outer lip (inward >= 2), brightness must decay smoothly with no
+            // detached second white ring spike around inward = 4..6 px.
+            for window in lumas[1..].windows(2) {
+                assert!(
+                    window[1] <= window[0] + 2,
+                    "expected smooth monotonic decay inward without secondary white ring: {lumas:?}"
+                );
+            }
+            // Edge highlight should stay silky and diffused rather than clipping to a harsh white line.
+            let peak = lumas.iter().copied().max().unwrap_or(0);
+            let interior = *lumas.last().unwrap_or(&0);
+            assert!(
+                peak <= interior + 240,
+                "expected soft diffused rim highlight, got peak={peak}, interior={interior}, lumas={lumas:?}"
+            );
+        }
+        Ok(())
     }
 }

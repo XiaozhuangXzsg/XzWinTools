@@ -31,10 +31,11 @@ pub(crate) enum Icon {
     Workbench,
     Folder,
     Plus,
+    Widgets,
 }
 
 pub(super) struct PanelIcons {
-    symbols: [ID2D1PathGeometry; 28],
+    symbols: [ID2D1PathGeometry; 29],
     expand: ID2D1PathGeometry,
     pointer: ID2D1PathGeometry,
     mute: ID2D1PathGeometry,
@@ -376,6 +377,13 @@ impl PanelIcons {
                 })?,
                 // Plus: crisp centered hairline cross.
                 outline(&[&[(-5., 0.), (5., 0.)], &[(0., -5.), (0., 5.)]])?,
+                // Widgets: refined 2x2 rounded grid.
+                path(&|sink| {
+                    rounded(sink, -6.2, -6.2, 4.9, 4.9, 1.3);
+                    rounded(sink, 1.3, -6.2, 4.9, 4.9, 1.3);
+                    rounded(sink, -6.2, 1.3, 4.9, 4.9, 1.3);
+                    rounded(sink, 1.3, 1.3, 4.9, 4.9, 1.3);
+                })?,
             ],
             // Minimalist perception dome arc + center pupil dot (matches Image 3 hover icon).
             expand: path(&|sink| unsafe {

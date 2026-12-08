@@ -1,6 +1,6 @@
 use xz_core::NotchGeometry;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub left: f32,
     pub top: f32,

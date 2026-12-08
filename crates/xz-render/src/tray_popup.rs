@@ -56,12 +56,12 @@ const FORMS: [(IslandStyle, &str); 2] = [
     (IslandStyle::Capsule, "悬浮胶囊"),
 ];
 const THEMES: [(ThemeMode, &str, u32); 6] = [
-    (ThemeMode::Auto, "自动适应", 0x8092AC),
+    (ThemeMode::Auto, "琉璃·自动", 0x8092AC),
     (ThemeMode::LiquidGlass, "液态玻璃", 0x9ECADF),
-    (ThemeMode::PureBlack, "纯黑物理刘海", 0x000000),
-    (ThemeMode::PureBlackGlass, "暗夜纯黑毛玻璃", 0x0C0D10),
-    (ThemeMode::Dark, "深色毛玻璃", 0x303441),
-    (ThemeMode::Light, "浅色毛玻璃", 0xEEF0F5),
+    (ThemeMode::PureBlack, "极夜纯黑", 0x000000),
+    (ThemeMode::PureBlackGlass, "纯黑毛玻璃", 0x0C0D10),
+    (ThemeMode::Dark, "琉璃·深色", 0x303441),
+    (ThemeMode::Light, "琉璃·浅色", 0xEEF0F5),
 ];
 const FPS: [(FpsMode, &str); 4] = [
     (FpsMode::Auto, "智能"),

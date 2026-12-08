@@ -13,6 +13,7 @@ pub mod lan_sms;
 pub mod lyrics;
 pub mod media;
 pub mod notifications;
+pub mod peripherals;
 pub mod privacy;
 pub mod secrets;
 pub mod shell_icons;

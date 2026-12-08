@@ -15,7 +15,7 @@ use windows::Win32::{
 };
 use xz_core::ThemeMode;
 
-pub(crate) fn exclude_from_capture(hwnd: HWND) -> bool {
+pub fn exclude_from_capture(hwnd: HWND) -> bool {
     unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.is_ok()
 }
 

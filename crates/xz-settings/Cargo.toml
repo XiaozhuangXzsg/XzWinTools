@@ -4,13 +4,16 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-iced.workspace = true
 image.workspace = true
 serde_json.workspace = true
 tray-icon.workspace = true
 xz-bridges = { path = "../xz-bridges" }
 xz-core = { path = "../xz-core" }
 xz-plugins = { path = "../xz-plugins" }
+xz-render = { path = "../xz-render" }
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = [
+  "Win32_System_Com_StructuredStorage",
+  "Win32_UI_Input_KeyboardAndMouse",
+] }

@@ -1,10 +1,64 @@
 # XzIsland Native 双 AI 协同交接单 (`docs/HANDOFF.md`)
 
-> 本文档是 **Antigravity (`feat/ui`)** 与 **Codex (`..\XzWinTools-core` · `feat/core`)** 的协同工程迭代日志。
+> 本文档是跨会话与跨开发者 Antigravity / Codex 的**单一事实交接入口**。接手本项目时，请先通读根目录 [AGENTS.md](../AGENTS.md) 与本节最新快照，并查看 [.stitch/designs/](../.stitch/designs/) 中的最新视觉设计稿。
 
 ---
 
-## 当前里程碑状态：v5.1.0 原生 D3D11 HLSL 物理液态玻璃、GPU 实时流光与交互彻底修复就绪（待确认推送）
+## 当前交接快照：v5.2.0-wip 纯原生零 `iced` 设置中心 + 液态玻璃高刷 + 2.4G 外设电量（分支 `feat/ui`）
+
+### 1. 当前核心架构真相（接手必读）
+- **100% 纯原生单一图形栈**：已**彻底移除 `iced` / `wgpu` / `winit` / `tiny-skia` 全部依赖树**（见 `Cargo.toml`、`crates/xz-settings/Cargo.toml`）。主岛、桌面悬浮窗、插件悬浮窗与按需独立设置中心现已 100% 统一为 **Win32 + DirectComposition (`WS_EX_NOREDIRECTIONBITMAP` + `DXGI_ALPHA_MODE_PREMULTIPLIED`) + Direct2D / DirectWrite + D3D11 HLSL**，单文件 Release 体积从 ~20 MB 骤降至 **4.64 MB**，全仓严格 Clippy 仅需 ~1 秒。
+- **严禁回退引入 WebView2 / Node / HTML / `iced` / `wgpu`**；所有旧版 `config.toml` 字段（含 `settings_renderer`、`obsidian-glass`、`fluent-mica`、`pomodoro`、`quick-tiles`）均保留反序列化向后兼容，绝不破坏升级路径。
+- **前端与非前端分工规范**：一切新 UI / 视觉改造优先通过 **Stitch** 出设计稿并归档至 `.stitch/designs/`，再以纯 Rust Direct2D/DirectWrite + HLSL 还原；非 UI 底层系统/驱动/节拍代码保持 MIT 净室、零新增外部 crate、支持 `--offline` 编译。
+
+### 2. 本阶段已落地变更清单（均在 `feat/ui` 当前工作树，已通过全量离线测试）
+
+#### 批次 A — 液态玻璃与桌面收纳盒 4 项修复
+- 消除液态玻璃边缘双白线割裂（移除 `liquid_shader.rs` 中 `RING_INSET_DP` 内环，改为单层连续平滑高光 `rimLip + rimGlow + fresnel`）；
+- 修复桌面悬浮窗失焦/鼠标移开后液态背景定格不刷新（`gpu_backdrop.rs`、`dcomp.rs`、`desktop_widgets.rs`、`floating_widget/native.rs`、`window.rs` 零拷贝 `poll_gpu_backdrop`）；
+- 消除零边距悬浮窗四角灰色直角底（`shadow_alpha = 0.0`）；
+- 修复 `FileBox` 顶部工具栏（列表/名称/打开）鼠标穿透点击滚出图标的问题（命中区 `intersect_rect` 裁剪 + 顶栏后绘）。
+
+#### 批次 B — 灵动岛 v5.2.0 7 项核心升级
+- **主页精简 + 静音长按锚点调音**（`xz-core/src/config.rs`、`xz-render/src/{renderer.rs,window.rs}`、`xz-bridges/src/system.rs`）：移除主页右侧 4 枚快捷磁贴（保留在设置/托盘），媒体与时钟自动配比（~62% / 38%）；静音整合入媒体控制，短按静音、按住 `>=160ms` 或横拖 `>=4dp` 弹出锚点对齐音量浮层（静音键中心 == 当前音量），拖至 `0%` 自动同步静音；
+- **系统监控 UI 双端重设计**（`renderer.rs`、`desktop_widgets.rs`、`dcomp.rs`）：灵动岛「系统」页与桌面 `SysMonitor` 悬浮窗均升级为精密圆环仪表 + 面积折线图（`sparkline_area`）+ 统一无线外设电量卡片；
+- **中转架原生 OLE 拖放 + 防缩回锁定**（新建 `crates/xz-render/src/ole_dnd.rs`、`window.rs`、`renderer.rs`）：STA `OleInitialize` + `IDropTarget` + `DoDragDrop(CF_HDROP)`，外部拖文件经过顶边刘海/胶囊自动临时抬起 `WS_EX_TRANSPARENT` 显示“松开鼠标暂放文件”；打开中转架锁定展开不因鼠标移开误缩回，并支持把暂存文件拖出；
+- **全场景垂直边缘渐变模糊滚动**（`dcomp.rs::with_vertical_fade_clip`）：基于 Direct2D `PushLayer` + 线性透明度渐变画刷覆盖剪贴板、插件列表/详情、音频输出、桌面 `FileBox`（同步加弹簧滚动）、`NotesTodo`、浮动插件与新设置中心；
+- **彻底取消番茄钟**（保留 `config.toml` serde 兼容，`WorkbenchView::default() = FileShelf`）；
+- **液态玻璃动态背景高刷追踪**（`gpu_backdrop.rs`、`window.rs`、`desktop_widgets.rs`、`floating_widget/native.rs`）：单次排空最多 3 帧 DXGI 排队帧 + 450ms `active_backdrop_until` 高刷窗口（60–360Hz），静帧回落 65ms 低开销检查；
+- **2.4G + 蓝牙统一无线外设电量模块**（新建 `crates/xz-bridges/src/peripherals.rs`、`bluetooth.rs`、`system.rs`）：纯 Rust Win32 `hid.dll`/`setupapi.dll` 净室实现，支持英菲克（ZHEN `1D57:FA65`、IN9 `248A:5B2F`）、RK/Royal Kludge（`0x1A`）、罗技 HID++ 2.0、雷蛇 90B XOR、自定义 `<data_dir>/peripheral_protocols.json`，以及 Windows PnP `DEVPKEY_Device_BatteryLevel`（覆盖 OnePlus Buds 等蓝牙 HFP/BLE 设备）。
+
+#### 批次 C — 纯原生 NTQQ 极简设置中心（移除 `iced`）+ 全局高刷流畅度与交互升级
+- **统一 3 大核心主题 + 自动/深/浅子选项 + 无损预设**（`crates/xz-core/src/config.rs`、`crates/xz-bridges/src/environment.rs`、`crates/xz-render/src/{window.rs,tray_popup.rs}`）：收束为「琉璃磨砂 / 液态玻璃 / 极夜纯黑」，新增 `windows_prefers_light_theme()` 读取系统明暗、`sync_theme_with_island` 一键同步、灵动岛液态玻璃极性覆盖，主界面滑块大幅精简为直觉预设 + 默认折叠高级微调；
+- **纯原生 Win32 + DirectComposition 设置中心**（新建 `crates/xz-settings/src/native_ui/{mod.rs,theme.rs,widgets.rs,pages.rs,dialogs.rs}`、重写 `crates/xz-settings/src/window.rs`、删除旧 `crates/xz-settings/src/ui/`）：
+  - 根治了 `wgpu-hal` DX12 硬编码 `CompositeAlphaMode::Opaque` 导致左侧无法半透明的底层问题；
+  - 左侧 208px 导航栏直连 GPU 实时桌面采集 + 高斯磨砂 / HLSL 光学折射（失焦/拖动均 120–240Hz 实时透出背景），右侧无缝直切 100% 纯实体画布，6 栏极简导航（外观与主题 / 灵动岛与交互 / 桌面悬浮窗 / 通知与接力 / 插件生态 / 系统与关于），扁平单行表单 + 浮动下拉菜单 + 原生 Win32 `IFileOpenDialog` 文件夹选择器与中文 IME 模态输入框；
+  - `crates/xz-render/src/dcomp.rs` 新增零闪烁 `Graphics::resize(width, height, dpi)`；
+- **全局高刷循环、四边磁吸与快捷交互**（`desktop_widgets.rs`、`floating_widget/native.rs`、`window.rs`）：悬浮窗突破 `WM_TIMER` 64Hz 上限升级为高精度事件驱动循环（按需配对 `timeBeginPeriod(1)` / `timeEndPeriod(1)` 跑满 60–240Hz，静帧 0 FPS 休眠）、新增 16dp 四边磁吸（按住 `Alt` 跳过）、主岛/设置窗支持 `Esc` 与方向键快捷操作、拖拽期抑制低优后台轮询。
+
+### 3. 已归档视觉设计稿（仓库内直接可看）
+- `.stitch/designs/settings-ntqq-native.png`（当前最新纯原生 NTQQ 极简设置中心定稿）
+- `.stitch/designs/settings-liuli-frosted.png` / `settings-liquid-glass.png`
+- `.stitch/designs/stitch-v520-home-volume.png`（主页与静音长按音量浮层）
+- `.stitch/designs/stitch-v520-sysmonitor-24g.png`（系统监控与 2.4G/蓝牙外设电量双端视图）
+- `.stitch/designs/stitch-v520-shelf-edgefade.png`（中转架释放区与垂直渐变模糊边缘）
+
+### 4. 最新实测验证基线（已实测通过）
+- `cargo fmt --check`：通过
+- `cargo clippy --offline --workspace --all-targets -- -D warnings`：通过（0 warnings，1.07s）
+- `cargo test --workspace --offline`：**234 passed, 0 failed, 2 ignored**（`xz-bridges` 68+1、`xz-core` 65、`xz-plugins` 13、`xz-render` 87+1、`xz-settings` 1）
+- `cargo build --release -p xz-app --offline`：通过，输出 `target\release-build\release\xz-island.exe`（**4.64 MB**），`--version` 与 `--check-config` 退出码 0。
+
+### 5. 待下一位开发者 / Antigravity 接手验证与后续项
+- **尚未执行**：`git commit`、`git push`、更新版本号到 `5.2.0` 与运行 `.\scripts\build-release.ps1` 正式发版（需等真机体验满意后由仓库维护者确认）。
+- **物理桌面待人工核验项**：
+  1. 新纯原生设置中心（`xz-island.exe --settings`）在彩色壁纸/网页前拖动的左侧 208px 实时半透明磨砂与液态折射观感、右侧实体可读性、下拉选单与原生弹窗/文件夹选择器；
+  2. 灵动岛主页静音长按锚点调音、中转架拖入/锁定/拖出、垂直渐变模糊滚动、2.4G/蓝牙外设真实硬件电量读取；
+  3. 悬浮窗 120–240Hz 动态背景折射流畅度与四边 16dp 磁吸（按 `Alt` 绕过）。
+
+---
+
+## v5.1.0 里程碑归档（此前阶段）
 
 - **Codex `gpt-6.2-sol` (`feat/core`, `10b25b8`)**：
   - 新建 [gpu_backdrop.rs](crates/xz-render/src/gpu_backdrop.rs)：DXGI Desktop Duplication 零拷贝 GPU 桌面采集 + WIC 常驻 GPU 壁纸回退 + 220ms 双路平滑交叉淡入淡出 + 多屏/旋转/高 DPI 物理像素 1:1 UV 对齐 + 平滑背景亮度滤波；

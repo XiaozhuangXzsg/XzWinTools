@@ -20,10 +20,11 @@ pub enum NotchTab {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum WorkbenchView {
-    #[default]
     Pomodoro,
+    #[default]
     FileShelf,
     Scratchpad,
+    Widgets,
 }
 
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
@@ -79,6 +80,47 @@ pub struct PrivacyStatus {
 pub struct BluetoothBatteryInfo {
     pub name: String,
     pub battery_percent: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PeripheralTransport {
+    Wireless24G,
+    #[default]
+    Bluetooth,
+    Wired,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PeripheralKind {
+    Mouse,
+    Keyboard,
+    Headset,
+    Controller,
+    #[default]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ChargingState {
+    #[default]
+    Unknown,
+    Discharging,
+    Charging,
+    Full,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct PeripheralBatteryInfo {
+    pub id: String,
+    pub name: String,
+    pub brand: String,
+    pub transport: PeripheralTransport,
+    pub kind: PeripheralKind,
+    pub battery_percent: u8,
+    pub charging: ChargingState,
 }
 
 pub fn unix_time_ms() -> u64 {
@@ -757,6 +799,7 @@ pub struct RuntimeSnapshot {
     pub hud: Option<TransientHud>,
     pub privacy: PrivacyStatus,
     pub bluetooth_devices: Vec<BluetoothBatteryInfo>,
+    pub peripheral_batteries: Vec<PeripheralBatteryInfo>,
     pub display_brightness: Option<u8>,
     pub perf: PerfTelemetry,
 }
@@ -909,6 +952,7 @@ impl RuntimeSnapshot {
             hud: None,
             privacy: PrivacyStatus::default(),
             bluetooth_devices: Vec::new(),
+            peripheral_batteries: Vec::new(),
             display_brightness: None,
             perf: PerfTelemetry::default(),
         }
@@ -916,7 +960,6 @@ impl RuntimeSnapshot {
 
     pub fn has_live_activity(&self, now_ms: u64) -> bool {
         self.media.is_playing
-            || (self.config.toolbox.enable_pomodoro && self.pomodoro.running)
             || self
                 .hud
                 .as_ref()

@@ -1,11 +1,11 @@
 #[cfg(windows)]
 mod backdrop;
 #[cfg(windows)]
-pub use backdrop::LuminanceTracker;
+pub use backdrop::{exclude_from_capture, LuminanceTracker};
 #[cfg(windows)]
 mod context_menu;
 #[cfg(windows)]
-mod dcomp;
+pub mod dcomp;
 #[cfg(windows)]
 mod desktop_layer;
 #[cfg(windows)]
@@ -16,12 +16,14 @@ mod floating_widget;
 pub use floating_widget::{run_floating_widget, WIDGET_TITLE_PREFIX};
 pub mod geometry;
 #[cfg(windows)]
-pub(crate) mod gpu_backdrop;
+pub mod gpu_backdrop;
 pub mod island_edit;
 #[cfg(windows)]
-pub(crate) mod liquid_shader;
+pub mod liquid_shader;
 #[cfg(windows)]
-pub(crate) mod liuli;
+pub mod liuli;
+#[cfg(windows)]
+pub(crate) mod ole_dnd;
 #[cfg(windows)]
 mod renderer;
 #[cfg(windows)]

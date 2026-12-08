@@ -3,7 +3,7 @@ use xz_core::WallpaperPalette;
 
 #[allow(dead_code)] // Wired by feat/ui.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct LiuliSurface {
+pub struct LiuliSurface {
     pub light: bool,
     pub acrylic_tint: D2D1_COLOR_F,
     pub rim_top: D2D1_COLOR_F,
@@ -20,7 +20,7 @@ pub(crate) struct LiuliSurface {
 }
 
 #[allow(dead_code)] // Wired by feat/ui.
-pub(crate) fn resolve_liuli_surface(
+pub fn resolve_liuli_surface(
     light: bool,
     is_pure_black: bool,
     opacity: f32,

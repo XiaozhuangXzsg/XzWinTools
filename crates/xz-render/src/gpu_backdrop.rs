@@ -164,6 +164,9 @@ impl GpuBackdrop {
         }
         let live_ready = self.capture.as_ref().is_some_and(|capture| capture.ready);
         self.fade = advance_fade(self.fade, live_ready, dt);
+        if !want_live && self.fade == 0.0 {
+            self.live = None;
+        }
 
         let monitor_rect = monitor.map_or(widget_phys_rect, |m| m.rect);
         let wallpaper = self
@@ -191,6 +194,73 @@ impl GpuBackdrop {
                 .as_ref()
                 .map_or(DXGI_MODE_ROTATION_IDENTITY, |live| live.rotation),
         }
+    }
+
+    /// Lightweight zero-copy check for unfocused/idle visible surfaces.
+    /// Returns `true` only when the desktop behind the widget actually produced a new frame,
+    /// switched monitors, or is mid-crossfade — letting static desktops skip full rendering.
+    pub(crate) fn poll_live_update(
+        &mut self,
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        widget_phys_rect: [i32; 4],
+    ) -> bool {
+        if self.device.as_ref() != Some(device) {
+            return true;
+        }
+        let monitor = Monitor::nearest(widget_phys_rect);
+        if monitor != self.monitor {
+            return true;
+        }
+        if self.fade > 0.0 && self.fade < 1.0 {
+            return true;
+        }
+        let Some(monitor) = self.monitor else {
+            return false;
+        };
+        let now = Instant::now();
+        if self.capture.is_none() {
+            if self.retry_at.is_some_and(|at| now < at) {
+                return false;
+            }
+            match LiveCapture::new(device, monitor.handle) {
+                Ok(mut capture) => {
+                    let copied = match capture.poll(device, ctx, &mut self.live) {
+                        Ok(new_frame) => new_frame,
+                        Err(_) => {
+                            self.back_off(now);
+                            return false;
+                        }
+                    };
+                    self.capture = Some(capture);
+                    if copied {
+                        self.retry_at = None;
+                        self.retry_delay = None;
+                        return true;
+                    }
+                    return false;
+                }
+                Err(_) => {
+                    self.back_off(now);
+                    return false;
+                }
+            }
+        }
+        if let Some(capture) = &mut self.capture {
+            match capture.poll(device, ctx, &mut self.live) {
+                Ok(true) => {
+                    self.retry_at = None;
+                    self.retry_delay = None;
+                    return true;
+                }
+                Ok(false) => return false,
+                Err(_) => {
+                    self.back_off(now);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Dormant callers can release capture immediately. Visible callers can pass
@@ -304,29 +374,38 @@ impl LiveCapture {
         ctx: &ID3D11DeviceContext,
         live: &mut Option<LiveTexture>,
     ) -> Result<bool> {
-        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut desktop_resource = None;
-        match unsafe {
-            self.duplication
-                .AcquireNextFrame(0, &mut info, &mut desktop_resource)
-        } {
-            Ok(()) => {}
-            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(false),
-            Err(error) => return Err(error),
-        }
+        let mut latest_copied = false;
+        // Drain up to 3 queued DXGI desktop frames so fast window drags or high-Hz videos
+        // always refract the newest compositor frame without 1-2 frame lag.
+        for _ in 0..3 {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut desktop_resource = None;
+            match unsafe {
+                self.duplication
+                    .AcquireNextFrame(0, &mut info, &mut desktop_resource)
+            } {
+                Ok(()) => {}
+                Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => break,
+                Err(error) => return Err(error),
+            }
 
-        let copied = if self.ready && info.LastPresentTime == 0 {
-            // DXGI can wake for a hardware-cursor update alone.
-            Ok(false)
-        } else {
-            self.copy(device, ctx, desktop_resource.as_ref(), live)
-        };
-        // Release on both successful and failed copies, before reporting an error.
-        let released = unsafe { self.duplication.ReleaseFrame() };
-        let copied = copied?;
-        released?;
-        self.ready |= copied;
-        Ok(copied)
+            let copied = if self.ready && info.LastPresentTime == 0 {
+                // DXGI can wake for a hardware-cursor update alone.
+                Ok(false)
+            } else {
+                self.copy(device, ctx, desktop_resource.as_ref(), live)
+            };
+            // Release on both successful and failed copies, before reporting an error.
+            let released = unsafe { self.duplication.ReleaseFrame() };
+            let copied = copied?;
+            released?;
+            self.ready |= copied;
+            latest_copied |= copied;
+            if info.AccumulatedFrames <= 1 {
+                break;
+            }
+        }
+        Ok(latest_copied)
     }
 
     fn copy(

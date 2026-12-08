@@ -15,8 +15,8 @@ use windows::{
         UI::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             Input::KeyboardAndMouse::{
-                GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
-                TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE,
+                GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent,
+                TME_LEAVE, TRACKMOUSEEVENT, VK_BACK, VK_ESCAPE, VK_MENU,
             },
             Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP},
             WindowsAndMessaging::*,
@@ -53,7 +53,7 @@ use crate::{
     geometry::Rect,
     liquid_shader::LiquidGlassParams,
     liuli::resolve_liuli_surface,
-    window::{ThreadContext, Timer},
+    window::{ThreadContext, Timer, TimerResolution},
 };
 
 const CLASS: PCWSTR = w!("XzIsland.Native.DesktopWidget");
@@ -62,7 +62,6 @@ const RESIZE_ZONE: f32 = 18.0;
 const GRID_STEP: i32 = 16;
 const EDGE_SNAP: i32 = 12;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const TIMER_TICK: usize = 10;
 const TIMER_DESKTOP_RECHECK: usize = 11;
 const TIMER_DESKTOP_GUARD: usize = 12;
 
@@ -174,7 +173,6 @@ enum Event {
     DropFiles(Vec<PathBuf>),
     Escape,
     NavigateBack,
-    Tick,
     Paint,
     Close,
 }
@@ -261,7 +259,6 @@ unsafe extern "system" fn dw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             Event::DropFiles(paths)
         }
         WM_XBUTTONUP if ((wp.0 >> 16) as u16) == 1 => Event::NavigateBack,
-        WM_TIMER if wp.0 == TIMER_TICK => Event::Tick,
         WM_KEYDOWN if wp.0 == VK_ESCAPE.0 as usize => Event::Escape,
         WM_KEYDOWN if wp.0 == VK_BACK.0 as usize => Event::NavigateBack,
         WM_CLOSE => Event::Close,
@@ -400,6 +397,9 @@ struct DesktopWidgetState {
     leave_since: Option<Instant>,
     last_step: Instant,
     last_gpu_draw: Instant,
+    last_live_poll: Instant,
+    active_backdrop_until: Option<Instant>,
+    scroll_spring: SpringChannel,
     gpu_crossfading: bool,
     adaptive_luma_light: bool,
 }
@@ -426,11 +426,44 @@ fn monitor_refresh_hz(pt: POINT) -> u32 {
             .as_bool()
                 && mode.dmDisplayFrequency > 1
             {
-                return mode.dmDisplayFrequency.clamp(60, 240);
+                return mode.dmDisplayFrequency;
             }
         }
-        xz_bridges::environment::primary_monitor_refresh_hz().clamp(60, 240)
+        xz_bridges::environment::primary_monitor_refresh_hz()
     }
+}
+
+pub(crate) fn widget_frame_interval(pt: POINT) -> Duration {
+    Duration::from_nanos(1_000_000_000 / u64::from(monitor_refresh_hz(pt).clamp(60, 240)))
+}
+
+pub(crate) fn snap_to_work_area_edges(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    work_rect: RECT,
+    threshold_px: i32,
+    alt_held: bool,
+) -> (i32, i32) {
+    if alt_held {
+        return (x, y);
+    }
+    let snap_axis = |position: i32, start: i32, end: i32| {
+        let start_distance = position.abs_diff(start);
+        let end_distance = position.abs_diff(end);
+        if start_distance.min(end_distance) > threshold_px.max(0) as u32 {
+            position
+        } else if start_distance <= end_distance {
+            start
+        } else {
+            end
+        }
+    };
+    (
+        snap_axis(x, work_rect.left, work_rect.right - w),
+        snap_axis(y, work_rect.top, work_rect.bottom - h),
+    )
 }
 
 fn work_area_for(pt: POINT) -> (RECT, u32) {
@@ -727,6 +760,9 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         leave_since: None,
         last_step: Instant::now(),
         last_gpu_draw: Instant::now(),
+        last_live_poll: Instant::now(),
+        active_backdrop_until: None,
+        scroll_spring: SpringChannel::new(0.0),
         gpu_crossfading: false,
         adaptive_luma_light: initial_light,
     };
@@ -739,7 +775,6 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
     let _desktop_watcher = ForegroundDesktopWatcher::start(hwnd);
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetTimer(hwnd, TIMER_TICK, kind.tick_ms(), None);
         let _ = SetTimer(hwnd, TIMER_DESKTOP_GUARD, 600, None);
     }
     if lock_desktop {
@@ -747,6 +782,10 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
     }
 
     let timer = Timer::new();
+    let mut timer_resolution = TimerResolution::default();
+    let mut last_frame = Instant::now();
+    let tick = Duration::from_millis(u64::from(kind.tick_ms()));
+    let mut next_tick = last_frame + tick;
     let mut dirty = false;
     loop {
         let mut msg = MSG::default();
@@ -791,19 +830,23 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
                 break;
             }
         }
+        let now = Instant::now();
+        if now >= next_tick {
+            next_tick = now + tick;
+            dirty |= state.refresh_data();
+            if state
+                .status
+                .as_ref()
+                .is_some_and(|(_, until)| now >= *until)
+            {
+                state.status = None;
+                dirty = true;
+            }
+        }
         if state.drain_icons() {
             dirty = true;
         }
         state.check_auto_dock();
-        if state.animated() {
-            let rect_changed = state.step_springs(Instant::now());
-            if rect_changed {
-                let _ = state.sync_window_rect();
-            }
-            dirty = true;
-        } else {
-            state.last_step = Instant::now();
-        }
         let latest_seq = state
             .backdrop
             .frame
@@ -814,27 +857,79 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         if latest_seq != 0 && latest_seq != state.last_backdrop_seq {
             dirty = true;
         }
-        let is_dragging = state.drag.as_ref().is_some_and(|d| d.moved);
-        if is_dragging || state.gpu_crossfading {
-            dirty = true;
+        let live_backdrop_eligible = state.can_capture
+            && state.config.theme != WidgetTheme::PureBlackGlass
+            && state.dock_spring.value < 0.72;
+        let now = Instant::now();
+        if live_backdrop_eligible && state.drag.as_ref().is_some_and(|d| d.moved) {
+            state.active_backdrop_until = Some(now + Duration::from_millis(450));
         }
-        if dirty {
-            state.draw()?;
-            dirty = false;
+        let backdrop_active =
+            live_backdrop_eligible && state.active_backdrop_until.is_some_and(|until| now < until);
+        let was_active =
+            state.animated() || state.drag.is_some() || state.gpu_crossfading || backdrop_active;
+        let frame_interval = if was_active {
+            widget_frame_interval(state.pos)
+        } else {
+            Duration::ZERO
+        };
+        let poll_due =
+            backdrop_active || state.last_live_poll.elapsed() >= Duration::from_millis(65);
+        if !dirty && live_backdrop_eligible && poll_due && now - last_frame >= frame_interval {
+            state.last_live_poll = now;
+            let (w_dp, h_dp) = state.visible_dp();
+            let sc = state.scale();
+            let phys = ((w_dp * sc).ceil() as i32, (h_dp * sc).ceil() as i32);
+            let win_pos = state.effective_window_pos(phys);
+            let widget_rect = [win_pos.x, win_pos.y, win_pos.x + phys.0, win_pos.y + phys.1];
+            if state.graphics.poll_gpu_backdrop(widget_rect) {
+                dirty = true;
+                state.active_backdrop_until = Some(now + Duration::from_millis(450));
+            }
+        }
+        if now - last_frame >= frame_interval {
+            if state.animated() {
+                if state.step_springs(now) {
+                    let _ = state.sync_window_rect();
+                }
+                dirty = true;
+            } else {
+                state.last_step = now;
+            }
+            if dirty || state.gpu_crossfading {
+                state.draw()?;
+                dirty = false;
+                last_frame = now;
+            } else if was_active {
+                last_frame = now;
+            }
         }
         let high_rate = state.animated()
-            || is_dragging
+            || state.drag.is_some()
             || state.gpu_crossfading
-            || !state.icon_inflight.is_empty();
+            || live_backdrop_eligible
+                && state.active_backdrop_until.is_some_and(|until| now < until);
         let wait = if high_rate {
-            let hz = u64::from(monitor_refresh_hz(state.pos).clamp(60, 240));
-            Duration::from_nanos(1_000_000_000 / hz)
+            let interval = if was_active {
+                frame_interval
+            } else {
+                widget_frame_interval(state.pos)
+            };
+            interval.saturating_sub(last_frame.elapsed())
         } else if state.leave_since.is_some() {
             Duration::from_millis(60)
-        } else {
+        } else if live_backdrop_eligible {
+            Duration::from_millis(65)
+        } else if state.can_capture || !state.icon_inflight.is_empty() {
             Duration::from_millis(240)
+        } else {
+            Duration::MAX
         };
-        timer.wait(wait, high_rate)?;
+        timer_resolution.set_active(high_rate);
+        timer.wait(
+            wait.min(next_tick.saturating_duration_since(Instant::now())),
+            high_rate,
+        )?;
     }
 }
 
@@ -850,6 +945,7 @@ impl DesktopWidgetState {
             || self.pos_spring_x.is_moving()
             || self.pos_spring_y.is_moving()
             || self.dock_spring.is_moving()
+            || self.scroll_spring.is_moving()
     }
 
     fn step_springs(&mut self, now: Instant) -> bool {
@@ -869,6 +965,7 @@ impl DesktopWidgetState {
             self.pos_spring_x.step_tuned(dt, 420.0, 0.78);
             self.pos_spring_y.step_tuned(dt, 420.0, 0.78);
             self.dock_spring.step_tuned(dt, 380.0, 0.76);
+            self.scroll_spring.step_tuned(dt, 280.0, 0.84);
         } else {
             self.fold_spring = SpringChannel::new(self.fold_spring.target);
             self.press_spring = SpringChannel::new(100.0);
@@ -876,7 +973,9 @@ impl DesktopWidgetState {
             self.pos_spring_x = SpringChannel::new(self.pos_spring_x.target);
             self.pos_spring_y = SpringChannel::new(self.pos_spring_y.target);
             self.dock_spring = SpringChannel::new(self.dock_spring.target);
+            self.scroll_spring = SpringChannel::new(self.scroll_spring.target);
         }
+        self.scroll = self.scroll_spring.value;
         if self.drag.is_none()
             && (was_geom || self.pos_spring_x.is_moving() || self.pos_spring_y.is_moving())
         {
@@ -1071,23 +1170,31 @@ impl DesktopWidgetState {
         self.status = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
     }
 
-    fn refresh_data(&mut self) {
-        self.app_cfg = load_config();
+    fn refresh_data(&mut self) -> bool {
+        let config = load_config();
+        let mut changed = self.app_cfg != config;
+        self.app_cfg = config;
         if let Some(next_palette) = xz_bridges::wallpaper::sample_wallpaper_if_changed(
             self.wallpaper_palette.wallpaper_stamp,
         ) {
             self.wallpaper_palette = next_palette;
+            changed = true;
         }
         match self.kind {
             BuiltinWidgetKind::FileBox => {
                 if let Ok(mut entries) = list_folder_entries(&self.folder_path) {
                     sort_folder_entries(&mut entries, self.config.file_sort_mode);
-                    self.folder_entries = entries;
-                    self.enqueue_missing_icons();
+                    if self.folder_entries != entries {
+                        self.folder_entries = entries;
+                        self.enqueue_missing_icons();
+                        changed = true;
+                    }
                 }
             }
             BuiltinWidgetKind::NotesTodo => {
-                self.todos = load_todos();
+                let todos = load_todos();
+                changed |= self.todos != todos;
+                self.todos = todos;
             }
             BuiltinWidgetKind::SysMonitor => {
                 if let Some(rt) = &self.runtime {
@@ -1098,10 +1205,12 @@ impl DesktopWidgetState {
                         self.down_history.push_back(down);
                         self.up_history.pop_front();
                         self.up_history.push_back(up);
+                        changed = true;
                     }
                 }
             }
             BuiltinWidgetKind::DesktopLyrics => {
+                changed = true;
                 if self.last_refresh.elapsed() >= Duration::from_secs(1) {
                     self.last_refresh = Instant::now();
                     let locked = load_config().personalization.desktop_lyrics_locked;
@@ -1110,8 +1219,9 @@ impl DesktopWidgetState {
                     }
                 }
             }
-            BuiltinWidgetKind::MiniMedia => {}
+            BuiltinWidgetKind::MiniMedia => changed = true,
         }
+        changed
     }
 
     fn set_click_through(&mut self, enable: bool) {
@@ -1130,16 +1240,6 @@ impl DesktopWidgetState {
         match event {
             Event::Close => return Ok(false),
             Event::Paint => {}
-            Event::Tick => {
-                self.refresh_data();
-                if self
-                    .status
-                    .as_ref()
-                    .is_some_and(|(_, until)| Instant::now() >= *until)
-                {
-                    self.status = None;
-                }
-            }
             Event::Move(pt) => {
                 let sc = self.scale();
                 let local = (pt.x as f32 / sc, pt.y as f32 / sc);
@@ -1191,14 +1291,22 @@ impl DesktopWidgetState {
                                     (origin_size.1 + dy as f32 / sc).clamp(min_h, max_h),
                                 );
                             } else {
-                                // Smooth 1:1 pixel-accurate drag with zero mid-drag 16dp stutter.
-                                let (work, _) = work_area_for(cur);
+                                let (work, dpi) = work_area_for(cur);
                                 let (w_dp, h_dp) = self.visible_dp();
                                 let phys = ((w_dp * sc).ceil() as i32, (h_dp * sc).ceil() as i32);
                                 let nx = (origin_pos.x + dx)
                                     .clamp(work.left, (work.right - phys.0).max(work.left));
                                 let ny = (origin_pos.y + dy)
                                     .clamp(work.top, (work.bottom - phys.1).max(work.top));
+                                let (nx, ny) = snap_to_work_area_edges(
+                                    nx,
+                                    ny,
+                                    phys.0,
+                                    phys.1,
+                                    work,
+                                    (16.0 * dpi as f32 / 96.0).round() as i32,
+                                    unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0,
+                                );
                                 self.pos = POINT { x: nx, y: ny };
                                 self.pos_spring_x = SpringChannel::new(nx as f32);
                                 self.pos_spring_y = SpringChannel::new(ny as f32);
@@ -1237,6 +1345,13 @@ impl DesktopWidgetState {
                 unsafe { SetCapture(self.hwnd) };
             }
             Event::Up(pt) => {
+                if self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|drag| drag.moved && !drag.resizing)
+                {
+                    self.handle_event(Event::Move(pt))?;
+                }
                 unsafe {
                     if GetCapture() == self.hwnd {
                         let _ = ReleaseCapture();
@@ -1253,13 +1368,13 @@ impl DesktopWidgetState {
                         let (w_dp, h_dp) = self.visible_dp();
                         let sc = self.scale();
                         let phys = ((w_dp * sc).ceil() as i32, (h_dp * sc).ceil() as i32);
-                        let (sx, sy) = snap_desktop_position(
-                            self.pos.x,
-                            self.pos.y,
-                            phys,
-                            work,
-                            self.config.grid_snap,
-                        );
+                        let (sx, sy) = if self.config.grid_snap
+                            && unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } >= 0
+                        {
+                            snap_desktop_position(self.pos.x, self.pos.y, phys, work, true)
+                        } else {
+                            (self.pos.x, self.pos.y)
+                        };
                         self.pos_spring_x.value = self.pos.x as f32;
                         self.pos_spring_x.target = sx as f32;
                         self.pos_spring_y.value = self.pos.y as f32;
@@ -1294,7 +1409,10 @@ impl DesktopWidgetState {
             Event::Double(pt) => {
                 let sc = self.scale();
                 let local = (pt.x as f32 / sc, pt.y as f32 / sc);
-                if local.1 <= HEADER_H && self.kind != BuiltinWidgetKind::DesktopLyrics {
+                if local.1 <= HEADER_H
+                    && self.kind != BuiltinWidgetKind::DesktopLyrics
+                    && self.hit_at(local).is_none()
+                {
                     self.set_collapsed(!self.config.collapsed);
                     self.sync_window_rect()?;
                     self.persist();
@@ -1323,7 +1441,13 @@ impl DesktopWidgetState {
                 }
             }
             Event::Scroll(delta) => {
-                self.scroll = (self.scroll - f32::from(delta) / 120.0 * 36.0).clamp(0.0, 1200.0);
+                self.scroll_spring.target = (self.scroll_spring.target
+                    - f32::from(delta) / 120.0 * 44.0)
+                    .clamp(0.0, 2400.0);
+                if !self.app_cfg.personalization.enable_liquid_motion {
+                    self.scroll_spring.value = self.scroll_spring.target;
+                    self.scroll = self.scroll_spring.value;
+                }
             }
             Event::DropFiles(paths) if self.kind == BuiltinWidgetKind::FileBox => {
                 match copy_dropped_files_into_folder(&paths, &self.folder_path) {
@@ -1813,10 +1937,14 @@ impl DesktopWidgetState {
             .clamp(0.001, 0.1);
         self.last_gpu_draw = now_draw;
 
+        let dock_t = self.dock_spring.value.clamp(0.0, 1.0);
         // Real-time GPU HLSL physical liquid glass (DXGI Desktop Duplication + resident GPU
-        // wallpaper fallback): updates light/refraction at native display Hz WHILE dragging,
-        // and gracefully releases live DXGI capture when idle for near-0% GPU usage.
-        let want_live = self.can_capture && (is_dragging || self.animated() || hover_t > 0.05);
+        // wallpaper fallback): stays live while visible so unfocused/background window changes
+        // refract accurately at the widget's true position, and releases capture when hidden.
+        let want_live = self.can_capture && !is_pure_black && dock_t < 0.72;
+        if !want_live {
+            self.graphics.release_gpu_backdrop();
+        }
         let gpu_drawn = if !is_pure_black {
             let blur_sigma = ((gp.liuli_blur_strength - 4.0) / 32.0 * 4.8 + 1.8).clamp(1.6, 7.2);
             let tint_a = (liuli.acrylic_tint.a * 0.36).clamp(0.05, 0.18);
@@ -1843,17 +1971,24 @@ impl DesktopWidgetState {
                     liuli.acrylic_tint.b,
                     tint_a,
                 ],
-                rim_top_rgba: [rim_top.r, rim_top.g, rim_top.b, rim_top.a.max(0.76)],
+                rim_top_rgba: [
+                    rim_top.r,
+                    rim_top.g,
+                    rim_top.b,
+                    (rim_top.a * 0.65).clamp(0.0, 0.46),
+                ],
                 rim_bottom_rgba: [
                     liuli.rim_bottom.r,
                     liuli.rim_bottom.g,
                     liuli.rim_bottom.b,
-                    liuli.rim_bottom.a.max(0.56),
+                    (liuli.rim_bottom.a * 0.60).clamp(0.0, 0.34),
                 ],
-                shadow_alpha: liuli.shadow_alpha.clamp(0.14, 0.34),
+                // Zero-margin desktop widget HWND: disable external shadow so rounded corners
+                // stay strictly Alpha=0 transparent with no clipped gray rectangular corners.
+                shadow_alpha: 0.0,
                 adaptive_light: 0.56,
                 pointer_px: ptr_px,
-                glint_strength: if self.pointer.is_some() { 0.32 } else { 0.0 },
+                glint_strength: if self.pointer.is_some() { 0.22 } else { 0.0 },
                 live_blend: 1.0,
                 ..LiquidGlassParams::default()
             };
@@ -1862,6 +1997,7 @@ impl DesktopWidgetState {
                 self.graphics
                     .render_gpu_liquid_glass(widget_rect, want_live, gpu_dt, params)
             {
+                self.last_live_poll = now_draw;
                 self.gpu_crossfading = fb.live_blend > 0.01 && fb.live_blend < 0.99;
                 // Hysteresis over smoothed GPU luminance prevents text flicker across edges.
                 if fb.luminance > 0.58 {
@@ -1928,13 +2064,12 @@ impl DesktopWidgetState {
                 rim_top,
                 liuli.rim_bottom,
                 glow_color,
-                liuli.shadow_alpha,
+                0.0,
             );
         }
         let use_content_layer =
             (press_scale - 1.0).abs() > 0.0015 && self.graphics.begin_content_layer()?;
 
-        let dock_t = self.dock_spring.value.clamp(0.0, 1.0);
         if dock_t > 0.72 {
             // Sleek docked edge pill indicator (DeskBox edge auto-hide).
             let bar = if w < h {
@@ -1967,7 +2102,6 @@ impl DesktopWidgetState {
             BuiltinWidgetKind::DesktopLyrics => self.draw_desktop_lyrics(w, h, p),
             BuiltinWidgetKind::MiniMedia if fold_t > 0.85 => self.draw_mini_media(w, h, p),
             _ => {
-                self.draw_header(w, p);
                 if fold_t > 0.18 {
                     let body = Rect::xywh(
                         12.0,
@@ -1990,6 +2124,9 @@ impl DesktopWidgetState {
                         self.graphics.pop();
                     }
                 }
+                // Draw header last so toolbar buttons always sit above scrolled body content
+                // in both visual z-order and reverse hit-test precedence.
+                self.draw_header(w, p);
             }
         }
 
@@ -2252,89 +2389,99 @@ impl DesktopWidgetState {
         let cell_h = 84.0;
         let total_rows = self.folder_entries.len().div_ceil(cols);
         let max_scroll = ((total_rows as f32 * (cell_h + gap)) - (body.bottom - body.top)).max(0.0);
-        self.scroll = self.scroll.clamp(0.0, max_scroll);
+        self.scroll_spring.target = self.scroll_spring.target.clamp(0.0, max_scroll);
+        self.scroll = self.scroll_spring.value.clamp(0.0, max_scroll);
+        let fade_top = (self.scroll / 20.0).clamp(0.0, 1.0) * 20.0;
+        let fade_bottom = ((max_scroll - self.scroll) / 20.0).clamp(0.0, 1.0) * 20.0;
 
-        self.graphics.with_clip(body, || {
-            for (idx, entry) in self.folder_entries.iter().enumerate() {
-                let col = idx % cols;
-                let row = idx / cols;
-                let x = body.left + col as f32 * (cell_w + gap);
-                let y = body.top + row as f32 * (cell_h + gap) - self.scroll;
-                if y + cell_h < body.top || y > body.bottom {
-                    continue;
-                }
-                let card = Rect::xywh(x, y, cell_w, cell_h);
-                let selected = self.selected_file == Some(idx);
-                let hovered = self.pointer.is_some_and(|pt| card.contains(pt.0, pt.1));
-                if selected {
-                    self.graphics.rounded(
-                        card,
-                        10.0,
-                        D2D1_COLOR_F {
-                            a: 0.22,
-                            ..p.accent
-                        },
-                    );
-                    self.graphics.border(
-                        card,
-                        10.0,
-                        D2D1_COLOR_F {
-                            a: 0.55,
-                            ..p.accent
-                        },
-                        false,
-                    );
-                } else if hovered {
-                    self.graphics.rounded(
-                        card,
-                        10.0,
-                        D2D1_COLOR_F {
-                            a: if p.light { 0.10 } else { 0.11 },
-                            ..p.ink
-                        },
-                    );
-                }
+        self.graphics
+            .with_vertical_fade_clip(body, fade_top, fade_bottom, || {
+                for (idx, entry) in self.folder_entries.iter().enumerate() {
+                    let col = idx % cols;
+                    let row = idx / cols;
+                    let x = body.left + col as f32 * (cell_w + gap);
+                    let y = body.top + row as f32 * (cell_h + gap) - self.scroll;
+                    if y + cell_h < body.top || y > body.bottom {
+                        continue;
+                    }
+                    let card = Rect::xywh(x, y, cell_w, cell_h);
+                    let selected = self.selected_file == Some(idx);
+                    let hovered = self
+                        .pointer
+                        .is_some_and(|pt| body.contains(pt.0, pt.1) && card.contains(pt.0, pt.1));
+                    if selected {
+                        self.graphics.rounded(
+                            card,
+                            10.0,
+                            D2D1_COLOR_F {
+                                a: 0.22,
+                                ..p.accent
+                            },
+                        );
+                        self.graphics.border(
+                            card,
+                            10.0,
+                            D2D1_COLOR_F {
+                                a: 0.55,
+                                ..p.accent
+                            },
+                            false,
+                        );
+                    } else if hovered {
+                        self.graphics.rounded(
+                            card,
+                            10.0,
+                            D2D1_COLOR_F {
+                                a: if p.light { 0.10 } else { 0.11 },
+                                ..p.ink
+                            },
+                        );
+                    }
 
-                let icon_size = 40.0;
-                let icon_rect = Rect::xywh(
-                    x + (cell_w - icon_size) * 0.5,
-                    y + (if hovered { 6.0 } else { 8.0 }),
-                    icon_size,
-                    icon_size,
-                );
-                let key = entry.path.to_string_lossy();
-                let is_img = is_image_ext(entry.extension.as_deref());
-                let drawn =
-                    self.graphics
-                        .draw_cached_icon(&key, icon_rect, if is_img { 8.0 } else { 0.0 });
-                if !drawn {
-                    let (badge_hex, badge_txt) = file_badge(entry);
-                    self.graphics
-                        .rounded(icon_rect, 9.0, color(badge_hex, 0.22));
-                    self.graphics.text(
-                        badge_txt,
+                    let icon_size = 40.0;
+                    let icon_rect = Rect::xywh(
+                        x + (cell_w - icon_size) * 0.5,
+                        y + (if hovered { 6.0 } else { 8.0 }),
+                        icon_size,
+                        icon_size,
+                    );
+                    let key = entry.path.to_string_lossy();
+                    let is_img = is_image_ext(entry.extension.as_deref());
+                    let drawn = self.graphics.draw_cached_icon(
+                        &key,
                         icon_rect,
-                        Font::MicroMono,
-                        color(badge_hex, 1.0),
-                        true,
+                        if is_img { 8.0 } else { 0.0 },
                     );
-                }
+                    if !drawn {
+                        let (badge_hex, badge_txt) = file_badge(entry);
+                        self.graphics
+                            .rounded(icon_rect, 9.0, color(badge_hex, 0.22));
+                        self.graphics.text(
+                            badge_txt,
+                            icon_rect,
+                            Font::MicroMono,
+                            color(badge_hex, 1.0),
+                            true,
+                        );
+                    }
 
-                let display_name = truncate_label(&entry.name, 14);
-                self.graphics.text_crisp(
-                    &display_name,
-                    Rect::xywh(x + 3.0, y + 51.0, cell_w - 6.0, 28.0),
-                    Font::Small,
-                    p.ink,
-                    true,
-                    p.light,
-                );
-                self.hits.push(HitZone {
-                    rect: card,
-                    action: HitAction::FileSelect(idx),
-                });
-            }
-        });
+                    let display_name = truncate_label(&entry.name, 14);
+                    self.graphics.text_crisp(
+                        &display_name,
+                        Rect::xywh(x + 3.0, y + 51.0, cell_w - 6.0, 28.0),
+                        Font::Small,
+                        p.ink,
+                        true,
+                        p.light,
+                    );
+                    if let Some(hit_rect) = intersect_rect(card, body) {
+                        self.hits.push(HitZone {
+                            rect: hit_rect,
+                            action: HitAction::FileSelect(idx),
+                        });
+                    }
+                }
+            });
     }
 
     /// DeskBox compact list view with real 20dp system icons and right-aligned tabular file sizes.
@@ -2344,88 +2491,97 @@ impl DesktopWidgetState {
         let max_scroll = ((self.folder_entries.len() as f32 * (row_h + gap))
             - (body.bottom - body.top))
             .max(0.0);
-        self.scroll = self.scroll.clamp(0.0, max_scroll);
+        self.scroll_spring.target = self.scroll_spring.target.clamp(0.0, max_scroll);
+        self.scroll = self.scroll_spring.value.clamp(0.0, max_scroll);
+        let fade_top = (self.scroll / 18.0).clamp(0.0, 1.0) * 18.0;
+        let fade_bottom = ((max_scroll - self.scroll) / 18.0).clamp(0.0, 1.0) * 18.0;
 
-        self.graphics.with_clip(body, || {
-            for (idx, entry) in self.folder_entries.iter().enumerate() {
-                let y = body.top + idx as f32 * (row_h + gap) - self.scroll;
-                if y + row_h < body.top || y > body.bottom {
-                    continue;
-                }
-                let row = Rect::xywh(body.left, y, body.right - body.left, row_h);
-                let selected = self.selected_file == Some(idx);
-                let hovered = self.pointer.is_some_and(|pt| row.contains(pt.0, pt.1));
-                if selected {
-                    self.graphics.rounded(
-                        row,
-                        8.0,
-                        D2D1_COLOR_F {
-                            a: 0.22,
-                            ..p.accent
-                        },
-                    );
-                } else if hovered {
-                    self.graphics.rounded(
-                        row,
-                        8.0,
-                        D2D1_COLOR_F {
-                            a: if p.light { 0.09 } else { 0.10 },
-                            ..p.ink
-                        },
-                    );
-                }
+        self.graphics
+            .with_vertical_fade_clip(body, fade_top, fade_bottom, || {
+                for (idx, entry) in self.folder_entries.iter().enumerate() {
+                    let y = body.top + idx as f32 * (row_h + gap) - self.scroll;
+                    if y + row_h < body.top || y > body.bottom {
+                        continue;
+                    }
+                    let row = Rect::xywh(body.left, y, body.right - body.left, row_h);
+                    let selected = self.selected_file == Some(idx);
+                    let hovered = self
+                        .pointer
+                        .is_some_and(|pt| body.contains(pt.0, pt.1) && row.contains(pt.0, pt.1));
+                    if selected {
+                        self.graphics.rounded(
+                            row,
+                            8.0,
+                            D2D1_COLOR_F {
+                                a: 0.22,
+                                ..p.accent
+                            },
+                        );
+                    } else if hovered {
+                        self.graphics.rounded(
+                            row,
+                            8.0,
+                            D2D1_COLOR_F {
+                                a: if p.light { 0.09 } else { 0.10 },
+                                ..p.ink
+                            },
+                        );
+                    }
 
-                let icon_rect = Rect::xywh(row.left + 8.0, y + 5.0, 20.0, 20.0);
-                let key = entry.path.to_string_lossy();
-                let is_img = is_image_ext(entry.extension.as_deref());
-                if !self
-                    .graphics
-                    .draw_cached_icon(&key, icon_rect, if is_img { 4.0 } else { 0.0 })
-                {
-                    let (badge_hex, badge_txt) = file_badge(entry);
-                    self.graphics
-                        .rounded(icon_rect, 4.0, color(badge_hex, 0.24));
-                    self.graphics.text(
-                        badge_txt,
+                    let icon_rect = Rect::xywh(row.left + 8.0, y + 5.0, 20.0, 20.0);
+                    let key = entry.path.to_string_lossy();
+                    let is_img = is_image_ext(entry.extension.as_deref());
+                    if !self.graphics.draw_cached_icon(
+                        &key,
                         icon_rect,
+                        if is_img { 4.0 } else { 0.0 },
+                    ) {
+                        let (badge_hex, badge_txt) = file_badge(entry);
+                        self.graphics
+                            .rounded(icon_rect, 4.0, color(badge_hex, 0.24));
+                        self.graphics.text(
+                            badge_txt,
+                            icon_rect,
+                            Font::MicroMono,
+                            color(badge_hex, 1.0),
+                            true,
+                        );
+                    }
+
+                    let meta_w = 64.0;
+                    self.graphics.text_crisp(
+                        &entry.name,
+                        Rect::xywh(
+                            row.left + 34.0,
+                            y + 5.0,
+                            (row.right - row.left - 38.0 - meta_w).max(40.0),
+                            20.0,
+                        ),
+                        Font::Small,
+                        p.ink,
+                        false,
+                        p.light,
+                    );
+                    let sub = if entry.is_dir {
+                        "文件夹".to_owned()
+                    } else {
+                        human_size(entry.size_bytes)
+                    };
+                    self.graphics.text(
+                        &sub,
+                        Rect::xywh(row.right - meta_w - 6.0, y + 6.0, meta_w, 18.0),
                         Font::MicroMono,
-                        color(badge_hex, 1.0),
+                        p.muted,
                         true,
                     );
+                    if let Some(hit_rect) = intersect_rect(row, body) {
+                        self.hits.push(HitZone {
+                            rect: hit_rect,
+                            action: HitAction::FileSelect(idx),
+                        });
+                    }
                 }
-
-                let meta_w = 64.0;
-                self.graphics.text_crisp(
-                    &entry.name,
-                    Rect::xywh(
-                        row.left + 34.0,
-                        y + 5.0,
-                        (row.right - row.left - 38.0 - meta_w).max(40.0),
-                        20.0,
-                    ),
-                    Font::Small,
-                    p.ink,
-                    false,
-                    p.light,
-                );
-                let sub = if entry.is_dir {
-                    "文件夹".to_owned()
-                } else {
-                    human_size(entry.size_bytes)
-                };
-                self.graphics.text(
-                    &sub,
-                    Rect::xywh(row.right - meta_w - 6.0, y + 6.0, meta_w, 18.0),
-                    Font::MicroMono,
-                    p.muted,
-                    true,
-                );
-                self.hits.push(HitZone {
-                    rect: row,
-                    action: HitAction::FileSelect(idx),
-                });
-            }
-        });
+            });
     }
 
     fn draw_notes_todo(&mut self, body: Rect, p: Palette) {
@@ -2444,97 +2600,152 @@ impl DesktopWidgetState {
         let gap = 6.0;
         let max_scroll =
             ((self.todos.len() as f32 * (row_h + gap)) - (body.bottom - body.top)).max(0.0);
-        self.scroll = self.scroll.clamp(0.0, max_scroll);
-        self.graphics.with_clip(body, || {
-            for (idx, item) in self.todos.iter().enumerate() {
-                let y = body.top + idx as f32 * (row_h + gap) - self.scroll;
-                if y + row_h < body.top || y > body.bottom {
-                    continue;
-                }
-                let row = Rect::xywh(body.left, y, body.right - body.left, row_h);
-                self.graphics.rounded(row, 10.0, p.well);
-                let cx = row.left + 16.0;
-                let cy = y + row_h * 0.5;
-                if item.done {
-                    self.graphics.rounded(
-                        Rect::xywh(cx - 7.0, cy - 7.0, 14.0, 14.0),
-                        7.0,
-                        color(0x34D399, 0.90),
+        self.scroll_spring.target = self.scroll_spring.target.clamp(0.0, max_scroll);
+        self.scroll = self.scroll_spring.value.clamp(0.0, max_scroll);
+        let fade_top = (self.scroll / 18.0).clamp(0.0, 1.0) * 18.0;
+        let fade_bottom = ((max_scroll - self.scroll) / 18.0).clamp(0.0, 1.0) * 18.0;
+        self.graphics
+            .with_vertical_fade_clip(body, fade_top, fade_bottom, || {
+                for (idx, item) in self.todos.iter().enumerate() {
+                    let y = body.top + idx as f32 * (row_h + gap) - self.scroll;
+                    if y + row_h < body.top || y > body.bottom {
+                        continue;
+                    }
+                    let row = Rect::xywh(body.left, y, body.right - body.left, row_h);
+                    self.graphics.rounded(row, 10.0, p.well);
+                    let cx = row.left + 16.0;
+                    let cy = y + row_h * 0.5;
+                    if item.done {
+                        self.graphics.rounded(
+                            Rect::xywh(cx - 7.0, cy - 7.0, 14.0, 14.0),
+                            7.0,
+                            color(0x34D399, 0.90),
+                        );
+                        self.graphics
+                            .symbol(Icon::Check, cx, cy, 0.55, color(0x0B101A, 1.0));
+                    } else {
+                        self.graphics.ring((cx, cy), 6.5, 0.0, p.muted, p.muted);
+                    }
+                    let del_r = Rect::xywh(row.right - 26.0, y + 8.0, 20.0, 20.0);
+                    let text_r = Rect::xywh(
+                        row.left + 30.0,
+                        y + 6.0,
+                        (del_r.left - row.left - 34.0).max(40.0),
+                        24.0,
                     );
+                    let ink = if item.done { p.muted } else { p.ink };
                     self.graphics
-                        .symbol(Icon::Check, cx, cy, 0.55, color(0x0B101A, 1.0));
-                } else {
-                    self.graphics.ring((cx, cy), 6.5, 0.0, p.muted, p.muted);
+                        .text_crisp(&item.text, text_r, Font::Ui, ink, false, p.light);
+                    if item.done {
+                        self.graphics.line(
+                            (text_r.left, cy),
+                            (text_r.right.min(text_r.left + 120.0), cy),
+                            1.0,
+                            p.muted,
+                        );
+                    }
+                    self.graphics.text("×", del_r, Font::Small, p.muted, true);
+                    if let Some(toggle_rect) =
+                        intersect_rect(Rect::xywh(row.left, y, del_r.left - row.left, row_h), body)
+                    {
+                        self.hits.push(HitZone {
+                            rect: toggle_rect,
+                            action: HitAction::TodoToggle(idx),
+                        });
+                    }
+                    if let Some(del_hit) = intersect_rect(del_r, body) {
+                        self.hits.push(HitZone {
+                            rect: del_hit,
+                            action: HitAction::TodoDelete(idx),
+                        });
+                    }
                 }
-                let del_r = Rect::xywh(row.right - 26.0, y + 8.0, 20.0, 20.0);
-                let text_r = Rect::xywh(
-                    row.left + 30.0,
-                    y + 6.0,
-                    (del_r.left - row.left - 34.0).max(40.0),
-                    24.0,
-                );
-                let ink = if item.done { p.muted } else { p.ink };
-                self.graphics
-                    .text_crisp(&item.text, text_r, Font::Ui, ink, false, p.light);
-                if item.done {
-                    self.graphics.line(
-                        (text_r.left, cy),
-                        (text_r.right.min(text_r.left + 120.0), cy),
-                        1.0,
-                        p.muted,
-                    );
-                }
-                self.graphics.text("×", del_r, Font::Small, p.muted, true);
-                self.hits.push(HitZone {
-                    rect: Rect::xywh(row.left, y, del_r.left - row.left, row_h),
-                    action: HitAction::TodoToggle(idx),
-                });
-                self.hits.push(HitZone {
-                    rect: del_r,
-                    action: HitAction::TodoDelete(idx),
-                });
-            }
-        });
+            });
     }
 
+    /// Stitch-redesigned standalone Desktop SysMonitor surface:
+    /// Hero CPU/GPU/RAM precision arc pods + smooth dual-line area sparkline +
+    /// unified 2.4G / Bluetooth wireless peripheral battery ticker.
     fn draw_sys_monitor(&mut self, body: Rect, p: Palette) {
-        let (cpu, gpu, ram, down, up) = self
+        let (cpu, cpu_ghz, gpu, gpu_vram, ram, ram_used, down, up, peripherals) = self
             .runtime
             .as_ref()
             .and_then(|rt| rt.lock().ok())
             .map(|s| {
                 (
                     s.system.cpu_percent,
+                    s.system.cpu_freq_ghz,
                     s.system.gpu_percent.unwrap_or(0.0),
+                    s.system.gpu_vram_used_gb,
                     s.system.memory_percent,
+                    s.system.memory_used_gb,
                     s.system.download_bps,
                     s.system.upload_bps,
+                    s.peripheral_batteries.clone(),
                 )
             })
-            .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0));
+            .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, Vec::new()));
 
-        let gauge_w = (body.right - body.left) / 3.0;
-        let gauge_cy = body.top + 38.0;
-        let radius = 24.0;
-        for (i, (label, pct, col)) in [
-            ("CPU", cpu, 0x38BDF8),
-            ("GPU", gpu, 0x818CF8),
-            ("RAM", ram, 0x34D399),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let cx = body.left + gauge_w * (i as f32 + 0.5);
-            self.graphics.ring(
-                (cx, gauge_cy),
+        let body_w = (body.right - body.left).max(120.0);
+        let body_h = (body.bottom - body.top).max(120.0);
+        let has_ticker = !peripherals.is_empty() && body_h >= 165.0;
+        let ticker_h = if has_ticker { 28.0 } else { 0.0 };
+        let gap = 8.0;
+
+        // 1. Hero telemetry pods (CPU / GPU / RAM)
+        let pod_h = ((body_h - ticker_h - gap * if has_ticker { 2.0 } else { 1.0 }) * 0.48)
+            .clamp(74.0, 96.0);
+        let pod_w = (body_w - gap * 2.0) / 3.0;
+        let radius = (pod_h * 0.25).clamp(18.0, 23.0);
+        let items = [
+            (
+                "CPU",
+                cpu,
+                if cpu_ghz > 0.1 {
+                    format!("{cpu_ghz:.1} GHz")
+                } else {
+                    "处理器".to_owned()
+                },
+                0x38BDF8u32,
+            ),
+            (
+                "GPU",
+                gpu,
+                if gpu_vram > 0.05 {
+                    format!("{gpu_vram:.1} GB")
+                } else {
+                    "图形核心".to_owned()
+                },
+                0x60A5FAu32,
+            ),
+            (
+                "RAM",
+                ram,
+                if ram_used > 0.1 {
+                    format!("{ram_used:.1} GB")
+                } else {
+                    "系统内存".to_owned()
+                },
+                0x34D399u32,
+            ),
+        ];
+        for (i, (label, pct, sub, col_hex)) in items.into_iter().enumerate() {
+            let x = body.left + i as f32 * (pod_w + gap);
+            let pod = Rect::xywh(x, body.top, pod_w, pod_h);
+            self.graphics.tangible_pod(pod, 12.0, p.light);
+            let cx = x + pod_w * 0.5;
+            let cy = pod.top + radius + 9.0;
+            let accent = color(col_hex, 0.94);
+            self.graphics.gauge_arc(
+                (cx, cy),
                 radius,
                 (pct / 100.0).clamp(0.0, 1.0),
                 p.well,
-                color(col, 0.95),
+                accent,
             );
             self.graphics.text_crisp(
                 &format!("{pct:.0}%"),
-                Rect::xywh(cx - 26.0, gauge_cy - 10.0, 52.0, 20.0),
+                Rect::xywh(x + 2.0, cy - 8.0, pod_w - 4.0, 16.0),
                 Font::Mono,
                 p.ink,
                 true,
@@ -2542,28 +2753,43 @@ impl DesktopWidgetState {
             );
             self.graphics.text(
                 label,
-                Rect::xywh(cx - 24.0, gauge_cy + radius + 5.0, 48.0, 16.0),
+                Rect::xywh(x + 2.0, cy + radius - 1.0, pod_w - 4.0, 13.0),
                 Font::MicroMono,
-                p.muted,
+                p.ink,
                 true,
+            );
+            if pod_h >= 82.0 {
+                self.graphics.text(
+                    &sub,
+                    Rect::xywh(x + 2.0, pod.bottom - 18.0, pod_w - 4.0, 13.0),
+                    Font::MicroMono,
+                    p.muted,
+                    true,
+                );
+            }
+            // Subtle bottom segmented load bar
+            let bar_w = (pod_w - 18.0).max(24.0);
+            self.graphics.segmented_bar(
+                Rect::xywh(cx - bar_w * 0.5, pod.bottom - 5.5, bar_w, 2.5),
+                (pct / 100.0).clamp(0.0, 1.0),
+                p.well,
+                accent,
             );
         }
 
-        let net_top = gauge_cy + radius + 28.0;
-        let net_box = Rect::xywh(
-            body.left,
-            net_top,
-            body.right - body.left,
-            (body.bottom - net_top).max(58.0),
-        );
-        self.graphics.rounded(net_box, 12.0, p.well);
+        // 2. Smooth dual-line anti-aliased network area sparkline
+        let net_top = body.top + pod_h + gap;
+        let net_h =
+            (body.bottom - net_top - if has_ticker { ticker_h + gap } else { 0.0 }).max(54.0);
+        let net_box = Rect::xywh(body.left, net_top, body_w, net_h);
+        self.graphics.tangible_pod(net_box, 12.0, p.light);
         self.graphics.text_crisp(
             &format!("↓ {}", format_rate_bps(down)),
             Rect::xywh(
                 net_box.left + 10.0,
                 net_box.top + 6.0,
-                (net_box.right - net_box.left) * 0.5 - 12.0,
-                18.0,
+                body_w * 0.5 - 12.0,
+                16.0,
             ),
             Font::Mono,
             color(0x38BDF8, 1.0),
@@ -2573,20 +2799,27 @@ impl DesktopWidgetState {
         self.graphics.text_right(
             &format!("↑ {}", format_rate_bps(up)),
             Rect::xywh(
-                net_box.left + (net_box.right - net_box.left) * 0.5,
+                net_box.left + body_w * 0.5,
                 net_box.top + 6.0,
-                (net_box.right - net_box.left) * 0.5 - 10.0,
-                18.0,
+                body_w * 0.5 - 10.0,
+                16.0,
             ),
             Font::Mono,
             color(0x34D399, 1.0),
         );
-
         let spark = Rect::xywh(
             net_box.left + 10.0,
-            net_box.top + 28.0,
-            net_box.right - net_box.left - 20.0,
-            (net_box.bottom - net_box.top - 34.0).max(20.0),
+            net_box.top + 26.0,
+            (body_w - 20.0).max(24.0),
+            (net_h - 32.0).max(18.0),
+        );
+        // Subtle horizontal mid baseline
+        let mid_y = (spark.top + spark.bottom) * 0.5;
+        self.graphics.line(
+            (spark.left, mid_y),
+            (spark.right, mid_y),
+            0.7,
+            D2D1_COLOR_F { a: 0.10, ..p.ink },
         );
         let peak = self
             .down_history
@@ -2594,18 +2827,55 @@ impl DesktopWidgetState {
             .chain(self.up_history.iter())
             .copied()
             .fold(1.0_f32, f32::max);
-        let step_x =
-            (spark.right - spark.left) / (self.down_history.len().saturating_sub(1).max(1) as f32);
-        for (hist, col) in [(&self.down_history, 0x38BDF8), (&self.up_history, 0x34D399)] {
-            for i in 1..hist.len() {
-                let x0 = spark.left + (i - 1) as f32 * step_x;
-                let x1 = spark.left + i as f32 * step_x;
-                let y0 = spark.bottom
-                    - (hist[i - 1] / peak).clamp(0.0, 1.0) * (spark.bottom - spark.top);
-                let y1 =
-                    spark.bottom - (hist[i] / peak).clamp(0.0, 1.0) * (spark.bottom - spark.top);
+        let down_vec: Vec<f32> = self.down_history.iter().copied().collect();
+        let up_vec: Vec<f32> = self.up_history.iter().copied().collect();
+        self.graphics
+            .sparkline_area(spark, &down_vec, peak, color(0x38BDF8, 0.92), 0.20);
+        self.graphics
+            .sparkline_area(spark, &up_vec, peak, color(0x34D399, 0.90), 0.14);
+
+        // 3. Compact bottom wireless peripheral battery ticker (2.4G + BT)
+        if has_ticker {
+            let tick_top = net_box.bottom + gap;
+            let show_n = peripherals.len().min(3);
+            let pill_w = (body_w - gap * (show_n.saturating_sub(1) as f32)) / show_n as f32;
+            for (i, dev) in peripherals.iter().take(show_n).enumerate() {
+                let px = body.left + i as f32 * (pill_w + gap);
+                let pill = Rect::xywh(px, tick_top, pill_w, ticker_h);
+                self.graphics.tangible_pod(pill, 9.0, p.light);
+                let cy = (pill.top + pill.bottom) * 0.5;
+                let bat_col = if dev.battery_percent <= 20 {
+                    color(0xF87171, 0.95)
+                } else if dev.charging == xz_core::ChargingState::Charging {
+                    color(0x34D399, 0.95)
+                } else {
+                    color(0x38BDF8, 0.92)
+                };
                 self.graphics
-                    .line((x0, y0), (x1, y1), 1.4, color(col, 0.85));
+                    .peripheral_icon(dev.kind, pill.left + 12.0, cy, 0.78, bat_col);
+                let short = truncate_label(&dev.name, if show_n >= 3 { 8 } else { 12 });
+                self.graphics.text(
+                    &short,
+                    Rect::xywh(
+                        pill.left + 22.0,
+                        pill.top + 5.0,
+                        (pill_w - 58.0).max(24.0),
+                        18.0,
+                    ),
+                    Font::Small,
+                    p.ink,
+                    false,
+                );
+                if dev.charging == xz_core::ChargingState::Charging {
+                    self.graphics
+                        .charging_bolt(pill.right - 34.0, cy, 0.72, color(0x34D399, 0.95));
+                }
+                self.graphics.text_right(
+                    &format!("{}%", dev.battery_percent),
+                    Rect::xywh(pill.right - 34.0, pill.top + 5.0, 28.0, 18.0),
+                    Font::MicroMono,
+                    bat_col,
+                );
             }
         }
     }
@@ -2875,6 +3145,19 @@ fn is_image_ext(ext: Option<&str>) -> bool {
     })
 }
 
+fn intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let left = a.left.max(b.left);
+    let top = a.top.max(b.top);
+    let right = a.right.min(b.right);
+    let bottom = a.bottom.min(b.bottom);
+    (right > left && bottom > top).then_some(Rect {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
 fn truncate_label(name: &str, max_units: usize) -> String {
     let mut out = String::new();
     let mut units = 0usize;
@@ -2912,6 +3195,23 @@ mod tests {
             BuiltinWidgetKind::parse("com.xzisland.temp_dns_cleaner"),
             None
         );
+    }
+
+    #[test]
+    fn magnetic_snapping_uses_all_work_area_edges_and_respects_alt() {
+        let work = RECT {
+            left: -1920,
+            top: 40,
+            right: 0,
+            bottom: 1080,
+        };
+        let snap = |x, y, alt| snap_to_work_area_edges(x, y, 300, 200, work, 16, alt);
+
+        assert_eq!(snap(-1904, 54, false), (-1920, 40));
+        assert_eq!(snap(-310, 891, false), (-300, 880));
+        assert_eq!(snap(-1903, 57, false), (-1903, 57));
+        assert_eq!(snap(-1904, 54, true), (-1904, 54));
+        assert_eq!(snap(-310, 891, true), (-310, 891));
     }
 
     #[test]
@@ -2995,5 +3295,25 @@ mod tests {
         );
         assert_eq!(truncate_label("notes.md", 14), "notes.md");
         assert!(truncate_label("一个非常非常长的中文测试文档名称.docx", 14).ends_with('…'));
+    }
+
+    #[test]
+    fn scrolled_file_box_hits_never_overlap_header_buttons() {
+        let body = Rect::xywh(12.0, HEADER_H + 8.0, 360.0, 220.0);
+        // Simulate a top-row icon scrolled 36dp upward so its unclipped card overlaps header (y=7..27).
+        let scrolled_card = Rect::xywh(12.0, body.top - 36.0, 84.0, 84.0);
+        let clipped = intersect_rect(scrolled_card, body)
+            .expect("partially visible scrolled card should keep its in-viewport hit slice");
+        assert_eq!(clipped.top, body.top);
+        assert!(
+            !clipped.contains(50.0, 17.0),
+            "clipped file hit must never cover header toolbar row (y=17)"
+        );
+        assert!(
+            clipped.contains(50.0, body.top + 8.0),
+            "visible lower portion of scrolled card must remain clickable"
+        );
+        let fully_above = Rect::xywh(12.0, body.top - 90.0, 84.0, 84.0);
+        assert!(intersect_rect(fully_above, body).is_none());
     }
 }

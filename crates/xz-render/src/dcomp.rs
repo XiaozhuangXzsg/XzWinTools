@@ -30,12 +30,12 @@ use windows::{
         System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
     },
 };
-use xz_core::{FontPreset, GpuPreference, NotchGeometry};
+use xz_core::{FontPreset, GpuPreference, NotchGeometry, PeripheralKind};
 
 const COLOR_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 #[derive(Clone, Copy)]
-pub(crate) enum Font {
+pub enum Font {
     Small,
     Ui,
     Title,
@@ -64,12 +64,12 @@ pub(crate) struct GlassStyle {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct GpuLiquidFeedback {
+pub struct GpuLiquidFeedback {
     pub luminance: f32,
     pub live_blend: f32,
 }
 
-pub(crate) struct Graphics {
+pub struct Graphics {
     pub active_gpu_name: String,
     pub ctx: ID2D1DeviceContext,
     pub factory: ID2D1Factory,
@@ -337,6 +337,140 @@ impl Graphics {
         }
     }
 
+    pub fn resize(&mut self, width: u32, height: u32, dpi: u32) -> Result<()> {
+        let width = width.max(1);
+        let height = height.max(1);
+        let dpi_f = dpi.max(96) as f32;
+        if self.surface_size.width == width
+            && self.surface_size.height == height
+            && (self.surface_dpi - dpi_f).abs() < 0.5
+        {
+            return Ok(());
+        }
+        unsafe {
+            self.ctx.SetTarget(None);
+            self.content_layer = None;
+            self.d3d_ctx.OMSetRenderTargets(None, None);
+            // Temporarily replace target_rtv & target_bitmap before ResizeBuffers drops backbuffer ref.
+            let dummy_desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC {
+                Width: 1,
+                Height: 1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: COLOR_FORMAT,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: windows::Win32::Graphics::Direct3D11::D3D11_USAGE_DEFAULT,
+                BindFlags: windows::Win32::Graphics::Direct3D11::D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut dummy_tex: Option<ID3D11Texture2D> = None;
+            self.d3d_device
+                .CreateTexture2D(&dummy_desc, None, Some(&mut dummy_tex))?;
+            let dummy_tex = dummy_tex.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            let mut dummy_rtv: Option<ID3D11RenderTargetView> = None;
+            self.d3d_device
+                .CreateRenderTargetView(&dummy_tex, None, Some(&mut dummy_rtv))?;
+            self.target_rtv = dummy_rtv.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            let dummy_surface: IDXGISurface = dummy_tex.cast()?;
+            self.target_bitmap = self.ctx.CreateBitmapFromDxgiSurface(
+                &dummy_surface,
+                Some(&D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: COLOR_FORMAT,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: dpi_f,
+                    dpiY: dpi_f,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    ..Default::default()
+                }),
+            )?;
+            self.d3d_ctx.Flush();
+
+            self.swap
+                .ResizeBuffers(2, width, height, COLOR_FORMAT, DXGI_SWAP_CHAIN_FLAG(0))?;
+            let backbuffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+            let mut target_rtv: Option<ID3D11RenderTargetView> = None;
+            self.d3d_device
+                .CreateRenderTargetView(&backbuffer, None, Some(&mut target_rtv))?;
+            self.target_rtv = target_rtv.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+            let surface: IDXGISurface = backbuffer.cast()?;
+            let bitmap = self.ctx.CreateBitmapFromDxgiSurface(
+                &surface,
+                Some(&D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: COLOR_FORMAT,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: dpi_f,
+                    dpiY: dpi_f,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    ..Default::default()
+                }),
+            )?;
+            self.ctx.SetTarget(&bitmap);
+            self.ctx.SetDpi(dpi_f, dpi_f);
+            self.target_bitmap = bitmap;
+            self.surface_size = D2D_SIZE_U { width, height };
+            self.surface_dpi = dpi_f;
+            self._composition.Commit()?;
+            Ok(())
+        }
+    }
+
+    pub fn fill_rect(&self, rect: Rect, fill: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&fill);
+            self.ctx.FillRectangle(&d2rect(rect), &self.brush);
+        }
+    }
+
+    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, fill: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&fill);
+            self.ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: point(cx, cy),
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &self.brush,
+            );
+        }
+    }
+
+    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, width: f32, stroke: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&stroke);
+            self.ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: point(cx, cy),
+                    radiusX: r,
+                    radiusY: r,
+                },
+                &self.brush,
+                width,
+                Some(&self.round_stroke),
+            );
+        }
+    }
+
+    pub fn border_width(&self, rect: Rect, radius: f32, width: f32, fill: D2D1_COLOR_F) {
+        unsafe {
+            self.brush.SetColor(&fill);
+            self.ctx.DrawRoundedRectangle(
+                &rounded(rect, radius),
+                &self.brush,
+                width,
+                &self.round_stroke,
+            );
+        }
+    }
+
     pub fn rebuild_fonts(
         &mut self,
         font_scale: f32,
@@ -528,7 +662,7 @@ impl Graphics {
     /// Renders physical HLSL liquid glass (GPU Gaussian blur, Snell refraction, RGB dispersion,
     /// and Gitee 45-degree opposing diagonal bevel highlights) directly to the composition
     /// swapchain. Must be called BEFORE `begin_over_gpu()`. Returns `None` if unavailable.
-    pub(crate) fn render_gpu_liquid_glass(
+    pub fn render_gpu_liquid_glass(
         &mut self,
         widget_phys_rect: [i32; 4],
         want_live: bool,
@@ -560,7 +694,15 @@ impl Graphics {
         })
     }
 
-    pub(crate) fn release_gpu_backdrop(&mut self) {
+    pub fn poll_gpu_backdrop(&mut self, widget_phys_rect: [i32; 4]) -> bool {
+        if self.liquid_pipeline.is_none() {
+            return false;
+        }
+        self.gpu_backdrop
+            .poll_live_update(&self.d3d_device, &self.d3d_ctx, widget_phys_rect)
+    }
+
+    pub fn release_gpu_backdrop(&mut self) {
         self.gpu_backdrop.release_live();
     }
 
@@ -777,7 +919,7 @@ impl Graphics {
     pub fn release_backdrop(&mut self) {
         self.backdrop = None;
     }
-    pub fn update_backdrop(&mut self, frame: &BackdropFrame) -> Result<()> {
+    pub(crate) fn update_backdrop(&mut self, frame: &BackdropFrame) -> Result<()> {
         if self
             .backdrop
             .as_ref()
@@ -818,7 +960,7 @@ impl Graphics {
         Ok(())
     }
 
-    pub fn glass_layered(
+    pub(crate) fn glass_layered(
         &mut self,
         (fill_path, rim_path): (&ID2D1PathGeometry, &ID2D1PathGeometry),
         style: &GlassStyle,
@@ -1037,6 +1179,311 @@ impl Graphics {
         }
     }
 
+    /// Clips a vertically scrollable viewport with smooth GPU linear-gradient alpha-fade edges
+    /// so partially scrolled top/bottom content melts organically into the glass surface
+    /// instead of ending at a harsh rectangular cut.
+    pub fn with_vertical_fade_clip(
+        &self,
+        rect: Rect,
+        fade_top: f32,
+        fade_bottom: f32,
+        draw: impl FnOnce(),
+    ) {
+        let h = (rect.bottom - rect.top).max(1.0);
+        let top_px = fade_top.clamp(0.0, h * 0.36);
+        let bot_px = fade_bottom.clamp(0.0, h * 0.36);
+        if top_px <= 0.5 && bot_px <= 0.5 {
+            self.with_clip(rect, draw);
+            return;
+        }
+        let top_stop = (top_px / h).clamp(0.005, 0.42);
+        let bot_stop = (1.0 - bot_px / h).clamp(0.58, 0.995);
+        let stops_arr = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: if top_px > 0.5 { 0.0 } else { 1.0 },
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: top_stop,
+                color: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: bot_stop,
+                color: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: if bot_px > 0.5 { 0.0 } else { 1.0 },
+                },
+            },
+        ];
+        let mask_brush: Option<ID2D1Brush> = unsafe {
+            ID2D1RenderTarget::CreateGradientStopCollection(
+                &self.ctx,
+                &stops_arr,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )
+            .ok()
+            .and_then(|collection| {
+                self.ctx
+                    .CreateLinearGradientBrush(
+                        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                            startPoint: point(rect.left, rect.top),
+                            endPoint: point(rect.left, rect.bottom),
+                        },
+                        None,
+                        &collection,
+                    )
+                    .ok()
+            })
+            .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        };
+        if let Some(brush) = mask_brush {
+            unsafe {
+                let mut layer = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: d2rect(rect),
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: identity(),
+                    opacity: 1.0,
+                    opacityBrush: std::mem::ManuallyDrop::new(Some(brush)),
+                    ..Default::default()
+                };
+                self.ctx.PushLayer(&layer, None);
+                draw();
+                self.ctx.PopLayer();
+                std::mem::ManuallyDrop::drop(&mut layer.opacityBrush);
+            }
+        } else {
+            self.with_clip(rect, draw);
+        }
+    }
+
+    /// Minimalist crisp vector glyph for wireless peripheral categories (zero emojis).
+    pub fn peripheral_icon(
+        &self,
+        kind: PeripheralKind,
+        cx: f32,
+        cy: f32,
+        scale: f32,
+        fill: D2D1_COLOR_F,
+    ) {
+        let s = scale.max(0.5);
+        unsafe {
+            self.brush.SetColor(&fill);
+            let sw = 1.25 * s;
+            match kind {
+                PeripheralKind::Mouse => {
+                    let body = rounded(
+                        Rect::xywh(cx - 4.2 * s, cy - 6.0 * s, 8.4 * s, 12.0 * s),
+                        4.2 * s,
+                    );
+                    self.ctx
+                        .DrawRoundedRectangle(&body, &self.brush, sw, &self.round_stroke);
+                    self.ctx.DrawLine(
+                        point(cx, cy - 3.6 * s),
+                        point(cx, cy - 1.0 * s),
+                        &self.brush,
+                        sw,
+                        &self.round_stroke,
+                    );
+                }
+                PeripheralKind::Keyboard => {
+                    let body = rounded(
+                        Rect::xywh(cx - 6.5 * s, cy - 4.0 * s, 13.0 * s, 8.0 * s),
+                        2.0 * s,
+                    );
+                    self.ctx
+                        .DrawRoundedRectangle(&body, &self.brush, sw, &self.round_stroke);
+                    for dx in [-3.5f32, 0.0, 3.5] {
+                        self.ctx.DrawLine(
+                            point(cx + dx * s - 0.8 * s, cy - 1.2 * s),
+                            point(cx + dx * s + 0.8 * s, cy - 1.2 * s),
+                            &self.brush,
+                            sw,
+                            &self.round_stroke,
+                        );
+                    }
+                    self.ctx.DrawLine(
+                        point(cx - 3.2 * s, cy + 1.6 * s),
+                        point(cx + 3.2 * s, cy + 1.6 * s),
+                        &self.brush,
+                        sw,
+                        &self.round_stroke,
+                    );
+                }
+                PeripheralKind::Headset => {
+                    // Clean minimal headband + earcups
+                    let arc = rounded(
+                        Rect::xywh(cx - 5.2 * s, cy - 5.2 * s, 10.4 * s, 9.6 * s),
+                        5.2 * s,
+                    );
+                    self.ctx
+                        .DrawRoundedRectangle(&arc, &self.brush, sw, &self.round_stroke);
+                    let left_cup = rounded(
+                        Rect::xywh(cx - 6.4 * s, cy - 0.4 * s, 2.8 * s, 5.2 * s),
+                        1.4 * s,
+                    );
+                    let right_cup = rounded(
+                        Rect::xywh(cx + 3.6 * s, cy - 0.4 * s, 2.8 * s, 5.2 * s),
+                        1.4 * s,
+                    );
+                    self.ctx.FillRoundedRectangle(&left_cup, &self.brush);
+                    self.ctx.FillRoundedRectangle(&right_cup, &self.brush);
+                }
+                PeripheralKind::Controller => {
+                    let body = rounded(
+                        Rect::xywh(cx - 6.2 * s, cy - 3.8 * s, 12.4 * s, 7.6 * s),
+                        3.8 * s,
+                    );
+                    self.ctx
+                        .DrawRoundedRectangle(&body, &self.brush, sw, &self.round_stroke);
+                    self.ctx.DrawLine(
+                        point(cx - 3.4 * s, cy),
+                        point(cx - 1.4 * s, cy),
+                        &self.brush,
+                        sw,
+                        &self.round_stroke,
+                    );
+                    self.ctx.DrawLine(
+                        point(cx - 2.4 * s, cy - 1.0 * s),
+                        point(cx - 2.4 * s, cy + 1.0 * s),
+                        &self.brush,
+                        sw,
+                        &self.round_stroke,
+                    );
+                    self.ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: point(cx + 2.6 * s, cy),
+                            radiusX: 1.1 * s,
+                            radiusY: 1.1 * s,
+                        },
+                        &self.brush,
+                    );
+                }
+                PeripheralKind::Other => {
+                    let chip = rounded(
+                        Rect::xywh(cx - 4.5 * s, cy - 4.5 * s, 9.0 * s, 9.0 * s),
+                        2.2 * s,
+                    );
+                    self.ctx
+                        .DrawRoundedRectangle(&chip, &self.brush, sw, &self.round_stroke);
+                    self.ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: point(cx, cy),
+                            radiusX: 1.4 * s,
+                            radiusY: 1.4 * s,
+                        },
+                        &self.brush,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Tiny crisp lightning bolt icon for active charging telemetry (zero emojis).
+    pub fn charging_bolt(&self, cx: f32, cy: f32, scale: f32, fill: D2D1_COLOR_F) {
+        let s = scale.max(0.5);
+        unsafe {
+            self.brush.SetColor(&fill);
+            let sw = 1.2 * s;
+            let p0 = point(cx + 0.8 * s, cy - 4.2 * s);
+            let p1 = point(cx - 2.0 * s, cy + 0.3 * s);
+            let p2 = point(cx + 0.2 * s, cy + 0.3 * s);
+            let p3 = point(cx - 0.8 * s, cy + 4.2 * s);
+            self.ctx
+                .DrawLine(p0, p1, &self.brush, sw, &self.round_stroke);
+            self.ctx
+                .DrawLine(p1, p2, &self.brush, sw, &self.round_stroke);
+            self.ctx
+                .DrawLine(p2, p3, &self.brush, sw, &self.round_stroke);
+        }
+    }
+
+    /// Draws an anti-aliased telemetry sparkline with a soft vertical area gradient underneath.
+    pub fn sparkline_area(
+        &self,
+        rect: Rect,
+        values: &[f32],
+        peak: f32,
+        stroke: D2D1_COLOR_F,
+        area_top_alpha: f32,
+    ) {
+        if values.len() < 2 || rect.right <= rect.left + 4.0 || rect.bottom <= rect.top + 4.0 {
+            return;
+        }
+        let peak = peak.max(1.0);
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        let step_x = w / (values.len() - 1) as f32;
+        let pts: Vec<D2D_POINT_2F> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                let x = rect.left + i as f32 * step_x;
+                let norm = (v / peak).clamp(0.0, 1.0);
+                let y = rect.bottom - norm * (h - 2.0) - 1.0;
+                point(x, y)
+            })
+            .collect();
+        unsafe {
+            if area_top_alpha > 0.005 {
+                if let Ok(path) = self.factory.CreatePathGeometry() {
+                    if let Ok(sink) = path.Open() {
+                        sink.BeginFigure(point(rect.left, rect.bottom), D2D1_FIGURE_BEGIN_FILLED);
+                        for &pt in &pts {
+                            sink.AddLine(pt);
+                        }
+                        sink.AddLine(point(rect.right, rect.bottom));
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                        let top_col = D2D1_COLOR_F {
+                            a: area_top_alpha.clamp(0.0, 0.5),
+                            ..stroke
+                        };
+                        let bot_col = D2D1_COLOR_F { a: 0.0, ..stroke };
+                        if let Ok(col) = stops(&self.ctx, top_col, bot_col) {
+                            if let Ok(brush) = self.ctx.CreateLinearGradientBrush(
+                                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                                    startPoint: point(rect.left, rect.top),
+                                    endPoint: point(rect.left, rect.bottom),
+                                },
+                                None,
+                                &col,
+                            ) {
+                                self.ctx.FillGeometry(&path, &brush, None);
+                            }
+                        }
+                    }
+                }
+            }
+            self.brush.SetColor(&stroke);
+            for pair in pts.windows(2) {
+                self.ctx
+                    .DrawLine(pair[0], pair[1], &self.brush, 1.5, &self.round_stroke);
+            }
+        }
+    }
+
     pub fn mask(&self, path: &ID2D1Geometry, opacity: f32) {
         unsafe {
             let mut layer = D2D1_LAYER_PARAMETERS1 {
@@ -1120,7 +1567,7 @@ impl Graphics {
     /// Renders a rounded silky Liuli frosted-glass card with optional real-time cubic-blurred
     /// backdrop, soft ambient drop shadow, and crisp 1px specular rim (no coarse noise grain).
     #[allow(clippy::too_many_arguments, dead_code)]
-    pub fn draw_liuli_rounded_card(
+    pub(crate) fn draw_liuli_rounded_card(
         &self,
         rect: Rect,
         radius: f32,
@@ -1135,18 +1582,20 @@ impl Graphics {
         if rect.right - rect.left <= 2. || rect.bottom - rect.top <= 2. {
             return;
         }
-        // Soft layered ambient shadow outside the card.
-        for (spread, factor) in [(4.5_f32, 0.20_f32), (2.2, 0.34), (0.8, 0.50)] {
-            self.rounded(
-                Rect {
-                    left: rect.left - spread * 0.45,
-                    top: rect.top - spread * 0.20,
-                    right: rect.right + spread * 0.45,
-                    bottom: rect.bottom + spread * 0.85,
-                },
-                radius + spread * 0.45,
-                color(0x050810, (shadow_alpha * factor).clamp(0., 0.38)),
-            );
+        // Soft layered ambient shadow outside the card (only when caller reserves margin).
+        if shadow_alpha > 0.001 {
+            for (spread, factor) in [(4.5_f32, 0.20_f32), (2.2, 0.34), (0.8, 0.50)] {
+                self.rounded(
+                    Rect {
+                        left: rect.left - spread * 0.45,
+                        top: rect.top - spread * 0.20,
+                        right: rect.right + spread * 0.45,
+                        bottom: rect.bottom + spread * 0.85,
+                    },
+                    radius + spread * 0.45,
+                    color(0x050810, (shadow_alpha * factor).clamp(0., 0.38)),
+                );
+            }
         }
 
         let background = backdrop
@@ -1991,7 +2440,7 @@ impl Graphics {
     }
 }
 
-pub(crate) fn color(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
+pub fn color(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
     let component = |shift: u32| ((rgb >> shift) & 255u32) as f32 / 255.;
     D2D1_COLOR_F {
         r: component(16),
@@ -2001,11 +2450,11 @@ pub(crate) fn color(rgb: u32, alpha: f32) -> D2D1_COLOR_F {
     }
 }
 
-pub(crate) fn point(x: f32, y: f32) -> D2D_POINT_2F {
+pub fn point(x: f32, y: f32) -> D2D_POINT_2F {
     D2D_POINT_2F { x, y }
 }
 
-pub(crate) fn d2rect(rect: Rect) -> D2D_RECT_F {
+pub fn d2rect(rect: Rect) -> D2D_RECT_F {
     D2D_RECT_F {
         left: rect.left,
         top: rect.top,
@@ -2014,7 +2463,7 @@ pub(crate) fn d2rect(rect: Rect) -> D2D_RECT_F {
     }
 }
 
-pub(crate) fn rounded(rect: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
+pub fn rounded(rect: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT {
         rect: d2rect(rect),
         radiusX: radius,

@@ -27,7 +27,7 @@ cargo build --release -p xz-app
 
 ## 修改代码时的关键红线
 
-1. **禁止引入 WebView / Node / Electron**：一切 UI 通过 `crates/xz-render`（Direct2D/DirectComposition）或 `crates/xz-settings`（`iced`）渲染。
-2. **中文字体防方框（Tofu）**：`iced` 禁止使用 CFF2 可变字体（如 `NotoSansSC-VF.ttf`），需走静态 `Microsoft YaHei UI` / `DengXian`；DirectWrite 中 Win11 字体族名必须写 `"Segoe UI Variable Text"` 并配合 `IDWriteFactory2` 回退链。
+1. **禁止引入 WebView / Node / Electron / `iced`**：全栈 UI（主岛、悬浮窗、独立设置中心）统一通过 `crates/xz-render` 与 `crates/xz-settings` 的纯原生 Win32 + DirectComposition + Direct2D/DirectWrite + HLSL 渲染。
+2. **中文字体防方框（Tofu）**：DirectWrite 中 Win11 字体族名必须写 `"Segoe UI Variable Text"` 并配合 `IDWriteFactory2` 回退链（`Noto Sans SC` + `Cascadia Mono`）；设置中心复用同一套 DirectWrite 管线，弹窗文本输入使用 Win32 原生 `EDIT` 控件。
 3. **无焦点置顶 & 0 FPS 休眠**：主岛必须保持 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，静止贴顶细边不空转刷新。
 4. **发版规范**：使用 `.\scripts\release.ps1` 或阅读 [docs/RELEASE_GUIDE.md](docs/RELEASE_GUIDE.md)，每次发版需同步更新 `Cargo.toml`、`packaging/installer.iss` 与 `CHANGELOG.md`。

@@ -167,6 +167,16 @@ pub fn close_window_by_title(_: &str) -> bool {
 pub fn close_windows_with_title_prefix(_: &str) {}
 
 #[cfg(not(windows))]
+pub fn is_window_open_by_suffix(_suffix: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn close_window_by_suffix(_suffix: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
 pub fn focus_window_by_title(_: &str) -> bool {
     false
 }
@@ -195,6 +205,11 @@ pub fn apply_settings_window_backdrop_kind(_: &str, _: SettingsBackdropKind) {}
 
 #[cfg(not(windows))]
 pub fn trim_working_set() {}
+
+#[cfg(not(windows))]
+pub fn windows_prefers_light_theme() -> bool {
+    false
+}
 
 #[cfg(any(windows, test))]
 fn refresh_rate(frequency: Option<u32>) -> u32 {
@@ -242,7 +257,8 @@ mod native {
                 ProcessStatus::K32EmptyWorkingSet,
                 Registry::{
                     RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
-                    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ,
+                    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_DWORD,
+                    RRF_RT_REG_SZ,
                 },
                 Threading::{
                     GetCurrentProcess, GetCurrentProcessId, OpenProcess,
@@ -254,9 +270,9 @@ mod native {
                 Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN},
                 WindowsAndMessaging::{
                     EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect,
-                    GetWindowTextW, GetWindowThreadProcessId, IsZoomed, PostMessageW,
-                    RegisterWindowMessageW, SetForegroundWindow, ShowWindow, HWND_BROADCAST,
-                    SW_RESTORE, WM_CLOSE,
+                    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+                    IsWindowVisible, IsZoomed, PostMessageW, RegisterWindowMessageW,
+                    SetForegroundWindow, ShowWindow, HWND_BROADCAST, SW_RESTORE, WM_CLOSE,
                 },
             },
         },
@@ -340,6 +356,59 @@ mod native {
         let _ = unsafe { EnumWindows(Some(close_matching), LPARAM((&raw const prefix) as isize)) };
     }
 
+    /// Checks for a visible top-level window whose title ends with the given suffix.
+    pub fn is_window_open_by_suffix(suffix: &str) -> bool {
+        visit_windows_by_suffix(suffix, false)
+    }
+
+    /// Posts WM_CLOSE to all matching top-level windows and reports whether any post succeeded.
+    pub fn close_window_by_suffix(suffix: &str) -> bool {
+        visit_windows_by_suffix(suffix, true)
+    }
+
+    fn visit_windows_by_suffix(suffix: &str, close: bool) -> bool {
+        if suffix.is_empty() {
+            return false;
+        }
+        struct Search {
+            suffix: Vec<u16>,
+            close: bool,
+            found: bool,
+        }
+
+        unsafe extern "system" fn visit(hwnd: HWND, context: LPARAM) -> BOOL {
+            // EnumWindows invokes this callback synchronously while Search is alive.
+            let search = unsafe { &mut *(context.0 as *mut Search) };
+            if !search.close && !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                return true.into();
+            }
+            let length = unsafe { GetWindowTextLengthW(hwnd) } as usize;
+            if length < search.suffix.len() {
+                return true.into();
+            }
+            // The spare code unit lets us detect truncation if the title grows.
+            let mut title = vec![0; length + 2];
+            let copied = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
+            if copied < title.len() - 1 && title[..copied].ends_with(&search.suffix) {
+                if !search.close {
+                    search.found = true;
+                    return false.into();
+                }
+                search.found |=
+                    unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok();
+            }
+            true.into()
+        }
+
+        let mut search = Search {
+            suffix: suffix.encode_utf16().collect(),
+            close,
+            found: false,
+        };
+        let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut search) as isize)) };
+        search.found
+    }
+
     pub fn focus_window_by_title(title: &str) -> bool {
         let Some(hwnd) = find_window_by_title(title) else {
             return false;
@@ -349,6 +418,23 @@ mod native {
             let _ = SetForegroundWindow(hwnd);
         }
         true
+    }
+
+    pub fn windows_prefers_light_theme() -> bool {
+        let mut value: u32 = 0;
+        let mut len = size_of::<u32>() as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut value).cast()),
+                Some(&mut len),
+            )
+        };
+        status.is_ok() && value != 0
     }
 
     pub fn apply_settings_window_backdrop_kind(title: &str, kind: SettingsBackdropKind) {
@@ -680,6 +766,71 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_suffix_lookup_and_close_reject_empty_input() {
+        assert!(!is_window_open_by_suffix(""));
+        assert!(!close_window_by_suffix(""));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn window_suffix_lookup_skips_hidden_windows_but_close_posts_to_all_matches() {
+        use windows::{
+            core::{w, PCWSTR},
+            Win32::{
+                Foundation::HWND,
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, PeekMessageW, ShowWindow, MSG, PM_REMOVE,
+                    SW_SHOWNOACTIVATE, WM_CLOSE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+                },
+            },
+        };
+
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let make_window = |title: &str| {
+            let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+            TestWindow(unsafe {
+                CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    PCWSTR(title.as_ptr()),
+                    WS_POPUP,
+                    -30_000,
+                    -30_000,
+                    1,
+                    1,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            })
+        };
+        let suffix = format!("工具窗口-{}-𝄞", std::process::id());
+        let visible = make_window(&format!("第一个 {suffix}"));
+        let hidden = make_window(&format!("第二个 {suffix}"));
+        assert!(!is_window_open_by_suffix(&suffix));
+
+        let _ = unsafe { ShowWindow(visible.0, SW_SHOWNOACTIVATE) };
+        assert!(is_window_open_by_suffix(&suffix));
+        assert!(!is_window_open_by_suffix(suffix.strip_suffix('𝄞').unwrap()));
+        assert!(close_window_by_suffix(&suffix));
+        for window in [visible, hidden] {
+            let mut msg = MSG::default();
+            assert!(
+                unsafe { PeekMessageW(&mut msg, window.0, WM_CLOSE, WM_CLOSE, PM_REMOVE) }
+                    .as_bool()
+            );
+        }
+    }
 
     #[test]
     fn deduplicates_adapter_luids_and_case_insensitive_model_identity() {

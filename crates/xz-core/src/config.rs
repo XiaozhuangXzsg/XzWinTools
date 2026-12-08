@@ -31,14 +31,70 @@ pub enum ThemeMode {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SettingsUiTheme {
-    #[default]
     ObsidianGlass,
     FluentMica,
     LiquidGlass,
     #[serde(rename = "pure-black")]
     PureBlack,
+    #[default]
     #[serde(rename = "frosted-split")]
     FrostedSplit,
+}
+
+impl SettingsUiTheme {
+    /// 将历史上分散的暗夜玻璃/云母归并到统一的 3 大核心主题（琉璃磨砂 / 液态玻璃 / 极夜纯黑）
+    pub const fn canonical(self) -> Self {
+        match self {
+            Self::ObsidianGlass | Self::FluentMica | Self::FrostedSplit => Self::FrostedSplit,
+            Self::LiquidGlass => Self::LiquidGlass,
+            Self::PureBlack => Self::PureBlack,
+        }
+    }
+
+    pub const fn core_family(self) -> CoreThemeFamily {
+        match self.canonical() {
+            Self::FrostedSplit => CoreThemeFamily::LiuliFrosted,
+            Self::LiquidGlass => CoreThemeFamily::LiquidGlass,
+            Self::PureBlack => CoreThemeFamily::PureBlack,
+            _ => CoreThemeFamily::LiuliFrosted,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CoreThemeFamily {
+    #[default]
+    LiuliFrosted,
+    LiquidGlass,
+    PureBlack,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MaterialClarityPreset {
+    Light,
+    #[default]
+    Balanced,
+    Rich,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IslandSizePreset {
+    Compact,
+    #[default]
+    Standard,
+    Wide,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuardSensitivityPreset {
+    Gentle,
+    #[default]
+    Standard,
+    Snappy,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -54,9 +110,20 @@ pub enum FontPreset {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LiquidGlassTone {
+    Auto,
     #[default]
     Dark,
     Light,
+}
+
+impl LiquidGlassTone {
+    pub const fn resolve_is_light(self, system_light: bool) -> bool {
+        match self {
+            Self::Auto => system_light,
+            Self::Dark => false,
+            Self::Light => true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -250,6 +317,9 @@ impl PeekBarConfig {
             };
             *slot = None;
             item.width_weight = clamp_module_weight(item.width_weight);
+            if item.kind == PeekModuleKind::Pomodoro {
+                item.enabled = false;
+            }
             true
         });
         self.items
@@ -329,8 +399,15 @@ impl HomeLayoutConfig {
         fill_duplicate_slots(&mut self.columns, defaults.columns);
         fill_duplicate_slots(&mut self.quick_tiles, defaults.quick_tiles);
         if self.modules.is_empty() {
-            self.modules
-                .extend(self.columns.map(|kind| HomeModuleItem::new(kind, true)));
+            self.modules.extend(self.columns.map(|kind| {
+                let enabled =
+                    !matches!(kind, HomeModuleKind::QuickTiles | HomeModuleKind::Pomodoro);
+                let mut item = HomeModuleItem::new(kind, enabled);
+                if kind == HomeModuleKind::Media {
+                    item.width_weight = 1.55;
+                }
+                item
+            }));
         }
 
         let mut missing = HomeModuleKind::ALL.map(Some);
@@ -340,6 +417,12 @@ impl HomeLayoutConfig {
             };
             *slot = None;
             item.width_weight = clamp_module_weight(item.width_weight);
+            if matches!(
+                item.kind,
+                HomeModuleKind::QuickTiles | HomeModuleKind::Pomodoro
+            ) {
+                item.enabled = false;
+            }
             true
         });
         self.modules.extend(
@@ -355,6 +438,41 @@ impl HomeLayoutConfig {
                 .find(|item| item.kind == HomeModuleKind::Media)
             {
                 media.enabled = true;
+                media.width_weight = 1.55;
+            }
+            if let Some(clock) = self
+                .modules
+                .iter_mut()
+                .find(|item| item.kind == HomeModuleKind::ClockTelemetry)
+            {
+                clock.enabled = true;
+            }
+        }
+        // Auto-proportion balanced ~62% / 38% two-column ratio when Home only displays
+        // Media + Clock with legacy equal 1.0 weights.
+        let enabled_kinds: Vec<HomeModuleKind> = self
+            .modules
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| m.kind)
+            .collect();
+        if enabled_kinds.len() == 2
+            && enabled_kinds.contains(&HomeModuleKind::Media)
+            && enabled_kinds.contains(&HomeModuleKind::ClockTelemetry)
+        {
+            let both_default_equal = self
+                .modules
+                .iter()
+                .filter(|m| m.enabled)
+                .all(|m| (m.width_weight - 1.0).abs() < 0.01);
+            if both_default_equal {
+                if let Some(media) = self
+                    .modules
+                    .iter_mut()
+                    .find(|m| m.kind == HomeModuleKind::Media)
+                {
+                    media.width_weight = 1.55;
+                }
             }
         }
     }
@@ -493,6 +611,10 @@ pub struct PersonalizationConfig {
     pub settings_liquid_tone: LiquidGlassTone,
     #[serde(default = "default_settings_glass_opacity")]
     pub settings_glass_opacity: f32,
+    #[serde(default = "default_true")]
+    pub sync_theme_with_island: bool,
+    #[serde(default)]
+    pub island_liquid_tone: LiquidGlassTone,
     pub theme_mode: ThemeMode,
     pub accent_hex: String,
     pub enable_wheel_cycle: bool,
@@ -601,6 +723,8 @@ impl Default for PersonalizationConfig {
             liuli_rim_glow: DEFAULT_LIULI_RIM_GLOW,
             settings_liquid_tone: LiquidGlassTone::default(),
             settings_glass_opacity: default_settings_glass_opacity(),
+            sync_theme_with_island: default_true(),
+            island_liquid_tone: LiquidGlassTone::Auto,
             theme_mode: ThemeMode::Dark,
             accent_hex: "#3B82F6".to_string(),
             enable_wheel_cycle: true,
@@ -609,6 +733,192 @@ impl Default for PersonalizationConfig {
             home_layout: HomeLayoutConfig::default(),
             peek_bar: PeekBarConfig::default(),
             clock: ClockModuleConfig::default(),
+        }
+    }
+}
+
+impl PersonalizationConfig {
+    pub fn island_core_family(&self) -> CoreThemeFamily {
+        match self.theme_mode {
+            ThemeMode::Auto | ThemeMode::Dark | ThemeMode::Light => CoreThemeFamily::LiuliFrosted,
+            ThemeMode::LiquidGlass => CoreThemeFamily::LiquidGlass,
+            ThemeMode::PureBlack | ThemeMode::PureBlackGlass => CoreThemeFamily::PureBlack,
+        }
+    }
+
+    pub fn island_tone(&self) -> LiquidGlassTone {
+        match self.theme_mode {
+            ThemeMode::Auto => LiquidGlassTone::Auto,
+            ThemeMode::Light => LiquidGlassTone::Light,
+            ThemeMode::Dark | ThemeMode::PureBlack | ThemeMode::PureBlackGlass => {
+                LiquidGlassTone::Dark
+            }
+            ThemeMode::LiquidGlass => self.island_liquid_tone,
+        }
+    }
+
+    pub fn apply_island_theme(&mut self, family: CoreThemeFamily, tone: LiquidGlassTone) {
+        match family {
+            CoreThemeFamily::LiuliFrosted => {
+                self.theme_mode = match tone {
+                    LiquidGlassTone::Auto => ThemeMode::Auto,
+                    LiquidGlassTone::Dark => ThemeMode::Dark,
+                    LiquidGlassTone::Light => ThemeMode::Light,
+                };
+            }
+            CoreThemeFamily::LiquidGlass => {
+                self.theme_mode = ThemeMode::LiquidGlass;
+                self.island_liquid_tone = tone;
+            }
+            CoreThemeFamily::PureBlack => {
+                if !matches!(
+                    self.theme_mode,
+                    ThemeMode::PureBlack | ThemeMode::PureBlackGlass
+                ) {
+                    self.theme_mode = ThemeMode::PureBlack;
+                }
+            }
+        }
+    }
+
+    pub fn apply_unified_theme(&mut self, family: CoreThemeFamily, tone: LiquidGlassTone) {
+        self.settings_ui_theme = match family {
+            CoreThemeFamily::LiuliFrosted => SettingsUiTheme::FrostedSplit,
+            CoreThemeFamily::LiquidGlass => SettingsUiTheme::LiquidGlass,
+            CoreThemeFamily::PureBlack => SettingsUiTheme::PureBlack,
+        };
+        if family != CoreThemeFamily::PureBlack {
+            self.settings_liquid_tone = tone;
+        }
+        if self.sync_theme_with_island {
+            self.apply_island_theme(family, tone);
+        }
+    }
+
+    pub fn material_clarity_preset(&self) -> MaterialClarityPreset {
+        let score = self.settings_glass_opacity * 0.5 + self.liuli_glass_opacity * 0.5;
+        if score <= 0.52 {
+            MaterialClarityPreset::Light
+        } else if score >= 0.70 {
+            MaterialClarityPreset::Rich
+        } else {
+            MaterialClarityPreset::Balanced
+        }
+    }
+
+    pub fn apply_material_clarity_preset(&mut self, preset: MaterialClarityPreset) {
+        match preset {
+            MaterialClarityPreset::Light => {
+                self.settings_glass_opacity = 0.52;
+                self.liuli_glass_opacity = 0.38;
+                self.liuli_blur_strength = 14.0;
+                self.liuli_saturation = 1.45;
+                self.liuli_rim_glow = 0.90;
+                self.glass_opacity = 0.64;
+                self.glass_refraction = 0.85;
+            }
+            MaterialClarityPreset::Balanced => {
+                self.settings_glass_opacity = 0.68;
+                self.liuli_glass_opacity = DEFAULT_LIULI_GLASS_OPACITY;
+                self.liuli_blur_strength = DEFAULT_LIULI_BLUR_STRENGTH;
+                self.liuli_saturation = DEFAULT_LIULI_SATURATION;
+                self.liuli_rim_glow = DEFAULT_LIULI_RIM_GLOW;
+                self.glass_opacity = 0.78;
+                self.glass_refraction = default_glass_refraction();
+            }
+            MaterialClarityPreset::Rich => {
+                self.settings_glass_opacity = 0.84;
+                self.liuli_glass_opacity = 0.72;
+                self.liuli_blur_strength = 26.0;
+                self.liuli_saturation = 1.80;
+                self.liuli_rim_glow = 1.15;
+                self.glass_opacity = 0.90;
+                self.glass_refraction = 0.65;
+            }
+        }
+    }
+
+    pub fn island_size_preset(&self) -> IslandSizePreset {
+        if self.island_width <= 520.0 {
+            IslandSizePreset::Compact
+        } else if self.island_width >= 640.0 {
+            IslandSizePreset::Wide
+        } else {
+            IslandSizePreset::Standard
+        }
+    }
+
+    pub fn apply_island_size_preset(&mut self, preset: IslandSizePreset) {
+        match preset {
+            IslandSizePreset::Compact => {
+                self.island_width = 480.0;
+                self.dormant_height = 5.0;
+                self.hover_height = 38.0;
+                self.expanded_height = 252.0;
+                self.ear_radius = 14.0;
+                self.bottom_radius = 20.0;
+            }
+            IslandSizePreset::Standard => {
+                self.island_width = 580.0;
+                self.dormant_height = 6.0;
+                self.hover_height = 42.0;
+                self.expanded_height = 276.0;
+                self.ear_radius = 16.0;
+                self.bottom_radius = 24.0;
+            }
+            IslandSizePreset::Wide => {
+                self.island_width = 680.0;
+                self.dormant_height = 7.0;
+                self.hover_height = 46.0;
+                self.expanded_height = 296.0;
+                self.ear_radius = 18.0;
+                self.bottom_radius = 26.0;
+            }
+        }
+        self.dormant_width = self.island_width;
+        self.hover_width = self.island_width;
+        self.expanded_width = self.island_width;
+    }
+}
+
+impl DisplayConfig {
+    pub fn guard_sensitivity_preset(&self, hover_delay_ms: u32) -> GuardSensitivityPreset {
+        if self.hover_trigger_width_ratio <= 0.36 || hover_delay_ms >= 200 {
+            GuardSensitivityPreset::Gentle
+        } else if self.hover_trigger_width_ratio >= 0.60 && hover_delay_ms <= 90 {
+            GuardSensitivityPreset::Snappy
+        } else {
+            GuardSensitivityPreset::Standard
+        }
+    }
+
+    pub fn apply_guard_sensitivity_preset(
+        &mut self,
+        p: &mut PersonalizationConfig,
+        preset: GuardSensitivityPreset,
+    ) {
+        match preset {
+            GuardSensitivityPreset::Gentle => {
+                self.hover_trigger_width_ratio = 0.32;
+                self.max_trigger_speed_px_s = 320.0;
+                self.browser_dwell_ms = 460;
+                p.hover_delay_ms = 220;
+                p.collapse_delay_ms = 440;
+            }
+            GuardSensitivityPreset::Standard => {
+                self.hover_trigger_width_ratio = 0.45;
+                self.max_trigger_speed_px_s = 420.0;
+                self.browser_dwell_ms = 360;
+                p.hover_delay_ms = 120;
+                p.collapse_delay_ms = 380;
+            }
+            GuardSensitivityPreset::Snappy => {
+                self.hover_trigger_width_ratio = 0.65;
+                self.max_trigger_speed_px_s = 680.0;
+                self.browser_dwell_ms = 220;
+                p.hover_delay_ms = 60;
+                p.collapse_delay_ms = 300;
+            }
         }
     }
 }
@@ -927,7 +1237,7 @@ impl Default for ToolboxConfig {
     fn default() -> Self {
         Self {
             enable_workbench_tab: true,
-            enable_pomodoro: true,
+            enable_pomodoro: false,
             pomodoro_default_minutes: 25,
             enable_file_shelf: true,
             enable_scratchpad: true,
@@ -958,6 +1268,7 @@ impl AppConfig {
         self.notifications.lan_sms_port = self.notifications.lan_sms_port.max(1024);
         self.notifications.imap_poll_secs = self.notifications.imap_poll_secs.clamp(10, 300);
         p.custom_font_family = p.custom_font_family.trim().chars().take(64).collect();
+        self.toolbox.enable_pomodoro = false;
         self.toolbox.pomodoro_default_minutes = self.toolbox.pomodoro_default_minutes.clamp(1, 180);
         p.media_beat_intensity = if p.media_beat_intensity.is_finite() {
             p.media_beat_intensity.clamp(0.0, 3.0)
@@ -2008,7 +2319,7 @@ mod tests {
         assert!(defaults.personalization.enable_online_lyrics);
         assert_eq!(
             defaults.personalization.settings_ui_theme,
-            SettingsUiTheme::ObsidianGlass
+            SettingsUiTheme::FrostedSplit
         );
 
         let mut config = AppConfig::default();
@@ -2167,6 +2478,7 @@ mod tests {
     #[test]
     fn liquid_glass_tones_round_trip_as_kebab_case() {
         for (tone, name) in [
+            (LiquidGlassTone::Auto, "auto"),
             (LiquidGlassTone::Dark, "dark"),
             (LiquidGlassTone::Light, "light"),
         ] {
@@ -2178,6 +2490,54 @@ mod tests {
             assert!(raw.contains(&format!("settings_liquid_tone = \"{name}\"")));
             assert_eq!(toml::from_str::<PersonalizationConfig>(&raw).unwrap(), p);
         }
+    }
+
+    #[test]
+    fn unified_theme_sync_and_presets_remain_backward_compatible() {
+        let legacy: AppConfig = toml::from_str(
+            "[personalization]\nsettings_ui_theme = \"obsidian-glass\"\ntheme_mode = \"dark\"",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy.personalization.settings_ui_theme.canonical(),
+            SettingsUiTheme::FrostedSplit
+        );
+        assert!(legacy.personalization.sync_theme_with_island);
+
+        let mut cfg = AppConfig::default();
+        cfg.personalization
+            .apply_unified_theme(CoreThemeFamily::LiquidGlass, LiquidGlassTone::Light);
+        assert_eq!(
+            cfg.personalization.settings_ui_theme,
+            SettingsUiTheme::LiquidGlass
+        );
+        assert_eq!(cfg.personalization.theme_mode, ThemeMode::LiquidGlass);
+        assert_eq!(
+            cfg.personalization.island_liquid_tone,
+            LiquidGlassTone::Light
+        );
+
+        cfg.personalization
+            .apply_material_clarity_preset(MaterialClarityPreset::Light);
+        assert_eq!(
+            cfg.personalization.material_clarity_preset(),
+            MaterialClarityPreset::Light
+        );
+        cfg.personalization
+            .apply_island_size_preset(IslandSizePreset::Wide);
+        assert_eq!(
+            cfg.personalization.island_size_preset(),
+            IslandSizePreset::Wide
+        );
+        cfg.display.apply_guard_sensitivity_preset(
+            &mut cfg.personalization,
+            GuardSensitivityPreset::Snappy,
+        );
+        assert_eq!(
+            cfg.display
+                .guard_sensitivity_preset(cfg.personalization.hover_delay_ms),
+            GuardSensitivityPreset::Snappy
+        );
     }
 
     #[test]
@@ -2229,7 +2589,7 @@ mod tests {
             toml::from_str("[personalization]\ntheme_mode = \"light\"").unwrap();
         let p = config.personalization;
         assert_eq!(p.theme_mode, ThemeMode::Light);
-        assert_eq!(p.settings_ui_theme, SettingsUiTheme::ObsidianGlass);
+        assert_eq!(p.settings_ui_theme, SettingsUiTheme::FrostedSplit);
         assert_eq!(p.glass_refraction, 0.75);
         assert!(p.glass_specular_glint);
         assert_eq!(p.settings_liquid_tone, LiquidGlassTone::Dark);
@@ -2288,11 +2648,7 @@ enabled = true
                 .filter(|item| item.enabled)
                 .map(|item| item.kind)
                 .collect::<Vec<_>>(),
-            [
-                HomeModuleKind::QuickTiles,
-                HomeModuleKind::Media,
-                HomeModuleKind::ClockTelemetry
-            ]
+            [HomeModuleKind::Media, HomeModuleKind::ClockTelemetry]
         );
         assert_eq!(
             p.peek_bar.items.iter().filter(|item| item.enabled).count(),
@@ -2335,7 +2691,7 @@ width_weight = -2.0
                 .filter(|item| item.enabled)
                 .map(|item| item.kind)
                 .collect::<Vec<_>>(),
-            [HomeModuleKind::Media]
+            [HomeModuleKind::Media, HomeModuleKind::ClockTelemetry]
         );
         assert_eq!(p.peek_bar.items.len(), 14);
         assert_eq!(p.peek_bar.items[0].width_weight, 0.6);

@@ -167,10 +167,10 @@ mod tests {
             .target_fps()
         };
         assert_eq!(budget(&snapshot, 0, false), 0);
-        snapshot.pomodoro.running = true;
+        snapshot.media.is_playing = true;
         assert_eq!(budget(&snapshot, 0, true), 30);
         assert_eq!(budget(&snapshot, 0, false), 0);
-        snapshot.pomodoro.running = false;
+        snapshot.media.is_playing = false;
         snapshot.hud = Some(TransientHud {
             kind: HudKind::Volume,
             value: 0.5,

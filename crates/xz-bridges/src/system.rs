@@ -81,8 +81,8 @@ pub fn start_system_worker(runtime: SharedRuntime) {
                     None
                 };
                 let bluetooth = if bluetooth_enabled && now >= bluetooth_due {
-                    bluetooth_due = now + Duration::from_secs(30);
-                    Some(crate::bluetooth::probe_bluetooth_batteries())
+                    bluetooth_due = now + Duration::from_secs(18);
+                    Some(crate::peripherals::probe_all_peripherals())
                 } else {
                     None
                 };
@@ -142,8 +142,16 @@ pub fn start_system_worker(runtime: SharedRuntime) {
                     sample.privacy.mic_active || optional.is_some_and(|system| system.mic_active);
                 if !sample.config.toolbox.enable_bluetooth_battery {
                     sample.bluetooth_devices.clear();
-                } else if let Some(bluetooth) = bluetooth {
-                    sample.bluetooth_devices = bluetooth;
+                    sample.peripheral_batteries.clear();
+                } else if let Some(peripherals) = bluetooth {
+                    sample.bluetooth_devices = peripherals
+                        .iter()
+                        .map(|p| xz_core::BluetoothBatteryInfo {
+                            name: p.name.clone(),
+                            battery_percent: p.battery_percent,
+                        })
+                        .collect();
+                    sample.peripheral_batteries = peripherals;
                 }
                 // Display brightness remains unavailable until a reliable read-only probe supplies it.
                 if let Ok((volume, muted)) = audio(None) {
@@ -441,8 +449,11 @@ fn audio(cmd: Option<AudioCommand>) -> windows::core::Result<(u8, bool)> {
             .GetDefaultAudioEndpoint(eRender, eConsole)?
             .Activate(CLSCTX_ALL, None)?;
         match cmd {
-            Some(AudioCommand::SetVolume(percent)) => endpoint
-                .SetMasterVolumeLevelScalar(f32::from(percent.min(100)) / 100., std::ptr::null())?,
+            Some(AudioCommand::SetVolume(percent)) => {
+                let clamped = percent.min(100);
+                endpoint.SetMasterVolumeLevelScalar(f32::from(clamped) / 100., std::ptr::null())?;
+                let _ = endpoint.SetMute(clamped == 0, std::ptr::null());
+            }
             Some(AudioCommand::ToggleMute) => {
                 endpoint.SetMute(!endpoint.GetMute()?.as_bool(), std::ptr::null())?
             }
