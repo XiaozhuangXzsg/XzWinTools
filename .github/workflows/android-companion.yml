@@ -1,0 +1,52 @@
+name: Android Companion APK
+
+on:
+  push:
+    branches: [ main, "feat/**" ]
+    paths:
+      - "android-companion/**"
+      - ".github/workflows/android-companion.yml"
+  pull_request:
+    branches: [ main ]
+    paths:
+      - "android-companion/**"
+      - ".github/workflows/android-companion.yml"
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Unit Tests & Build APK
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: android-companion
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Run JVM unit tests
+        run: gradle testDebugUnitTest --stacktrace
+
+      - name: Build Debug & Unsigned Release APKs
+        run: gradle assembleDebug assembleRelease --stacktrace
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: xzisland-android-companion-apk
+          path: |
+            android-companion/app/build/outputs/apk/debug/*.apk
+            android-companion/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error

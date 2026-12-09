@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 局域网私有 IP 与 Tailscale 100.64.x.x 允许本地 HTTP；公网中继由 HttpsRelayClient 强制校验 HTTPS -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

@@ -17,3 +17,11 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+
+# Android Companion
+/android-companion/.gradle/
+/android-companion/local.properties
+/android-companion/build/
+/android-companion/app/build/
+/android-companion/*.jks
+/android-companion/*.keystore
