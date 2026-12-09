@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.9.0)"
+        description: "Release tag (e.g. v5.5.0)"
         required: true
 
 permissions:
@@ -17,9 +17,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-release:
-    name: Build & Publish Windows Installer + Portable Zip
+  build-windows:
+    name: Build Windows Installer & Portable Zip
     runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
 
     steps:
       - name: Checkout repository
@@ -59,7 +62,6 @@ jobs:
           .\scripts\build-release.ps1 -Version "${{ steps.meta.outputs.version }}"
 
       - name: Extract release notes from CHANGELOG.md
-        id: notes
         shell: pwsh
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
@@ -67,19 +69,90 @@ jobs:
           $pattern = "(?ms)^## \[$([regex]::Escape($ver))\][^\r\n]*\r?\n(.*?)(?=^## \[|\z)"
           $m = [regex]::Match($raw, $pattern)
           $body = if ($m.Success) { $m.Groups[1].Value.Trim() } else { "Release $ver`n`n详见仓库 [CHANGELOG.md](CHANGELOG.md)。" }
-          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
-          Set-Content -Path $notesFile -Value $body -Encoding UTF8
-          "path=$notesFile" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Set-Content -Path "dist/release-notes.md" -Value $body -Encoding UTF8
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          path: |
+            dist/XzIsland-Setup-v${{ steps.meta.outputs.version }}-x64.exe
+            dist/XzIsland-Portable-v${{ steps.meta.outputs.version }}-x64.zip
+            dist/SHA256SUMS.txt
+            dist/release-notes.md
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android Companion APK
+    runs-on: ubuntu-latest
+    needs: build-windows
+    defaults:
+      run:
+        working-directory: android-companion
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.11.1
+
+      - name: Run Android JVM unit tests & build installable APK
+        run: |
+          gradle testDebugUnitTest assembleDebug --stacktrace
+          mkdir -p ../dist-android
+          cp app/build/outputs/apk/debug/app-debug.apk "../dist-android/XzIsland-Android-Companion-v${{ needs.build-windows.outputs.version }}.apk"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-companion-release-apk
+          path: dist-android/XzIsland-Android-Companion-v${{ needs.build-windows.outputs.version }}.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-android]
+
+    steps:
+      - name: Download Windows assets
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-dist
+
+      - name: Download Android APK
+        uses: actions/download-artifact@v4
+        with:
+          name: android-companion-release-apk
+          path: release-dist
+
+      - name: Append Android APK checksum to SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-dist
+          sha256sum "XzIsland-Android-Companion-v${{ needs.build-windows.outputs.version }}.apk" >> SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: XzIsland Native ${{ steps.meta.outputs.tag }}
-          body_path: ${{ steps.notes.outputs.path }}
+          tag_name: ${{ needs.build-windows.outputs.tag }}
+          name: XzIsland Native ${{ needs.build-windows.outputs.tag }}
+          body_path: release-dist/release-notes.md
           files: |
-            dist/XzIsland-Setup-v${{ steps.meta.outputs.version }}-x64.exe
-            dist/XzIsland-Portable-v${{ steps.meta.outputs.version }}-x64.zip
-            dist/SHA256SUMS.txt
+            release-dist/XzIsland-Setup-v${{ needs.build-windows.outputs.version }}-x64.exe
+            release-dist/XzIsland-Portable-v${{ needs.build-windows.outputs.version }}-x64.zip
+            release-dist/XzIsland-Android-Companion-v${{ needs.build-windows.outputs.version }}.apk
+            release-dist/SHA256SUMS.txt
           draft: false
-          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
+          prerelease: ${{ contains(needs.build-windows.outputs.tag, '-') }}

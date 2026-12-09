@@ -2,6 +2,27 @@
 
 本文档遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范，供用户查阅与 GitHub Actions 自动生成 Release 说明使用。
 
+## [5.5.0] - 2026-12-09
+
+### 重磅新增 (Added)
+- **全新极简流体波形「系统监控」UI（灵动岛 + 桌面悬浮窗同步升级）**：
+  - 彻底淘汰旧版多色圆弧仪表盘与多层嵌套圆角盒，落地 Direct2D Catmull-Rom 三次贝塞尔平滑双线实时波形（CPU 主波形 + GPU 次波形 + 一体化 RAM 细胶囊条）与无边框等宽网络/磁盘/无线外设电量列；
+  - 采用极致中性单色阶调，仅在低电量（≤20%）、充电中与高负载（≥85%）时浮现克制语义色，零堆分配 32 点历史缓冲且严格不打破 0 FPS 休眠。
+- **自研 `XzIsland Android 伴侣` App（`android-companion/`，随本 Release 一并附带 APK）**：
+  - 扫码零配置配对电脑端二维码（Android KeyStore AES-256-GCM 加密保存令牌），彻底告别繁琐转发规则；
+  - **三通道防代理容灾链路**：物理 Wi-Fi 绑定（+ UDP `XZISLAND_DISCOVER_V1` 自动刷新 PC IP）→ **蓝牙 RFCOMM SPP 直连（100% 穿透手机全局 VPN/TUN 代理）** → Tailscale / 自定义 Cloudflare Worker HTTPS 中继；
+  - 双引擎监听（`SMS_RECEIVED` + `NotificationListenerService`）+ 5 秒跨引擎去重 + 可选「仅转发含验证码/验证链接」过滤开关 + 第三方 App 白名单 + **ColorOS（OPPO / 一加 / 真我）专属权限与「允许受限设置」一键引导**。
+- **纯原生 Win32/DirectComposition 设置中心与全局新视觉**：
+  - 左侧 208px 实时磨砂 / HLSL 液态玻璃折射 + 右侧直切纯实体画布，拖动中实时刷新窗后背景；
+  - 跨版本独立配置（`%APPDATA%\XzIsland\` 自动迁移 + 配置包一键导入导出 + 卸载可选保留数据）、全新几何折叠 `XZ` 应用图标与设置任务栏图标、Windows 正式软件注册表与开始菜单登记；
+  - 验证码与验证链接智能识别自动弹出 20s 微刘海交互条（一键复制/打开链接/忽略并保留至通知中心），以及主流邮箱（QQ/163/Gmail/Outlook/iCloud/Proton 等）IMAP 一键预设与原地展开编辑。
+
+### 核心修复与体验优化 (Fixed & Improved)
+- **彻底修复微刘海与全屏/最大化浏览器下「标签页能悬停高亮但点击无效」**：修复顶边直接按下左键被 `external_file_drag_at_top` 误判为拖文件而取消穿透的问题，补齐顶边入界瞬时浏览器检测与 `WM_NCHITTEST` / `SWP_FRAMECHANGED` 双保险。
+- **修复纯白 / 亮色背景下设置左栏文字看不清**：将左栏亮度采集精准收窄至左侧 208px 物理区域，为「液态玻璃」与「琉璃磨砂」统一启用带滞回的当帧双向智能反色自适应，并在左栏底部常驻极简可点击版本号 `XzIsland v5.5.0`。
+- **修复英菲克 IN9 2.4G 鼠标电量显示**：支持 `VID_249A/248A:PID_5C2F` 33 字节重叠异步 HID 协议及休眠态电量保持。
+- **修复桌面悬浮窗开关闪烁与液态玻璃文字对比度**，新增设置面板与悬浮窗 DirectComposition 弹簧开合动效。
+
 ## [5.1.0] - 2026-12-07
 
 ### 渲染架构升级与重磅新增 (Architecture & Added)
