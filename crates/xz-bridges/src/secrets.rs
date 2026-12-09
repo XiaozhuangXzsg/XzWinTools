@@ -1,4 +1,4 @@
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
 #[cfg(windows)]
 use base64::{
@@ -69,20 +69,11 @@ pub fn load_imap_password() -> Option<String> {
     None
 }
 
-fn is_real_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
-    let [a, b, _, _] = ip.octets();
-    // 排除 TUN Fake-IP (198.18.0.0/15)、回环、链路本地与未指定地址
-    if ip.is_loopback()
-        || ip.is_link_local()
-        || ip.is_unspecified()
-        || (a == 198 && matches!(b, 18 | 19))
-    {
-        return false;
-    }
-    ip.is_private()
+fn is_real_lan_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_private() && !matches!(ip.octets(), [192, 168, 56, _])
 }
 
-fn lan_ipv4_priority(ip: std::net::Ipv4Addr) -> u8 {
+fn lan_ipv4_priority(ip: Ipv4Addr) -> u8 {
     match ip.octets() {
         [192, 168, ..] => 3,
         [10, ..] => 2,
@@ -92,56 +83,206 @@ fn lan_ipv4_priority(ip: std::net::Ipv4Addr) -> u8 {
 }
 
 pub fn detect_local_lan_ipv4() -> String {
-    use std::net::ToSocketAddrs;
+    detect_local_lan_ipv4_candidates()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "127.0.0.1".into())
+}
 
-    // 1. 若默认路由本身是实机局域网地址（未开启全局 TUN 接管），优先采用
-    if let Ok(SocketAddr::V4(addr)) = UdpSocket::bind("0.0.0.0:0").and_then(|socket| {
-        socket.connect("8.8.8.8:80")?;
-        socket.local_addr()
-    }) {
-        if is_real_lan_ipv4(*addr.ip()) {
-            return addr.ip().to_string();
-        }
-    }
+pub(crate) fn is_shared_ipv4(ip: Ipv4Addr) -> bool {
+    matches!(ip.octets(), [100, 64..=127, ..])
+}
 
-    // 2. TUN / 代理开启时 8.8.8.8 会落到 198.18.0.1；遍历本机主机名绑定的网卡地址并优先真实 LAN 段
-    let mut best: Option<(u8, std::net::Ipv4Addr)> = None;
-    if let Ok(host) = std::env::var("COMPUTERNAME") {
-        if let Ok(addrs) = (host.as_str(), 0).to_socket_addrs() {
-            for addr in addrs {
-                if let SocketAddr::V4(v4) = addr {
-                    let ip = *v4.ip();
-                    if is_real_lan_ipv4(ip) {
-                        let prio = lan_ipv4_priority(ip);
-                        if best.is_none_or(|(best_prio, _)| prio > best_prio) {
-                            best = Some((prio, ip));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some((_, ip)) = best {
-        return ip.to_string();
-    }
+pub fn detect_tailscale_ipv4() -> Option<String> {
+    #[cfg(windows)]
+    let candidates = adapter_ipv4_addresses(false);
+    #[cfg(not(windows))]
+    let candidates = UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect("100.100.100.100:80")?;
+            socket.local_addr()
+        })
+        .ok()
+        .and_then(|addr| match addr {
+            SocketAddr::V4(addr) => Some(*addr.ip()),
+            SocketAddr::V6(_) => None,
+        });
+    candidates
+        .into_iter()
+        .find(|ip| is_shared_ipv4(*ip))
+        .map(|ip| ip.to_string())
+}
 
-    // 3. 兜底尝试直连私有网段探测网卡出口
-    for probe in [
+pub fn detect_local_lan_ipv4_candidates() -> Vec<String> {
+    let routed = [
+        "8.8.8.8:80",
         "192.168.255.254:80",
         "10.255.255.254:80",
         "172.16.255.254:80",
-    ] {
-        if let Ok(SocketAddr::V4(addr)) = UdpSocket::bind("0.0.0.0:0").and_then(|socket| {
-            socket.connect(probe)?;
-            socket.local_addr()
-        }) {
-            if is_real_lan_ipv4(*addr.ip()) {
-                return addr.ip().to_string();
-            }
+    ]
+    .into_iter()
+    .filter_map(|probe| {
+        let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect(probe).ok()?;
+        match socket.local_addr().ok()? {
+            SocketAddr::V4(addr) => Some(*addr.ip()),
+            _ => None,
         }
+    })
+    .collect::<Vec<_>>();
+    #[cfg(windows)]
+    let mut candidates = adapter_ipv4_addresses(true);
+    #[cfg(not(windows))]
+    let mut candidates = routed.clone();
+
+    candidates.retain(|ip| is_real_lan_ipv4(*ip));
+    candidates.sort_unstable_by_key(|ip| {
+        std::cmp::Reverse((lan_ipv4_priority(*ip), routed.first() == Some(ip), *ip))
+    });
+    candidates.dedup();
+    candidates.into_iter().map(|ip| ip.to_string()).collect()
+}
+
+#[cfg(windows)]
+fn is_virtual_adapter(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [
+        "vethernet",
+        "hyper-v",
+        "wsl",
+        "vmware",
+        "virtualbox",
+        "virtual",
+        "tap",
+        "tun",
+        "clash",
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "loopback",
+        "wi-fi direct",
+        "openvpn",
+        "npcap",
+        "docker",
+        "vpn",
+    ]
+    .iter()
+    .any(|pattern| name.contains(pattern))
+}
+
+#[cfg(windows)]
+fn adapter_ipv4_addresses(physical_only: bool) -> Vec<Ipv4Addr> {
+    use windows::core::PCWSTR;
+
+    // Prefixes of IP_ADAPTER_ADDRESSES_LH and IP_ADAPTER_UNICAST_ADDRESS_LH.
+    #[repr(C)]
+    struct Adapter {
+        alignment: u64,
+        next: *const Adapter,
+        adapter_name: *const u8,
+        first_unicast: *const Unicast,
+        first_anycast: *const c_void,
+        first_multicast: *const c_void,
+        first_dns_server: *const c_void,
+        dns_suffix: PCWSTR,
+        description: PCWSTR,
+        friendly_name: PCWSTR,
+        physical_address: [u8; 8],
+        physical_address_length: u32,
+        flags: u32,
+        mtu: u32,
+        if_type: u32,
+        oper_status: u32,
     }
 
-    "127.0.0.1".into()
+    #[repr(C)]
+    struct Unicast {
+        alignment: u64,
+        next: *const Unicast,
+        address: *const SockaddrIn,
+        length: i32,
+        prefix_origin: i32,
+        suffix_origin: i32,
+        dad_state: i32,
+    }
+
+    #[repr(C)]
+    struct SockaddrIn {
+        family: u16,
+        port: u16,
+        address: [u8; 4],
+        padding: [u8; 8],
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetAdaptersAddresses(
+            family: u32,
+            flags: u32,
+            reserved: *const c_void,
+            addresses: *mut Adapter,
+            size: *mut u32,
+        ) -> u32;
+    }
+
+    const AF_INET: u16 = 2;
+    const SKIP_UNUSED_ADDRESSES: u32 = 0x0e;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    let mut size = 15_000u32;
+    for _ in 0..3 {
+        // The native linked records contain 64-bit aligned unions.
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let head = buffer.as_mut_ptr().cast::<Adapter>();
+        match unsafe {
+            GetAdaptersAddresses(
+                AF_INET.into(),
+                SKIP_UNUSED_ADDRESSES,
+                null(),
+                head,
+                &mut size,
+            )
+        } {
+            ERROR_BUFFER_OVERFLOW => continue,
+            0 => {}
+            _ => break,
+        }
+        let mut result = Vec::new();
+        let mut current = head.cast_const();
+        // Windows owns the structure layout and initializes all pointers into this buffer.
+        while let Some(adapter) = unsafe { current.as_ref() } {
+            current = adapter.next;
+            // LAN selection keeps its Ethernet/Wi-Fi preference. CGNAT also scans virtual links.
+            if adapter.oper_status != 1
+                || (physical_only
+                    && (!matches!(adapter.if_type, 6 | 71)
+                        || [adapter.friendly_name, adapter.description]
+                            .into_iter()
+                            .any(|name| {
+                                !name.is_null()
+                                    && unsafe { name.to_string() }
+                                        .is_ok_and(|name| is_virtual_adapter(&name))
+                            })))
+            {
+                continue;
+            }
+            let mut current = adapter.first_unicast;
+            while let Some(unicast) = unsafe { current.as_ref() } {
+                current = unicast.next;
+                if unicast.length < std::mem::size_of::<SockaddrIn>() as i32
+                    || !matches!(unicast.dad_state, 3 | 4)
+                {
+                    continue;
+                }
+                if let Some(addr) =
+                    unsafe { unicast.address.as_ref() }.filter(|addr| addr.family == AF_INET)
+                {
+                    result.push(Ipv4Addr::from(addr.address));
+                }
+            }
+        }
+        return result;
+    }
+    Vec::new()
 }
 
 #[cfg(windows)]
@@ -409,6 +550,40 @@ extern "system" {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lan_address_selection_excludes_reserved_and_known_virtual_networks() {
+        for ip in [
+            "198.18.0.1",
+            "198.19.0.1",
+            "169.254.20.4",
+            "127.0.0.1",
+            "192.168.56.1",
+            "100.64.0.1",
+        ] {
+            assert!(!is_real_lan_ipv4(ip.parse().unwrap()), "{ip}");
+        }
+        let wifi = "192.168.1.20".parse().unwrap();
+        let office = "172.18.1.20".parse().unwrap();
+        assert!(is_real_lan_ipv4(wifi) && is_real_lan_ipv4(office));
+        assert!(lan_ipv4_priority(wifi) > lan_ipv4_priority(office));
+        for name in [
+            "vEthernet (WSL)",
+            "Hyper-V Ethernet",
+            "VirtualBox Host-Only",
+            "VMware Network Adapter",
+            "Clash TUN",
+            "Tailscale Tunnel",
+            "ZeroTier",
+            "Wi-Fi Direct Virtual Adapter",
+        ] {
+            assert!(is_virtual_adapter(name), "{name}");
+        }
+        assert!(!is_virtual_adapter("Intel(R) Wi-Fi 6 AX201"));
+        for candidate in detect_local_lan_ipv4_candidates() {
+            assert!(is_real_lan_ipv4(candidate.parse().unwrap()), "{candidate}");
+        }
+    }
 
     #[test]
     fn dpapi_round_trips_random_token_and_unicode_password() {

@@ -135,32 +135,25 @@ impl Database<'_> {
         }
     }
 
-    fn latest(&self) -> Result<Option<Cursor>, String> {
-        let statement = self.prepare(
-            r#"SELECT "Order", Id FROM Notification ORDER BY "Order" DESC, Id DESC LIMIT 1"#,
-        )?;
-        Ok(statement
-            .step()?
-            .then(|| Cursor(statement.int(0), statement.int(1))))
-    }
-
     fn newer(&self, cursor: Cursor) -> Result<(Cursor, Vec<ToastRow>), String> {
-        let Cursor(order, id) = cursor;
+        let Cursor(arrival, order, id) = cursor;
         let statement = self.prepare(&format!(
-            r#"SELECT n."Order", n.Id, h.PrimaryId, CAST(n.Payload AS TEXT)
+            r#"SELECT n.ArrivalTime, n."Order", n.Id, h.PrimaryId, CAST(n.Payload AS TEXT)
             FROM Notification n LEFT JOIN NotificationHandler h ON h.RecordId = n.HandlerId
-            WHERE n."Order" > {order} OR (n."Order" = {order} AND n.Id > {id})
-            ORDER BY n."Order", n.Id LIMIT 128"#
+            WHERE n.ArrivalTime > {arrival} OR (
+              n.ArrivalTime = {arrival} AND (n."Order" > {order} OR (n."Order" = {order} AND n.Id > {id}))
+            )
+            ORDER BY n.ArrivalTime, n."Order", n.Id LIMIT 128"#
         ))?;
         let mut next = cursor;
         let mut rows = Vec::new();
         while statement.step()? {
-            next = Cursor(statement.int(0), statement.int(1));
-            let app = statement.text(2);
-            if let Some((title, body)) = (!app.is_empty())
-                .then(|| toast_text(&statement.text(3)))
-                .flatten()
-            {
+            next = Cursor(statement.int(0), statement.int(1), statement.int(2));
+            let app = statement.text(3);
+            if app.is_empty() {
+                continue;
+            }
+            if let Some((title, body)) = toast_text(&app, &statement.text(4)) {
                 rows.push(ToastRow { app, title, body });
             }
         }
@@ -205,7 +198,7 @@ impl Statement<'_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Cursor(i64, i64);
+struct Cursor(i64, i64, i64);
 
 pub(crate) struct ToastRow {
     pub app: String,
@@ -218,8 +211,7 @@ type FileStamp = (SystemTime, u64);
 pub(crate) struct WpnObserver {
     api: Sqlite,
     path: PathBuf,
-    stamp: Option<[Option<FileStamp>; 3]>,
-    cursor: Option<Cursor>,
+    cursor: Cursor,
 }
 
 impl WpnObserver {
@@ -230,18 +222,30 @@ impl WpnObserver {
         Ok(Self {
             api: Sqlite::load()?,
             path,
-            stamp: None,
-            cursor: None,
+            cursor: startup_cursor(xz_core::unix_time_ms()),
         })
     }
 
     pub fn poll(&mut self) -> Result<Vec<ToastRow>, String> {
+        // SQLite reads a consistent statement snapshot including committed WAL frames.
+        // Fall back to a private copy when the service prevents a live connection.
+        let live = self
+            .api
+            .open(&self.path.join(DB_NAME), 1)
+            .and_then(|db| db.newer(self.cursor));
+        let (next, rows) = live.or_else(|_| self.poll_snapshot())?;
+        self.cursor = next;
+        Ok(rows)
+    }
+
+    fn poll_snapshot(&self) -> Result<(Cursor, Vec<ToastRow>), String> {
         let stamp = file_stamps(&self.path)?;
-        if stamp[0].is_none() || self.stamp == Some(stamp) {
-            return Ok(Vec::new());
+        if stamp[0].is_none() {
+            return Ok((self.cursor, Vec::new()));
         }
         let snapshot = TempSnapshot::new()?;
-        for (name, stamp) in FILES.into_iter().zip(stamp) {
+        // The WAL index includes process-local state. SQLite rebuilds it from the copied WAL.
+        for (name, stamp) in FILES[..2].iter().zip(stamp) {
             if stamp.is_some() {
                 fs::copy(self.path.join(name), snapshot.0.join(name)).map_err(|e| e.to_string())?;
             }
@@ -249,40 +253,24 @@ impl WpnObserver {
         if file_stamps(&self.path)? != stamp {
             return Err("Notification database changed during snapshot".into());
         }
-        // The WAL index includes process-local state. SQLite rebuilds it from the copied WAL.
-        if stamp[2].is_some() {
-            fs::remove_file(snapshot.0.join(FILES[2])).map_err(|e| e.to_string())?;
-        }
-        let db = self.api.open(&snapshot.0.join(DB_NAME), 1)?;
-        let latest = db.latest()?;
-        let (cursor, rows) = collect_new(&db, self.cursor, latest)?;
-        self.cursor = cursor;
-        if latest.is_none() || cursor == latest {
-            self.stamp = Some(stamp);
-        }
-        Ok(rows)
+        self.api
+            .open(&snapshot.0.join(DB_NAME), 1)?
+            .newer(self.cursor)
     }
 }
 
-fn collect_new(
-    db: &Database<'_>,
-    cursor: Option<Cursor>,
-    latest: Option<Cursor>,
-) -> Result<(Option<Cursor>, Vec<ToastRow>), String> {
-    match (cursor, latest) {
-        (Some(cursor), Some(latest)) if cursor <= latest => {
-            let (next, rows) = db.newer(cursor)?;
-            let next = if next == cursor { latest } else { next };
-            Ok((Some(next), rows))
-        }
-        // Establish a baseline after startup or a database reset.
-        _ => Ok((latest.or(Some(Cursor(-1, -1))), Vec::new())),
-    }
+fn startup_cursor(now_ms: u64) -> Cursor {
+    const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+    let arrival = now_ms
+        .saturating_sub(30_000)
+        .saturating_mul(10_000)
+        .saturating_add(UNIX_EPOCH_FILETIME);
+    Cursor(arrival.min(i64::MAX as u64) as i64, i64::MIN, i64::MIN)
 }
 
-fn file_stamps(path: &Path) -> Result<[Option<FileStamp>; 3], String> {
-    let mut stamps = [None; 3];
-    for (index, name) in FILES.into_iter().enumerate() {
+fn file_stamps(path: &Path) -> Result<[Option<FileStamp>; 2], String> {
+    let mut stamps = [None; 2];
+    for (index, name) in FILES[..2].iter().enumerate() {
         match fs::metadata(path.join(name)) {
             Ok(meta) => {
                 stamps[index] = Some((meta.modified().map_err(|e| e.to_string())?, meta.len()))
@@ -353,7 +341,7 @@ fn decode_entities(mut text: &str, out: &mut String) {
     out.push_str(text);
 }
 
-fn toast_text(mut xml: &str) -> Option<(String, String)> {
+fn toast_text(app: &str, mut xml: &str) -> Option<(String, String)> {
     let mut pieces = Vec::new();
     let mut in_toast = false;
     let mut text: Option<String> = None;
@@ -404,9 +392,15 @@ fn toast_text(mut xml: &str) -> Option<(String, String)> {
             _ => {}
         }
     }
-    let mut parts = pieces.into_iter();
-    let title = parts.next()?;
-    Some((title, parts.collect::<Vec<_>>().join("\n")))
+    let title = pieces.first()?.clone();
+    let body = if xz_core::otp_filter::classify_source(app)
+        == xz_core::otp_filter::NoticeSource::PhoneLink
+    {
+        pieces.join("\n")
+    } else {
+        pieces[1..].join("\n")
+    };
+    Some((title, body))
 }
 
 #[cfg(test)]
@@ -421,11 +415,29 @@ mod tests {
     fn parses_toast_xml_with_attributes_entities_cdata_and_comments() {
         assert_eq!(
             toast_text(
+                "QQ",
                 r#"<?xml version="1.0" ?><toast><visual><text hint=">">&lt;QQ&gt; &#x1f600;</text><!--<text>old</text>--><text><![CDATA[use <1234>]]><br/>now &amp; today</text><text/></visual></toast>"#
             ),
             Some(("<QQ> 😀".into(), "use <1234>\nnow & today".into()))
         );
-        assert_eq!(toast_text("<tile><text>Ignore me</text></tile>"), None);
+        assert_eq!(
+            toast_text("QQ", "<tile><text>Ignore me</text></tile>"),
+            None
+        );
+        for app in [
+            "Phone Link",
+            "YourPhone",
+            "Microsoft.YourPhone_8wekyb3d8bbwe!App",
+            "PhoneExperienceHost.exe",
+        ] {
+            assert_eq!(
+                toast_text(
+                    app,
+                    "<toast><text>Bank</text><text>登录提醒</text><text>OTP: 426815</text></toast>"
+                ),
+                Some(("Bank".into(), "Bank\n登录提醒\nOTP: 426815".into()))
+            );
+        }
     }
 
     #[test]
@@ -448,25 +460,33 @@ mod tests {
         );
         execute(
             &db,
-            r#"CREATE TABLE Notification ("Order" INTEGER, Id INTEGER, HandlerId INTEGER, Payload BLOB)"#,
+            r#"CREATE TABLE Notification ("Order" INTEGER, Id INTEGER, HandlerId INTEGER, Payload BLOB, ArrivalTime INTEGER)"#,
         );
         execute(&db, "INSERT INTO NotificationHandler VALUES (4, 'QQ')");
         execute(
             &db,
-            "INSERT INTO Notification VALUES (1, 7, 4, '<toast><text>Old</text></toast>')",
+            "INSERT INTO Notification VALUES (1, 7, 4, '<toast><text>Old</text></toast>', 99)",
         );
+        execute(
+            &db,
+            "INSERT INTO NotificationHandler VALUES (5, 'Microsoft.YourPhone_8wekyb3d8bbwe!App')",
+        );
+        execute(&db, "INSERT INTO Notification VALUES (2, 8, 5, '<toast><text>Bank</text><text>登录提醒</text><text>OTP: 426815</text></toast>', 101)");
         let mut observer = WpnObserver {
             api: Sqlite::load().unwrap(),
             path: temp.0.clone(),
-            stamp: None,
-            cursor: None,
+            cursor: Cursor(100, i64::MIN, i64::MIN),
         };
-        assert!(observer.poll().unwrap().is_empty());
+        let (_, copied_rows) = observer.poll_snapshot().unwrap();
+        assert_eq!(copied_rows.len(), 1);
+        let rows = observer.poll().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].body, "Bank\n登录提醒\nOTP: 426815");
 
-        execute(&db, "INSERT INTO Notification VALUES (2, 8, 4, '<toast><text>Account</text><text>OTP: 864251</text></toast>')");
+        execute(&db, "INSERT INTO Notification VALUES (1, 8, 4, '<toast><text>Account</text><text>OTP: 864251</text></toast>', 102)");
         execute(
             &db,
-            "INSERT INTO Notification VALUES (3, 9, 4, '<tile><text>Tile</text></tile>')",
+            "INSERT INTO Notification VALUES (3, 9, 4, '<tile><text>Tile</text></tile>', 102)",
         );
         let rows = observer.poll().unwrap();
         assert_eq!(rows.len(), 1);

@@ -145,6 +145,7 @@ pub enum MarketplaceFetchState {
 pub struct PageCtx<'a> {
     pub config: &'a AppConfig,
     pub autostart: bool,
+    pub app_registered: bool,
     pub system_light: bool,
     pub wallpaper_palette: &'a WallpaperPalette,
     pub gpu_adapters: &'a [GpuAdapterInfo],
@@ -152,7 +153,11 @@ pub struct PageCtx<'a> {
     pub notes: &'a [QuickNote],
     pub memory_mb: f32,
     pub adv_material_open: bool,
+    pub adv_material_t: f32,
     pub adv_island_open: bool,
+    pub adv_island_t: f32,
+    pub inline_drawer_t: f32,
+    pub tab_enter_t: f32,
     pub plugins_subtab: usize,
     pub marketplace_query: &'a str,
     pub marketplace_state: &'a MarketplaceFetchState,
@@ -160,6 +165,8 @@ pub struct PageCtx<'a> {
     pub update_state: &'a UpdateCheckState,
     pub lan_sms_token: &'a str,
     pub lan_sms_ip: &'a str,
+    pub lan_sms_candidates: &'a [String],
+    pub tailscale_ip: Option<&'a str>,
     pub imap_has_password: bool,
     pub toggle_progress: &'a HashMap<&'static str, f32>,
     pub hovered: Option<&'a Action>,
@@ -207,8 +214,9 @@ pub fn draw_active_page(
     scroll: f32,
     hits: &mut Vec<HitBox>,
 ) -> f32 {
-    let mut y = y_start - scroll;
-    let origin = y;
+    let enter_dy = (1.0 - ctx.tab_enter_t.clamp(0.0, 1.0)) * 10.0;
+    let mut y = y_start - scroll + enter_dy;
+    let origin = y - enter_dy;
 
     if let Some((msg, ok)) = ctx.status_banner {
         let b_rect = Rect::xywh(x, y, w, 34.0);
@@ -387,8 +395,9 @@ fn draw_appearance_page(
     });
     *y += 32.0;
 
-    // 若展开高级材质微调
-    if ctx.adv_material_open {
+    // 若展开高级材质微调（弹簧平滑高度 + 裁剪展开/收起）
+    let adv_mat_t = ctx.adv_material_t.clamp(0.0, 1.0);
+    if adv_mat_t > 0.01 {
         let sliders: [(&str, String, f32, SliderId); 8] = [
             (
                 "左侧磨砂穿透度",
@@ -440,26 +449,34 @@ fn draw_appearance_page(
             ),
         ];
         let sh = 56.0;
-        let adv_card = Rect::xywh(x, *y, w, sliders.len() as f32 * sh + 52.0);
-        draw_card_frame(g, t, adv_card);
-        for (idx, (title, val, norm, sid)) in sliders.iter().enumerate() {
-            let r = Rect::xywh(x, *y + idx as f32 * sh, w, sh);
-            draw_slider_row(g, t, r, title, val, *norm, *sid, true, hits);
-        }
-        let gl_r = Rect::xywh(x, *y + sliders.len() as f32 * sh, w, 52.0);
-        draw_toggle_row(
-            g,
-            t,
-            gl_r,
-            "指针追光折射高光",
-            Some("悬停展开时随指针流动高光，待机保持 0 FPS 休眠"),
-            ctx.tog("glass_glint", p.glass_specular_glint),
-            ctx.is_hov(&Action::ToggleGlassGlint),
-            false,
-            Action::ToggleGlassGlint,
-            hits,
-        );
-        *y += adv_card.bottom - adv_card.top + 18.0;
+        let full_h = sliders.len() as f32 * sh + 52.0;
+        let anim_h = (full_h * adv_mat_t).max(1.0);
+        let clip_rect = Rect::xywh(x, *y, w, anim_h);
+        g.with_clip(clip_rect, || {
+            draw_card_frame(g, t, clip_rect);
+            let mut inner_hits = Vec::new();
+            for (idx, (title, val, norm, sid)) in sliders.iter().enumerate() {
+                let r = Rect::xywh(x, *y + idx as f32 * sh, w, sh);
+                draw_slider_row(g, t, r, title, val, *norm, *sid, true, &mut inner_hits);
+            }
+            let gl_r = Rect::xywh(x, *y + sliders.len() as f32 * sh, w, 52.0);
+            draw_toggle_row(
+                g,
+                t,
+                gl_r,
+                "指针追光折射高光",
+                Some("悬停展开时随指针流动高光，待机保持 0 FPS 休眠"),
+                ctx.tog("glass_glint", p.glass_specular_glint),
+                ctx.is_hov(&Action::ToggleGlassGlint),
+                false,
+                Action::ToggleGlassGlint,
+                &mut inner_hits,
+            );
+            if adv_mat_t > 0.7 {
+                hits.extend(inner_hits);
+            }
+        });
+        *y += anim_h + 18.0 * adv_mat_t;
     }
 
     // 3. 材质与排版（单层扁平表单分组）
@@ -878,7 +895,8 @@ fn draw_island_page(
     });
     *y += 30.0;
 
-    if ctx.adv_island_open {
+    let adv_isl_t = ctx.adv_island_t.clamp(0.0, 1.0);
+    if adv_isl_t > 0.01 {
         let sliders: [(&str, String, f32, SliderId); 10] = [
             (
                 "微刘海厚度",
@@ -942,22 +960,30 @@ fn draw_island_page(
             ),
         ];
         let sh = 56.0;
-        let card = Rect::xywh(x, *y, w, sliders.len() as f32 * sh);
-        draw_card_frame(g, t, card);
-        for (i, (title, val, norm, sid)) in sliders.iter().enumerate() {
-            draw_slider_row(
-                g,
-                t,
-                Rect::xywh(x, *y + i as f32 * sh, w, sh),
-                title,
-                val,
-                *norm,
-                *sid,
-                i + 1 < sliders.len(),
-                hits,
-            );
-        }
-        *y += card.bottom - card.top + 18.0;
+        let full_h = sliders.len() as f32 * sh;
+        let anim_h = (full_h * adv_isl_t).max(1.0);
+        let clip_rect = Rect::xywh(x, *y, w, anim_h);
+        g.with_clip(clip_rect, || {
+            draw_card_frame(g, t, clip_rect);
+            let mut inner_hits = Vec::new();
+            for (i, (title, val, norm, sid)) in sliders.iter().enumerate() {
+                draw_slider_row(
+                    g,
+                    t,
+                    Rect::xywh(x, *y + i as f32 * sh, w, sh),
+                    title,
+                    val,
+                    *norm,
+                    *sid,
+                    i + 1 < sliders.len(),
+                    &mut inner_hits,
+                );
+            }
+            if adv_isl_t > 0.7 {
+                hits.extend(inner_hits);
+            }
+        });
+        *y += anim_h + 18.0 * adv_isl_t;
     }
 
     // 3. 媒体歌词与时钟工具箱
@@ -1447,17 +1473,14 @@ fn draw_notifications_page(
         "局域网手机短信接力（iOS 快捷指令 / Android 转发）",
     );
     *y += 26.0;
+    let inline_t = ctx.inline_drawer_t.clamp(0.0, 1.0);
+    let drawer_h = INLINE_EDITOR_HEIGHT * inline_t;
     let sms_inline = n
         .lan_sms_enabled
         .then(|| ctx.inline_for(InlineEditField::LanSmsPort))
         .flatten();
     let sms_h = if n.lan_sms_enabled {
-        236.0
-            + if sms_inline.is_some() {
-                INLINE_EDITOR_HEIGHT
-            } else {
-                0.0
-            }
+        236.0 + if sms_inline.is_some() { drawer_h } else { 0.0 }
     } else {
         52.0
     };
@@ -1491,45 +1514,240 @@ fn draw_notifications_page(
             );
         }
         let rx = x + 178.0;
-        let rw = (w - 194.0).max(120.0);
+        let rw = (w - 194.0).max(160.0);
         g.text(
-            "手机微信/相机扫码打开配对页，一键测试并复制模板：",
-            Rect::xywh(rx, cur + 14.0, rw, 20.0),
+            "手机微信/相机扫码打开配对页，若收不到请先放行防火墙端口：",
+            Rect::xywh(rx, cur + 12.0, rw, 20.0),
             Font::Small,
             t.text_secondary.d2d(),
             false,
         );
         let port_act = Action::ToggleInlineEdit(InlineEditField::LanSmsPort);
-        let btns = [
-            (
-                if sms_inline.is_some() {
-                    "收起端口编辑"
-                } else {
-                    "修改端口"
-                },
-                port_act,
-            ),
-            ("轮换安全令牌", Action::RotateLanSmsToken),
-            ("发送本地测试短信", Action::SendTestLanSms),
-            ("复制 iOS 快捷指令配置", Action::CopyLanSmsTemplate("ios")),
-        ];
-        for (i, (lbl, act)) in btns.into_iter().enumerate() {
-            let br = Rect::xywh(rx, cur + 40.0 + i as f32 * 34.0, rw.min(186.0), 28.0);
-            draw_compact_button(g, t, br, lbl, i == 2, ctx.is_hov(&act), act, hits);
-        }
+        let col_gap = 8.0;
+        let col_w = ((rw - col_gap) * 0.5).clamp(112.0, 168.0);
+        let row1_y = cur + 38.0;
+        draw_compact_button(
+            g,
+            t,
+            Rect::xywh(rx, row1_y, col_w, 28.0),
+            if sms_inline.is_some() {
+                "收起端口编辑"
+            } else {
+                "修改监听端口"
+            },
+            false,
+            ctx.is_hov(&port_act),
+            port_act,
+            hits,
+        );
+        draw_compact_button(
+            g,
+            t,
+            Rect::xywh(rx + col_w + col_gap, row1_y, col_w, 28.0),
+            "轮换安全令牌",
+            false,
+            ctx.is_hov(&Action::RotateLanSmsToken),
+            Action::RotateLanSmsToken,
+            hits,
+        );
+        let row2_y = row1_y + 36.0;
+        draw_compact_button(
+            g,
+            t,
+            Rect::xywh(rx, row2_y, col_w, 28.0),
+            "发送本地测试短信",
+            true,
+            ctx.is_hov(&Action::SendTestLanSms),
+            Action::SendTestLanSms,
+            hits,
+        );
+        draw_compact_button(
+            g,
+            t,
+            Rect::xywh(rx + col_w + col_gap, row2_y, col_w, 28.0),
+            "放行防火墙端口",
+            false,
+            ctx.is_hov(&Action::AllowLanSmsFirewall),
+            Action::AllowLanSmsFirewall,
+            hits,
+        );
+        let row3_y = row2_y + 36.0;
+        let full_btn_w = (col_w * 2.0 + col_gap).min(rw);
+        draw_compact_button(
+            g,
+            t,
+            Rect::xywh(rx, row3_y, full_btn_w, 28.0),
+            "复制 iOS 快捷指令 / Android 转发配置",
+            false,
+            ctx.is_hov(&Action::CopyLanSmsTemplate("ios")),
+            Action::CopyLanSmsTemplate("ios"),
+            hits,
+        );
+        let ip_hint = if let Some(ts) = ctx.tailscale_ip {
+            format!(
+                "物理局域网：{}:{} · Tailscale：{}:{}",
+                ctx.lan_sms_ip, n.lan_sms_port, ts, n.lan_sms_port
+            )
+        } else if ctx.lan_sms_candidates.len() > 1 {
+            format!(
+                "检测到多个局域网地址：{}",
+                ctx.lan_sms_candidates.join(" · ")
+            )
+        } else {
+            format!(
+                "当前首选物理局域网地址：{}:{}",
+                ctx.lan_sms_ip, n.lan_sms_port
+            )
+        };
+        g.text(
+            &ip_hint,
+            Rect::xywh(rx, row3_y + 34.0, rw, 18.0),
+            Font::Small,
+            t.text_muted.d2d(),
+            false,
+        );
         if let Some(ed) = sms_inline {
-            draw_inline_editor_drawer(
-                g,
-                t,
-                Rect::xywh(x, cur + 184.0, w, INLINE_EDITOR_HEIGHT),
-                ed,
-                ctx.hovered,
-                false,
-                hits,
-            );
+            if drawer_h > 1.0 {
+                let d_rect = Rect::xywh(x, cur + 184.0, w, drawer_h);
+                g.with_clip(d_rect, || {
+                    let mut inner_hits = Vec::new();
+                    draw_inline_editor_drawer(
+                        g,
+                        t,
+                        Rect::xywh(x, cur + 184.0, w, INLINE_EDITOR_HEIGHT),
+                        ed,
+                        ctx.hovered,
+                        false,
+                        &mut inner_hits,
+                    );
+                    if inline_t > 0.7 {
+                        hits.extend(inner_hits);
+                    }
+                });
+            }
         }
     }
     *y += sms_h + 18.0;
+
+    // 防代理阻断三通道接力（UDP 自动发现 / 蓝牙 RFCOMM / 可选 HTTPS 中继）
+    draw_section_label(g, t, x, *y, w, "防代理阻断多通道接力（无需关闭手机代理）");
+    *y += 26.0;
+    let relay_inline = n
+        .relay_sms_enabled
+        .then(|| ctx.inline_for(InlineEditField::RelaySmsUrl))
+        .flatten();
+    let multi_rows = if n.relay_sms_enabled { 5 } else { 3 };
+    let multi_h = 52.0 * multi_rows as f32
+        + if relay_inline.is_some() {
+            drawer_h
+        } else {
+            0.0
+        };
+    draw_card_frame(g, t, Rect::xywh(x, *y, w, multi_h));
+    let mut cur = *y;
+    draw_toggle_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, 52.0),
+        "局域网 UDP 自动发现最新 IP",
+        Some("路由器 DHCP 换 IP 后安卓伴侣自动重寻电脑地址（绝不广播安全令牌）"),
+        ctx.tog("notify_lan_udp", n.lan_sms_udp_discovery),
+        ctx.is_hov(&Action::ToggleLanSmsUdpDiscovery),
+        true,
+        Action::ToggleLanSmsUdpDiscovery,
+        hits,
+    );
+    cur += 52.0;
+    draw_toggle_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, 52.0),
+        "蓝牙 RFCOMM 免代理直连服务",
+        Some("彻底免疫全局 TUN 代理 · UUID: 8A4F7C10-5B3E-4E2A-9D61-787A69736C61"),
+        ctx.tog("notify_bt_sms", n.bt_sms_enabled),
+        ctx.is_hov(&Action::ToggleBtSms),
+        true,
+        Action::ToggleBtSms,
+        hits,
+    );
+    cur += 52.0;
+    draw_toggle_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, 52.0),
+        "可选自定义 HTTPS 中继轮询（5G / 强代理兜底）",
+        Some("支持自建 Cloudflare Worker（见 docs/cloudflare-worker-relay.js）"),
+        ctx.tog("notify_relay_sms", n.relay_sms_enabled),
+        ctx.is_hov(&Action::ToggleRelaySms),
+        n.relay_sms_enabled,
+        Action::ToggleRelaySms,
+        hits,
+    );
+    if n.relay_sms_enabled {
+        cur += 52.0;
+        let url_act = Action::ToggleInlineEdit(InlineEditField::RelaySmsUrl);
+        let url_open = relay_inline;
+        draw_action_row(
+            g,
+            t,
+            Rect::xywh(x, cur, w, 52.0),
+            "HTTPS 中继地址",
+            Some(if n.relay_sms_url.trim().is_empty() {
+                "未填写（例如 https://xz-relay.yourname.workers.dev）"
+            } else {
+                &n.relay_sms_url
+            }),
+            if url_open.is_some() {
+                "收起"
+            } else {
+                "编辑网址"
+            },
+            url_open.is_some(),
+            ctx.is_hov(&url_act),
+            url_open.is_none(),
+            url_act,
+            hits,
+        );
+        cur += 52.0;
+        if let Some(ed) = url_open {
+            if drawer_h > 1.0 {
+                let d_rect = Rect::xywh(x, cur, w, drawer_h);
+                g.with_clip(d_rect, || {
+                    let mut inner_hits = Vec::new();
+                    draw_inline_editor_drawer(
+                        g,
+                        t,
+                        Rect::xywh(x, cur, w, INLINE_EDITOR_HEIGHT),
+                        ed,
+                        ctx.hovered,
+                        true,
+                        &mut inner_hits,
+                    );
+                    if inline_t > 0.7 {
+                        hits.extend(inner_hits);
+                    }
+                });
+            }
+            cur += drawer_h;
+        }
+        draw_action_row(
+            g,
+            t,
+            Rect::xywh(x, cur, w, 52.0),
+            "中继连通性校验",
+            Some(&format!(
+                "每 {} 秒轮询一次 /v1/pull，使用同一安全令牌鉴权",
+                n.relay_sms_poll_secs
+            )),
+            "测试中继",
+            true,
+            ctx.is_hov(&Action::TestRelaySms),
+            false,
+            Action::TestRelaySms,
+            hits,
+        );
+    }
+    *y += multi_h + 18.0;
 
     // 本地 IMAP 邮箱监听（内置主流邮箱一键预设 + 原地手风琴展开填写）
     draw_section_label(g, t, x, *y, w, "本地直连 IMAP 邮箱验证码监听");
@@ -1546,7 +1764,7 @@ fn draw_notifications_page(
     let imap_h = if n.imap_enabled {
         52.0 * 7.0
             + if imap_open_field.is_some() {
-                INLINE_EDITOR_HEIGHT
+                drawer_h
             } else {
                 0.0
             }
@@ -1611,16 +1829,25 @@ fn draw_notifications_page(
         );
         cur += 52.0;
         if let Some(ed) = host_open {
-            draw_inline_editor_drawer(
-                g,
-                t,
-                Rect::xywh(x, cur, w, INLINE_EDITOR_HEIGHT),
-                ed,
-                ctx.hovered,
-                true,
-                hits,
-            );
-            cur += INLINE_EDITOR_HEIGHT;
+            if drawer_h > 1.0 {
+                let d_rect = Rect::xywh(x, cur, w, drawer_h);
+                g.with_clip(d_rect, || {
+                    let mut inner_hits = Vec::new();
+                    draw_inline_editor_drawer(
+                        g,
+                        t,
+                        Rect::xywh(x, cur, w, INLINE_EDITOR_HEIGHT),
+                        ed,
+                        ctx.hovered,
+                        true,
+                        &mut inner_hits,
+                    );
+                    if inline_t > 0.7 {
+                        hits.extend(inner_hits);
+                    }
+                });
+            }
+            cur += drawer_h;
         }
 
         let port_act = Action::ToggleInlineEdit(InlineEditField::ImapPort);
@@ -1644,16 +1871,25 @@ fn draw_notifications_page(
         );
         cur += 52.0;
         if let Some(ed) = port_open {
-            draw_inline_editor_drawer(
-                g,
-                t,
-                Rect::xywh(x, cur, w, INLINE_EDITOR_HEIGHT),
-                ed,
-                ctx.hovered,
-                true,
-                hits,
-            );
-            cur += INLINE_EDITOR_HEIGHT;
+            if drawer_h > 1.0 {
+                let d_rect = Rect::xywh(x, cur, w, drawer_h);
+                g.with_clip(d_rect, || {
+                    let mut inner_hits = Vec::new();
+                    draw_inline_editor_drawer(
+                        g,
+                        t,
+                        Rect::xywh(x, cur, w, INLINE_EDITOR_HEIGHT),
+                        ed,
+                        ctx.hovered,
+                        true,
+                        &mut inner_hits,
+                    );
+                    if inline_t > 0.7 {
+                        hits.extend(inner_hits);
+                    }
+                });
+            }
+            cur += drawer_h;
         }
 
         let user_act = Action::ToggleInlineEdit(InlineEditField::ImapUser);
@@ -1681,16 +1917,25 @@ fn draw_notifications_page(
         );
         cur += 52.0;
         if let Some(ed) = user_open {
-            draw_inline_editor_drawer(
-                g,
-                t,
-                Rect::xywh(x, cur, w, INLINE_EDITOR_HEIGHT),
-                ed,
-                ctx.hovered,
-                true,
-                hits,
-            );
-            cur += INLINE_EDITOR_HEIGHT;
+            if drawer_h > 1.0 {
+                let d_rect = Rect::xywh(x, cur, w, drawer_h);
+                g.with_clip(d_rect, || {
+                    let mut inner_hits = Vec::new();
+                    draw_inline_editor_drawer(
+                        g,
+                        t,
+                        Rect::xywh(x, cur, w, INLINE_EDITOR_HEIGHT),
+                        ed,
+                        ctx.hovered,
+                        true,
+                        &mut inner_hits,
+                    );
+                    if inline_t > 0.7 {
+                        hits.extend(inner_hits);
+                    }
+                });
+            }
+            cur += drawer_h;
         }
 
         let pass_act = Action::ToggleInlineEdit(InlineEditField::ImapPass);
@@ -1718,16 +1963,25 @@ fn draw_notifications_page(
         );
         cur += 52.0;
         if let Some(ed) = pass_open {
-            draw_inline_editor_drawer(
-                g,
-                t,
-                Rect::xywh(x, cur, w, INLINE_EDITOR_HEIGHT),
-                ed,
-                ctx.hovered,
-                true,
-                hits,
-            );
-            cur += INLINE_EDITOR_HEIGHT;
+            if drawer_h > 1.0 {
+                let d_rect = Rect::xywh(x, cur, w, drawer_h);
+                g.with_clip(d_rect, || {
+                    let mut inner_hits = Vec::new();
+                    draw_inline_editor_drawer(
+                        g,
+                        t,
+                        Rect::xywh(x, cur, w, INLINE_EDITOR_HEIGHT),
+                        ed,
+                        ctx.hovered,
+                        true,
+                        &mut inner_hits,
+                    );
+                    if inline_t > 0.7 {
+                        hits.extend(inner_hits);
+                    }
+                });
+            }
+            cur += drawer_h;
         }
 
         draw_action_row(
@@ -1976,7 +2230,7 @@ fn draw_system_page(
     // 1. 启动与显示
     draw_section_label(g, t, x, *y, w, "启动与显示");
     *y += 26.0;
-    draw_card_frame(g, t, Rect::xywh(x, *y, w, row_h * 3.0));
+    draw_card_frame(g, t, Rect::xywh(x, *y, w, row_h * 4.0));
     let mut cur = *y;
     draw_toggle_row(
         g,
@@ -1988,6 +2242,28 @@ fn draw_system_page(
         ctx.is_hov(&Action::ToggleAutostart),
         true,
         Action::ToggleAutostart,
+        hits,
+    );
+    cur += row_h;
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, row_h),
+        "Windows 正式软件注册表登记",
+        Some(if ctx.app_registered {
+            "已登记到「已安装的应用」、App Paths 与开始菜单快捷方式（免 UAC）"
+        } else {
+            "尚未登记到当前用户 HKCU 注册表（点击立即登记）"
+        }),
+        if ctx.app_registered {
+            "取消登记"
+        } else {
+            "立即登记"
+        },
+        !ctx.app_registered,
+        ctx.is_hov(&Action::ToggleAppRegistration),
+        true,
+        Action::ToggleAppRegistration,
         hits,
     );
     cur += row_h;
@@ -2133,10 +2409,59 @@ fn draw_system_page(
     }
     *y = cur + 18.0;
 
-    // 3. 关于与版本更新
+    // 3. 跨版本独立配置与备份
+    draw_section_label(g, t, x, *y, w, "跨版本独立配置与备份");
+    *y += 26.0;
+    draw_card_frame(g, t, Rect::xywh(x, *y, w, row_h * 3.0));
+    let mut cur = *y;
+    let data_dir_str = app_data_dir().to_string_lossy().to_string();
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, row_h),
+        "独立用户配置目录（跨版本共享，升级不丢失）",
+        Some(&data_dir_str),
+        "打开目录",
+        false,
+        ctx.is_hov(&Action::OpenDataFolder),
+        true,
+        Action::OpenDataFolder,
+        hits,
+    );
+    cur += row_h;
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, row_h),
+        "导出整包配置备份 (TOML)",
+        Some("打包主配置、IMAP 设置、悬浮窗布局与插件自定义参数（不含明文密码）"),
+        "导出配置",
+        false,
+        ctx.is_hov(&Action::ExportProfileBundle),
+        true,
+        Action::ExportProfileBundle,
+        hits,
+    );
+    cur += row_h;
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, row_h),
+        "导入配置备份",
+        Some("从备份文件恢复全部设置并自动热重载"),
+        "导入配置",
+        false,
+        ctx.is_hov(&Action::ImportProfileBundle),
+        false,
+        Action::ImportProfileBundle,
+        hits,
+    );
+    *y = cur + row_h + 18.0;
+
+    // 4. 关于与版本更新
     draw_section_label(g, t, x, *y, w, "关于 XzIsland Native");
     *y += 26.0;
-    draw_card_frame(g, t, Rect::xywh(x, *y, w, row_h * 4.0));
+    draw_card_frame(g, t, Rect::xywh(x, *y, w, row_h * 3.0));
     let mut cur = *y;
     let ver_sub = format!(
         "v{} · 当前设置进程 {:.1} MB · MIT 开源",
@@ -2170,22 +2495,6 @@ fn draw_system_page(
         ctx.is_hov(&upd_act),
         true,
         upd_act,
-        hits,
-    );
-    cur += row_h;
-
-    let data_dir_str = app_data_dir().to_string_lossy().to_string();
-    draw_action_row(
-        g,
-        t,
-        Rect::xywh(x, cur, w, row_h),
-        "自包含配置与数据目录",
-        Some(&data_dir_str),
-        "打开目录",
-        false,
-        ctx.is_hov(&Action::OpenDataFolder),
-        true,
-        Action::OpenDataFolder,
         hits,
     );
     cur += row_h;

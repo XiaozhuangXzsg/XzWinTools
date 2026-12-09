@@ -124,6 +124,8 @@ mod native {
                                         label: "验证码".into(),
                                         detail: code,
                                         expires_at_ms: now + 5000,
+                                        total_duration_ms: 5000,
+                                        verify_url: None,
                                     });
                                 }
                             }

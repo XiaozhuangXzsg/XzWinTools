@@ -433,26 +433,96 @@ impl NativeTheme {
         }
     }
 
-    /// 根据左栏背后实时采样桌面亮度 `luma`（0.0..=1.0）温和补偿液态玻璃护眼底膜，
-    /// 确保透出极亮或极暗窗口时左栏文字仍保持高可读性，同时守住清澈通透上限。
-    pub fn apply_adaptive_sidebar_legibility(&mut self, luma: f32) {
-        if !self.is_liquid {
+    /// 带滞回防闪烁的左栏文字极性判定：`luma > 0.56` 切深墨字，`luma < 0.44` 切冰白字。
+    pub fn resolve_sidebar_dark_ink(luma: f32, prev_dark_ink: bool) -> bool {
+        let luma = luma.clamp(0.0, 1.0);
+        if prev_dark_ink {
+            luma >= 0.44
+        } else {
+            luma > 0.56
+        }
+    }
+
+    /// 根据左栏背后实时采样桌面亮度 `luma`（0.0..=1.0）与滞回极性 `dark_ink`，
+    /// 对「液态玻璃」与「琉璃磨砂」左栏统一执行智能反色自适应（通透优先）：
+    /// - 亮色/纯白背景：自动转为深岩墨文字、清澈柔白薄雾底膜与柔和深色胶囊；
+    /// - 暗色背景：自动转为冰白文字、清澈暗雾底膜与柔和亮白胶囊。
+    pub fn apply_adaptive_sidebar_legibility(&mut self, luma: f32, dark_ink: bool) {
+        if self.family == CoreThemeFamily::PureBlack {
             return;
         }
         let luma = luma.clamp(0.0, 1.0);
-        if !self.is_light && luma > 0.48 {
-            let t = ((luma - 0.48) / 0.45).clamp(0.0, 1.0);
-            let shield = Rgba::hex(0x0F141F, 1.0);
-            self.sidebar_tint = self.sidebar_tint.lerp(shield, t * 0.42);
-            self.sidebar_tint.a = (self.sidebar_tint.a + t * 0.14).clamp(0.08, 0.34);
-            self.nav_text_shadow.a = (self.nav_text_shadow.a + t * 0.14).clamp(0.28, 0.50);
-            self.nav_active_fill.a = (self.nav_active_fill.a + t * 0.04).clamp(0.12, 0.20);
-        } else if self.is_light && luma < 0.48 {
-            let t = ((0.48 - luma) / 0.48).clamp(0.0, 1.0);
-            let shield = Rgba::hex(0xF2F6FC, 1.0);
-            self.sidebar_tint = self.sidebar_tint.lerp(shield, t * 0.45);
-            self.sidebar_tint.a = (self.sidebar_tint.a + t * 0.16).clamp(0.10, 0.38);
-            self.nav_text_shadow.a = (self.nav_text_shadow.a + t * 0.14).clamp(0.36, 0.58);
+        if dark_ink {
+            // 纯白或高亮度背景：文字与图标切换为高对比深岩墨色，底膜保持清澈浅雾不发脏
+            let mid_boost = ((0.68 - luma) / 0.24).clamp(0.0, 1.0);
+            self.nav_text_active = Rgba::hex(0x0F172A, 0.96);
+            self.nav_text_inactive = Rgba::hex(0x1E293B, 0.84);
+            self.nav_text_shadow = Rgba::hex(0xFFFFFF, 0.30 + mid_boost * 0.14);
+            self.nav_active_fill = Rgba::hex(0x0F172A, 0.10 + mid_boost * 0.03);
+            self.nav_active_border = if self.is_liquid {
+                Rgba::hex(0x0F172A, 0.10)
+            } else {
+                Rgba::hex(0x0F172A, 0.0)
+            };
+            self.nav_hover_fill = Rgba::hex(0x0F172A, 0.055);
+            let light_mist = Rgba::hex(0xF5F8FC, 1.0);
+            if self.is_liquid {
+                let target_a = if self.is_light {
+                    (self.sidebar_tint.a + mid_boost * 0.10).clamp(0.10, 0.28)
+                } else {
+                    (0.12 + mid_boost * 0.14).clamp(0.10, 0.26)
+                };
+                self.sidebar_tint = self.sidebar_tint.lerp(light_mist, 0.78);
+                self.sidebar_tint.a = target_a;
+            } else {
+                // 琉璃磨砂在纯白背景上转译为清透冰雾，绝不蒙出浑浊脏灰
+                let target_a = (0.30 + mid_boost * 0.16).clamp(0.28, 0.48);
+                self.sidebar_tint = self.sidebar_tint.lerp(light_mist, 0.76);
+                self.sidebar_tint.a = target_a;
+            }
+        } else {
+            // 暗色背景：文字与图标切换为清晰冰白/柔银，浅色主题移到暗壁纸上时自动护眼补偿
+            let mid_boost = ((luma - 0.30) / 0.26).clamp(0.0, 1.0);
+            self.nav_text_active = Rgba::hex(0xF4F7FC, 0.96);
+            self.nav_text_inactive = Rgba::hex(0xCBD5E1, 0.88);
+            self.nav_text_shadow = Rgba::hex(0x000000, 0.26 + mid_boost * 0.14);
+            self.nav_active_fill = Rgba::hex(0xFFFFFF, 0.14 + mid_boost * 0.03);
+            self.nav_active_border = if self.is_liquid {
+                Rgba::hex(0xFFFFFF, 0.12)
+            } else {
+                Rgba::hex(0xFFFFFF, 0.0)
+            };
+            self.nav_hover_fill = Rgba::hex(0xFFFFFF, 0.07);
+            if self.is_light || mid_boost > 0.05 {
+                let dark_mist = Rgba::hex(0x111622, 1.0);
+                if self.is_liquid {
+                    let mix = if self.is_light {
+                        0.80
+                    } else {
+                        mid_boost * 0.45
+                    };
+                    let target_a = if self.is_light {
+                        (0.16 + mid_boost * 0.14).clamp(0.14, 0.30)
+                    } else {
+                        (self.sidebar_tint.a + mid_boost * 0.10).clamp(0.08, 0.28)
+                    };
+                    self.sidebar_tint = self.sidebar_tint.lerp(dark_mist, mix);
+                    self.sidebar_tint.a = target_a;
+                } else {
+                    let mix = if self.is_light {
+                        0.78
+                    } else {
+                        mid_boost * 0.35
+                    };
+                    let target_a = if self.is_light {
+                        (0.36 + mid_boost * 0.14).clamp(0.32, 0.52)
+                    } else {
+                        (self.sidebar_tint.a + mid_boost * 0.08).clamp(0.26, 0.56)
+                    };
+                    self.sidebar_tint = self.sidebar_tint.lerp(dark_mist, mix);
+                    self.sidebar_tint.a = target_a;
+                }
+            }
         }
     }
 }
@@ -531,13 +601,39 @@ mod tests {
                     "liquid glass sidebar text should carry a subtle legibility shadow"
                 );
                 let mut adapted = t;
-                adapted.apply_adaptive_sidebar_legibility(if expect_light { 0.08 } else { 0.92 });
-                assert!(adapted.sidebar_tint.a > t.sidebar_tint.a);
-                assert!(adapted.sidebar_tint.a <= 0.38);
+                let dark_ink = NativeTheme::resolve_sidebar_dark_ink(
+                    if expect_light { 0.08 } else { 0.94 },
+                    expect_light,
+                );
+                adapted.apply_adaptive_sidebar_legibility(
+                    if expect_light { 0.08 } else { 0.94 },
+                    dark_ink,
+                );
+                assert_eq!(dark_ink, !expect_light);
+                assert!(adapted.sidebar_tint.a <= 0.34);
+                if dark_ink {
+                    assert!(adapted.nav_text_active.r < 0.2 && adapted.nav_text_inactive.r < 0.25);
+                } else {
+                    assert!(adapted.nav_text_active.r > 0.85 && adapted.nav_text_inactive.r > 0.70);
+                }
+            }
+            if ui_theme == SettingsUiTheme::FrostedSplit {
+                let mut white_bg = t;
+                let dark_ink = NativeTheme::resolve_sidebar_dark_ink(0.95, false);
+                assert!(dark_ink);
+                white_bg.apply_adaptive_sidebar_legibility(0.95, dark_ink);
+                assert!(
+                    white_bg.nav_text_active.r < 0.2 && white_bg.nav_text_inactive.r < 0.25,
+                    "frosted sidebar over pure white must switch to crisp dark ink"
+                );
+                assert!(white_bg.sidebar_tint.a <= 0.48);
             }
             if ui_theme == SettingsUiTheme::PureBlack {
                 assert_eq!(t.canvas_bg, Rgba::rgb(0x000000));
             }
         }
+        // Hysteresis prevents flicker around neutral gray (0.50)
+        assert!(!NativeTheme::resolve_sidebar_dark_ink(0.50, false));
+        assert!(NativeTheme::resolve_sidebar_dark_ink(0.50, true));
     }
 }

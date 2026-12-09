@@ -287,13 +287,13 @@ impl Palette {
         let a = opacity.clamp(0.50, 0.98);
         match theme {
             WidgetTheme::LiquidGlassLight => Self {
-                top: color(0xF3F6FA, (a * 0.92).min(0.98)),
-                bottom: color(0xE1E8F0, a),
-                header: color(0xFFFFFF, 0.42),
-                well: color(0x0F172A, 0.07),
+                top: color(0xF4F7FC, (a * 0.94).min(0.98)),
+                bottom: color(0xE2E9F2, a),
+                header: color(0xFFFFFF, 0.50),
+                well: color(0x0F172A, 0.08),
                 rim: color(0x0F172A, 0.16),
-                ink: color(0x0F172A, 1.0),
-                muted: color(0x334155, 0.92),
+                ink: color(0x101622, 1.0),
+                muted: color(0x334155, 0.96),
                 accent: color(0x2563EB, 1.0),
                 light: true,
             },
@@ -331,13 +331,13 @@ impl Palette {
                 light: false,
             },
             WidgetTheme::LiquidGlassDark => Self {
-                top: color(0x161B26, (a * 0.92).min(0.98)),
-                bottom: color(0x0E121B, a),
-                header: color(0xFFFFFF, 0.05),
-                well: color(0xFFFFFF, 0.075),
+                top: color(0x141A26, (a * 0.94).min(0.98)),
+                bottom: color(0x0C111A, a),
+                header: color(0xFFFFFF, 0.07),
+                well: color(0xFFFFFF, 0.095),
                 rim: color(0xDCE8FA, 0.22),
-                ink: color(0xF6F8FC, 1.0),
-                muted: color(0xBAC4D6, 0.92),
+                ink: color(0xF7F9FD, 1.0),
+                muted: color(0xCFD8E6, 0.96),
                 accent: color(0x60A5FA, 1.0),
                 light: false,
             },
@@ -383,8 +383,9 @@ struct DesktopWidgetState {
     icon_res_rx: Option<mpsc::Receiver<(String, IconPixels)>>,
     icon_inflight: HashSet<String>,
     todos: Vec<TodoItem>,
-    down_history: VecDeque<f32>,
-    up_history: VecDeque<f32>,
+    cpu_history: VecDeque<f32>,
+    gpu_history: VecDeque<f32>,
+    sys_seeded: bool,
     last_refresh: Instant,
     click_through: bool,
     fold_spring: SpringChannel,
@@ -400,6 +401,9 @@ struct DesktopWidgetState {
     last_live_poll: Instant,
     active_backdrop_until: Option<Instant>,
     scroll_spring: SpringChannel,
+    lifecycle_spring: SpringChannel,
+    closing: bool,
+    smoothed_luma: f32,
     gpu_crossfading: bool,
     adaptive_luma_light: bool,
 }
@@ -746,8 +750,9 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         icon_res_rx,
         icon_inflight: HashSet::new(),
         todos,
-        down_history: VecDeque::from(vec![0.0; 44]),
-        up_history: VecDeque::from(vec![0.0; 44]),
+        cpu_history: VecDeque::from(vec![0.0; 36]),
+        gpu_history: VecDeque::from(vec![0.0; 36]),
+        sys_seeded: false,
         last_refresh: Instant::now(),
         click_through,
         fold_spring: SpringChannel::new(initial_fold),
@@ -763,6 +768,13 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
         last_live_poll: Instant::now(),
         active_backdrop_until: None,
         scroll_spring: SpringChannel::new(0.0),
+        lifecycle_spring: {
+            let mut s = SpringChannel::new(0.0);
+            s.target = 1.0;
+            s
+        },
+        closing: false,
+        smoothed_luma: if initial_light { 0.72 } else { 0.28 },
         gpu_crossfading: false,
         adaptive_luma_light: initial_light,
     };
@@ -903,6 +915,11 @@ fn run_native(id: &str, kind: BuiltinWidgetKind) -> Result<()> {
             } else if was_active {
                 last_frame = now;
             }
+            if state.closing && state.lifecycle_spring.value <= 0.04 {
+                state.persist();
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return Ok(());
+            }
         }
         let high_rate = state.animated()
             || state.drag.is_some()
@@ -939,7 +956,9 @@ impl DesktopWidgetState {
     }
 
     fn animated(&self) -> bool {
-        self.fold_spring.is_moving()
+        self.closing
+            || self.lifecycle_spring.is_moving()
+            || self.fold_spring.is_moving()
             || self.press_spring.is_moving()
             || self.hover_spring.is_moving()
             || self.pos_spring_x.is_moving()
@@ -959,6 +978,12 @@ impl DesktopWidgetState {
             || self.pos_spring_y.is_moving()
             || self.dock_spring.is_moving();
         if self.app_cfg.personalization.enable_liquid_motion {
+            let (l_stiff, l_damp) = if self.closing {
+                (520.0, 0.92)
+            } else {
+                (420.0, 0.74)
+            };
+            self.lifecycle_spring.step_tuned(dt, l_stiff, l_damp);
             self.fold_spring.step_tuned(dt, 400.0, 0.72);
             self.press_spring.step_tuned(dt, 480.0, 0.72);
             self.hover_spring.step_tuned(dt, 340.0, 0.82);
@@ -967,6 +992,7 @@ impl DesktopWidgetState {
             self.dock_spring.step_tuned(dt, 380.0, 0.76);
             self.scroll_spring.step_tuned(dt, 280.0, 0.84);
         } else {
+            self.lifecycle_spring = SpringChannel::new(self.lifecycle_spring.target);
             self.fold_spring = SpringChannel::new(self.fold_spring.target);
             self.press_spring = SpringChannel::new(100.0);
             self.hover_spring = SpringChannel::new(self.hover_spring.target);
@@ -1199,12 +1225,18 @@ impl DesktopWidgetState {
             BuiltinWidgetKind::SysMonitor => {
                 if let Some(rt) = &self.runtime {
                     if let Ok(s) = rt.lock() {
-                        let down = (s.system.download_bps / 1_048_576.0).min(100.0);
-                        let up = (s.system.upload_bps / 1_048_576.0).min(100.0);
-                        self.down_history.pop_front();
-                        self.down_history.push_back(down);
-                        self.up_history.pop_front();
-                        self.up_history.push_back(up);
+                        let cpu = s.system.cpu_percent.clamp(0.0, 100.0);
+                        let gpu = s.system.gpu_percent.unwrap_or(0.0).clamp(0.0, 100.0);
+                        if !self.sys_seeded {
+                            self.cpu_history = VecDeque::from(vec![cpu; 36]);
+                            self.gpu_history = VecDeque::from(vec![gpu; 36]);
+                            self.sys_seeded = true;
+                        } else {
+                            self.cpu_history.pop_front();
+                            self.cpu_history.push_back(cpu);
+                            self.gpu_history.pop_front();
+                            self.gpu_history.push_back(gpu);
+                        }
                         changed = true;
                     }
                 }
@@ -1238,7 +1270,16 @@ impl DesktopWidgetState {
 
     fn handle_event(&mut self, event: Event) -> Result<bool> {
         match event {
-            Event::Close => return Ok(false),
+            Event::Close => {
+                if !self.app_cfg.personalization.enable_liquid_motion || self.closing {
+                    return Ok(false);
+                }
+                self.closing = true;
+                self.lifecycle_spring.target = 0.0;
+                self.last_step = Instant::now();
+                self.graphics.release_gpu_backdrop();
+                return Ok(true);
+            }
             Event::Paint => {}
             Event::Move(pt) => {
                 let sc = self.scale();
@@ -1947,7 +1988,38 @@ impl DesktopWidgetState {
         }
         let gpu_drawn = if !is_pure_black {
             let blur_sigma = ((gp.liuli_blur_strength - 4.0) / 32.0 * 4.8 + 1.8).clamp(1.6, 7.2);
-            let tint_a = (liuli.acrylic_tint.a * 0.36).clamp(0.05, 0.18);
+            let is_liquid_theme = matches!(
+                self.config.theme,
+                WidgetTheme::LiquidGlassDark | WidgetTheme::LiquidGlassLight
+            );
+            // 依据实时桌面亮度自适应补足 Obsidian Glass / Frost Mist 护眼底膜，彻底改善液态玻璃文字可读性
+            let (mut tint_r, mut tint_g, mut tint_b) = (
+                liuli.acrylic_tint.r,
+                liuli.acrylic_tint.g,
+                liuli.acrylic_tint.b,
+            );
+            let mut tint_a = if is_liquid_theme {
+                (liuli.acrylic_tint.a * 0.44).clamp(0.14, 0.28)
+            } else {
+                (liuli.acrylic_tint.a * 0.36).clamp(0.05, 0.18)
+            };
+            if is_liquid_theme {
+                if !p.light && self.smoothed_luma > 0.44 {
+                    let boost = ((self.smoothed_luma - 0.44) / 0.48).clamp(0.0, 1.0);
+                    let mix = boost * 0.55;
+                    tint_r = tint_r * (1.0 - mix) + 0.055 * mix;
+                    tint_g = tint_g * (1.0 - mix) + 0.075 * mix;
+                    tint_b = tint_b * (1.0 - mix) + 0.118 * mix;
+                    tint_a = (tint_a + boost * 0.22).clamp(0.14, 0.46);
+                } else if p.light && self.smoothed_luma < 0.54 {
+                    let boost = ((0.54 - self.smoothed_luma) / 0.54).clamp(0.0, 1.0);
+                    let mix = boost * 0.55;
+                    tint_r = tint_r * (1.0 - mix) + 0.955 * mix;
+                    tint_g = tint_g * (1.0 - mix) + 0.969 * mix;
+                    tint_b = tint_b * (1.0 - mix) + 0.988 * mix;
+                    tint_a = (tint_a + boost * 0.24).clamp(0.18, 0.54);
+                }
+            }
             let ptr_px = self
                 .pointer
                 .map(|(px, py)| [px * sc, py * sc])
@@ -1965,12 +2037,7 @@ impl DesktopWidgetState {
                 ior: 1.48,
                 dispersion: 0.15,
                 bezel_width_dp: 9.5,
-                tint_rgba: [
-                    liuli.acrylic_tint.r,
-                    liuli.acrylic_tint.g,
-                    liuli.acrylic_tint.b,
-                    tint_a,
-                ],
+                tint_rgba: [tint_r, tint_g, tint_b, tint_a],
                 rim_top_rgba: [
                     rim_top.r,
                     rim_top.g,
@@ -1999,6 +2066,7 @@ impl DesktopWidgetState {
             {
                 self.last_live_poll = now_draw;
                 self.gpu_crossfading = fb.live_blend > 0.01 && fb.live_blend < 0.99;
+                self.smoothed_luma += (fb.luminance - self.smoothed_luma) * 0.28;
                 // Hysteresis over smoothed GPU luminance prevents text flicker across edges.
                 if fb.luminance > 0.58 {
                     self.adaptive_luma_light = true;
@@ -2161,6 +2229,15 @@ impl DesktopWidgetState {
             self.graphics
                 .composite_content_layer(None, (w * 0.5, h * 0.5), press_scale, 1.0)?;
         }
+
+        let life = self.lifecycle_spring.value.clamp(0.0, 1.04);
+        let vis_alpha = life.clamp(0.0, 1.0);
+        let vis_scale = 0.90 + 0.10 * life;
+        self.graphics.set_visual_presence(
+            vis_alpha,
+            vis_scale,
+            (phys.0 as f32 * 0.5, phys.1 as f32 * 0.5),
+        );
 
         self.graphics.present()
     }
@@ -2663,219 +2740,395 @@ impl DesktopWidgetState {
             });
     }
 
-    /// Stitch-redesigned standalone Desktop SysMonitor surface:
-    /// Hero CPU/GPU/RAM precision arc pods + smooth dual-line area sparkline +
-    /// unified 2.4G / Bluetooth wireless peripheral battery ticker.
+    /// Option B (Minimal Telemetry Waveform) — Synchronized desktop SysMonitor widget:
+    /// Zero nested boxes, monochrome-restrained inline CPU/GPU header, smooth Catmull-Rom
+    /// dual-line waveform, integrated RAM bar, 1px hairline divider, I/O throughput, and
+    /// borderless 2.4G/BT wireless peripheral battery list.
     fn draw_sys_monitor(&mut self, body: Rect, p: Palette) {
-        let (cpu, cpu_ghz, gpu, gpu_vram, ram, ram_used, down, up, peripherals) = self
+        let (
+            cpu,
+            cpu_ghz,
+            gpu_opt,
+            gpu_vram,
+            ram,
+            ram_used,
+            ram_total,
+            down,
+            up,
+            disk_r,
+            disk_w,
+            peripherals,
+        ) = self
             .runtime
             .as_ref()
             .and_then(|rt| rt.lock().ok())
             .map(|s| {
                 (
-                    s.system.cpu_percent,
+                    s.system.cpu_percent.clamp(0.0, 100.0),
                     s.system.cpu_freq_ghz,
-                    s.system.gpu_percent.unwrap_or(0.0),
+                    s.system.gpu_percent.map(|g| g.clamp(0.0, 100.0)),
                     s.system.gpu_vram_used_gb,
-                    s.system.memory_percent,
+                    s.system.memory_percent.clamp(0.0, 100.0),
                     s.system.memory_used_gb,
+                    s.system.memory_total_gb,
                     s.system.download_bps,
                     s.system.upload_bps,
+                    s.system.disk_read_bps,
+                    s.system.disk_write_bps,
                     s.peripheral_batteries.clone(),
                 )
             })
-            .unwrap_or((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, Vec::new()));
+            .unwrap_or((
+                0.0,
+                0.0,
+                None,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                Vec::new(),
+            ));
 
-        let body_w = (body.right - body.left).max(120.0);
-        let body_h = (body.bottom - body.top).max(120.0);
-        let has_ticker = !peripherals.is_empty() && body_h >= 165.0;
-        let ticker_h = if has_ticker { 28.0 } else { 0.0 };
-        let gap = 8.0;
+        if !self.sys_seeded {
+            let g0 = gpu_opt.unwrap_or(0.0);
+            self.cpu_history = VecDeque::from(vec![cpu; 36]);
+            self.gpu_history = VecDeque::from(vec![g0; 36]);
+            self.sys_seeded = true;
+        }
 
-        // 1. Hero telemetry pods (CPU / GPU / RAM)
-        let pod_h = ((body_h - ticker_h - gap * if has_ticker { 2.0 } else { 1.0 }) * 0.48)
-            .clamp(74.0, 96.0);
-        let pod_w = (body_w - gap * 2.0) / 3.0;
-        let radius = (pod_h * 0.25).clamp(18.0, 23.0);
-        let items = [
-            (
-                "CPU",
-                cpu,
-                if cpu_ghz > 0.1 {
-                    format!("{cpu_ghz:.1} GHz")
+        let light = p.light;
+        let ink_primary = p.ink;
+        let ink_secondary = p.muted;
+        let hairline = D2D1_COLOR_F {
+            a: if light { 0.12 } else { 0.09 },
+            ..ink_primary
+        };
+        let track_bg = D2D1_COLOR_F {
+            a: if light { 0.13 } else { 0.10 },
+            ..ink_primary
+        };
+        let pill_bg = D2D1_COLOR_F {
+            a: if light { 0.08 } else { 0.09 },
+            ..ink_primary
+        };
+        let load_accent = |pct: f32, primary: bool| -> D2D1_COLOR_F {
+            if pct >= 94.0 {
+                color(if light { 0xDC2626 } else { 0xF87171 }, 0.96)
+            } else if pct >= 85.0 {
+                color(if light { 0xD97706 } else { 0xFBBF24 }, 0.94)
+            } else if primary {
+                if light {
+                    color(0x111827, 0.90)
                 } else {
-                    "处理器".to_owned()
-                },
-                0x38BDF8u32,
-            ),
-            (
-                "GPU",
-                gpu,
-                if gpu_vram > 0.05 {
-                    format!("{gpu_vram:.1} GB")
-                } else {
-                    "图形核心".to_owned()
-                },
-                0x60A5FAu32,
-            ),
-            (
-                "RAM",
-                ram,
-                if ram_used > 0.1 {
-                    format!("{ram_used:.1} GB")
-                } else {
-                    "系统内存".to_owned()
-                },
-                0x34D399u32,
-            ),
-        ];
-        for (i, (label, pct, sub, col_hex)) in items.into_iter().enumerate() {
-            let x = body.left + i as f32 * (pod_w + gap);
-            let pod = Rect::xywh(x, body.top, pod_w, pod_h);
-            self.graphics.tangible_pod(pod, 12.0, p.light);
-            let cx = x + pod_w * 0.5;
-            let cy = pod.top + radius + 9.0;
-            let accent = color(col_hex, 0.94);
-            self.graphics.gauge_arc(
-                (cx, cy),
-                radius,
-                (pct / 100.0).clamp(0.0, 1.0),
-                p.well,
-                accent,
-            );
-            self.graphics.text_crisp(
-                &format!("{pct:.0}%"),
-                Rect::xywh(x + 2.0, cy - 8.0, pod_w - 4.0, 16.0),
-                Font::Mono,
-                p.ink,
-                true,
-                p.light,
-            );
-            self.graphics.text(
-                label,
-                Rect::xywh(x + 2.0, cy + radius - 1.0, pod_w - 4.0, 13.0),
-                Font::MicroMono,
-                p.ink,
-                true,
-            );
-            if pod_h >= 82.0 {
-                self.graphics.text(
-                    &sub,
-                    Rect::xywh(x + 2.0, pod.bottom - 18.0, pod_w - 4.0, 13.0),
-                    Font::MicroMono,
-                    p.muted,
-                    true,
-                );
+                    color(0xF1F5FF, 0.92)
+                }
+            } else if light {
+                color(0x475569, 0.64)
+            } else {
+                color(0xB4BED6, 0.68)
             }
-            // Subtle bottom segmented load bar
-            let bar_w = (pod_w - 18.0).max(24.0);
-            self.graphics.segmented_bar(
-                Rect::xywh(cx - bar_w * 0.5, pod.bottom - 5.5, bar_w, 2.5),
-                (pct / 100.0).clamp(0.0, 1.0),
-                p.well,
-                accent,
+        };
+
+        let left = body.left + 2.0;
+        let right = body.right - 2.0;
+        let body_w = (right - left).max(120.0);
+        let body_h = (body.bottom - body.top).max(120.0);
+        let has_gpu = gpu_opt.is_some();
+        let gpu = gpu_opt.unwrap_or(0.0);
+        let cpu_stroke = load_accent(cpu, true);
+        let gpu_stroke = load_accent(gpu, false);
+
+        // 1. Top inline header: "• CPU 24% 4.2G   • GPU 18% 3.4G"
+        let hdr_y = body.top;
+        let hdr_cy = hdr_y + 10.0;
+        self.graphics
+            .fill_circle(left + 3.5, hdr_cy, 2.5, cpu_stroke);
+        self.graphics.text_crisp(
+            &format!("CPU {cpu:.0}%"),
+            Rect::xywh(left + 10.0, hdr_y, 64.0, 19.0),
+            Font::BoldMono,
+            if cpu >= 85.0 { cpu_stroke } else { ink_primary },
+            false,
+            light,
+        );
+        if cpu_ghz > 0.05 && body_w >= 250.0 {
+            self.graphics.text(
+                &format!("{cpu_ghz:.1}G"),
+                Rect::xywh(left + 74.0, hdr_y + 1.0, 40.0, 18.0),
+                Font::MicroMono,
+                ink_secondary,
+                false,
             );
         }
 
-        // 2. Smooth dual-line anti-aliased network area sparkline
-        let net_top = body.top + pod_h + gap;
-        let net_h =
-            (body.bottom - net_top - if has_ticker { ticker_h + gap } else { 0.0 }).max(54.0);
-        let net_box = Rect::xywh(body.left, net_top, body_w, net_h);
-        self.graphics.tangible_pod(net_box, 12.0, p.light);
+        let gpu_x = left + body_w * 0.50;
+        self.graphics
+            .fill_circle(gpu_x + 3.5, hdr_cy, 2.5, gpu_stroke);
+        let gpu_str = if has_gpu {
+            format!("GPU {gpu:.0}%")
+        } else {
+            "GPU --".to_owned()
+        };
         self.graphics.text_crisp(
-            &format!("↓ {}", format_rate_bps(down)),
-            Rect::xywh(
-                net_box.left + 10.0,
-                net_box.top + 6.0,
-                body_w * 0.5 - 12.0,
-                16.0,
-            ),
-            Font::Mono,
-            color(0x38BDF8, 1.0),
+            &gpu_str,
+            Rect::xywh(gpu_x + 10.0, hdr_y, 66.0, 19.0),
+            Font::BoldMono,
+            if has_gpu && gpu >= 85.0 {
+                gpu_stroke
+            } else {
+                ink_primary
+            },
             false,
-            p.light,
+            light,
+        );
+        if gpu_vram > 0.05 && body_w >= 260.0 {
+            self.graphics.text_right(
+                &format!("{gpu_vram:.1}G"),
+                Rect::xywh(right - 44.0, hdr_y + 1.0, 44.0, 18.0),
+                Font::MicroMono,
+                ink_secondary,
+            );
+        }
+
+        // Compute responsive footer heights
+        let show_disk = body_h >= 210.0;
+        let io_h = if show_disk { 38.0 } else { 19.0 };
+        let show_periph = !peripherals.is_empty() && body_h >= 186.0;
+        let periph_rows = if show_periph {
+            peripherals.len().min(if body_h >= 246.0 { 2 } else { 1 })
+        } else {
+            0
+        };
+        let periph_h = if periph_rows > 0 {
+            periph_rows as f32 * 22.0 + 8.0
+        } else {
+            0.0
+        };
+        let ram_h = 20.0;
+        let footer_h = ram_h + 12.0 + io_h + periph_h;
+
+        // 2. Smooth dual-line waveform (zero inner box)
+        let wave_top = hdr_y + 26.0;
+        let wave_h = (body_h - 26.0 - footer_h - 8.0).clamp(36.0, 96.0);
+        let wave_rect = Rect::xywh(left, wave_top, body_w, wave_h);
+        let mid_y = (wave_rect.top + wave_rect.bottom) * 0.5;
+        self.graphics.line(
+            (wave_rect.left, mid_y),
+            (wave_rect.right, mid_y),
+            0.6,
+            D2D1_COLOR_F {
+                a: hairline.a * 0.48,
+                ..hairline
+            },
+        );
+        self.graphics.line(
+            (wave_rect.left, wave_rect.bottom - 0.5),
+            (wave_rect.right, wave_rect.bottom - 0.5),
+            0.75,
+            hairline,
+        );
+        let cpu_vec: Vec<f32> = self.cpu_history.iter().copied().collect();
+        let gpu_vec: Vec<f32> = self.gpu_history.iter().copied().collect();
+        let peak = cpu_vec
+            .iter()
+            .chain(gpu_vec.iter())
+            .copied()
+            .fold(32.0_f32, |acc, v| acc.max(v * 1.28))
+            .min(100.0);
+        if has_gpu {
+            self.graphics.sparkline_smooth_area(
+                wave_rect,
+                &gpu_vec,
+                peak,
+                gpu_stroke,
+                1.3,
+                if light { 0.10 } else { 0.11 },
+            );
+        }
+        self.graphics.sparkline_smooth_area(
+            wave_rect,
+            &cpu_vec,
+            peak,
+            cpu_stroke,
+            1.75,
+            if light { 0.16 } else { 0.19 },
+        );
+        if let Some(&last_cpu) = cpu_vec.last() {
+            let pad_y = 1.25;
+            let usable_h = (wave_rect.bottom - wave_rect.top - pad_y * 2.0).max(1.0);
+            let ny = (wave_rect.bottom - pad_y) - (last_cpu / peak).clamp(0.0, 1.0) * usable_h;
+            self.graphics
+                .fill_circle(wave_rect.right - 1.0, ny, 2.1, cpu_stroke);
+        }
+
+        // 3. Integrated RAM slim bar
+        let ram_y = wave_rect.bottom + 8.0;
+        let ram_fill = load_accent(ram, true);
+        let ram_label_w = 34.0;
+        let ram_val = if ram_total > 0.1 && body_w >= 250.0 {
+            format!("{ram:.0}% · {ram_used:.1}/{ram_total:.0}G")
+        } else {
+            format!("{ram:.0}% · {ram_used:.1}G")
+        };
+        let ram_val_w = (body_w * 0.42).clamp(76.0, 114.0);
+        self.graphics.text(
+            "RAM",
+            Rect::xywh(left, ram_y, ram_label_w, 18.0),
+            Font::MicroMono,
+            ink_secondary,
+            false,
+        );
+        self.graphics.text_right(
+            &ram_val,
+            Rect::xywh(right - ram_val_w, ram_y, ram_val_w, 18.0),
+            Font::MicroMono,
+            if ram >= 85.0 { ram_fill } else { ink_secondary },
+        );
+        let bar_x = left + ram_label_w + 6.0;
+        let bar_w = (right - ram_val_w - 8.0 - bar_x).max(28.0);
+        let bar_y = ram_y + 7.0;
+        self.graphics
+            .rounded(Rect::xywh(bar_x, bar_y, bar_w, 4.0), 2.0, track_bg);
+        let fill_w = (bar_w * (ram / 100.0)).clamp(0.0, bar_w);
+        if fill_w >= 2.0 {
+            self.graphics
+                .rounded(Rect::xywh(bar_x, bar_y, fill_w, 4.0), 2.0, ram_fill);
+        }
+
+        // 4. 1px horizontal hairline divider + I/O readouts
+        let div_y = ram_y + ram_h + 4.0;
+        self.graphics
+            .line((left, div_y), (right, div_y), 0.8, hairline);
+
+        let io_y = div_y + 6.0;
+        let io_lbl_w = 32.0;
+        let io_col_w = ((body_w - io_lbl_w - 6.0) * 0.5).max(52.0);
+        self.graphics.text(
+            "网络",
+            Rect::xywh(left, io_y, io_lbl_w, 18.0),
+            Font::Small,
+            ink_secondary,
+            false,
+        );
+        self.graphics.text_right(
+            &format!("↓ {}", format_rate_bps(down)),
+            Rect::xywh(left + io_lbl_w, io_y + 1.0, io_col_w, 17.0),
+            Font::MicroMono,
+            ink_primary,
         );
         self.graphics.text_right(
             &format!("↑ {}", format_rate_bps(up)),
-            Rect::xywh(
-                net_box.left + body_w * 0.5,
-                net_box.top + 6.0,
-                body_w * 0.5 - 10.0,
-                16.0,
-            ),
-            Font::Mono,
-            color(0x34D399, 1.0),
+            Rect::xywh(left + io_lbl_w + io_col_w + 6.0, io_y + 1.0, io_col_w, 17.0),
+            Font::MicroMono,
+            ink_secondary,
         );
-        let spark = Rect::xywh(
-            net_box.left + 10.0,
-            net_box.top + 26.0,
-            (body_w - 20.0).max(24.0),
-            (net_h - 32.0).max(18.0),
-        );
-        // Subtle horizontal mid baseline
-        let mid_y = (spark.top + spark.bottom) * 0.5;
-        self.graphics.line(
-            (spark.left, mid_y),
-            (spark.right, mid_y),
-            0.7,
-            D2D1_COLOR_F { a: 0.10, ..p.ink },
-        );
-        let peak = self
-            .down_history
-            .iter()
-            .chain(self.up_history.iter())
-            .copied()
-            .fold(1.0_f32, f32::max);
-        let down_vec: Vec<f32> = self.down_history.iter().copied().collect();
-        let up_vec: Vec<f32> = self.up_history.iter().copied().collect();
-        self.graphics
-            .sparkline_area(spark, &down_vec, peak, color(0x38BDF8, 0.92), 0.20);
-        self.graphics
-            .sparkline_area(spark, &up_vec, peak, color(0x34D399, 0.90), 0.14);
+        if show_disk {
+            let dy = io_y + 19.0;
+            self.graphics.text(
+                "磁盘",
+                Rect::xywh(left, dy, io_lbl_w, 18.0),
+                Font::Small,
+                ink_secondary,
+                false,
+            );
+            self.graphics.text_right(
+                &format!("R {}", format_rate_bps(disk_r)),
+                Rect::xywh(left + io_lbl_w, dy + 1.0, io_col_w, 17.0),
+                Font::MicroMono,
+                ink_primary,
+            );
+            self.graphics.text_right(
+                &format!("W {}", format_rate_bps(disk_w)),
+                Rect::xywh(left + io_lbl_w + io_col_w + 6.0, dy + 1.0, io_col_w, 17.0),
+                Font::MicroMono,
+                ink_secondary,
+            );
+        }
 
-        // 3. Compact bottom wireless peripheral battery ticker (2.4G + BT)
-        if has_ticker {
-            let tick_top = net_box.bottom + gap;
-            let show_n = peripherals.len().min(3);
-            let pill_w = (body_w - gap * (show_n.saturating_sub(1) as f32)) / show_n as f32;
-            for (i, dev) in peripherals.iter().take(show_n).enumerate() {
-                let px = body.left + i as f32 * (pill_w + gap);
-                let pill = Rect::xywh(px, tick_top, pill_w, ticker_h);
-                self.graphics.tangible_pod(pill, 9.0, p.light);
-                let cy = (pill.top + pill.bottom) * 0.5;
-                let bat_col = if dev.battery_percent <= 20 {
-                    color(0xF87171, 0.95)
-                } else if dev.charging == xz_core::ChargingState::Charging {
-                    color(0x34D399, 0.95)
+        // 5. Borderless wireless peripheral battery rows (2.4G / BT / USB)
+        if periph_rows > 0 {
+            let p_top = io_y + io_h + 6.0;
+            for (i, dev) in peripherals.iter().take(periph_rows).enumerate() {
+                let ry = p_top + i as f32 * 22.0;
+                let cy = ry + 10.0;
+                let is_charging = dev.charging == xz_core::ChargingState::Charging;
+                let low = dev.battery_percent <= 20;
+                let dev_col = if low {
+                    color(if light { 0xDC2626 } else { 0xF87171 }, 0.96)
+                } else if is_charging {
+                    color(if light { 0x059669 } else { 0x34D399 }, 0.95)
+                } else if light {
+                    color(0x1E293B, 0.78)
                 } else {
-                    color(0x38BDF8, 0.92)
+                    color(0xD6DDF0, 0.84)
                 };
-                self.graphics
-                    .peripheral_icon(dev.kind, pill.left + 12.0, cy, 0.78, bat_col);
-                let short = truncate_label(&dev.name, if show_n >= 3 { 8 } else { 12 });
-                self.graphics.text(
-                    &short,
-                    Rect::xywh(
-                        pill.left + 22.0,
-                        pill.top + 5.0,
-                        (pill_w - 58.0).max(24.0),
-                        18.0,
-                    ),
-                    Font::Small,
-                    p.ink,
-                    false,
+                self.graphics.peripheral_icon(
+                    dev.kind,
+                    left + 8.0,
+                    cy,
+                    0.74,
+                    if low || is_charging {
+                        dev_col
+                    } else {
+                        ink_secondary
+                    },
                 );
-                if dev.charging == xz_core::ChargingState::Charging {
+                let pct_w = 32.0;
+                let pbar_w = if body_w >= 240.0 { 32.0 } else { 22.0 };
+                let pbar_x = right - pct_w - pbar_w - 6.0;
+                self.graphics
+                    .rounded(Rect::xywh(pbar_x, cy - 2.0, pbar_w, 4.0), 2.0, track_bg);
+                let bw = (pbar_w * (f32::from(dev.battery_percent) / 100.0)).clamp(0.0, pbar_w);
+                if bw >= 2.0 {
                     self.graphics
-                        .charging_bolt(pill.right - 34.0, cy, 0.72, color(0x34D399, 0.95));
+                        .rounded(Rect::xywh(pbar_x, cy - 2.0, bw, 4.0), 2.0, dev_col);
+                }
+                if is_charging {
+                    self.graphics.charging_bolt(pbar_x - 8.0, cy, 0.65, dev_col);
                 }
                 self.graphics.text_right(
                     &format!("{}%", dev.battery_percent),
-                    Rect::xywh(pill.right - 34.0, pill.top + 5.0, 28.0, 18.0),
+                    Rect::xywh(right - pct_w, ry + 1.0, pct_w, 18.0),
                     Font::MicroMono,
-                    bat_col,
+                    if low || is_charging {
+                        dev_col
+                    } else {
+                        ink_primary
+                    },
                 );
+                let tag = match dev.transport {
+                    xz_core::PeripheralTransport::Wireless24G => "2.4G",
+                    xz_core::PeripheralTransport::Bluetooth => "BT",
+                    xz_core::PeripheralTransport::Wired => "USB",
+                };
+                let tag_w = if tag.len() >= 4 { 28.0 } else { 20.0 };
+                let right_lim = if is_charging {
+                    pbar_x - 14.0
+                } else {
+                    pbar_x - 6.0
+                };
+                let name_x = left + 20.0;
+                let max_name_w = (right_lim - name_x - tag_w - 4.0).max(32.0);
+                let short = truncate_label(&dev.name, ((max_name_w / 7.2) as usize).clamp(5, 14));
+                self.graphics.text(
+                    &short,
+                    Rect::xywh(name_x, ry + 1.0, max_name_w, 18.0),
+                    Font::Small,
+                    ink_primary,
+                    false,
+                );
+                let est_w = (short.chars().count() as f32 * 7.2).min(max_name_w);
+                let tag_x = (name_x + est_w + 4.0).min(right_lim - tag_w);
+                if tag_x >= name_x + 18.0 {
+                    let pill = Rect::xywh(tag_x, cy - 7.0, tag_w, 14.0);
+                    self.graphics.rounded(pill, 4.0, pill_bg);
+                    self.graphics
+                        .text(tag, pill, Font::MicroMono, ink_secondary, true);
+                }
             }
         }
     }

@@ -318,3 +318,13 @@
   - 双路 GPU 背景引擎（DXGI Desktop Duplication 零拷贝桌面纹理 + WIC 常驻壁纸纹理 220ms 平滑交叉淡入淡出）按物理显示器坐标与真实刷新率（60–240Hz）实时驱动拖动光变，静止自动降频近 0% GPU；全仓窗口统一启用 `WDA_EXCLUDEFROMCAPTURE` 防套娃。
 - **灵动岛「插件」页上下平滑滚动列表 + 二级详情设置页（[renderer.rs](crates/xz-render/src/renderer.rs)、[window.rs](crates/xz-render/src/window.rs)）**：像素级弹簧阻尼滚动、内框裁剪不切外框高光与阴影、100% 拦截消费滚轮、点击滑入二级设置页、右键优先退回一级列表。
 - **跨进程点击穿透与 Win+D 桌面层加固（[window.rs](crates/xz-render/src/window.rs)、[desktop_layer.rs](crates/xz-render/src/desktop_layer.rs)）**：主岛穿透配对 `WS_EX_LAYERED | WS_EX_TRANSPARENT` + 全屏/浏览器左键防御守卫；桌面悬浮窗挂靠常驻 `Progman` Owner + 6 类 `SetWinEventHook` + 拦截 `SWP_HIDEWINDOW`/`WM_SHOWWINDOW`/`-32000` 最小化。
+
+---
+
+## 21. v5.5.0 极简流体波形系统监控（Stitch Screen `a126d82dad2a47a9b75adabf5c667cc4`）
+
+- **灵动岛「系统」页签与桌面系统监控悬浮窗统一视觉重塑（`.stitch/designs/stitch-v550-sysmonitor-waveform.png`）**：
+  - **彻底去圆环去套盒**：淘汰旧版多色 `gauge_arc` 圆弧仪表盘与 6–10 个 `tangible_pod` 嵌套圆角盒，回归单层液态/琉璃玻璃开放式画布，仅以 `0.85px` 发丝分割线建立呼吸节奏；
+  - **Direct2D Catmull-Rom 三次贝塞尔平滑波形**：`Graphics::sparkline_smooth_area` 基于 `ID2D1GeometrySink::AddBezier` 绘制平滑抗锯齿双线实时波形（CPU 主波形 + GPU 次波形）与柔滑垂直面积渐变，自适应量程避免低负载贴底，零堆分配 32 点固定数组缓冲且严格不打破 0 FPS 休眠；
+  - **极致中性单色阶调**：常规指标统一采用与深/浅主题自适应的冰白/冷银（深色）与深岩墨/板岩（浅色），仅在低电量（≤20% 柔红）、充电中（柔绿）与高负载（≥85% 柔琥珀 / ≥94% 柔红）时浮现极克制语义色；
+  - **无边框 I/O 与无线外设电量列**：右侧（灵动岛）与底栏（桌面悬浮窗 `builtin.sys_monitor`）统一精排等宽网络/磁盘吞吐速率及 `2.4G / BT / USB` 无线外设电量列表（支持 `Inphic IN9` 等 2.4G 鼠标与蓝牙耳机）。

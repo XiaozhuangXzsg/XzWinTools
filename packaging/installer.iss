@@ -76,23 +76,66 @@ Source: "{#StageDir}\plugins\_example-status-card\*"; DestDir: "{app}\plugins\_e
 Source: "{#StageDir}\plugins\temp-dns-cleaner\*"; DestDir: "{app}\plugins\temp-dns-cleaner"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autoprograms}\XzIsland 设置中心"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--settings"
+Name: "{userprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{userprograms}\{#MyAppName}\XzIsland 设置中心"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--settings"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "XzIsland"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueData: "{app}\{#MyAppExeName}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\App Paths\{#MyAppExeName}"; ValueType: string; ValueName: "Path"; ValueData: "{app}"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "立即启动 XzIsland Native"; Flags: nowait postinstall skipifsilent
 
 [Code]
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function InitializeUninstall: Boolean;
 var
+  AppExe: String;
   ResultCode: Integer;
 begin
-  // 覆盖升级前优雅终止后台托盘实例，避免 exe 文件被占用
-  Exec('taskkill.exe', '/F /T /IM xz-island.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(250);
+  AppExe := ExpandConstant('{app}\{#MyAppExeName}');
+  Result := not FileExists(AppExe);
+  if not Result then
+    if Exec(AppExe, '--shutdown-for-uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      Result := ResultCode = 0;
+  if (not Result) and (not UninstallSilent) then
+    MsgBox('无法退出 XzIsland。请关闭托盘程序和悬浮窗后重试。' + #13#10 +
+      'Close XzIsland and its widgets, then try again.', mbError, MB_OK);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ProfileDir: String;
+begin
+  if CurUninstallStep <> usPostUninstall then
+    Exit;
+
+  RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'XzIsland');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\App Paths\xz-island.exe');
+  RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\XzIsland');
+  ProfileDir := ExpandConstant('{userappdata}\XzIsland');
+  if UninstallSilent or (not DirExists(ProfileDir)) then
+    Exit;
+
+  if MsgBox('是否永久删除 XzIsland 的个人配置、邮件凭据和插件？' + #13#10 +
+    ProfileDir + #13#10#13#10 +
+    '选择「否」可保留配置，供日后重新安装使用。' + #13#10 +
+    'Delete the personal profile and plugins? Choose No to keep them.',
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
+    if not DelTree(ProfileDir, True, True, True) then
+      MsgBox('部分个人数据无法删除。请检查文件夹：' + #13#10 + ProfileDir, mbError, MB_OK);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  AppExe: String;
+  ResultCode: Integer;
+begin
   Result := '';
+  AppExe := ExpandConstant('{app}\{#MyAppExeName}');
+  if FileExists(AppExe) then
+    if not Exec(AppExe, '--shutdown-for-uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or
+       (ResultCode <> 0) then
+      Result := '无法退出 XzIsland。请关闭托盘程序和悬浮窗后重试。';
 end;

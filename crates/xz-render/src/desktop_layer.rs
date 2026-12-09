@@ -18,13 +18,13 @@ use windows::{
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
-                FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetWindow,
-                GetWindowLongPtrW, IsIconic, IsWindowVisible, PostMessageW, SetWindowLongPtrW,
-                SetWindowPos, ShowWindow, GA_ROOT, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV,
-                GW_OWNER, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_HIDEWINDOW, SWP_NOACTIVATE,
-                SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-                SW_SHOWNOACTIVATE, WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY, WM_NCDESTROY,
-                WM_WINDOWPOSCHANGING, WS_EX_TOPMOST,
+                FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetForegroundWindow,
+                GetWindow, GetWindowLongPtrW, IsIconic, IsWindowVisible, PostMessageW,
+                SetWindowLongPtrW, SetWindowPos, ShowWindow, GA_ROOT, GWLP_HWNDPARENT, GWL_EXSTYLE,
+                GW_HWNDPREV, GW_OWNER, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SWP_HIDEWINDOW,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+                SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WINDOWPOS, WM_APP, WM_CLOSE, WM_DESTROY,
+                WM_NCDESTROY, WM_WINDOWPOSCHANGING, WS_EX_TOPMOST,
             },
         },
     },
@@ -91,6 +91,39 @@ struct WindowWatch {
     closing: bool,
     subclassed: bool,
     attempted_owner: Option<HWND>,
+    opening: Option<OpeningPresentation>,
+}
+
+struct OpeningPresentation {
+    foreground: HWND,
+    raised: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OpeningAction {
+    Raise,
+    Preserve,
+    Anchor,
+}
+
+fn opening_action(
+    opening: &mut Option<OpeningPresentation>,
+    foreground: HWND,
+    desktop_raised: bool,
+) -> OpeningAction {
+    match opening {
+        Some(presentation) if !desktop_raised && presentation.foreground == foreground => {
+            if std::mem::replace(&mut presentation.raised, true) {
+                OpeningAction::Preserve
+            } else {
+                OpeningAction::Raise
+            }
+        }
+        _ => {
+            *opening = None;
+            OpeningAction::Anchor
+        }
+    }
 }
 
 fn with_window_watch<T>(hwnd: HWND, f: impl FnOnce(&mut WindowWatch) -> T) -> Option<T> {
@@ -210,6 +243,10 @@ impl ForegroundDesktopWatcher {
                 closing: false,
                 subclassed,
                 attempted_owner: None,
+                opening: Some(OpeningPresentation {
+                    foreground: unsafe { GetForegroundWindow() },
+                    raised: false,
+                }),
             })
         });
         Self { hwnd }
@@ -393,6 +430,10 @@ pub(crate) fn is_desktop_raised() -> bool {
         return false;
     };
     let chain = collect_chain_above(host);
+    desktop_at_front(&chain)
+}
+
+fn desktop_at_front(chain: &[ZNode]) -> bool {
     !chain
         .iter()
         .any(|n| n.visible && !n.topmost && !n.desktop_widget)
@@ -448,6 +489,29 @@ pub(crate) fn sync_desktop_layer(hwnd: HWND) {
     };
 
     let chain = collect_chain_above(host);
+    // Keep a newly opened widget visible above the window that launched it.
+    // A foreground change or Show Desktop returns it to the normal desktop band.
+    let foreground = unsafe { GetForegroundWindow() };
+    match with_window_watch(hwnd, |watch| {
+        opening_action(&mut watch.opening, foreground, desktop_at_front(&chain))
+    }) {
+        Some(OpeningAction::Raise) => {
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
+            };
+            return;
+        }
+        Some(OpeningAction::Preserve) => return,
+        _ => {}
+    }
     match plan_desktop_zorder(hwnd.0 as isize, &chain) {
         ZOrderPlan::AlreadyAnchored => {}
         ZOrderPlan::InsertAfter(ceiling_raw) => {
@@ -517,6 +581,41 @@ fn sanitize_desktop_windowpos(pos: &mut WINDOWPOS, closing: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_presentation_ends_on_foreground_change_or_show_desktop() {
+        let mut window_ids = [0u8; 2];
+        let settings = HWND((&raw mut window_ids[0]).cast());
+        let other = HWND((&raw mut window_ids[1]).cast());
+        let initial = || {
+            Some(OpeningPresentation {
+                foreground: settings,
+                raised: false,
+            })
+        };
+        let mut opening = initial();
+        assert_eq!(
+            opening_action(&mut opening, settings, false),
+            OpeningAction::Raise
+        );
+        assert_eq!(
+            opening_action(&mut opening, settings, false),
+            OpeningAction::Preserve
+        );
+        assert_eq!(
+            opening_action(&mut opening, other, false),
+            OpeningAction::Anchor
+        );
+        assert_eq!(
+            opening_action(&mut opening, settings, false),
+            OpeningAction::Anchor
+        );
+        let mut opening = initial();
+        assert_eq!(
+            opening_action(&mut opening, settings, true),
+            OpeningAction::Anchor
+        );
+    }
 
     #[test]
     fn passive_hide_is_replaced_with_nonactivating_show() {

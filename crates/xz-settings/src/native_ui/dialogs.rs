@@ -1,8 +1,24 @@
 #[cfg(windows)]
-pub use win32::{pick_folder_dialog, prompt_text_dialog};
+pub use win32::{
+    pick_folder_dialog, pick_open_toml_dialog, pick_save_toml_dialog, prompt_text_dialog,
+};
 
 #[cfg(not(windows))]
 pub fn pick_folder_dialog(_owner: *mut std::ffi::c_void, _title: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn pick_save_toml_dialog(
+    _owner: *mut std::ffi::c_void,
+    _title: &str,
+    _default_name: &str,
+) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn pick_open_toml_dialog(_owner: *mut std::ffi::c_void, _title: &str) -> Option<String> {
     None
 }
 
@@ -44,7 +60,8 @@ mod win32 {
                 HiDpi::GetDpiForWindow,
                 Input::KeyboardAndMouse::IsWindowEnabled,
                 Shell::{
-                    FileOpenDialog, IFileOpenDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST,
+                    FileOpenDialog, FileSaveDialog, IFileOpenDialog, IFileSaveDialog,
+                    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST,
                     FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
                 },
                 WindowsAndMessaging::{
@@ -93,6 +110,82 @@ mod win32 {
                 .ok()?;
             let title = wide_text(title)?;
             dialog.SetTitle(PCWSTR(title.as_ptr())).ok()?;
+            dialog.Show(owner).ok()?;
+
+            let path = dialog
+                .GetResult()
+                .ok()?
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .ok()?;
+            if path.is_null() {
+                return None;
+            }
+            let result = path.to_string().ok();
+            CoTaskMemFree(Some(path.0.cast()));
+            result
+        }
+    }
+
+    pub fn pick_save_toml_dialog(owner: HWND, title: &str, default_name: &str) -> Option<String> {
+        // SAFETY: The COM guard outlives the dialog interface and the returned shell path is freed.
+        unsafe {
+            let status = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if status.is_err() && status != RPC_E_CHANGED_MODE {
+                return None;
+            }
+            let _apartment = ComApartment(status.is_ok());
+            let dialog: IFileSaveDialog =
+                CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            dialog
+                .SetOptions(
+                    dialog.GetOptions().ok()?
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_OVERWRITEPROMPT
+                        | FOS_PATHMUSTEXIST,
+                )
+                .ok()?;
+            let title = wide_text(title)?;
+            dialog.SetTitle(PCWSTR(title.as_ptr())).ok()?;
+            let def_name = wide_text(default_name)?;
+            let _ = dialog.SetFileName(PCWSTR(def_name.as_ptr()));
+            let _ = dialog.SetDefaultExtension(w!("toml"));
+            dialog.Show(owner).ok()?;
+
+            let path = dialog
+                .GetResult()
+                .ok()?
+                .GetDisplayName(SIGDN_FILESYSPATH)
+                .ok()?;
+            if path.is_null() {
+                return None;
+            }
+            let result = path.to_string().ok();
+            CoTaskMemFree(Some(path.0.cast()));
+            result
+        }
+    }
+
+    pub fn pick_open_toml_dialog(owner: HWND, title: &str) -> Option<String> {
+        // SAFETY: The COM guard outlives the dialog interface and the returned shell path is freed.
+        unsafe {
+            let status = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if status.is_err() && status != RPC_E_CHANGED_MODE {
+                return None;
+            }
+            let _apartment = ComApartment(status.is_ok());
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            dialog
+                .SetOptions(
+                    dialog.GetOptions().ok()?
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_FILEMUSTEXIST
+                        | FOS_PATHMUSTEXIST,
+                )
+                .ok()?;
+            let title = wide_text(title)?;
+            dialog.SetTitle(PCWSTR(title.as_ptr())).ok()?;
+            let _ = dialog.SetDefaultExtension(w!("toml"));
             dialog.Show(owner).ok()?;
 
             let path = dialog

@@ -177,6 +177,7 @@ mod tests {
             label: String::new(),
             detail: String::new(),
             expires_at_ms: 10,
+            ..Default::default()
         });
         assert_eq!(budget(&snapshot, 9, true), 30);
         assert_eq!(budget(&snapshot, 10, true), 1);

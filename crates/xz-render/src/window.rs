@@ -14,7 +14,7 @@ use crate::{
     NotchCallbacks, RenderWakeup, SharedPlugins,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     sync::{
@@ -202,6 +202,31 @@ fn should_passthrough_for_browser(
         && browser_at_notch
 }
 
+#[allow(clippy::too_many_arguments)]
+fn should_lift_passthrough_for_file_drag(
+    enable_file_shelf: bool,
+    hidden: bool,
+    paused: bool,
+    has_tracker: bool,
+    browser_notch_passthrough: bool,
+    fullscreen_active: bool,
+    left_drag_from_below_top: bool,
+    y: f32,
+    x: f32,
+    center: f32,
+    half_width: f32,
+) -> bool {
+    enable_file_shelf
+        && !hidden
+        && !paused
+        && !has_tracker
+        && !browser_notch_passthrough
+        && !fullscreen_active
+        && left_drag_from_below_top
+        && (0. ..=52.).contains(&y)
+        && (x - center).abs() <= half_width + 44.
+}
+
 fn browser_wheel_wake_rect(pos: Placement, shape: &Shape) -> [i32; 4] {
     let scale = pos.scale();
     let ear = shape.geom.ear_radius.max(0.);
@@ -224,6 +249,7 @@ fn notch_overlap_rect(pos: Placement, notch_width_dp: f32) -> [i32; 4] {
 thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static HIT_SHAPE: RefCell<Option<(Placement, Shape)>> = const { RefCell::new(None) };
+    static PASSTHROUGH_ACTIVE: Cell<bool> = const { Cell::new(true) };
 }
 
 #[cfg(test)]
@@ -280,6 +306,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_NCHITTEST => {
+            if PASSTHROUGH_ACTIVE.with(Cell::get) {
+                return LRESULT(HTTRANSPARENT as isize);
+            }
             let (x, y) = coords();
             let inside = HIT_SHAPE.with_borrow(|shape| {
                 shape.as_ref().is_some_and(|(placement, shape)| {
@@ -594,6 +623,7 @@ impl Host {
     }
 
     fn passthrough(&self, enable: bool) {
+        PASSTHROUGH_ACTIVE.with(|flag| flag.set(enable));
         unsafe {
             let style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
             let layered = WS_EX_LAYERED.0 as isize;
@@ -607,6 +637,20 @@ impl Host {
             };
             if style != updated {
                 SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, updated);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE
+                        | SWP_NOOWNERZORDER
+                        | SWP_FRAMECHANGED,
+                );
             }
         }
     }
@@ -942,6 +986,7 @@ struct HoverGuard {
     speed: f32,
     browser_checked: Option<Instant>,
     browser_maximized: bool,
+    was_in_top_band: bool,
 }
 
 impl HoverGuard {
@@ -966,11 +1011,15 @@ impl HoverGuard {
         }
         if !enabled {
             self.browser_maximized = false;
+            self.was_in_top_band = false;
             return;
         }
         let in_top_band = (0.0..=96.0).contains(&y);
-        if (force_check || in_top_band)
+        let entered_top_band = in_top_band && !self.was_in_top_band;
+        self.was_in_top_band = in_top_band;
+        if (force_check || entered_top_band || in_top_band)
             && (force_check
+                || entered_top_band
                 || self.browser_checked.is_none_or(|at| {
                     now.saturating_duration_since(at) >= Duration::from_millis(120)
                 }))
@@ -1152,7 +1201,17 @@ struct Interaction {
     last_volume_scrub: Option<VolumeScrubFrame>,
     widgets_popover: bool,
     open_widgets: Vec<String>,
+    pending_widget_ops: std::collections::HashMap<String, (bool, Instant)>,
     last_widget_probe: Instant,
+    otp_active: bool,
+    otp_auto_expanded: bool,
+    otp_copied_until_ms: u64,
+    otp_seen_key: Option<(u64, String)>,
+    sys_cpu_history: [f32; 32],
+    sys_gpu_history: [f32; 32],
+    sys_history_seeded: bool,
+    sys_history_tick: u32,
+    last_sys_sample: Instant,
 }
 
 struct TabScrub {
@@ -1375,11 +1434,53 @@ impl Interaction {
             last_volume_scrub: None,
             widgets_popover: false,
             open_widgets: Vec::new(),
+            pending_widget_ops: std::collections::HashMap::new(),
             last_widget_probe: Instant::now() - Duration::from_secs(2),
+            otp_active: false,
+            otp_auto_expanded: false,
+            otp_copied_until_ms: 0,
+            otp_seen_key: None,
+            sys_cpu_history: [0.0; 32],
+            sys_gpu_history: [0.0; 32],
+            sys_history_seeded: false,
+            sys_history_tick: 0,
+            last_sys_sample: Instant::now() - Duration::from_secs(2),
         }
     }
 
+    fn record_sys_history(&mut self, cpu: f32, gpu: f32, now: Instant) -> bool {
+        if self.sys_history_seeded
+            && now.duration_since(self.last_sys_sample) < Duration::from_millis(650)
+        {
+            return false;
+        }
+        let cpu = cpu.clamp(0.0, 100.0);
+        let gpu = gpu.clamp(0.0, 100.0);
+        if !self.sys_history_seeded {
+            self.sys_cpu_history = [cpu; 32];
+            self.sys_gpu_history = [gpu; 32];
+            self.sys_history_seeded = true;
+        } else {
+            self.sys_cpu_history.copy_within(1.., 0);
+            self.sys_cpu_history[31] = cpu;
+            self.sys_gpu_history.copy_within(1.., 0);
+            self.sys_gpu_history[31] = gpu;
+        }
+        self.last_sys_sample = now;
+        self.sys_history_tick = self.sys_history_tick.wrapping_add(1);
+        true
+    }
+
     fn refresh_open_widgets(&mut self, cards: &[xz_core::PluginCardSnapshot]) -> bool {
+        let now = Instant::now();
+        self.pending_widget_ops.retain(|_, (_, until)| *until > now);
+        let probe = |id: &str| {
+            if let Some((expected, _)) = self.pending_widget_ops.get(id) {
+                return *expected;
+            }
+            environment::is_widget_instance_active(id)
+                || environment::is_window_open_by_suffix(&format!("[{id}]"))
+        };
         let mut next = Vec::new();
         for id in [
             "builtin.file_box",
@@ -1389,25 +1490,100 @@ impl Interaction {
             "builtin.mini_media",
             "builtin.desktop_lyrics",
         ] {
-            if environment::is_window_open_by_suffix(&format!("[{id}]")) {
+            if probe(id) {
                 next.push(id.to_string());
             }
         }
         for card in cards {
             if card.enabled
                 && card.manifest.surfaces.floating_widget.enabled
-                && environment::is_window_open_by_suffix(&format!("[{}]", card.manifest.id))
+                && probe(&card.manifest.id)
             {
                 next.push(card.manifest.id.clone());
             }
         }
-        self.last_widget_probe = Instant::now();
+        self.last_widget_probe = now;
         if next != self.open_widgets {
             self.open_widgets = next;
             true
         } else {
             false
         }
+    }
+
+    fn record_widget_toggle(&mut self, id: &str, want_open: bool) {
+        self.pending_widget_ops.insert(
+            id.to_string(),
+            (want_open, Instant::now() + Duration::from_millis(1250)),
+        );
+        if want_open {
+            if !self.open_widgets.iter().any(|w| w == id) {
+                self.open_widgets.push(id.to_string());
+            }
+        } else {
+            self.open_widgets.retain(|w| w != id);
+        }
+    }
+
+    fn retract_otp_if_auto(&mut self, s: &mut RuntimeSnapshot, suppress_hover: bool) {
+        if self.otp_auto_expanded {
+            self.otp_auto_expanded = false;
+            if s.state == NotchState::HoverPeek
+                && !s.config.personalization.peek_pinned
+                && s.config.personalization.island_style == IslandStyle::Notch
+            {
+                s.state = NotchState::Dormant;
+                if suppress_hover {
+                    self.suppress_hover = true;
+                }
+                self.leave = None;
+                self.hover.since = None;
+                self.hits.clear();
+            }
+        }
+    }
+
+    fn handle_copy_otp(&mut self, s: &mut RuntimeSnapshot, code: &str) -> Effect {
+        let effect = copy_otp(s, code);
+        if matches!(effect, Effect::Copy(_)) {
+            let now_ms = xz_core::unix_time_ms();
+            if let Some(hud) = s
+                .hud
+                .as_mut()
+                .filter(|h| h.kind == HudKind::Otp && h.detail == code)
+            {
+                self.otp_copied_until_ms = now_ms + 600;
+                hud.expires_at_ms = now_ms + 650;
+                self.otp_seen_key = Some((
+                    hud.expires_at_ms,
+                    format!("{}|{}", hud.detail, hud.verify_url.as_deref().unwrap_or("")),
+                ));
+            }
+        }
+        effect
+    }
+
+    fn handle_dismiss_otp(&mut self, s: &mut RuntimeSnapshot) {
+        if s.hud.as_ref().is_some_and(|hud| hud.kind == HudKind::Otp) {
+            s.hud = None;
+        }
+        self.otp_copied_until_ms = 0;
+        self.otp_active = false;
+        self.otp_seen_key = None;
+        self.retract_otp_if_auto(s, true);
+        self.hits.clear();
+    }
+
+    fn handle_open_verify_url(&mut self, s: &mut RuntimeSnapshot, url: &str) -> Effect {
+        if s.hud.as_ref().is_some_and(|hud| hud.kind == HudKind::Otp) {
+            s.hud = None;
+        }
+        self.otp_copied_until_ms = 0;
+        self.otp_active = false;
+        self.otp_seen_key = None;
+        self.retract_otp_if_auto(s, true);
+        self.hits.clear();
+        Effect::OpenUrl(url.to_owned())
     }
 
     fn exit_edit_mode(&mut self, s: &mut RuntimeSnapshot) {
@@ -1591,6 +1767,16 @@ impl Interaction {
             s.pomodoro.completed_flash_until_ms = 0;
             changed = true;
         }
+        if self.otp_copied_until_ms != 0 && now_ms >= self.otp_copied_until_ms {
+            self.otp_copied_until_ms = 0;
+            if s.hud.as_ref().is_some_and(|hud| hud.kind == HudKind::Otp) {
+                s.hud = None;
+                self.otp_active = false;
+                self.otp_seen_key = None;
+                self.retract_otp_if_auto(s, true);
+                changed = true;
+            }
+        }
         if s.hud.as_ref().is_some_and(|hud| {
             hud.expires_at_ms <= now_ms
                 || match hud.kind {
@@ -1598,8 +1784,39 @@ impl Interaction {
                     HudKind::Volume | HudKind::Brightness => !s.config.toolbox.enable_transient_hud,
                 }
         }) {
+            let was_otp = s.hud.as_ref().is_some_and(|hud| hud.kind == HudKind::Otp);
             s.hud = None;
+            if was_otp {
+                self.otp_copied_until_ms = 0;
+                self.otp_active = false;
+                self.otp_seen_key = None;
+                self.retract_otp_if_auto(s, false);
+            }
             changed = true;
+        }
+        let otp_now = s
+            .hud
+            .as_ref()
+            .filter(|hud| {
+                hud.kind == HudKind::Otp
+                    && s.config.toolbox.enable_otp_detect
+                    && hud.expires_at_ms > now_ms
+            })
+            .map(|hud| {
+                (
+                    hud.expires_at_ms,
+                    format!("{}|{}", hud.detail, hud.verify_url.as_deref().unwrap_or("")),
+                )
+            });
+        self.otp_active = otp_now.is_some();
+        if let Some(key) = otp_now {
+            if self.otp_seen_key.as_ref() != Some(&key) {
+                self.otp_seen_key = Some(key);
+                self.otp_copied_until_ms = 0;
+                changed = true;
+            }
+        } else {
+            self.otp_seen_key = None;
         }
         changed
     }
@@ -1714,6 +1931,11 @@ impl Interaction {
             && s.config.toolbox.enable_file_shelf;
         if s.state == NotchState::Dormant {
             self.leave = None;
+            if self.otp_active {
+                self.otp_auto_expanded = true;
+                self.hover.since = None;
+                return NotchState::HoverPeek;
+            }
             if p.peek_pinned && p.island_style == IslandStyle::Notch {
                 return NotchState::HoverPeek;
             }
@@ -1729,6 +1951,10 @@ impl Interaction {
             ) {
                 return NotchState::HoverPeek;
             }
+        } else if self.otp_active && self.otp_auto_expanded && s.state == NotchState::HoverPeek {
+            // 验证码/验证链接自动弹出期间保持展示，直到复制、打开链接、点击 × 或 20s 倒计时结束
+            self.leave = None;
+            return NotchState::HoverPeek;
         } else if !inside
             && !match s.state {
                 NotchState::HoverPeek => p.peek_pinned,
@@ -2496,6 +2722,7 @@ impl Interaction {
                             | Action::Media(_)
                             | Action::CopyOtp(_)
                             | Action::OpenVerifyUrl(_)
+                            | Action::DismissOtpHud
                     ) && hit.rect.contains(lx, ly)
                 }) {
                     match &hit.action {
@@ -2504,8 +2731,18 @@ impl Interaction {
                             return Effect::TogglePeekPin(!s.config.personalization.peek_pinned);
                         }
                         Action::Media(cmd) => return Effect::Media(*cmd),
-                        Action::CopyOtp(code) => return copy_otp(s, code),
-                        Action::OpenVerifyUrl(url) => return Effect::OpenUrl(url.clone()),
+                        Action::CopyOtp(code) => {
+                            let code = code.clone();
+                            return self.handle_copy_otp(s, &code);
+                        }
+                        Action::OpenVerifyUrl(url) => {
+                            let url = url.clone();
+                            return self.handle_open_verify_url(s, &url);
+                        }
+                        Action::DismissOtpHud => {
+                            self.handle_dismiss_otp(s);
+                            return Effect::None;
+                        }
                         _ => {}
                     }
                 }
@@ -2580,15 +2817,17 @@ impl Interaction {
                         }
                         Some(Action::ToggleWidget(id)) => {
                             let is_open = self.open_widgets.iter().any(|w| w == &id);
-                            if is_open {
-                                self.open_widgets.retain(|w| w != &id);
-                            } else {
-                                self.open_widgets.push(id.clone());
-                            }
+                            self.record_widget_toggle(&id, !is_open);
                             self.hits.clear();
                             return Effect::ToggleWidget(id);
                         }
                         Some(Action::CloseAllWidgets) => {
+                            for id in self.open_widgets.clone() {
+                                self.pending_widget_ops.insert(
+                                    id,
+                                    (false, Instant::now() + Duration::from_millis(1250)),
+                                );
+                            }
                             self.open_widgets.clear();
                             self.hits.clear();
                             return Effect::CloseAllWidgets;
@@ -2680,15 +2919,17 @@ impl Interaction {
                         Action::ToggleWidget(id) => {
                             let id = id.clone();
                             let is_open = self.open_widgets.iter().any(|w| w == &id);
-                            if is_open {
-                                self.open_widgets.retain(|w| w != &id);
-                            } else {
-                                self.open_widgets.push(id.clone());
-                            }
+                            self.record_widget_toggle(&id, !is_open);
                             self.hits.clear();
                             return Effect::ToggleWidget(id);
                         }
                         Action::CloseAllWidgets => {
+                            for id in self.open_widgets.clone() {
+                                self.pending_widget_ops.insert(
+                                    id,
+                                    (false, Instant::now() + Duration::from_millis(1250)),
+                                );
+                            }
                             self.open_widgets.clear();
                             self.hits.clear();
                             return Effect::CloseAllWidgets;
@@ -2782,8 +3023,18 @@ impl Interaction {
                             commit_notes(s, notes);
                             self.hits.clear();
                         }
-                        Action::CopyOtp(code) => return copy_otp(s, code),
-                        Action::OpenVerifyUrl(url) => return Effect::OpenUrl(url.clone()),
+                        Action::CopyOtp(code) => {
+                            let code = code.clone();
+                            return self.handle_copy_otp(s, &code);
+                        }
+                        Action::OpenVerifyUrl(url) => {
+                            let url = url.clone();
+                            return self.handle_open_verify_url(s, &url);
+                        }
+                        Action::DismissOtpHud => {
+                            self.handle_dismiss_otp(s);
+                            return Effect::None;
+                        }
                         Action::LyricOffsetStep(delta) => {
                             let next = (s.config.personalization.lyric_offset_ms + *delta)
                                 .clamp(-5000, 5000);
@@ -2882,13 +3133,22 @@ fn workbench_view_enabled(s: &RuntimeSnapshot, view: WorkbenchView) -> bool {
 }
 
 fn copy_otp(s: &RuntimeSnapshot, code: &str) -> Effect {
-    if s.config.toolbox.enable_otp_detect
+    if code.trim().is_empty() {
+        return Effect::None;
+    }
+    let from_hud = s.config.toolbox.enable_otp_detect
         && s.hud.as_ref().is_some_and(|hud| {
             hud.kind == HudKind::Otp
                 && hud.detail == code
                 && hud.expires_at_ms > xz_core::unix_time_ms()
-        })
-    {
+        });
+    let from_notifications = s.notifications.iter().any(|entry| {
+        s.notification_item(&entry.id)
+            .and_then(|item| item.otp_code)
+            .as_deref()
+            == Some(code)
+    });
+    if from_hud || from_notifications {
         Effect::Copy(code.to_owned())
     } else {
         Effect::None
@@ -3750,7 +4010,10 @@ fn frame_signature(
                 s.shelf.hash(&mut hash);
                 s.notes.hash(&mut hash);
             }
-            NotchTab::System | NotchTab::Plugins => {}
+            NotchTab::System => {
+                frame.sys_history_tick.hash(&mut hash);
+            }
+            NotchTab::Plugins => {}
         }
     }
     if frame.lyrics_mode || frame.lyrics_blend > 0. || frame.immersive_music {
@@ -3825,6 +4088,8 @@ pub(crate) fn run(
     let mut wheel_hook = BrowserWheelHook::default();
     let mut file_drag_hovering = false;
     let mut file_drag_restore_state: Option<NotchState> = None;
+    let mut prev_left_down = false;
+    let mut left_drag_from_below_top = false;
     let mut active_backdrop_until: Option<Instant> = None;
     let mut last_live_poll = start;
 
@@ -4299,6 +4564,20 @@ pub(crate) fn run(
                 .target
                 .min(renderer::max_clipboard_scroll(&s));
             animator.set_target(s.state, p);
+            if content_for(s.state, p.island_style) == NotchState::HoverPeek
+                && interaction.otp_active
+            {
+                if let Some(hud) = s.hud.as_ref().filter(|h| h.kind == HudKind::Otp) {
+                    let has_url = hud.verify_url.is_some();
+                    let has_code = !hud.detail.trim().is_empty();
+                    let min_w = if has_url && has_code { 408.0 } else { 352.0 };
+                    animator.width.target = animator
+                        .width
+                        .target
+                        .max(min_w)
+                        .min(placement.max_notch_width);
+                }
+            }
             if interaction.edit.active
                 && interaction.edit.layer == Some(EditLayer::Peek)
                 && (interaction.edit.add_drawer_open
@@ -4403,13 +4682,30 @@ pub(crate) fn run(
                 s.on_battery,
                 visible_bar,
             );
-            let external_file_drag_at_top = s.config.toolbox.enable_file_shelf
-                && !hidden
-                && !paused
-                && interaction.tracker.is_none()
-                && unsafe { GetAsyncKeyState(1) } < 0
-                && (0. ..=52.).contains(&y)
-                && (x - center).abs() <= half_width + 44.;
+            let left_down_now = unsafe { GetAsyncKeyState(1) } < 0;
+            if left_down_now {
+                if !prev_left_down {
+                    // 仅当左键从顶边带以下(y > 56dp)起始按住并拖动上来，才可能是外部拖文件进顶边；
+                    // 在顶边直接点击浏览器标签页绝不触发抬起穿透。
+                    left_drag_from_below_top = y > 56.;
+                }
+            } else {
+                left_drag_from_below_top = false;
+            }
+            prev_left_down = left_down_now;
+            let external_file_drag_at_top = should_lift_passthrough_for_file_drag(
+                s.config.toolbox.enable_file_shelf,
+                hidden,
+                paused,
+                interaction.tracker.is_some(),
+                browser_notch_passthrough,
+                s.fullscreen_active,
+                left_drag_from_below_top,
+                y,
+                x,
+                center,
+                half_width,
+            );
             let passthrough = !file_drag_hovering
                 && !external_file_drag_at_top
                 && (hidden
@@ -4737,6 +5033,20 @@ pub(crate) fn run(
                     }
                 }
             }
+            if !sleeping {
+                if let Ok(s) = runtime.lock() {
+                    let cpu = s.system.cpu_percent;
+                    let gpu = s.system.gpu_percent.unwrap_or(0.0);
+                    let on_sys_tab = s.active_tab == NotchTab::System;
+                    drop(s);
+                    if interaction.record_sys_history(cpu, gpu, now)
+                        && content_state == NotchState::ExpandedPanel
+                        && on_sys_tab
+                    {
+                        dirty = true;
+                    }
+                }
+            }
             let frame = Frame {
                 immersive_music,
                 peek_pinned,
@@ -4772,6 +5082,11 @@ pub(crate) fn run(
                 shelf_locked,
                 widgets_popover: interaction.widgets_popover,
                 volume_scrub: volume_scrub_frame,
+                otp_copied_flash: interaction.otp_copied_until_ms > now_ms,
+                now_ms,
+                sys_cpu_history: interaction.sys_cpu_history,
+                sys_gpu_history: interaction.sys_gpu_history,
+                sys_history_tick: interaction.sys_history_tick,
                 tab_slide: interaction.tab_slide.value / 100.,
                 lyrics_mode: interaction.lyrics_mode,
                 lyrics_blend: (interaction.lyrics_blend.value / 100.).clamp(0., 1.),
@@ -5307,9 +5622,111 @@ mod tests {
             label: String::new(),
             detail: "123456".into(),
             expires_at_ms: 121100,
+            verify_url: None,
+            total_duration_ms: 20_000,
         });
         ui.tick_toolbox(&mut s, now + Duration::from_millis(121100), 121100);
         assert!(s.hud.is_none());
+    }
+
+    #[test]
+    fn dormant_notch_auto_pops_on_otp_and_retracts_on_dismiss_keeping_notification() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.config.personalization.island_style = IslandStyle::Notch;
+        s.config.personalization.peek_pinned = false;
+        s.state = NotchState::Dormant;
+        s.notifications.push(xz_core::NotificationEntry {
+            id: "n-otp-1".into(),
+            app_name: "短信验证码".into(),
+            title: "验证码 A7K-92M".into(),
+            body: "您的登录验证码为 A7K-92M https://example.com/verify?t=abc".into(),
+            timestamp_ms: 10_000,
+            read: false,
+        });
+        let now_ms = xz_core::unix_time_ms();
+        s.hud = Some(xz_core::TransientHud {
+            kind: HudKind::Otp,
+            value: 1.,
+            label: "短信验证码".into(),
+            detail: "A7K-92M".into(),
+            expires_at_ms: now_ms + 20_000,
+            verify_url: Some("https://example.com/verify?t=abc".into()),
+            total_duration_ms: 20_000,
+        });
+
+        let mut ui = Interaction::new();
+        let now = Instant::now();
+        let sample = HoverSample {
+            left_down: false,
+            center_offset: 0.,
+            notch_half_width: 110.,
+            speed: 0.,
+            browser_maximized: false,
+        };
+        assert!(ui.tick_toolbox(&mut s, now, now_ms));
+        let next = ui.update(&s, false, sample, now);
+        assert_eq!(next, NotchState::HoverPeek);
+        s.state = next;
+
+        // Clicking × dismisses the HUD and retracts Dormant while preserving Notification Center entry.
+        let pos = panel_placement();
+        ui.hits = vec![Hit {
+            rect: Rect::xywh(280., 10., 22., 22.),
+            action: Action::DismissOtpHud,
+        }];
+        let eff = ui.event(Event::Click(290, 18), pos, &mut s, &[]);
+        assert!(matches!(eff, Effect::None));
+        assert!(s.hud.is_none());
+        assert_eq!(s.state, NotchState::Dormant);
+        assert_eq!(s.notifications.len(), 1);
+    }
+
+    #[test]
+    fn copy_otp_flashes_confirmation_then_retracts_auto_popped_notch() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.config.personalization.island_style = IslandStyle::Notch;
+        s.config.personalization.peek_pinned = false;
+        s.state = NotchState::Dormant;
+        let now_ms = xz_core::unix_time_ms();
+        s.hud = Some(xz_core::TransientHud {
+            kind: HudKind::Otp,
+            value: 1.,
+            label: "邮箱验证码".into(),
+            detail: "849201".into(),
+            expires_at_ms: now_ms + 20_000,
+            verify_url: None,
+            total_duration_ms: 20_000,
+        });
+
+        let mut ui = Interaction::new();
+        let now = Instant::now();
+        let sample = HoverSample {
+            left_down: false,
+            center_offset: 0.,
+            notch_half_width: 110.,
+            speed: 0.,
+            browser_maximized: false,
+        };
+        ui.tick_toolbox(&mut s, now, now_ms);
+        s.state = ui.update(&s, false, sample, now);
+        assert_eq!(s.state, NotchState::HoverPeek);
+
+        let pos = panel_placement();
+        ui.hits = vec![Hit {
+            rect: Rect::xywh(220., 10., 52., 24.),
+            action: Action::CopyOtp("849201".into()),
+        }];
+        let eff = ui.event(Event::Click(240, 18), pos, &mut s, &[]);
+        assert!(matches!(eff, Effect::Copy(ref c) if c == "849201"));
+        assert!(ui.otp_copied_until_ms > now_ms);
+        // After 600ms confirmation completes, HUD clears and notch retracts to Dormant.
+        ui.tick_toolbox(
+            &mut s,
+            now + Duration::from_millis(700),
+            ui.otp_copied_until_ms + 10,
+        );
+        assert!(s.hud.is_none());
+        assert_eq!(s.state, NotchState::Dormant);
     }
 
     #[test]
@@ -6575,5 +6992,49 @@ mod tests {
             interaction.edit_overlay.step_tuned(1. / 120., 380., 0.66);
         }
         assert!(interaction.edit_overlay.value < 1.0);
+    }
+
+    #[test]
+    fn sys_history_seeds_flat_and_shifts_on_sample_interval() {
+        let mut ui = Interaction::new();
+        let t0 = Instant::now();
+        assert!(ui.record_sys_history(24.0, 18.0, t0));
+        assert!(ui.sys_cpu_history.iter().all(|&v| (v - 24.0).abs() < 0.01));
+        assert!(ui.sys_gpu_history.iter().all(|&v| (v - 18.0).abs() < 0.01));
+        assert_eq!(ui.sys_history_tick, 1);
+
+        // Throttled within 650ms window
+        assert!(!ui.record_sys_history(80.0, 60.0, t0 + Duration::from_millis(200)));
+        assert_eq!(ui.sys_history_tick, 1);
+
+        // Advances and shifts left after 650ms
+        assert!(ui.record_sys_history(42.5, 31.0, t0 + Duration::from_millis(700)));
+        assert_eq!(ui.sys_history_tick, 2);
+        assert!((ui.sys_cpu_history[30] - 24.0).abs() < 0.01);
+        assert!((ui.sys_cpu_history[31] - 42.5).abs() < 0.01);
+        assert!((ui.sys_gpu_history[31] - 31.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn clicking_browser_tab_under_micro_notch_never_lifts_passthrough() {
+        // Clicking directly at top edge (y=12) while browser passthrough or fullscreen is active
+        // must never be misclassified as an external file drag.
+        assert!(!should_lift_passthrough_for_file_drag(
+            true, false, false, false, true, false, false, 12.0, 960.0, 960.0, 110.0,
+        ));
+        assert!(!should_lift_passthrough_for_file_drag(
+            true, false, false, false, true, false, true, 12.0, 960.0, 960.0, 110.0,
+        ));
+        assert!(!should_lift_passthrough_for_file_drag(
+            true, false, false, false, false, true, true, 12.0, 960.0, 960.0, 110.0,
+        ));
+        // Even on non-browser windows, pressing directly in top band does not count as file drag.
+        assert!(!should_lift_passthrough_for_file_drag(
+            true, false, false, false, false, false, false, 12.0, 960.0, 960.0, 110.0,
+        ));
+        // Dragging from below top band (y > 56) into top edge on regular desktop lifts passthrough.
+        assert!(should_lift_passthrough_for_file_drag(
+            true, false, false, false, false, false, true, 18.0, 960.0, 960.0, 110.0,
+        ));
     }
 }

@@ -200,6 +200,7 @@ pub(crate) fn infer_peripheral_kind(name: &str, category_hint: &str) -> Peripher
 pub(crate) fn infer_brand(name: &str, vid: Option<u16>) -> String {
     if let Some(vid) = vid {
         match vid {
+            0x249A => return "Inphic".into(),
             0x1D57 | 0x248A => {
                 if name.to_ascii_lowercase().contains("inphic") || name.contains("英菲克") {
                     return "Inphic".into();
@@ -299,6 +300,69 @@ pub fn build_inphic_in9_refresh_report(counter: u32) -> [u8; 33] {
     buf[3] = 0x00;
     buf[4] = seq;
     buf
+}
+
+#[cfg(any(windows, test))]
+fn in9_transport(vid: u16, pid: u16) -> Option<PeripheralTransport> {
+    match (vid, pid) {
+        (0x249A | 0x248A, 0x5C2F) | (0x248A, 0x5B2F) => Some(PeripheralTransport::Wireless24G),
+        (0x248A, 0x5C2E | 0x5D2E | 0x5E2E) => Some(PeripheralTransport::Wired),
+        _ => None,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn in9_name(product: &str) -> &str {
+    if product.is_empty() || product.eq_ignore_ascii_case("Wireless-Receiver") {
+        "Inphic IN9"
+    } else {
+        product
+    }
+}
+
+#[cfg(any(windows, test))]
+fn in9_checksum(report: &[u8; 33]) -> u8 {
+    report[5..32].iter().copied().fold(0, u8::wrapping_add)
+}
+
+#[cfg(any(windows, test))]
+fn in9_query() -> [u8; 33] {
+    // DriverComm::GetDeviceInfo in the official driver uses report ID 0 and command 0x10.
+    let mut report = [0; 33];
+    report[1] = 0x10;
+    report[32] = in9_checksum(&report);
+    report
+}
+
+#[cfg(any(windows, test))]
+enum In9Snapshot {
+    Online(u8, ChargingState),
+    Offline,
+}
+
+#[cfg(any(windows, test))]
+fn parse_in9_snapshot(report: &[u8; 33]) -> Option<In9Snapshot> {
+    if report[..3] != [0, 0x10, 0] || report[32] != in9_checksum(report) {
+        return None;
+    }
+    // The Windows buffer includes the zero report ID stripped by the driver's HID library.
+    let (charging, percent, online) = (report[13], report[14], report[15]);
+    if percent > 100 {
+        return None;
+    }
+    // 2.4G receivers keep the last valid battery reading (1..=100) while the mouse is idle/asleep
+    // (or some revisions report `report[15] == 0` when connected normally). Only treat a frame as
+    // offline when both `online == 0` and `percent == 0`.
+    if online == 0 && percent == 0 {
+        return Some(In9Snapshot::Offline);
+    }
+    let state = match (charging, percent) {
+        (0, _) => ChargingState::Discharging,
+        (1, 100) => ChargingState::Full,
+        (1, _) => ChargingState::Charging,
+        _ => ChargingState::Unknown,
+    };
+    Some(In9Snapshot::Online(percent, state))
 }
 
 pub fn parse_inphic_in9_feature(frame: &[u8]) -> Option<(u8, ChargingState)> {
@@ -520,14 +584,26 @@ pub fn load_custom_rules() -> Vec<CustomProtocolRule> {
 #[cfg(windows)]
 mod native {
     use super::*;
-    use std::{ffi::c_void, mem::size_of, ptr};
+    use std::{
+        ffi::c_void,
+        mem::size_of,
+        ptr,
+        time::{Duration, Instant},
+    };
     use windows::{
         core::{GUID, PCWSTR},
         Win32::{
-            Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+            Foundation::{
+                CloseHandle, ERROR_IO_PENDING, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+            },
             Storage::FileSystem::{
-                CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ,
-                FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+                CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+                FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_READ,
+                FILE_SHARE_WRITE, OPEN_EXISTING,
+            },
+            System::{
+                Threading::{CreateEventW, ResetEvent, WaitForSingleObject},
+                IO::{CancelIo, GetOverlappedResult, OVERLAPPED},
             },
         },
     };
@@ -656,6 +732,14 @@ mod native {
     }
 
     fn open_hid(path: &[u16], access: u32) -> Option<OwnedHandle> {
+        open_shared_hid(path, access, FILE_ATTRIBUTE_NORMAL)
+    }
+
+    fn open_shared_hid(
+        path: &[u16],
+        access: u32,
+        flags: FILE_FLAGS_AND_ATTRIBUTES,
+    ) -> Option<OwnedHandle> {
         let handle = unsafe {
             CreateFileW(
                 PCWSTR(path.as_ptr()),
@@ -663,7 +747,7 @@ mod native {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 None,
                 OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
+                flags,
                 None,
             )
             .ok()?
@@ -855,7 +939,26 @@ mod native {
                 continue;
             }
 
-            // 3. Inphic IN9 (248A:5B2F, usage 0xFF00/0x0001, 33-byte feature 0x0C + refresh seq).
+            // 3. New IN9 / A9 revisions use MI_02's 33-byte input/output collection.
+            if let Some(transport) = in9_transport(ep.vid, ep.pid).filter(|_| ep.pid != 0x5B2F) {
+                if ep.caps.input_report_byte_length == 33
+                    && ep.caps.output_report_byte_length == 33
+                    && String::from_utf16_lossy(&ep.path)
+                        .to_ascii_lowercase()
+                        .contains("&mi_02")
+                {
+                    let id = format!("hid:{:04x}:{:04x}", ep.vid, ep.pid);
+                    if !claimed_keys.contains(&id) {
+                        if let Some(info) = probe_in9_input_output(ep, &id, transport) {
+                            claimed_keys.insert(id);
+                            found.push(info);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Legacy IN9 (248A:5B2F, usage 0xFF00/0x0001, 33-byte feature 0x0C).
             if ep.vid == 0x248A
                 && ep.pid == 0x5B2F
                 && ep.caps.usage_page == 0xFF00
@@ -993,8 +1096,145 @@ mod native {
         cached_reading(id)
     }
 
+    struct In9Io {
+        device: OwnedHandle,
+        event: OwnedHandle,
+        request: std::cell::UnsafeCell<OVERLAPPED>,
+        report: std::cell::UnsafeCell<[u8; 33]>,
+        pending: bool,
+    }
+
+    // The native handles are process-wide. The mutex serializes callers, and pending buffers
+    // stay in the same heap allocation until the kernel has signaled completion.
+    unsafe impl Send for In9Io {}
+    static IN9_IO: Mutex<Option<Box<In9Io>>> = Mutex::new(None);
+
+    impl In9Io {
+        fn open(ep: &HidEndpoint) -> Option<Box<Self>> {
+            let device = open_shared_hid(
+                &ep.path,
+                (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                FILE_FLAG_OVERLAPPED,
+            )?;
+            let event =
+                OwnedHandle(unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?);
+            Some(Box::new(Self {
+                device,
+                request: OVERLAPPED {
+                    hEvent: event.0,
+                    ..Default::default()
+                }
+                .into(),
+                event,
+                report: in9_query().into(),
+                pending: false,
+            }))
+        }
+
+        fn transfer(&mut self, write: bool, deadline: Instant) -> Option<()> {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            unsafe {
+                ResetEvent(self.event.0).ok()?;
+                *self.request.get() = OVERLAPPED {
+                    hEvent: self.event.0,
+                    ..Default::default()
+                };
+                let result = if write {
+                    WriteFile(
+                        self.device.0,
+                        Some(&*self.report.get()),
+                        None,
+                        Some(self.request.get()),
+                    )
+                } else {
+                    ReadFile(
+                        self.device.0,
+                        Some(&mut *self.report.get()),
+                        None,
+                        Some(self.request.get()),
+                    )
+                };
+                if let Err(error) = result {
+                    if error.code() != ERROR_IO_PENDING.to_hresult() {
+                        return None;
+                    }
+                    let timeout = deadline.saturating_duration_since(Instant::now());
+                    if WaitForSingleObject(self.event.0, timeout.as_millis() as u32)
+                        != WAIT_OBJECT_0
+                    {
+                        let _ = CancelIo(self.device.0);
+                        self.pending = true;
+                        return None;
+                    }
+                }
+                let mut count = 0;
+                GetOverlappedResult(self.device.0, self.request.get(), &mut count, false).ok()?;
+                (count == 33).then_some(())
+            }
+        }
+    }
+
+    fn query_in9(ep: &HidEndpoint) -> Option<In9Snapshot> {
+        let mut pending = IN9_IO.try_lock().ok()?;
+        if let Some(previous) = &*pending {
+            if unsafe { WaitForSingleObject(previous.event.0, 0) } != WAIT_OBJECT_0 {
+                return None;
+            }
+            *pending = None;
+        }
+        let mut io = In9Io::open(ep)?;
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let result = (|| {
+            io.transfer(true, deadline)?;
+            loop {
+                io.transfer(false, deadline)?;
+                // Transfer completed before inspecting the kernel's buffer.
+                if let Some(snapshot) = parse_in9_snapshot(io.report.get_mut()) {
+                    return Some(snapshot);
+                }
+            }
+        })();
+        if io.pending {
+            *pending = Some(io);
+        }
+        result
+    }
+
+    fn probe_in9_input_output(
+        ep: &HidEndpoint,
+        id: &str,
+        transport: PeripheralTransport,
+    ) -> Option<PeripheralBatteryInfo> {
+        match query_in9(ep) {
+            Some(In9Snapshot::Online(battery_percent, charging)) => {
+                let info = PeripheralBatteryInfo {
+                    id: id.into(),
+                    name: in9_name(&ep.product).into(),
+                    brand: "Inphic".into(),
+                    transport,
+                    kind: PeripheralKind::Mouse,
+                    battery_percent,
+                    charging,
+                };
+                cache_reading(&info);
+                Some(info)
+            }
+            Some(In9Snapshot::Offline) => {
+                if let Ok(mut map) = LAST_GOOD_CACHE.get_or_init(Default::default).lock() {
+                    map.remove(id);
+                }
+                None
+            }
+            None => cached_reading(id),
+        }
+    }
+
     fn probe_inphic_in9(ep: &HidEndpoint, id: &str) -> Option<PeripheralBatteryInfo> {
-        let handle = open_hid(&ep.path, (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0)?;
+        let Some(handle) = open_hid(&ep.path, (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0) else {
+            return cached_reading(id);
+        };
         let seq = IN9_SEQ.fetch_add(1, Ordering::Relaxed);
         let req = build_inphic_in9_refresh_report(seq);
         if unsafe { HidD_SetFeature(handle.0, req.as_ptr().cast(), req.len() as u32) } != 0 {
@@ -1006,11 +1246,7 @@ mod native {
             if let Some((pct, charging)) = parse_inphic_in9_feature(&resp) {
                 let info = PeripheralBatteryInfo {
                     id: id.to_owned(),
-                    name: if ep.product.is_empty() {
-                        "Inphic IN9".into()
-                    } else {
-                        ep.product.clone()
-                    },
+                    name: in9_name(&ep.product).into(),
                     brand: "Inphic".into(),
                     transport: PeripheralTransport::Wireless24G,
                     kind: PeripheralKind::Mouse,
@@ -1257,6 +1493,75 @@ mod tests {
         let mut zero_sample = sample;
         zero_sample[18] = 0x00;
         assert_eq!(parse_inphic_in9_feature(&zero_sample), None);
+    }
+
+    #[test]
+    fn builds_in9_report_and_classifies_receiver_and_wired_ids() {
+        let mut expected = [0; 33];
+        expected[1] = 0x10;
+        assert_eq!(in9_query(), expected);
+        assert_eq!(infer_brand("Wireless-Receiver", Some(0x249A)), "Inphic");
+        assert_eq!(in9_name("Wireless-Receiver"), "Inphic IN9");
+        assert_eq!(in9_name(""), "Inphic IN9");
+        assert_eq!(in9_name("IN9 Gaming Mouse"), "IN9 Gaming Mouse");
+        assert_eq!(
+            in9_transport(0x249A, 0x5C2F),
+            Some(PeripheralTransport::Wireless24G)
+        );
+        assert_eq!(
+            in9_transport(0x248A, 0x5C2F),
+            Some(PeripheralTransport::Wireless24G)
+        );
+        assert_eq!(
+            in9_transport(0x248A, 0x5B2F),
+            Some(PeripheralTransport::Wireless24G)
+        );
+        for pid in [0x5C2E, 0x5D2E, 0x5E2E] {
+            assert_eq!(in9_transport(0x248A, pid), Some(PeripheralTransport::Wired));
+        }
+        assert_eq!(in9_transport(0x249A, 0x5C2E), None);
+    }
+
+    #[test]
+    fn parses_in9_snapshots_and_rejects_stale_or_unrelated_reports() {
+        // Captured from the local 249A:5C2F MI_02 receiver (M910, 0x55 = 85% battery, idle/normal).
+        let mut frame = [
+            0x00, 0x10, 0x00, 0x01, 0x0b, 0x4d, 0x39, 0x31, 0x30, 0x84, 0x01, 0x31, 0x01, 0x00,
+            0x55, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0xf3,
+        ];
+        assert!(matches!(
+            parse_in9_snapshot(&frame),
+            Some(In9Snapshot::Online(85, ChargingState::Discharging))
+        ));
+        // Unpopulated / truly offline dongle reports both percent == 0 and online == 0.
+        frame[14] = 0;
+        frame[15] = 0;
+        frame[32] = in9_checksum(&frame);
+        assert!(matches!(
+            parse_in9_snapshot(&frame),
+            Some(In9Snapshot::Offline)
+        ));
+        for (percent, flag, state) in [
+            (85, 0, ChargingState::Discharging),
+            (75, 1, ChargingState::Charging),
+            (100, 1, ChargingState::Full),
+            (0, 0, ChargingState::Discharging),
+        ] {
+            frame[13..16].copy_from_slice(&[flag, percent, 1]);
+            frame[32] = in9_checksum(&frame);
+            assert!(
+                matches!(parse_in9_snapshot(&frame), Some(In9Snapshot::Online(value, charging)) if value == percent && charging == state)
+            );
+        }
+        frame[14] = 101;
+        frame[32] = in9_checksum(&frame);
+        assert!(parse_in9_snapshot(&frame).is_none());
+        frame[14] = 100;
+        assert!(parse_in9_snapshot(&frame).is_none()); // Bad checksum
+        frame[1] = 0xc0;
+        frame[32] = in9_checksum(&frame);
+        assert!(parse_in9_snapshot(&frame).is_none()); // Unsolicited notification
     }
 
     #[test]

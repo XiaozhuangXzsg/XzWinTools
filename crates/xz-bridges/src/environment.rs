@@ -1,6 +1,49 @@
 #[cfg(windows)]
 pub use native::*;
 
+#[cfg(not(windows))]
+pub fn is_app_registered() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn register_windows_app(_: &std::path::Path, _: &str) -> Result<(), String> {
+    Err("Application registration requires Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn unregister_windows_app() -> Result<(), String> {
+    Err("Application registration requires Windows".into())
+}
+
+pub fn widget_mutex_name(widget_id: &str) -> String {
+    let id = if widget_id.starts_with("builtin.") {
+        widget_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect()
+    } else {
+        widget_id.to_owned()
+    };
+    format!(r"Local\XzIsland.Widget.{id}")
+}
+
+#[cfg(not(windows))]
+pub fn is_widget_instance_active(_: &str) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn ensure_lan_sms_firewall_rule(_: u16) -> Result<String, String> {
+    Err("Windows 防火墙仅在 Windows 上可用".into())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GpuAdapterInfo {
     pub name: String,
@@ -228,7 +271,12 @@ fn covers_monitor(window: [i32; 4], monitor: [i32; 4]) -> bool {
 #[cfg(windows)]
 mod native {
     use super::*;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::{
+        ffi::OsString,
+        io::ErrorKind,
+        path::{Path, PathBuf},
+    };
     use windows::{
         core::{w, Interface, PCWSTR, PWSTR},
         Win32::{
@@ -261,22 +309,261 @@ mod native {
                     RRF_RT_REG_SZ,
                 },
                 Threading::{
-                    GetCurrentProcess, GetCurrentProcessId, OpenProcess,
+                    GetCurrentProcess, GetCurrentProcessId, OpenMutexW, OpenProcess,
                     QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-                    PROCESS_QUERY_LIMITED_INFORMATION,
+                    PROCESS_QUERY_LIMITED_INFORMATION, SYNCHRONIZATION_SYNCHRONIZE,
                 },
             },
             UI::{
-                Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN},
+                Shell::{
+                    SHQueryUserNotificationState, ShellExecuteW, QUNS_RUNNING_D3D_FULL_SCREEN,
+                },
                 WindowsAndMessaging::{
                     EnumWindows, FindWindowW, GetClassNameW, GetForegroundWindow, GetWindowRect,
                     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
                     IsWindowVisible, IsZoomed, PostMessageW, RegisterWindowMessageW,
-                    SetForegroundWindow, ShowWindow, HWND_BROADCAST, SW_RESTORE, WM_CLOSE,
+                    SetForegroundWindow, ShowWindow, HWND_BROADCAST, SW_HIDE, SW_RESTORE, WM_CLOSE,
                 },
             },
         },
     };
+
+    const UNINSTALL_KEY: PCWSTR =
+        w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\XzIsland");
+    const APP_PATH_KEY: PCWSTR =
+        w!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\xz-island.exe");
+    // Match AppId in packaging/installer.iss so an installed copy has one visible entry.
+    const INNO_UNINSTALL_KEY: PCWSTR = w!(
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{B8F6C2C4-31E4-4E53-A7B9-9A617D38C402}_is1"
+    );
+    const START_MENU_FOLDER: &str = "XzIsland Native";
+    const SHORTCUTS: [(&str, PCWSTR); 2] = [
+        ("XzIsland Native.lnk", w!("")),
+        ("XzIsland 设置中心.lnk", w!("--settings")),
+    ];
+
+    struct RegistrationKey(HKEY);
+
+    impl RegistrationKey {
+        fn create(path: PCWSTR) -> Result<Self, String> {
+            use windows::Win32::System::Registry::{RegCreateKeyExW, REG_OPTION_NON_VOLATILE};
+            let mut key = HKEY::default();
+            unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    path,
+                    0,
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut key,
+                    None,
+                )
+            }
+            .ok()
+            .map_err(|err| err.to_string())?;
+            Ok(Self(key))
+        }
+
+        fn string(&self, name: PCWSTR, value: impl AsRef<std::ffi::OsStr>) -> Result<(), String> {
+            let data: Vec<u8> = value
+                .as_ref()
+                .encode_wide()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            unsafe { RegSetValueExW(self.0, name, 0, REG_SZ, Some(&data)) }
+                .ok()
+                .map_err(|err| err.to_string())
+        }
+
+        fn dword(&self, name: PCWSTR, value: u32) -> Result<(), String> {
+            use windows::Win32::System::Registry::REG_DWORD;
+            unsafe { RegSetValueExW(self.0, name, 0, REG_DWORD, Some(&value.to_le_bytes())) }
+                .ok()
+                .map_err(|err| err.to_string())
+        }
+    }
+
+    impl Drop for RegistrationKey {
+        fn drop(&mut self) {
+            let _ = unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    fn executable_command(exe: &Path, option: &str) -> OsString {
+        let mut command = OsString::from("\"");
+        command.push(exe);
+        command.push("\" ");
+        command.push(option);
+        command
+    }
+
+    fn start_menu_folder() -> Result<PathBuf, String> {
+        use windows::Win32::{
+            System::Com::CoTaskMemFree,
+            UI::Shell::{FOLDERID_Programs, SHGetKnownFolderPath, KF_FLAG_DEFAULT},
+        };
+        let native = unsafe { SHGetKnownFolderPath(&FOLDERID_Programs, KF_FLAG_DEFAULT, None) }
+            .map_err(|err| err.to_string())?;
+        let path = PathBuf::from(OsString::from_wide(unsafe { native.as_wide() }));
+        unsafe { CoTaskMemFree(Some(native.0.cast())) };
+        Ok(path.join(START_MENU_FOLDER))
+    }
+
+    fn create_app_shortcuts(exe: &Path, directory: &Path) -> Result<(), String> {
+        use windows::Win32::{
+            System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER},
+            UI::Shell::{IShellLinkW, ShellLink},
+        };
+        let _apartment = crate::Apartment::enter().map_err(|err| err.to_string())?;
+        let folder = start_menu_folder()?;
+        std::fs::create_dir_all(&folder).map_err(|err| err.to_string())?;
+        let wide = |path: &Path| {
+            path.as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>()
+        };
+        let target = wide(exe);
+        let working_dir = wide(directory);
+        let mut result = Ok(());
+        for (name, arguments) in SHORTCUTS {
+            let shortcut = wide(&folder.join(name));
+            let saved = unsafe {
+                (|| {
+                    let link: IShellLinkW =
+                        CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+                    link.SetPath(PCWSTR(target.as_ptr()))?;
+                    link.SetWorkingDirectory(PCWSTR(working_dir.as_ptr()))?;
+                    link.SetArguments(arguments)?;
+                    link.cast::<IPersistFile>()?
+                        .Save(PCWSTR(shortcut.as_ptr()), true)
+                })()
+            };
+            result = result.and(saved.map_err(|err| err.to_string()));
+        }
+        result
+    }
+
+    pub fn is_app_registered() -> bool {
+        let mut data = vec![0u16; 32768];
+        let mut len = (data.len() * size_of::<u16>()) as u32;
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                UNINSTALL_KEY,
+                w!("UninstallString"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(data.as_mut_ptr().cast()),
+                Some(&mut len),
+            )
+        };
+        result.is_ok() && data[0] != 0
+    }
+
+    pub fn register_windows_app(exe_path: &Path, version: &str) -> Result<(), String> {
+        let directory = exe_path
+            .parent()
+            .filter(|_| exe_path.is_absolute())
+            .ok_or("Executable path must be absolute")?;
+        let size = std::fs::metadata(exe_path)
+            .map_err(|err| err.to_string())?
+            .len();
+        let mut icon = exe_path.as_os_str().to_owned();
+        icon.push(",0");
+
+        let app_path = RegistrationKey::create(APP_PATH_KEY)?;
+        app_path.string(w!(""), exe_path)?;
+        app_path.string(w!("Path"), directory)?;
+
+        let uninstall = RegistrationKey::create(UNINSTALL_KEY)?;
+        uninstall.string(w!("DisplayName"), START_MENU_FOLDER)?;
+        uninstall.string(w!("DisplayVersion"), version)?;
+        uninstall.string(w!("Publisher"), "XiaozhuangXzsg")?;
+        uninstall.string(w!("DisplayIcon"), icon)?;
+        uninstall.string(w!("InstallLocation"), directory)?;
+        uninstall.string(
+            w!("URLInfoAbout"),
+            format!("https://github.com/{}", xz_core::GITHUB_REPO),
+        )?;
+        uninstall.dword(w!("NoModify"), 1)?;
+        uninstall.dword(w!("NoRepair"), 1)?;
+        let installed = crate::registry::ReadKey::open(HKEY_CURRENT_USER, INNO_UNINSTALL_KEY)
+            .and_then(|key| key.string(w!("InstallLocation")))
+            .is_some_and(|location| {
+                location
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(&directory.to_string_lossy())
+            });
+        uninstall.dword(w!("SystemComponent"), u32::from(installed))?;
+        uninstall.dword(
+            w!("EstimatedSize"),
+            size.div_ceil(1024).clamp(1024, u32::MAX.into()) as u32,
+        )?;
+        uninstall.string(
+            w!("QuietUninstallString"),
+            executable_command(exe_path, "--shutdown-for-uninstall"),
+        )?;
+        uninstall.string(
+            w!("UninstallString"),
+            executable_command(exe_path, "--uninstall"),
+        )?;
+
+        let _ = create_app_shortcuts(exe_path, directory);
+        Ok(())
+    }
+
+    pub fn unregister_windows_app() -> Result<(), String> {
+        use windows::Win32::{Foundation::ERROR_PATH_NOT_FOUND, System::Registry::RegDeleteTreeW};
+        fn ignore_missing(result: std::io::Result<()>) -> Result<(), String> {
+            match result {
+                Err(err) if err.kind() != ErrorKind::NotFound => Err(err.to_string()),
+                _ => Ok(()),
+            }
+        }
+        let mut result = Ok(());
+        for path in [UNINSTALL_KEY, APP_PATH_KEY] {
+            let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, path) };
+            if !matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) {
+                result = result.and(status.ok().map_err(|err| err.to_string()));
+            }
+        }
+        result.and({
+            start_menu_folder().and_then(|folder| {
+                let mut result = Ok(());
+                for (name, _) in SHORTCUTS {
+                    result = result.and(ignore_missing(std::fs::remove_file(folder.join(name))));
+                }
+                result.and(ignore_missing(std::fs::remove_dir(folder)))
+            })
+        })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn quotes_full_executable_path_for_both_uninstall_modes() {
+        assert_eq!(
+            unsafe { UNINSTALL_KEY.to_string() }.unwrap(),
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall\XzIsland"
+        );
+        assert_eq!(
+            unsafe { APP_PATH_KEY.to_string() }.unwrap(),
+            r"Software\Microsoft\Windows\CurrentVersion\App Paths\xz-island.exe"
+        );
+        let exe = Path::new(r"C:\Program Files\灵动岛\xz-island.exe");
+        assert_eq!(exe.parent().unwrap(), Path::new(r"C:\Program Files\灵动岛"));
+        assert_eq!(
+            executable_command(exe, "--uninstall"),
+            r#""C:\Program Files\灵动岛\xz-island.exe" --uninstall"#
+        );
+        assert_eq!(
+            executable_command(exe, "--shutdown-for-uninstall"),
+            r#""C:\Program Files\灵动岛\xz-island.exe" --shutdown-for-uninstall"#
+        );
+    }
 
     // windows 0.58 requires Win32_Security for its wrapper even with null attributes.
     #[link(name = "kernel32")]
@@ -286,6 +573,8 @@ mod native {
             initial_owner: BOOL,
             name: PCWSTR,
         ) -> HANDLE;
+        fn ProcessIdToSessionId(pid: u32, session: *mut u32) -> BOOL;
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     }
 
     #[repr(C)]
@@ -322,6 +611,132 @@ mod native {
             return None;
         }
         (!already_exists).then_some(SingleInstanceGuard { handle })
+    }
+
+    pub fn is_widget_instance_active(widget_id: &str) -> bool {
+        let name: Vec<_> = widget_mutex_name(widget_id)
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        if let Ok(handle) =
+            unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(name.as_ptr())) }
+        {
+            let _ = unsafe { CloseHandle(handle) };
+            return true;
+        }
+        is_window_open_by_suffix(&format!("[{widget_id}]"))
+    }
+
+    /// Requests normal window shutdown and waits for this session's XzIsland processes.
+    pub fn close_xzisland_instances() -> Result<(), String> {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
+        unsafe extern "system" fn request_close(hwnd: HWND, context: LPARAM) -> BOOL {
+            let pids = unsafe { &*(context.0 as *const Vec<u32>) };
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+            if pids.contains(&pid) {
+                let _ = unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            true.into()
+        }
+
+        let current = std::process::id();
+        let mut session = 0;
+        unsafe { ProcessIdToSessionId(current, &mut session) }
+            .ok()
+            .map_err(|error| error.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut system = System::new();
+        loop {
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            let pids: Vec<_> = system
+                .processes()
+                .values()
+                .filter_map(|process| {
+                    let pid = process.pid().as_u32();
+                    if pid == current || !process.name().eq_ignore_ascii_case("xz-island.exe") {
+                        return None;
+                    }
+                    let mut other_session = 0;
+                    let same_session = unsafe { ProcessIdToSessionId(pid, &mut other_session) }
+                        .as_bool()
+                        && other_session == session;
+                    same_session.then_some(pid)
+                })
+                .collect();
+            if pids.is_empty() {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err("XzIsland 仍在运行。请退出托盘程序和悬浮窗后重试。".into());
+            }
+            unsafe { EnumWindows(Some(request_close), LPARAM((&raw const pids) as isize)) }
+                .map_err(|error| error.to_string())?;
+            thread::sleep(Duration::from_millis(150));
+        }
+    }
+
+    pub fn ensure_lan_sms_firewall_rule(port: u16) -> Result<String, String> {
+        use std::{os::windows::process::CommandExt, path::PathBuf, process::Command};
+        if port == 0 {
+            return Err("无效的防火墙端口".into());
+        }
+        let mut path = [0u16; 260];
+        let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) } as usize;
+        if length == 0 || length >= path.len() {
+            return Err("无法定位 Windows 系统目录".into());
+        }
+        let netsh = PathBuf::from(std::ffi::OsString::from_wide(&path[..length])).join("netsh.exe");
+        let name = format!("XzIsland LAN SMS {port}");
+        let output = Command::new(&netsh)
+            .args([
+                "advfirewall",
+                "firewall",
+                "show",
+                "rule",
+                &format!("name={name}"),
+            ])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output()
+            .map_err(|error| error.to_string())?;
+        if output.status.success()
+            && output
+                .stdout
+                .windows(name.len())
+                .any(|value| value == name.as_bytes())
+        {
+            return Ok(format!("防火墙端口 {port} 已放行"));
+        }
+        let file: Vec<_> = netsh.as_os_str().encode_wide().chain([0]).collect();
+        let parameters: Vec<_> = format!(
+            r#"advfirewall firewall add rule name="{name}" dir=in action=allow protocol=TCP localport={port} profile=private,domain"#
+        ).encode_utf16().chain([0]).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                w!("runas"),
+                PCWSTR(file.as_ptr()),
+                PCWSTR(parameters.as_ptr()),
+                PCWSTR::null(),
+                SW_HIDE,
+            )
+        };
+        if result.0 as isize <= 32 {
+            return Err(format!(
+                "无法启动防火墙授权（Windows 错误 {}）",
+                result.0 as isize
+            ));
+        }
+        Ok(format!("Windows 已启动端口 {port} 的防火墙放行命令"))
     }
 
     fn find_window_by_title(title: &str) -> Option<HWND> {
@@ -766,6 +1181,29 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn widget_mutex_name_keeps_plugin_ids_and_sanitizes_builtin_ids() {
+        assert_eq!(
+            widget_mutex_name("builtin.clock:副本/1"),
+            r"Local\XzIsland.Widget.builtin.clock:___1"
+        );
+        assert_eq!(
+            widget_mutex_name("example.test-plugin"),
+            r"Local\XzIsland.Widget.example.test-plugin"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn widget_is_detected_before_its_window_exists() {
+        let id = format!("builtin.mutex-test:{}", std::process::id());
+        assert!(!is_widget_instance_active(&id));
+        let guard = acquire_single_instance(&widget_mutex_name(&id)).unwrap();
+        assert!(is_widget_instance_active(&id));
+        drop(guard);
+        assert!(!is_widget_instance_active(&id));
+    }
 
     #[test]
     fn window_suffix_lookup_and_close_reject_empty_input() {

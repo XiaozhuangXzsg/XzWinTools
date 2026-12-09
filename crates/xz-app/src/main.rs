@@ -6,6 +6,7 @@ use std::sync::{
 };
 use xz_bridges::environment::{
     acquire_single_instance, close_windows_with_title_prefix, focus_window_by_title,
+    register_windows_app, unregister_windows_app, widget_mutex_name,
 };
 use xz_core::{load_config, RuntimeSnapshot, GITHUB_RELEASES_URL, GITHUB_REPO};
 use xz_plugins::{load_external_plugins, render_agent_prompt, scan_plugins_dir, AgentPromptKind};
@@ -66,6 +67,9 @@ fn ai_context() -> serde_json::Value {
             "--print-prompt <toml|mcp|wasm|repo>": "Print an AI prompt template",
             "--settings": "Open the native settings window",
             "--widget <plugin-id>": "Open or activate a plugin floating widget",
+            "--register-app": "Register the application for the current Windows user",
+            "--unregister-app": "Remove the current user's application registration",
+            "--uninstall": "Close XzIsland and optionally remove the current user's profile",
         },
     })
 }
@@ -98,18 +102,8 @@ fn open_widget(plugin_id: Option<&str>) -> Result<(), String> {
     let id = plugin_id
         .filter(|id| !id.is_empty() && !id.starts_with("--"))
         .ok_or("请指定插件或内置悬浮窗 ID。用法：xz-island --widget <ID>")?;
+    let mutex = widget_mutex_name(id);
     if id.starts_with("builtin.") {
-        let safe_id: String = id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        let mutex = format!("Local\\XzIsland.Widget.{safe_id}");
         let title = xz_render::builtin_window_title(id)
             .ok_or_else(|| format!("未知内置悬浮窗「{id}」。"))?;
         let Some(_guard) = acquire_single_instance(&mutex) else {
@@ -123,6 +117,7 @@ fn open_widget(plugin_id: Option<&str>) -> Result<(), String> {
         };
         return xz_render::run_builtin_widget(id);
     }
+    let guard = acquire_single_instance(&mutex);
     let plugin = load_external_plugins(&load_config().plugins)
         .into_iter()
         .find(|plugin| plugin.manifest.id == id)
@@ -133,10 +128,8 @@ fn open_widget(plugin_id: Option<&str>) -> Result<(), String> {
     if !plugin.manifest.surfaces.floating_widget.enabled {
         return Err(format!("插件「{id}」未启用悬浮窗。"));
     }
-    // The loader accepts only lowercase reverse-DNS IDs with safe ASCII punctuation.
-    let mutex = format!("Local\\XzIsland.Widget.{id}");
     let title = format!("{WIDGET_TITLE_PREFIX}{} [{id}]", plugin.manifest.name);
-    let Some(_guard) = acquire_single_instance(&mutex) else {
+    let Some(_guard) = guard else {
         // A concurrent launch can own the mutex before its window becomes visible.
         for _ in 0..20 {
             if focus_window_by_title(&title) {
@@ -149,8 +142,118 @@ fn open_widget(plugin_id: Option<&str>) -> Result<(), String> {
     xz_render::run_floating_widget(plugin)
 }
 
+#[cfg(windows)]
+fn run_uninstall(shutdown_only: bool) -> i32 {
+    use std::{ffi::c_void, io::ErrorKind};
+    use xz_bridges::environment::{close_xzisland_instances, set_autostart};
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            window: *mut c_void,
+            text: *const u16,
+            caption: *const u16,
+            kind: u32,
+        ) -> i32;
+    }
+
+    fn message(text: &str, kind: u32) -> i32 {
+        let text: Vec<_> = text.encode_utf16().chain([0]).collect();
+        let caption: Vec<_> = "卸载 XzIsland Native".encode_utf16().chain([0]).collect();
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), kind) }
+    }
+
+    const YES_NO_DEFAULT_NO: u32 = 0x0004 | 0x0100 | 0x0020;
+    const IDYES: i32 = 6;
+    const ERROR_ICON: u32 = 0x0010;
+    const INFO_ICON: u32 = 0x0040;
+    let Some(_guard) = acquire_single_instance(r"Local\XzIsland.Uninstall.SingleInstance") else {
+        return 1;
+    };
+    if !shutdown_only
+        && message("退出 XzIsland Native 并清理开机自启项？", YES_NO_DEFAULT_NO) != IDYES
+    {
+        return 0;
+    }
+    let cleanup = || -> Result<(), String> {
+        close_xzisland_instances()?;
+        if shutdown_only {
+            return Ok(());
+        }
+        let autostart = set_autostart(false);
+        let registration = unregister_windows_app();
+        autostart.and(registration)?;
+        if let Some(root) = xz_core::legacy_appdata_dir() {
+            match std::fs::symlink_metadata(&root) {
+                Ok(_) => {
+                    let prompt = format!(
+                        "是否永久删除以下文件夹中的个人配置、邮件凭据和插件？\n{}\n\n选择「否」可保留数据，供日后重新安装使用。",
+                        root.display()
+                    );
+                    if message(&prompt, YES_NO_DEFAULT_NO) == IDYES {
+                        std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(())
+    };
+    match cleanup() {
+        Ok(()) => {
+            if !shutdown_only {
+                message(
+                    "清理完成。安装版可通过 Windows「已安装的应用」移除程序文件。",
+                    INFO_ICON,
+                );
+            }
+            0
+        }
+        Err(error) => {
+            if !shutdown_only {
+                message(&format!("无法完成清理。\n{error}"), ERROR_ICON);
+            }
+            1
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn run_uninstall(_: bool) -> i32 {
+    eprintln!("此卸载入口仅支持 Windows。");
+    1
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    let shutdown_only = args.iter().any(|arg| arg == "--shutdown-for-uninstall");
+    let uninstall_alias = std::env::current_exe().is_ok_and(|exe| {
+        exe.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("uninstall.exe"))
+    });
+    if shutdown_only || uninstall_alias || args.iter().any(|arg| arg == "--uninstall") {
+        std::process::exit(run_uninstall(shutdown_only));
+    }
+
+    if let Some(command) = args
+        .iter()
+        .find(|arg| matches!(arg.as_str(), "--register-app" | "--unregister-app"))
+    {
+        attach_cli_console();
+        let result = if command == "--register-app" {
+            std::env::current_exe()
+                .map_err(|err| err.to_string())
+                .and_then(|exe| register_windows_app(&exe, env!("CARGO_PKG_VERSION")))
+        } else {
+            unregister_windows_app()
+        };
+        if let Err(err) = result {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         attach_cli_console();
@@ -208,6 +311,16 @@ fn main() {
         spawn_settings_subprocess();
         return;
     };
+
+    if let Ok(exe) = std::env::current_exe() {
+        if std::env::var_os("XZISLAND_PORTABLE").is_none_or(|value| value.is_empty())
+            && exe
+                .parent()
+                .is_some_and(|dir| !dir.join("portable.flag").exists())
+        {
+            let _ = register_windows_app(&exe, env!("CARGO_PKG_VERSION"));
+        }
+    }
 
     let cfg = load_config();
     let auto_desktop_lyrics = cfg.personalization.enable_desktop_lyrics;

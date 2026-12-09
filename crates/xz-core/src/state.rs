@@ -52,20 +52,23 @@ pub struct QuickNote {
     pub created_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum HudKind {
+    #[default]
     Volume,
     Brightness,
     Otp,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TransientHud {
     pub kind: HudKind,
     pub value: f32,
     pub label: String,
     pub detail: String,
     pub expires_at_ms: u64,
+    pub verify_url: Option<String>,
+    pub total_duration_ms: u64,
 }
 
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
@@ -468,6 +471,8 @@ pub enum NotificationChannel {
     UiaPopup,
     ImapEmail,
     LanSms,
+    BtSms,
+    RelaySms,
     #[default]
     Internal,
 }
@@ -493,6 +498,10 @@ pub struct LanSmsStatus {
     pub bind_url: String,
     pub received_count: u64,
     pub last_error: Option<String>,
+    pub bt_running: bool,
+    pub bt_error: Option<String>,
+    pub relay_running: bool,
+    pub relay_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

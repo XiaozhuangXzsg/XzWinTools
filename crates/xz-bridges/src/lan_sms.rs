@@ -1,18 +1,22 @@
 use std::{
     io::{self, Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     sync::{Arc, Weak},
     thread,
     time::{Duration, Instant},
 };
 
-use xz_core::otp_filter::{extract_sms_otp, ExtractedNotice};
+use xz_core::{
+    otp_filter::{extract_sms_otp, ExtractedNotice, NoticeKind, NoticeSource},
+    NotificationChannel,
+};
 
-use crate::{notifications, secrets, SharedRuntime};
+use crate::{bt_sms::BT_SMS_SERVICE_UUID, notifications, secrets, SharedRuntime};
 
 const MAX_HEADER: usize = 8 * 1024;
 const MAX_BODY: usize = 16 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const DISCOVERY_PROBE: &[u8] = b"XZISLAND_DISCOVER_V1";
 
 const PAIRING_PAGE: &str = r#"<!doctype html>
 <html lang="zh-CN">
@@ -52,6 +56,7 @@ const PAIRING_PAGE: &str = r#"<!doctype html>
   #send { width: 100%; margin-top: .75rem; background: var(--accent);
           color: var(--on-accent); font-weight: 650; border-color: transparent; }
   .copy-buffer { position: fixed; top: 0; left: 0; opacity: 0; pointer-events: none; }
+  code { overflow-wrap: anywhere; }
 </style>
 </head>
 <body>
@@ -64,20 +69,50 @@ const PAIRING_PAGE: &str = r#"<!doctype html>
   </section>
   <details>
     <summary>iOS 快捷指令（自动化）</summary>
-    <p>新建「信息」自动化，按需设置发件人或内容条件。添加「获取 URL 内容」，填写接收地址并将方法设为 POST。在请求头里添加 X-XzIsland-Token，填入下方令牌。将请求体设为 JSON，把发件人和信息内容分别填入 sender 和 body。</p>
+    <ol>
+      <li>打开「快捷指令」→「自动化」→「+」→「收到信息」（部分版本显示「信息」）。按需设置发件人或内容条件。</li>
+      <li>添加「获取 URL 内容」，粘贴接收地址，方法选 POST。添加 X-XzIsland-Token 请求头并粘贴令牌。请求体选 JSON，将收到的信息的发件人和正文分别赋给 sender 和 body。</li>
+      <li>选择「立即运行」并保存。首次手动测试时若系统询问本地网络权限，请允许。</li>
+    </ol>
   </details>
   <details>
-    <summary>Android 短信转发器 / MacroDroid</summary>
-    <p>添加收到短信的触发器和 HTTP 请求动作，将方法设为 POST，填写下方接收地址和 X-XzIsland-Token 请求头。将 Content-Type 设为 application/json，按模板绑定发件人和短信内容。</p>
+    <summary>Android SmsForwarder / MacroDroid</summary>
+    <p>SmsForwarder 新建 Webhook 发送通道，添加短信转发规则并选择该通道。MacroDroid 使用「收到短信」触发器和「HTTP 请求」动作。</p>
+    <p>方法选 POST，粘贴接收地址和 X-XzIsland-Token 请求头。Content-Type 选 application/json，使用应用内置变量替换模板里的发件人和短信内容。请按应用提示授予短信权限。</p>
   </details>
+  <details>
+    <summary>手机开着代理连不上怎么办？</summary>
+    <p>确认手机与电脑处于同一局域网。使用规则模式，把局域网直连规则放在代理和兜底规则之前。</p>
+    <p><strong>Clash / Mihomo / FlClash</strong> 在配置的 rules 中添加规则。开启了 TUN 或系统 VPN 时，也可以在分应用设置里排除短信转发应用。</p>
+    <div class="field"><input id="mihomo-rule" aria-label="Mihomo 直连规则" readonly value="IP-CIDR,192.168.0.0/16,DIRECT,no-resolve"><button type="button" data-copy="mihomo-rule">复制规则</button></div>
+    <p><strong>v2rayNG</strong> 在路由规则中将下面的网段加入直连。也可以在分应用代理中选用绕过模式并勾选短信转发应用。</p>
+    <div class="field"><input id="lan-cidr" aria-label="局域网网段" readonly value="192.168.0.0/16"><button type="button" data-copy="lan-cidr">复制网段</button></div>
+    <p><strong>Sing-box</strong> 把下面的规则放进 route.rules，确保 direct 与配置中直连出站的标签一致。客户端支持分应用模式时，也可将转发应用加入排除列表。</p>
+    <div class="field"><input id="sing-rule" aria-label="Sing-box 直连规则" readonly value='{"ip_cidr":["192.168.0.0/16"],"action":"route","outbound":"direct"}'><button type="button" data-copy="sing-rule">复制规则</button></div>
+    <p><strong>Shadowrocket</strong> 在配置的规则列表添加 IP-CIDR → DIRECT，并放在 FINAL 之前。若配置提供「跳过代理」，也可将同一网段加入该列表。</p>
+    <div class="field"><input id="shadow-rule" aria-label="Shadowrocket 直连规则" readonly value="IP-CIDR,192.168.0.0/16,DIRECT"><button type="button" data-copy="shadow-rule">复制规则</button></div>
+    <p>若电脑地址在 10.0.0.0/8 或 172.16.0.0/12，请将规则中的网段换为实际地址或网段。</p>
+  </details>
+  <section aria-label="备选连接">
+    <label for="bt-uuid">蓝牙直连 UUID（RFCOMM）</label>
+    <div class="field"><input id="bt-uuid" readonly value="__BT_UUID__"><button type="button" data-copy="bt-uuid">复制</button></div>
+    <!--TAILSCALE_ADDRESS-->
+  </section>
   <section aria-label="转发配置">
     <label for="address">接收地址</label>
     <div class="field"><input id="address" readonly><button type="button" data-copy="address" aria-label="复制接收地址">复制</button></div>
+    <label for="method">请求方法</label>
+    <div class="field"><input id="method" readonly value="POST"><button type="button" data-copy="method" aria-label="复制请求方法">复制</button></div>
+    <label for="header-name">令牌请求头名称</label>
+    <div class="field"><input id="header-name" readonly value="X-XzIsland-Token"><button type="button" data-copy="header-name" aria-label="复制请求头名称">复制</button></div>
     <label for="token">请求头令牌（X-XzIsland-Token）</label>
     <div class="field"><input id="token" readonly><button type="button" data-copy="token" aria-label="复制请求头令牌" disabled>复制</button></div>
+    <label for="content-type">Content-Type</label>
+    <div class="field"><input id="content-type" readonly value="application/json"><button type="button" data-copy="content-type" aria-label="复制 Content-Type">复制</button></div>
     <label for="template">JSON 模板</label>
     <div class="field"><input id="template" readonly value='{"sender":"发件人","body":"短信内容"}'><button type="button" data-copy="template" aria-label="复制 JSON 模板">复制</button></div>
     <p id="copy-status" role="status"></p>
+    <p>手机连不上时，请确保手机和电脑在同一局域网，并在电脑的 XzIsland 设置页点击「一键放行防火墙端口」。</p>
   </section>
 </main>
 <script>
@@ -133,7 +168,7 @@ const PAIRING_PAGE: &str = r#"<!doctype html>
       });
       result.textContent = data.accepted === true
         ? '电脑已接收测试验证码。'
-        : data.reason === 'filtered_non_otp' ? '电脑已过滤这条短信。' : '电脑返回了无法识别的状态。';
+        : '电脑返回了无法识别的状态。';
     } catch (error) {
       result.textContent = '发送失败：' + error.message;
     } finally {
@@ -179,7 +214,21 @@ const PAIRING_PAGE: &str = r#"<!doctype html>
 
 /// The phone client reads the token from the fragment and sends it in a header.
 pub fn build_lan_sms_pairing_payload(ip: &str, port: u16, token: &str) -> String {
-    format!("http://{ip}:{port}/pair#token={token}")
+    if ip.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("http://[{ip}]:{port}/pair#token={token}")
+    } else {
+        format!("http://{ip}:{port}/pair#token={token}")
+    }
+}
+
+fn pairing_page(port: u16, tailscale_ip: Option<std::net::Ipv4Addr>) -> String {
+    let mesh = tailscale_ip.map_or_else(String::new, |ip| {
+        format!(r#"<label for="mesh-url">Tailscale 接收地址</label>
+    <div class="field"><input id="mesh-url" readonly value="http://{ip}:{port}/v1/sms"><button type="button" data-copy="mesh-url">复制</button></div>"#)
+    });
+    PAIRING_PAGE
+        .replace("__BT_UUID__", BT_SMS_SERVICE_UUID)
+        .replace("<!--TAILSCALE_ADDRESS-->", &mesh)
 }
 
 pub fn send_local_test_sms(port: u16, token: &str) -> Result<String, String> {
@@ -221,19 +270,22 @@ pub fn send_local_test_sms(port: u16, token: &str) -> Result<String, String> {
 
 fn allowed_peer(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(ip) => ip.is_private() || ip == std::net::Ipv4Addr::LOCALHOST,
-        IpAddr::V6(ip) => ip.is_loopback(),
+        IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || secrets::is_shared_ipv4(ip),
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(
+            || ip.is_loopback() || ip.segments()[0] & 0xfe00 == 0xfc00,
+            |ip| allowed_peer(ip.into()),
+        ),
     }
 }
 
-fn valid_token(token: &str) -> bool {
+pub(crate) fn valid_token(token: &str) -> bool {
     token.len() == 32
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn token_matches(expected: &str, actual: &str) -> bool {
+pub(crate) fn token_matches(expected: &str, actual: &str) -> bool {
     if !valid_token(expected) || expected.len() != actual.len() {
         return false;
     }
@@ -332,28 +384,65 @@ fn decode_form(text: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-fn parse_sms(content_type: &str, text: &str) -> Option<(String, String)> {
-    const SENDER: [&str; 2] = ["sender", "from"];
-    const BODY: [&str; 4] = ["body", "text", "message", "content"];
-    if content_type.starts_with("application/json") || text.trim_start().starts_with('{') {
-        let json: serde_json::Value = serde_json::from_str(text).ok()?;
-        let get = |fields: &[&str]| fields.iter().find_map(|field| json.get(*field)?.as_str());
-        return Some((get(&SENDER).unwrap_or_default().into(), get(&BODY)?.into()));
-    }
-    if content_type.starts_with("application/x-www-form-urlencoded") {
-        let mut sender = String::new();
-        let mut message = None;
-        for (key, value) in text.split('&').filter_map(|field| field.split_once('=')) {
-            let key = decode_form(key)?;
-            if SENDER.contains(&key.as_str()) {
-                sender = decode_form(value)?;
-            } else if BODY.contains(&key.as_str()) && message.is_none() {
-                message = Some(decode_form(value)?);
+const SENDER_FIELDS: &[&str] = &["sender", "from", "phone", "tel", "title", "sim", "card"];
+const BODY_FIELDS: &[&str] = &[
+    "body", "text", "message", "content", "msg", "sms", "data", "desp",
+];
+
+fn form_fields(text: &str) -> (Option<String>, Option<String>) {
+    let fields: Vec<_> = text
+        .split('&')
+        .filter_map(|field| {
+            let (key, value) = field.split_once('=')?;
+            Some((decode_form(key)?, decode_form(value)?))
+        })
+        .collect();
+    let get = |aliases: &[&str]| {
+        aliases.iter().find_map(|alias| {
+            fields
+                .iter()
+                .find(|(key, value)| key.eq_ignore_ascii_case(alias) && !value.trim().is_empty())
+                .map(|(_, value)| value.clone())
+        })
+    };
+    (get(SENDER_FIELDS), get(BODY_FIELDS))
+}
+
+fn parse_sms(content_type: &str, text: &str, query: &str) -> Option<(String, String)> {
+    let (query_sender, query_body) = form_fields(query);
+    let content_type = content_type.split(';').next()?.trim().to_ascii_lowercase();
+    let (sender, body) = if text.trim().is_empty() {
+        (None, None)
+    } else if content_type == "application/x-www-form-urlencoded" {
+        form_fields(text)
+    } else {
+        let json: Option<serde_json::Value> = serde_json::from_str(text).ok();
+        if let Some(object) = json.as_ref().and_then(serde_json::Value::as_object) {
+            let get = |fields: &[&str]| {
+                fields.iter().find_map(|field| {
+                    let value = object.get(*field)?;
+                    let text = match value {
+                        serde_json::Value::String(text) => text.clone(),
+                        serde_json::Value::Number(number) => number.to_string(),
+                        _ => return None,
+                    };
+                    (!text.trim().is_empty()).then_some(text)
+                })
+            };
+            let result = (get(SENDER_FIELDS), get(BODY_FIELDS));
+            if content_type == "application/json" || result.0.is_some() || result.1.is_some() {
+                result
+            } else {
+                (None, Some(text.to_owned()))
             }
+        } else if content_type == "application/json" {
+            (None, Some(json?.as_str()?.to_owned()))
+        } else {
+            (None, Some(text.to_owned()))
         }
-        return Some((sender, message?));
-    }
-    Some((String::new(), text.to_owned()))
+    };
+    let body = body.or(query_body)?;
+    (!body.trim().is_empty()).then(|| (sender.or(query_sender).unwrap_or_default(), body))
 }
 
 fn serve(
@@ -423,15 +512,17 @@ fn serve(
             json!({"error":"invalid_http_version"}),
         );
     }
-    let path = path.split_once('?').map_or(path.as_str(), |(path, _)| path);
+    let (path, query) = path.split_once('?').unwrap_or((path.as_str(), ""));
     if method == "GET"
         && (matches!(path, "/pair" | "/") || (path == "/v1/sms" && headers.token.is_none()))
     {
+        let port = stream.local_addr()?.port();
+        let mesh = secrets::detect_tailscale_ipv4().and_then(|ip| ip.parse().ok());
         return reply_with_content_type(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
-            PAIRING_PAGE,
+            &pairing_page(port, mesh),
         );
     }
     let Some(provided) = headers.token else {
@@ -468,7 +559,7 @@ fn serve(
     }
     let Some((sender, body)) = std::str::from_utf8(&request[body_start..body_end])
         .ok()
-        .and_then(|text| parse_sms(&headers.content_type, text))
+        .and_then(|text| parse_sms(&headers.content_type, text, query))
     else {
         return reply(
             &mut stream,
@@ -476,29 +567,113 @@ fn serve(
             json!({"error":"invalid_sms"}),
         );
     };
-    let Some(notice) = extract_sms_otp(&sender, &body) else {
-        return reply(
-            &mut stream,
-            "200 OK",
-            json!({"accepted":false,"reason":"filtered_non_otp"}),
-        );
+    let notice = sms_notice(&sender, &body);
+    let response = match notice.kind {
+        NoticeKind::ChatMessage => json!({"accepted":true,"kind":"sms"}),
+        _ => json!({"accepted":true,"otp":notice.otp_code}),
     };
-    let response = json!({"accepted":true,"otp":notice.otp_code});
     ingest(notice);
     reply(&mut stream, "200 OK", response)
 }
 
-fn bind(port: u16) -> Result<TcpListener, String> {
+pub(crate) fn sms_notice(sender: &str, body: &str) -> ExtractedNotice {
+    extract_sms_otp(sender, body).unwrap_or_else(|| ExtractedNotice {
+        kind: NoticeKind::ChatMessage,
+        source: NoticeSource::PhoneSms,
+        sender: sender.trim().to_owned(),
+        body: body.trim().to_owned(),
+        otp_code: None,
+        verify_url: None,
+    })
+}
+
+fn bind(port: u16) -> Result<Vec<TcpListener>, String> {
+    fn bind_address(ip: &str, port: u16) -> io::Result<TcpListener> {
+        let listener = TcpListener::bind((ip, port))?;
+        listener.set_nonblocking(true)?;
+        Ok(listener)
+    }
     secrets::try_load_or_create_lan_sms_token()?;
-    let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|e| e.to_string())?;
-    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-    Ok(listener)
+    let ipv4 = bind_address("0.0.0.0", port).map_err(|err| err.to_string())?;
+    Ok(std::iter::once(ipv4)
+        .chain(bind_address("::", port).ok())
+        .collect())
+}
+
+fn discovery_reply(port: u16, host: &str, ip: &str, tailscale_ip: Option<&str>) -> String {
+    let info = serde_json::json!({
+        "service": "xzisland-sms", "version": 1, "host": host, "ip": ip,
+        "tailscale_ip": tailscale_ip, "port": port, "bt_uuid": BT_SMS_SERVICE_UUID,
+    });
+    format!("{info}\n")
+}
+
+fn is_discovery_request(data: &[u8], source: IpAddr) -> bool {
+    data == DISCOVERY_PROBE && allowed_peer(source)
+}
+
+fn start_discovery(runtime: Weak<std::sync::Mutex<xz_core::RuntimeSnapshot>>) {
+    thread::spawn(move || {
+        let host = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "XzIsland".into());
+        let mut active_port = None;
+        let mut socket = None;
+        let mut retry_at = Instant::now();
+        let mut refresh_at = Instant::now();
+        let mut response = String::new();
+        let mut buffer = [0; 64];
+        while let Some(runtime) = runtime.upgrade() {
+            let Ok(state) = runtime.lock() else { break };
+            let cfg = &state.config.notifications;
+            let desired = (cfg.lan_sms_enabled && cfg.lan_sms_udp_discovery)
+                .then_some(cfg.lan_sms_port.max(1024));
+            drop(state);
+            drop(runtime);
+            let now = Instant::now();
+            if active_port != desired {
+                active_port = desired;
+                socket = None;
+                retry_at = now;
+                refresh_at = now;
+            }
+            if let Some(port) = desired {
+                if socket.is_none() && now >= retry_at {
+                    socket = UdpSocket::bind(("0.0.0.0", port))
+                        .and_then(|socket| {
+                            socket.set_nonblocking(true)?;
+                            Ok(socket)
+                        })
+                        .ok();
+                    retry_at = now + Duration::from_secs(3);
+                }
+                if let Some(socket) = &socket {
+                    if let Ok((len, source)) = socket.recv_from(&mut buffer) {
+                        if is_discovery_request(&buffer[..len], source.ip()) {
+                            if now >= refresh_at {
+                                response = discovery_reply(
+                                    port,
+                                    &host,
+                                    &secrets::detect_local_lan_ipv4(),
+                                    secrets::detect_tailscale_ipv4().as_deref(),
+                                );
+                                refresh_at = now + Duration::from_secs(10);
+                            }
+                            let _ = socket.send_to(response.as_bytes(), source);
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
 }
 
 pub(crate) fn start(
     runtime: Weak<std::sync::Mutex<xz_core::RuntimeSnapshot>>,
     wake: Arc<dyn Fn() + Send + Sync>,
 ) {
+    start_discovery(runtime.clone());
     thread::spawn(move || {
         let mut active_port = None;
         let mut listener = None;
@@ -538,10 +713,13 @@ pub(crate) fn start(
                     }
                 }
             }
-            if let Some(socket) = &listener {
+            let mut socket_error = None;
+            for socket in listener.iter().flatten() {
                 match socket.accept() {
                     Ok((stream, peer)) => {
-                        let accept = |notice| receive_notice(&runtime, &*wake, notice);
+                        let accept = |notice| {
+                            receive_notice(&runtime, &*wake, NotificationChannel::LanSms, notice)
+                        };
                         let _ = serve(
                             stream,
                             peer.ip(),
@@ -551,13 +729,17 @@ pub(crate) fn start(
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(e) => {
-                        listener = None;
-                        if let Ok(mut s) = runtime.lock() {
-                            s.system.lan_sms_status.running = false;
-                            s.system.lan_sms_status.bind_url.clear();
-                            s.system.lan_sms_status.last_error = Some(e.to_string());
-                        }
+                        socket_error = Some(e.to_string());
+                        break;
                     }
+                }
+            }
+            if let Some(error) = socket_error {
+                listener = None;
+                if let Ok(mut s) = runtime.lock() {
+                    s.system.lan_sms_status.running = false;
+                    s.system.lan_sms_status.bind_url.clear();
+                    s.system.lan_sms_status.last_error = Some(error);
                 }
             }
             drop(runtime);
@@ -566,23 +748,22 @@ pub(crate) fn start(
     });
 }
 
-fn receive_notice(
+pub(crate) fn receive_notice(
     runtime: &SharedRuntime,
     wake: &(dyn Fn() + Send + Sync),
+    channel: NotificationChannel,
     notice: ExtractedNotice,
 ) {
     if let Ok(mut s) = runtime.lock() {
         s.system.lan_sms_status.received_count =
             s.system.lan_sms_status.received_count.saturating_add(1);
     }
-    notifications::publish(
-        runtime,
-        wake,
-        xz_core::NotificationChannel::LanSms,
-        "LAN SMS",
-        &notice.sender,
-        &notice,
-    );
+    let app = match channel {
+        NotificationChannel::BtSms => "Bluetooth SMS",
+        NotificationChannel::RelaySms => "HTTPS SMS",
+        _ => "LAN SMS",
+    };
+    notifications::publish(runtime, wake, channel, app, &notice.sender, &notice);
 }
 
 #[cfg(test)]
@@ -608,6 +789,10 @@ mod tests {
         assert_eq!(
             build_lan_sms_pairing_payload("192.168.0.42", 9123, TOKEN),
             format!("http://192.168.0.42:9123/pair#token={TOKEN}")
+        );
+        assert_eq!(
+            build_lan_sms_pairing_payload("fd7a:115c:a1e0::1", 9123, TOKEN),
+            format!("http://[fd7a:115c:a1e0::1]:9123/pair#token={TOKEN}")
         );
     }
 
@@ -661,12 +846,12 @@ mod tests {
     }
 
     #[test]
-    fn loopback_enforces_auth_and_ingests_only_verification_messages() {
+    fn loopback_enforces_auth_and_ingests_sms() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let server = thread::spawn(move || {
-            for _ in 0..6 {
+            for _ in 0..7 {
                 let (stream, peer) = listener.accept().unwrap();
                 serve(
                     stream,
@@ -678,65 +863,133 @@ mod tests {
             }
         });
 
-        let request = |headers: &str, body: &str| {
+        let request = |path: &str, headers: &str, body: &str| {
             let mut client = TcpStream::connect(addr).unwrap();
             client
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             write!(client,
-                "POST /v1/sms HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Length: {}\r\n\r\n{body}",
                 body.len(),
             ).unwrap();
             let mut response = String::new();
             client.read_to_string(&mut response).unwrap();
             response
         };
-        assert!(request("", "").starts_with("HTTP/1.1 401"));
-        assert!(request("X-XzIsland-Token: bad\r\n", "").starts_with("HTTP/1.1 403"));
+        let sms = "/v1/sms";
+        assert!(request(sms, "", "").starts_with("HTTP/1.1 401"));
+        assert!(request(sms, "X-XzIsland-Token: bad\r\n", "").starts_with("HTTP/1.1 403"));
         let headers = format!("Authorization: Bearer {TOKEN}\r\n");
-        let filtered = request(&headers, "Buy now for ¥1234. Order 882024.");
-        assert!(filtered.contains("filtered_non_otp"));
+        let plain = request(sms, &headers, "Buy now for ¥1234. Order 882024.");
+        assert!(plain.ends_with(r#"{"accepted":true,"kind":"sms"}"#));
+        assert!(
+            request("/v1/sms?msg=Your+OTP+is+X9B2C4&from=%2B123", &headers, "").contains("X9B2C4")
+        );
         assert!(send_local_test_sms(addr.port(), TOKEN)
             .unwrap()
             .contains("426815"));
         let test_sms = request(
+            sms,
             &format!("X-XzIsland-Token: {TOKEN}\r\nContent-Type: application/json\r\n"),
             r#"{"sender":"手机扫码测试","body":"您的验证码是 426815，请在 5 分钟内使用。"}"#,
         );
         assert!(test_sms.ends_with(r#"{"accepted":true,"otp":"426815"}"#));
         let headers = format!("{headers}Content-Type: application/x-www-form-urlencoded\r\n");
-        let accepted = request(&headers, "from=Bank&body=Verification+code%3A+678901");
+        let accepted = request(sms, &headers, "from=Bank&body=Verification+code%3A+678901");
         assert!(accepted.contains("678901"));
         server.join().unwrap();
+        let notices: Vec<_> = rx.into_iter().collect();
+        assert_eq!(notices[0].kind, NoticeKind::ChatMessage);
+        assert_eq!(notices[0].source, NoticeSource::PhoneSms);
+        assert_eq!(notices[1].sender, "+123");
         assert_eq!(
-            rx.into_iter()
+            notices
+                .into_iter()
                 .filter_map(|n| n.otp_code)
                 .collect::<Vec<_>>(),
-            ["426815", "426815", "678901"]
+            ["X9B2C4", "426815", "426815", "678901"]
         );
+    }
+
+    #[test]
+    fn sms_parser_accepts_forwarder_aliases_and_arbitrary_text() {
+        for sender in SENDER_FIELDS {
+            for body in BODY_FIELDS {
+                let json = format!(r#"{{"{sender}":"Bank","{body}":"hello"}}"#);
+                let form = format!("{sender}=Bank&{body}=hello");
+                let expected = Some(("Bank".into(), "hello".into()));
+                assert_eq!(parse_sms("application/json", &json, ""), expected);
+                assert_eq!(
+                    parse_sms("application/x-www-form-urlencoded", &form, ""),
+                    expected
+                );
+                assert_eq!(parse_sms("", "", &form), expected);
+            }
+        }
+        assert_eq!(
+            parse_sms("text/plain", "{hello}", "phone=Bank"),
+            Some(("Bank".into(), "{hello}".into()))
+        );
+        assert!(parse_sms("text/plain", "  ", "").is_none());
+        assert!(parse_sms("application/json", "{malformed", "").is_none());
     }
 
     #[test]
     fn peer_guard_excludes_non_private_networks() {
         for ip in [
             "127.0.0.1",
+            "127.0.0.2",
             "::1",
             "10.0.0.1",
             "172.31.255.1",
             "192.168.0.1",
+            "100.64.0.0",
+            "100.127.255.255",
+            "fc00::1",
+            "fd7a:115c:a1e0::1",
+            "::ffff:100.64.0.1",
         ] {
             assert!(allowed_peer(ip.parse().unwrap()), "{ip}");
         }
         for ip in [
             "8.8.8.8",
-            "127.0.0.2",
             "172.32.0.0",
             "169.254.0.1",
-            "100.64.0.1",
+            "100.63.255.255",
+            "100.128.0.0",
+            "::ffff:8.8.8.8",
             "fe80::1",
             "0.0.0.0",
         ] {
             assert!(!allowed_peer(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    #[test]
+    fn discovery_reply_contains_only_pairing_metadata() {
+        let reply = discovery_reply(37921, "PC \"A\"", "192.168.1.2", Some("100.64.1.2"));
+        assert!(reply.ends_with('\n'));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&reply).unwrap(),
+            serde_json::json!({
+                "service": "xzisland-sms", "version": 1, "host": "PC \"A\"", "ip": "192.168.1.2",
+                "tailscale_ip": "100.64.1.2", "port": 37921, "bt_uuid": BT_SMS_SERVICE_UUID,
+            })
+        );
+        assert!(is_discovery_request(
+            DISCOVERY_PROBE,
+            "192.168.0.5".parse().unwrap()
+        ));
+        assert!(!is_discovery_request(
+            DISCOVERY_PROBE,
+            "8.8.8.8".parse().unwrap()
+        ));
+        assert!(!is_discovery_request(
+            b"XZISLAND_DISCOVER_V1\n",
+            "192.168.0.5".parse().unwrap()
+        ));
+        assert!(pairing_page(37921, Some("100.64.1.2".parse().unwrap()))
+            .contains("http://100.64.1.2:37921/v1/sms"));
+        assert!(pairing_page(37921, None).contains(BT_SMS_SERVICE_UUID));
     }
 }

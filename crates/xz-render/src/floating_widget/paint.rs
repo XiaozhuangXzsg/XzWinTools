@@ -37,10 +37,10 @@ impl ThemeColors {
     fn from_theme(theme: WidgetTheme) -> Self {
         let (surface, upper, ink, muted, accent, chip, chip_ink, warn, split) = match theme {
             WidgetTheme::LiquidGlassDark => (
-                0x11202A, 0x334855, 0xF1F8F8, 0xAEC2CC, 0x95E2CB, 0xA3E5CB, 0x122D27, 0xFFCD84, 0.,
+                0x101824, 0x263547, 0xF7F9FD, 0xCED8E6, 0x95E2CB, 0xA3E5CB, 0x122D27, 0xFFCD84, 0.,
             ),
             WidgetTheme::LiquidGlassLight => (
-                0xE1E9ED, 0xF8FBFC, 0x132A36, 0x456270, 0x276C5E, 0x245A4E, 0xF1FFF4, 0x8B4A13, 0.,
+                0xEAF0F6, 0xF9FBFD, 0x101622, 0x334155, 0x1D6F63, 0x245A4E, 0xF1FFF4, 0x8B4A13, 0.,
             ),
             WidgetTheme::ObsidianMinimal => (
                 0x14181B, 0x242B30, 0xEBF1F3, 0xB5BEC5, 0xC5D7E0, 0xCFDAE0, 0x20292E, 0xEFC58A, 0.,
@@ -205,6 +205,10 @@ impl Painter {
 
     pub(super) fn release_gpu_backdrop(&mut self) {
         self.graphics.release_gpu_backdrop();
+    }
+
+    pub(super) fn set_visual_presence(&mut self, opacity: f32, scale: f32, center_px: (f32, f32)) {
+        self.graphics.set_visual_presence(opacity, scale, center_px);
     }
 
     pub(super) fn render_gpu_liquid(

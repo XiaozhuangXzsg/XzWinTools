@@ -21,7 +21,8 @@ use windows::{
                 ID3D11Texture2D, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
             },
             DirectComposition::{
-                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
+                DCompositionCreateDevice, IDCompositionDevice, IDCompositionEffectGroup,
+                IDCompositionScaleTransform, IDCompositionTarget, IDCompositionVisual,
             },
             DirectWrite::*,
             Dxgi::{Common::*, *},
@@ -107,6 +108,10 @@ pub struct Graphics {
     surface_dpi: f32,
     content_layer: Option<ID2D1Bitmap1>,
     swap: IDXGISwapChain1,
+    visual: IDCompositionVisual,
+    effect_group: Option<IDCompositionEffectGroup>,
+    scale_transform: Option<IDCompositionScaleTransform>,
+    last_visual_presence: (f32, f32),
     _target: IDCompositionTarget,
     _composition: IDCompositionDevice,
 }
@@ -322,6 +327,10 @@ impl Graphics {
                 font_preset,
                 custom_font_family: custom_font_family.to_owned(),
                 swap,
+                visual,
+                effect_group: None,
+                scale_transform: None,
+                last_visual_presence: (1.0, 1.0),
                 _target: target,
                 _composition: composition,
                 wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok(),
@@ -420,6 +429,44 @@ impl Graphics {
             self._composition.Commit()?;
             Ok(())
         }
+    }
+
+    /// 硬件级 DirectComposition 视觉层透明度与居中弹性缩放（用于悬浮窗打开/关闭丝滑进出场动效）。
+    pub fn set_visual_presence(&mut self, opacity: f32, scale: f32, center_px: (f32, f32)) {
+        let opacity = opacity.clamp(0.0, 1.0);
+        let scale = scale.clamp(0.75, 1.15);
+        if (opacity - self.last_visual_presence.0).abs() < 0.002
+            && (scale - self.last_visual_presence.1).abs() < 0.001
+        {
+            return;
+        }
+        unsafe {
+            let neutral = opacity >= 0.998 && (scale - 1.0).abs() < 0.0015;
+            if neutral {
+                let _ = self.visual.SetEffect(None);
+                let _ = self.visual.SetTransform(None);
+            } else {
+                if self.effect_group.is_none() {
+                    self.effect_group = self._composition.CreateEffectGroup().ok();
+                }
+                if let Some(eg) = &self.effect_group {
+                    let _ = eg.SetOpacity2(opacity);
+                    let _ = self.visual.SetEffect(eg);
+                }
+                if self.scale_transform.is_none() {
+                    self.scale_transform = self._composition.CreateScaleTransform().ok();
+                }
+                if let Some(st) = &self.scale_transform {
+                    let _ = st.SetCenterX2(center_px.0);
+                    let _ = st.SetCenterY2(center_px.1);
+                    let _ = st.SetScaleX2(scale);
+                    let _ = st.SetScaleY2(scale);
+                    let _ = self.visual.SetTransform(st);
+                }
+            }
+            let _ = self._composition.Commit();
+        }
+        self.last_visual_presence = (opacity, scale);
     }
 
     pub fn fill_rect(&self, rect: Rect, fill: D2D1_COLOR_F) {
@@ -1428,12 +1475,29 @@ impl Graphics {
         stroke: D2D1_COLOR_F,
         area_top_alpha: f32,
     ) {
+        self.sparkline_smooth_area(rect, values, peak, stroke, 1.5, area_top_alpha);
+    }
+
+    /// Draws a Catmull-Rom cubic-Bezier smoothed anti-aliased telemetry waveform
+    /// with a whisper-soft vertical gradient fill underneath.
+    pub fn sparkline_smooth_area(
+        &self,
+        rect: Rect,
+        values: &[f32],
+        peak: f32,
+        stroke: D2D1_COLOR_F,
+        stroke_width: f32,
+        area_top_alpha: f32,
+    ) {
         if values.len() < 2 || rect.right <= rect.left + 4.0 || rect.bottom <= rect.top + 4.0 {
             return;
         }
         let peak = peak.max(1.0);
         let w = rect.right - rect.left;
-        let h = rect.bottom - rect.top;
+        let pad_y = (stroke_width * 0.65).max(1.25);
+        let min_y = rect.top + pad_y;
+        let max_y = (rect.bottom - pad_y).max(min_y + 1.0);
+        let usable_h = max_y - min_y;
         let step_x = w / (values.len() - 1) as f32;
         let pts: Vec<D2D_POINT_2F> = values
             .iter()
@@ -1441,17 +1505,36 @@ impl Graphics {
             .map(|(i, &v)| {
                 let x = rect.left + i as f32 * step_x;
                 let norm = (v / peak).clamp(0.0, 1.0);
-                let y = rect.bottom - norm * (h - 2.0) - 1.0;
+                let y = max_y - norm * usable_h;
                 point(x, y)
             })
             .collect();
+        let n = pts.len();
+        let bezier_seg = |i: usize| -> D2D1_BEZIER_SEGMENT {
+            let p0 = pts[i.saturating_sub(1)];
+            let p1 = pts[i];
+            let p2 = pts[i + 1];
+            let p3 = pts[(i + 2).min(n - 1)];
+            D2D1_BEZIER_SEGMENT {
+                point1: point(
+                    p1.x + (p2.x - p0.x) / 6.0,
+                    (p1.y + (p2.y - p0.y) / 6.0).clamp(min_y, max_y),
+                ),
+                point2: point(
+                    p2.x - (p3.x - p1.x) / 6.0,
+                    (p2.y - (p3.y - p1.y) / 6.0).clamp(min_y, max_y),
+                ),
+                point3: p2,
+            }
+        };
         unsafe {
             if area_top_alpha > 0.005 {
                 if let Ok(path) = self.factory.CreatePathGeometry() {
                     if let Ok(sink) = path.Open() {
                         sink.BeginFigure(point(rect.left, rect.bottom), D2D1_FIGURE_BEGIN_FILLED);
-                        for &pt in &pts {
-                            sink.AddLine(pt);
+                        sink.AddLine(pts[0]);
+                        for i in 0..(n - 1) {
+                            sink.AddBezier(&bezier_seg(i));
                         }
                         sink.AddLine(point(rect.right, rect.bottom));
                         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -1476,10 +1559,22 @@ impl Graphics {
                     }
                 }
             }
-            self.brush.SetColor(&stroke);
-            for pair in pts.windows(2) {
-                self.ctx
-                    .DrawLine(pair[0], pair[1], &self.brush, 1.5, &self.round_stroke);
+            if let Ok(line_path) = self.factory.CreatePathGeometry() {
+                if let Ok(sink) = line_path.Open() {
+                    sink.BeginFigure(pts[0], D2D1_FIGURE_BEGIN_HOLLOW);
+                    for i in 0..(n - 1) {
+                        sink.AddBezier(&bezier_seg(i));
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    let _ = sink.Close();
+                    self.brush.SetColor(&stroke);
+                    self.ctx.DrawGeometry(
+                        &line_path,
+                        &self.brush,
+                        stroke_width.max(0.8),
+                        &self.round_stroke,
+                    );
+                }
             }
         }
     }

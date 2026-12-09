@@ -4,6 +4,7 @@ use xz_core::RuntimeSnapshot;
 pub mod audio_devices;
 pub mod audio_spectrum;
 pub mod bluetooth;
+pub mod bt_sms;
 pub mod cleaner;
 pub mod clipboard;
 pub mod environment;
@@ -15,6 +16,7 @@ pub mod media;
 pub mod notifications;
 pub mod peripherals;
 pub mod privacy;
+pub mod relay_sms;
 pub mod secrets;
 pub mod shell_icons;
 pub mod system;
@@ -28,7 +30,31 @@ mod wpn_db;
 #[cfg(windows)]
 mod registry;
 #[cfg(windows)]
-pub mod winhttp;
+pub mod winhttp {
+    pub(crate) fn get_sms_relay(
+        host: &str,
+        port: u16,
+        path: &str,
+        token: &str,
+    ) -> Option<(u32, Vec<u8>)> {
+        let host: Vec<u16> = host.encode_utf16().chain([0]).collect();
+        get_target(
+            Target {
+                host: PCWSTR(host.as_ptr()),
+                port,
+                path,
+                follow_redirects: false,
+            },
+            w!("XzIsland-SMS"),
+            &format!("Accept: application/json\r\nX-XzIsland-Token: {token}\r\n"),
+            4000,
+            Duration::from_secs(12),
+            512 * 1024,
+        )
+    }
+
+    include!("winhttp.rs");
+}
 
 pub type SharedRuntime = Arc<Mutex<RuntimeSnapshot>>;
 

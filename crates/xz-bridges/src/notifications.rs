@@ -13,7 +13,7 @@ use xz_core::{
     RuntimeSnapshot, TransientHud,
 };
 
-use crate::{imap_mail, lan_sms, secrets, SharedRuntime};
+use crate::{imap_mail, lan_sms, relay_sms, secrets, SharedRuntime};
 
 type RuntimeRef = Weak<Mutex<RuntimeSnapshot>>;
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -46,6 +46,9 @@ pub fn start_notification_hub(runtime: SharedRuntime, on_notify: Arc<dyn Fn() + 
     probe_notifications(runtime.clone());
     let runtime = Arc::downgrade(&runtime);
     lan_sms::start(runtime.clone(), on_notify.clone());
+    #[cfg(windows)]
+    crate::bt_sms::start(runtime.clone(), on_notify.clone());
+    relay_sms::start(runtime.clone(), on_notify.clone());
     start_imap(runtime.clone(), on_notify.clone());
     #[cfg(windows)]
     start_windows_observers(runtime, on_notify);
@@ -89,6 +92,8 @@ pub(crate) fn publish(
         let cfg = &s.config.notifications;
         let enabled = match channel {
             NotificationChannel::LanSms => cfg.lan_sms_enabled,
+            NotificationChannel::BtSms => cfg.bt_sms_enabled,
+            NotificationChannel::RelaySms => cfg.relay_sms_enabled,
             NotificationChannel::ImapEmail => cfg.imap_enabled,
             NotificationChannel::SystemToast => cfg.enable_wpn_db,
             NotificationChannel::UiaPopup => cfg.enable_uia_chat,
@@ -149,20 +154,18 @@ pub(crate) fn publish(
             let hud = notice
                 .otp_code
                 .as_ref()
-                .map(|code| ("验证码", code, 5_000))
-                .or_else(|| {
-                    notice
-                        .verify_url
-                        .as_ref()
-                        .map(|url| ("验证链接", url, 12_000))
-                });
-            if let Some((label, detail, duration)) = hud {
+                .map(|code| ("验证码", code))
+                .or_else(|| notice.verify_url.as_ref().map(|url| ("验证链接", url)));
+            if let Some((label, detail)) = hud {
+                const DURATION_MS: u64 = 20_000;
                 s.hud = Some(TransientHud {
                     kind: HudKind::Otp,
                     label: label.into(),
                     detail: detail.clone(),
                     value: 1.0,
-                    expires_at_ms: now.saturating_add(duration),
+                    expires_at_ms: now.saturating_add(DURATION_MS),
+                    total_duration_ms: DURATION_MS,
+                    verify_url: notice.verify_url.clone(),
                 });
             }
         }
@@ -233,7 +236,16 @@ fn publish_toast(
     if source == NoticeSource::System {
         source = classify_source(&row.title);
     }
-    let input = format!("{}\n{}", row.title, row.body);
+    let input = if source == NoticeSource::PhoneLink
+        && row
+            .body
+            .strip_prefix(&row.title)
+            .is_some_and(|tail| tail.is_empty() || tail.starts_with('\n'))
+    {
+        row.body.clone()
+    } else {
+        format!("{}\n{}", row.title, row.body)
+    };
     let Some(mut notice) = extract_notice(source, &row.title, &input).or_else(|| {
         (!input.trim().is_empty()
             && matches!(source, NoticeSource::Email | NoticeSource::PhoneLink))
@@ -371,7 +383,11 @@ mod tests {
         let wake = || {
             wakes.fetch_add(1, Ordering::Relaxed);
         };
-        let notice = extract_sms_otp("Bank", "Verification code: 648032").unwrap();
+        let notice = extract_sms_otp(
+            "Bank",
+            "Verification code: 648032. Verify at https://example.com/verify",
+        )
+        .unwrap();
         for _ in 0..2 {
             publish(
                 &runtime,
@@ -388,6 +404,30 @@ mod tests {
         let item = s.notification_item(&s.notifications[0].id).unwrap();
         assert_eq!(item.otp_code.as_deref(), Some("648032"));
         assert_eq!(item.channel, NotificationChannel::LanSms);
-        assert_eq!(s.hud.as_ref().unwrap().detail, "648032");
+        let hud = s.hud.as_ref().unwrap();
+        assert_eq!(hud.detail, "648032");
+        assert_eq!(hud.total_duration_ms, 20_000);
+        assert_eq!(hud.expires_at_ms - s.notifications[0].timestamp_ms, 20_000);
+        assert_eq!(
+            hud.verify_url.as_deref(),
+            Some("https://example.com/verify")
+        );
+        drop(s);
+
+        let link =
+            extract_sms_otp("Bank", "Verify at https://example.com/confirm/account").unwrap();
+        publish(
+            &runtime,
+            &wake,
+            NotificationChannel::LanSms,
+            "LAN SMS",
+            "Bank",
+            &link,
+        );
+        let s = runtime.lock().unwrap();
+        let hud = s.hud.as_ref().unwrap();
+        assert_eq!(hud.label, "验证链接");
+        assert_eq!(hud.detail, "https://example.com/confirm/account");
+        assert_eq!(hud.verify_url.as_deref(), Some(hud.detail.as_str()));
     }
 }

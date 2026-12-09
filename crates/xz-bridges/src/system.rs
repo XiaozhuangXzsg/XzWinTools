@@ -193,6 +193,8 @@ fn publish_volume_hud(snapshot: &mut RuntimeSnapshot, volume: u8, muted: bool) {
                 format!("{volume}%")
             },
             expires_at_ms: now + 1600,
+            total_duration_ms: 1600,
+            verify_url: None,
         });
     }
 }

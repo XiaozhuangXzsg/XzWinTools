@@ -37,6 +37,7 @@ pub fn classify_source(app: &str) -> NoticeSource {
     if has_word("yourphone")
         || app.contains("phone link")
         || app.contains("phonelink")
+        || app.contains("phoneexperiencehost")
         || app.contains("手机连接")
         || app.contains("手機連結")
         || app.contains("手机连结")
@@ -154,6 +155,84 @@ const CODE_MARKERS: &[&str] = &[
     "一次性代碼",
 ];
 
+const VERIFICATION_TERMS: &[&str] = &[
+    "验证",
+    "校验",
+    "登录",
+    "登陆",
+    "注册",
+    "绑定",
+    "修改密码",
+    "动态口令",
+    "驗證",
+    "校驗",
+    "登入",
+    "註冊",
+    "綁定",
+    "verify",
+    "verification",
+    "login",
+    "sign in",
+    "signin",
+    "passcode",
+    "one-time",
+    "2fa",
+    "mfa",
+    "confirm",
+    "security code",
+];
+
+fn verification_context(text: &str) -> bool {
+    CODE_MARKERS.iter().chain(VERIFICATION_TERMS).any(|word| {
+        text.match_indices(word).any(|(start, _)| {
+            starts_with_word(&text[start..], word)
+                && (!word.is_ascii()
+                    || !text[..start].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+        })
+    })
+}
+
+fn mask_urls(text: &str) -> String {
+    // Keep byte offsets intact for candidate slices into the original text.
+    let mut bytes = text.as_bytes().to_vec();
+    for (start, _) in text.match_indices("://").chain(text.match_indices("www.")) {
+        let from = start
+            - text[..start]
+                .bytes()
+                .rev()
+                .take_while(u8::is_ascii_alphanumeric)
+                .count();
+        let to = text[start..]
+            .find(|c: char| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(
+                        c,
+                        '<' | '>'
+                            | '"'
+                            | '\''
+                            | '('
+                            | ')'
+                            | '['
+                            | ']'
+                            | '。'
+                            | '，'
+                            | '、'
+                            | '；'
+                            | '！'
+                            | '？'
+                            | '（'
+                            | '）'
+                            | '【'
+                            | '】'
+                    )
+            })
+            .map_or(text.len(), |i| start + i);
+        bytes[from..to].fill(b' ');
+    }
+    String::from_utf8(bytes).expect("URL masking preserves UTF-8")
+}
+
 fn extract_otp_code(body: &str) -> Option<String> {
     let mut normalized = String::with_capacity(body.len());
     for c in body.chars() {
@@ -163,28 +242,95 @@ fn extract_otp_code(body: &str) -> Option<String> {
             c if c.is_whitespace() => ' ',
             c => c,
         };
-        if c != ' ' || !normalized.ends_with(' ') {
-            normalized.push(c);
-        }
+        normalized.push(c);
     }
     let lowercase = normalized.to_ascii_lowercase();
+    let masked = mask_urls(&lowercase);
+    let has_context = verification_context(&masked);
     let is_code_char = |c: char| c.is_ascii_alphanumeric() || c == '-';
     let mut start = 0;
-    for part in normalized.split_inclusive(|c| !is_code_char(c)) {
+    let mut best = None;
+    for part in masked.split_inclusive(|c| !is_code_char(c)) {
         let token = part.trim_end_matches(|c| !is_code_char(c));
-        let end = start + token.len();
-        if valid_code(token)
-            && !part_of_number_or_identifier(&normalized[..start], &lowercase[end..], token)
-            && (marker_before(&lowercase[..start])
-                || marker_after(&lowercase[end..])
-                || (ends_with_word(lowercase[..start].trim_end(), "code")
-                    && starts_with_word(lowercase[end..].trim_start(), "to verify")))
-        {
-            return Some(token.to_owned());
-        }
+        let token_start = start;
         start += part.len();
+        let mut end = token_start + token.len();
+        if token.len() == 3
+            && token.bytes().all(|c| c.is_ascii_digit())
+            && masked.as_bytes().get(end) == Some(&b' ')
+            && masked
+                .as_bytes()
+                .get(end + 1..end + 4)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+            && !masked
+                .as_bytes()
+                .get(end + 4)
+                .is_some_and(u8::is_ascii_alphanumeric)
+        {
+            end += 4;
+        }
+        if !(4..=9).contains(&(end - token_start)) {
+            continue;
+        }
+        let before = &masked[..token_start];
+        let after = &masked[end..];
+        let code = normalized[token_start..end].replace(' ', "");
+        let tight_before = marker_before(before);
+        let tight = tight_before
+            || marker_after(after)
+            || (ends_with_word(before.trim_end(), "code")
+                && starts_with_word(after.trim_start(), "to verify"));
+        let digits = code.bytes().filter(u8::is_ascii_digit).count();
+        if !valid_code(&code)
+            || !(tight || has_context && digits > 0)
+            || part_of_number_or_identifier(&normalized[..token_start], &lowercase[end..], &code)
+            || unrelated_label(before, tight_before)
+        {
+            continue;
+        }
+        let score = (tight, digits == 6 || digits < code.len());
+        if best.as_ref().is_none_or(|(rank, _)| score > *rank) {
+            best = Some((score, code));
+        }
     }
-    None
+    best.map(|(_, code)| code)
+}
+
+fn unrelated_label(before: &str, tight: bool) -> bool {
+    if tight {
+        return false;
+    }
+    let clause = before
+        .rsplit(['.', ';', '!', '?', '。', '；', ',', '，'])
+        .next()
+        .unwrap_or(before);
+    let start = clause.char_indices().rev().nth(47).map_or(0, |(i, _)| i);
+    let clause = &clause[start..];
+    [
+        "order",
+        "purchase",
+        "tracking",
+        "package",
+        "parcel",
+        "shipment",
+        "booking",
+        "phone number",
+        "sent to",
+        "invoice",
+        "price",
+        "amount",
+        "total",
+        "订单",
+        "单号",
+        "快递",
+        "运单",
+        "手机号",
+        "发送至",
+        "金额",
+        "价格",
+    ]
+    .iter()
+    .any(|word| clause.contains(word))
 }
 
 fn valid_code(token: &str) -> bool {
@@ -192,7 +338,10 @@ fn valid_code(token: &str) -> bool {
     let letters = token.bytes().filter(u8::is_ascii_alphabetic).count();
     let alphanumeric = digits + letters;
     let separator = token.len() - alphanumeric;
-    (4..=8).contains(&alphanumeric)
+    token
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        && (4..=8).contains(&alphanumeric)
         && (separator == 0
             || (separator == 1
                 && digits > 0
@@ -217,6 +366,12 @@ fn valid_code(token: &str) -> bool {
         && !token
             .parse::<u16>()
             .is_ok_and(|number| token.len() == 4 && (1990..=2099).contains(&number))
+        && !token.parse::<u32>().is_ok_and(|number| {
+            token.len() == 8
+                && (1990..=2099).contains(&(number / 10_000))
+                && (1..=12).contains(&(number / 100 % 100))
+                && (1..=31).contains(&(number % 100))
+        })
 }
 
 fn part_of_number_or_identifier(before: &str, after: &str, token: &str) -> bool {
@@ -232,6 +387,22 @@ fn part_of_number_or_identifier(before: &str, after: &str, token: &str) -> bool 
         return true;
     }
 
+    if token.bytes().all(|c| c.is_ascii_digit()) {
+        let numeric_separator = |punct, neighbor: Option<char>| {
+            matches!(punct, ':' | ',') && neighbor.is_some_and(|c| c.is_ascii_digit())
+        };
+        let mut left = before.chars().rev();
+        let mut right = after.chars();
+        if left
+            .next()
+            .is_some_and(|c| numeric_separator(c, left.next()))
+            || right
+                .next()
+                .is_some_and(|c| numeric_separator(c, right.next()))
+        {
+            return true;
+        }
+    }
     let before = before.trim_end();
     let after = after.trim_start();
     before.ends_with(['¥', '￥', '$', '€', '£', '+'])
@@ -249,6 +420,10 @@ fn part_of_number_or_identifier(before: &str, after: &str, token: &str) -> bool 
 }
 
 fn marker_before(text: &str) -> bool {
+    let start = text.char_indices().rev().nth(127).map_or(0, |(i, _)| i);
+    let text = &text[start..];
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text = collapsed.as_str();
     let text = text.trim_end_matches([' ', ':', '=', '(', '[', '【', '「', '“', '\'', '"', '#']);
     let marker_end = ["is", "为", "為", "是"]
         .iter()
@@ -307,48 +482,56 @@ fn strip_word_suffix<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 }
 
 fn extract_verification_url(body: &str) -> Option<String> {
-    body.to_ascii_lowercase()
-        .match_indices("https://")
-        .find_map(|(start, _)| {
-            let prefix = &body[..start];
-            if prefix.ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '=' | '/' | '_'))
-                || prefix.strip_suffix(':').is_some_and(|before| {
-                    let label = before.rsplit(|c: char| !c.is_ascii_alphanumeric()).next();
-                    !label.is_some_and(|label| {
-                        ["", "verify", "login", "confirm", "open", "url", "link"]
-                            .iter()
-                            .any(|word| label.eq_ignore_ascii_case(word))
-                    })
+    let lowercase = body.to_ascii_lowercase();
+    let context = verification_context(&mask_urls(&lowercase));
+    let mut fallback = None;
+    let matched = lowercase.match_indices("https://").find_map(|(start, _)| {
+        let prefix = &body[..start];
+        if prefix.ends_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '=' | '/' | '_'))
+            || prefix.strip_suffix(':').is_some_and(|before| {
+                let label = before.rsplit(|c: char| !c.is_ascii_alphanumeric()).next();
+                !label.is_some_and(|label| {
+                    ["", "verify", "login", "confirm", "open", "url", "link"]
+                        .iter()
+                        .any(|word| label.eq_ignore_ascii_case(word))
                 })
-            {
-                return None;
-            }
-            let rest = &body[start + "https://".len()..];
-            let end = rest
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || c.is_control()
-                        || matches!(
-                            c,
-                            '<' | '>'
-                                | '"'
-                                | '\''
-                                | '“'
-                                | '”'
-                                | '。'
-                                | '，'
-                                | '！'
-                                | '；'
-                                | '）'
-                                | '】'
-                        )
-                })
-                .unwrap_or(rest.len());
-            let location = rest[..end].trim_end_matches(['.', ',', ';', '!', ')', ']']);
-            let url = format!("https://{}", location.replace("&amp;", "&"));
-            let url = validate_public_https_url(&url).ok()?;
-            verification_route(&url["https://".len()..]).then_some(url)
-        })
+            })
+        {
+            return None;
+        }
+        let rest = &body[start + "https://".len()..];
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(
+                        c,
+                        '<' | '>'
+                            | '"'
+                            | '\''
+                            | '“'
+                            | '”'
+                            | '。'
+                            | '，'
+                            | '！'
+                            | '；'
+                            | '）'
+                            | '】'
+                    )
+            })
+            .unwrap_or(rest.len());
+        let location = rest[..end].trim_end_matches(['.', ',', ';', '!', ')', ']']);
+        let url = format!("https://{}", location.replace("&amp;", "&"));
+        let url = validate_public_https_url(&url).ok()?;
+        if verification_route(&url["https://".len()..]) {
+            return Some(url);
+        }
+        if context && fallback.is_none() {
+            fallback = Some(url);
+        }
+        None
+    });
+    matched.or(fallback)
 }
 
 fn verification_route(location: &str) -> bool {
@@ -409,6 +592,19 @@ fn verification_route(location: &str) -> bool {
                 | "activation"
                 | "reset-password"
                 | "reset_password"
+                | "magic"
+                | "magic-link"
+                | "validate"
+                | "check"
+                | "callback"
+                | "sso"
+                | "redeem"
+                | "email-confirm"
+                | "verify-account"
+                | "confirm-account"
+                | "click"
+                | "c"
+                | "v"
         )
     })
 }
@@ -444,6 +640,27 @@ mod tests {
             ("验证码是 892321，有效期 10 分钟。", "892321"),
             ("Order ID: 9324; verification code: 536749", "536749"),
             ("Please use code 13375 to verify your account.", "13375"),
+            ("OTP: A7K-92M", "A7K-92M"),
+            ("OTP: G-426815", "G-426815"),
+            ("OTP: AB12-CD34", "AB12-CD34"),
+            ("OTP: 426 815", "426815"),
+            (
+                "【某平台】482910（登录验证码，5分钟内有效，请勿泄露）",
+                "482910",
+            ),
+            (
+                "X9B2C4. Enter this on the page to complete sign in.",
+                "X9B2C4",
+            ),
+            (
+                "You requested verification. Enter 9a3F7k on the next screen.",
+                "9a3F7k",
+            ),
+            (
+                "Sign in using the value on the next line.\n2026AB",
+                "2026AB",
+            ),
+            ("A7K92M is visible, but your OTP is 1234.", "1234"),
         ];
         for (body, code) in examples {
             let notice = extract_sms_otp("Example", body).unwrap_or_else(|| panic!("{body}"));
@@ -490,6 +707,11 @@ mod tests {
             "https://example.com/otp:123456",
             "https://example.com/#otp:123456",
             "http://example.com/verify?token=2345",
+            "Login notice. Your payment total is 426815.",
+            "登录提醒。订单号为 XR4268。",
+            "Login scheduled for 20261208 at 12:3456.",
+            "Verify your account. Receipt: 1,2345.",
+            "Learn at https://example.com/文档/OTP:123456",
         ];
         for body in examples {
             assert!(extract_sms_otp("Example", body).is_none(), "{body}");
@@ -536,6 +758,16 @@ mod tests {
             ("https://host.local/verify", None),
             ("https://example.com@evil.example/verify", None),
             ("javascript:https://example.com/verify", None),
+            ("Read more at https://example.com/products/452615", None),
+            (
+                "Sign in using this link: https://go.example/ER7x",
+                Some("https://go.example/ER7x"),
+            ),
+            (
+                "Activate: https://example.com/redeem/K3",
+                Some("https://example.com/redeem/K3"),
+            ),
+            ("Verification: https://192.168.1.1/go", None),
         ];
         for (body, expected) in examples {
             assert_eq!(

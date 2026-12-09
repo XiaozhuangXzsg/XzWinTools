@@ -366,6 +366,9 @@ struct Widget {
     last_gpu_draw: Instant,
     last_live_poll: Instant,
     active_backdrop_until: Option<Instant>,
+    lifecycle_spring: SpringChannel,
+    closing: bool,
+    smoothed_luma: f32,
     gpu_crossfading: bool,
 }
 
@@ -418,6 +421,11 @@ impl Widget {
         let mut morph = SpringChannel::new(if config.collapsed { -0.12 } else { 0.73 });
         morph.target = if config.collapsed { 0. } else { 1. };
         let desktop_watcher = ForegroundDesktopWatcher::start(window.0);
+        let init_luma = if config.theme == WidgetTheme::LiquidGlassLight {
+            0.72
+        } else {
+            0.28
+        };
         let mut widget = Self {
             painter: None,
             backdrop,
@@ -458,6 +466,13 @@ impl Widget {
             last_gpu_draw: Instant::now(),
             last_live_poll: Instant::now(),
             active_backdrop_until: None,
+            lifecycle_spring: {
+                let mut s = SpringChannel::new(0.0);
+                s.target = 1.0;
+                s
+            },
+            closing: false,
+            smoothed_luma: init_luma,
             gpu_crossfading: false,
         };
         widget.init_graphics()?;
@@ -649,6 +664,37 @@ impl Widget {
         }
         let sc = scale(self.dpi);
         let blur_sigma = ((gp.liuli_blur_strength - 4.0) / 32.0 * 4.8 + 1.8).clamp(1.6, 7.2);
+        let is_liquid_theme = matches!(
+            self.config.theme,
+            WidgetTheme::LiquidGlassDark | WidgetTheme::LiquidGlassLight
+        );
+        let (mut tint_r, mut tint_g, mut tint_b) = (
+            liuli.acrylic_tint.r,
+            liuli.acrylic_tint.g,
+            liuli.acrylic_tint.b,
+        );
+        let mut tint_a = if is_liquid_theme {
+            (liuli.acrylic_tint.a * 0.44).clamp(0.14, 0.28)
+        } else {
+            (liuli.acrylic_tint.a * 0.36).clamp(0.05, 0.18)
+        };
+        if is_liquid_theme {
+            if !light && self.smoothed_luma > 0.44 {
+                let boost = ((self.smoothed_luma - 0.44) / 0.48).clamp(0.0, 1.0);
+                let mix = boost * 0.55;
+                tint_r = tint_r * (1.0 - mix) + 0.055 * mix;
+                tint_g = tint_g * (1.0 - mix) + 0.075 * mix;
+                tint_b = tint_b * (1.0 - mix) + 0.118 * mix;
+                tint_a = (tint_a + boost * 0.22).clamp(0.14, 0.46);
+            } else if light && self.smoothed_luma < 0.54 {
+                let boost = ((0.54 - self.smoothed_luma) / 0.54).clamp(0.0, 1.0);
+                let mix = boost * 0.55;
+                tint_r = tint_r * (1.0 - mix) + 0.955 * mix;
+                tint_g = tint_g * (1.0 - mix) + 0.969 * mix;
+                tint_b = tint_b * (1.0 - mix) + 0.988 * mix;
+                tint_a = (tint_a + boost * 0.24).clamp(0.18, 0.54);
+            }
+        }
         let gpu_params = (!is_pure_black).then(|| crate::liquid_shader::LiquidGlassParams {
             bounds_px: [
                 layout.bounds.left * sc,
@@ -667,12 +713,7 @@ impl Widget {
             ior: 1.48,
             dispersion: 0.15,
             bezel_width_dp: 9.5,
-            tint_rgba: [
-                liuli.acrylic_tint.r,
-                liuli.acrylic_tint.g,
-                liuli.acrylic_tint.b,
-                (liuli.acrylic_tint.a * 0.36).clamp(0.05, 0.18),
-            ],
+            tint_rgba: [tint_r, tint_g, tint_b, tint_a],
             rim_top_rgba: [
                 liuli.rim_top.r,
                 liuli.rim_top.g,
@@ -707,6 +748,7 @@ impl Widget {
             {
                 self.last_live_poll = now;
                 self.gpu_crossfading = fb.live_blend > 0.01 && fb.live_blend < 0.99;
+                self.smoothed_luma += (fb.luminance - self.smoothed_luma) * 0.28;
                 true
             } else {
                 self.gpu_crossfading = false;
@@ -750,6 +792,15 @@ impl Widget {
                 None
             }
         };
+        let life = self.lifecycle_spring.value.clamp(0.0, 1.04);
+        painter.set_visual_presence(
+            life.clamp(0.0, 1.0),
+            0.90 + 0.10 * life,
+            (
+                self.physical_size.0 as f32 * 0.5,
+                self.physical_size.1 as f32 * 0.5,
+            ),
+        );
         self.hits.clear();
         let result = painter.draw(
             &layout,
@@ -775,7 +826,13 @@ impl Widget {
                 0.
             };
         }
+        let (l_stiff, l_damp) = if self.closing {
+            (520., 0.92)
+        } else {
+            (420., 0.74)
+        };
         for (spring, stiffness, damping) in [
+            (&mut self.lifecycle_spring, l_stiff, l_damp),
             (&mut self.morph, 430., 0.73),
             (&mut self.recoil, 510., 0.58),
             (&mut self.hover, 440., 0.83),
@@ -792,7 +849,9 @@ impl Widget {
     }
 
     fn animated(&self) -> bool {
-        self.morph.is_moving()
+        self.closing
+            || self.lifecycle_spring.is_moving()
+            || self.morph.is_moving()
             || self.recoil.is_moving()
             || self.hover.is_moving()
             || self.theme_blend.is_moving()
@@ -1316,7 +1375,18 @@ impl Widget {
                 }
                 self.dirty = true;
             }
-            Event::Close => return Ok(false),
+            Event::Close => {
+                if self.closing {
+                    return Ok(false);
+                }
+                self.closing = true;
+                self.lifecycle_spring.target = 0.0;
+                if let Some(p) = &mut self.painter {
+                    p.release_gpu_backdrop();
+                }
+                self.dirty = true;
+                return Ok(true);
+            }
         }
         Ok(true)
     }
@@ -1656,6 +1726,9 @@ pub(super) fn run(plugin: PluginCardSnapshot) -> Result<()> {
                 last_frame = now;
             } else if was_active {
                 last_frame = now;
+            }
+            if widget.closing && widget.lifecycle_spring.value <= 0.04 {
+                return Ok(());
             }
         }
         let high_rate = widget.drag.is_some()

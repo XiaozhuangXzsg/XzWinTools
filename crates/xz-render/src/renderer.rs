@@ -98,6 +98,7 @@ pub(crate) enum Action {
     NoteRemove(usize),
     CopyOtp(String),
     OpenVerifyUrl(String),
+    DismissOtpHud,
     LyricOffsetStep(i32),
     ToggleDesktopLyrics,
     PluginOpenDetail(String),
@@ -142,7 +143,8 @@ impl Action {
             Self::ClearNotifications => Some("清空全部通知"),
             Self::FilterNotificationApp(_) => Some("点击按此应用筛选"),
             Self::CopyOtp(_) => Some("点击复制验证码"),
-            Self::OpenVerifyUrl(_) => Some("安全打开验证链接"),
+            Self::OpenVerifyUrl(_) => Some("用默认浏览器打开验证链接"),
+            Self::DismissOtpHud => Some("忽略此提醒（保留在通知栏）"),
             Self::LyricOffsetStep(_) => Some("微调歌词时间偏移"),
             Self::ToggleDesktopLyrics => Some("独立桌面悬浮歌词条"),
             Self::PluginOpenDetail(_) => Some("查看插件详情与设置"),
@@ -387,6 +389,11 @@ pub(crate) struct Frame {
     pub shelf_locked: bool,
     pub widgets_popover: bool,
     pub volume_scrub: Option<VolumeScrubFrame>,
+    pub otp_copied_flash: bool,
+    pub now_ms: u64,
+    pub sys_cpu_history: [f32; 32],
+    pub sys_gpu_history: [f32; 32],
+    pub sys_history_tick: u32,
     pub edit: EditFrame,
 }
 
@@ -1031,77 +1038,15 @@ impl Canvas<'_> {
                 HudKind::Volume | HudKind::Brightness => s.config.toolbox.enable_transient_hud,
             };
             if allow {
-                let right_limit = self.width - if show_pin { 36. } else { 18. };
+                let right_limit = self.width - if show_pin { 36. } else { 14. };
                 match hud.kind {
                     HudKind::Otp => {
-                        let verify_url = s.notifications.iter().rev().find_map(|entry| {
-                            let item = s.notification_item(&entry.id)?;
-                            if item.otp_code.as_deref() == Some(hud.detail.as_str()) {
-                                item.verify_url
-                            } else {
-                                None
-                            }
-                        });
-                        self.g.symbol(
-                            Icon::Check,
-                            26.,
-                            21.,
-                            0.85,
-                            self.semantic(Semantic::Battery).1,
-                        );
-                        let buttons_w = if verify_url.is_some() { 146. } else { 76. };
-                        let code_rect =
-                            Rect::xywh(42., 7., (right_limit - 42. - buttons_w).max(60.), 28.);
-                        self.text(
-                            &format!("{}  {}", hud.label, hud.detail),
-                            code_rect,
-                            Font::Mono,
+                        self.draw_otp_hud_bar(
+                            s,
+                            hud,
+                            Rect::xywh(12., 4., (right_limit - 12.).max(160.), self.height - 8.),
                             false,
                         );
-                        let copy_x = if verify_url.is_some() {
-                            right_limit - 142.
-                        } else {
-                            right_limit - 72.
-                        };
-                        let copy_btn = Rect::xywh(copy_x, 9., 66., 24.);
-                        let hovered = self
-                            .frame
-                            .pointer
-                            .is_some_and(|(px, py)| copy_btn.contains(px, py));
-                        self.g.rounded(
-                            copy_btn,
-                            7.,
-                            D2D1_COLOR_F {
-                                a: if hovered { 0.22 } else { 0.14 },
-                                ..self.semantic(Semantic::Home).0
-                            },
-                        );
-                        self.g.text("复制", copy_btn, Font::Small, self.p.ink, true);
-                        self.hits.push(Hit {
-                            rect: copy_btn,
-                            action: Action::CopyOtp(hud.detail.clone()),
-                        });
-                        if let Some(url) = verify_url {
-                            let link_btn = Rect::xywh(right_limit - 70., 9., 68., 24.);
-                            let link_hover = self
-                                .frame
-                                .pointer
-                                .is_some_and(|(px, py)| link_btn.contains(px, py));
-                            self.g.rounded(
-                                link_btn,
-                                7.,
-                                D2D1_COLOR_F {
-                                    a: if link_hover { 0.24 } else { 0.14 },
-                                    ..self.semantic(Semantic::Battery).0
-                                },
-                            );
-                            self.g
-                                .text("验证链接", link_btn, Font::Small, self.p.ink, true);
-                            self.hits.push(Hit {
-                                rect: link_btn,
-                                action: Action::OpenVerifyUrl(url),
-                            });
-                        }
                     }
                     HudKind::Volume | HudKind::Brightness => {
                         let icon = if hud.kind == HudKind::Volume && s.system.muted {
@@ -1721,6 +1666,12 @@ impl Canvas<'_> {
         }
         self.fading_content(body, blend, lyrics_mode, |c| c.full_span_lyrics(s));
         self.footer(s, cards, page);
+        if let Some(hud) = &s.hud {
+            if hud.kind == HudKind::Otp && s.config.toolbox.enable_otp_detect {
+                let banner = Rect::xywh(14., self.height - 44., self.width - 28., 36.);
+                self.draw_otp_hud_bar(s, hud, banner, true);
+            }
+        }
         if self.frame.widgets_popover {
             self.draw_widgets_popover(cards);
         }
@@ -1735,6 +1686,256 @@ impl Canvas<'_> {
             self.g.rounded(r, 8., color(0x232631, 0.98));
             self.g.border(r, 8., color(0xFFFFFF, 0.18), false);
             self.g.text(tip, r, Font::Ui, color(0xF4F6FA, 1.), true);
+        }
+    }
+
+    fn draw_otp_hud_bar(
+        &mut self,
+        s: &RuntimeSnapshot,
+        hud: &xz_core::TransientHud,
+        area: Rect,
+        with_card: bool,
+    ) {
+        let verify_url = hud.verify_url.clone().or_else(|| {
+            s.notifications.iter().rev().find_map(|entry| {
+                let item = s.notification_item(&entry.id)?;
+                if !hud.detail.is_empty() && item.otp_code.as_deref() == Some(hud.detail.as_str()) {
+                    item.verify_url
+                } else {
+                    None
+                }
+            })
+        });
+        let has_code = !hud.detail.trim().is_empty();
+        let copied = self.frame.otp_copied_flash;
+        let emerald = color(0x10B981, 1.0);
+        let accent = self.p.accent;
+
+        if with_card {
+            let bg = if self.p.light {
+                color(0xF8FAFC, 0.94)
+            } else {
+                color(0x141720, 0.94)
+            };
+            self.g.rounded(area, 11., bg);
+            self.g.border(
+                area,
+                11.,
+                D2D1_COLOR_F {
+                    a: if copied { 0.55 } else { 0.24 },
+                    ..if copied { emerald } else { accent }
+                },
+                false,
+            );
+        }
+
+        let cy = (area.top + area.bottom) * 0.5 - 1.0;
+        let btn_h = 24.0;
+        let btn_y = (cy - btn_h * 0.5).max(area.top + 2.0);
+        let mut right = area.right - if with_card { 8.0 } else { 2.0 };
+
+        // 1. 右侧「×」忽略按钮（仅隐藏弹窗，记录仍完整保留在通知栏）
+        let close_w = 22.0;
+        let close_rect = Rect::xywh(right - close_w, btn_y + 1.0, close_w, 22.0);
+        let close_hov = self
+            .frame
+            .pointer
+            .is_some_and(|(px, py)| close_rect.contains(px, py));
+        self.g.rounded(
+            close_rect,
+            11.0,
+            D2D1_COLOR_F {
+                a: if close_hov { 0.18 } else { 0.08 },
+                ..self.p.ink
+            },
+        );
+        let (ccx, ccy) = center(close_rect);
+        let x_col = if close_hov {
+            self.p.ink
+        } else {
+            self.p.secondary
+        };
+        self.g
+            .line((ccx - 3.5, ccy - 3.5), (ccx + 3.5, ccy + 3.5), 1.4, x_col);
+        self.g
+            .line((ccx + 3.5, ccy - 3.5), (ccx - 3.5, ccy + 3.5), 1.4, x_col);
+        self.hits.push(Hit {
+            rect: close_rect,
+            action: Action::DismissOtpHud,
+        });
+        right = close_rect.left - 6.0;
+
+        // 2. 若检测到验证链接：一键用默认浏览器打开
+        if let Some(url) = verify_url.clone() {
+            let link_w = 64.0;
+            let link_rect = Rect::xywh(right - link_w, btn_y, link_w, btn_h);
+            let link_hov = self
+                .frame
+                .pointer
+                .is_some_and(|(px, py)| link_rect.contains(px, py));
+            let link_primary = !has_code;
+            let fill = if link_primary {
+                D2D1_COLOR_F {
+                    a: if link_hov { 1.0 } else { 0.88 },
+                    ..accent
+                }
+            } else {
+                D2D1_COLOR_F {
+                    a: if link_hov { 0.26 } else { 0.15 },
+                    ..emerald
+                }
+            };
+            self.g.rounded(link_rect, 7.0, fill);
+            self.g.text(
+                "打开链接",
+                link_rect,
+                Font::Small,
+                if link_primary {
+                    color(0xFFFFFF, 1.0)
+                } else {
+                    self.p.ink
+                },
+                true,
+            );
+            self.hits.push(Hit {
+                rect: link_rect,
+                action: Action::OpenVerifyUrl(url),
+            });
+            right = link_rect.left - 6.0;
+        }
+
+        // 3. 若检测到验证码：主按钮「复制」/ 0.6s「已复制」绿色微确认
+        if has_code {
+            let copy_w = if copied { 60.0 } else { 52.0 };
+            let copy_rect = Rect::xywh(right - copy_w, btn_y, copy_w, btn_h);
+            let copy_hov = self
+                .frame
+                .pointer
+                .is_some_and(|(px, py)| copy_rect.contains(px, py));
+            let base = if copied { emerald } else { accent };
+            self.g.rounded(
+                copy_rect,
+                7.0,
+                D2D1_COLOR_F {
+                    a: if copied {
+                        0.92
+                    } else if copy_hov {
+                        1.0
+                    } else {
+                        0.86
+                    },
+                    ..base
+                },
+            );
+            self.g.text(
+                if copied { "已复制" } else { "复制" },
+                copy_rect,
+                Font::Small,
+                color(0xFFFFFF, 1.0),
+                true,
+            );
+            self.hits.push(Hit {
+                rect: copy_rect,
+                action: Action::CopyOtp(hud.detail.clone()),
+            });
+            right = copy_rect.left - 8.0;
+        }
+
+        // 4. 左侧状态徽标 + 来源标签 + 等宽大号验证码（支持数字与字母数字混合）
+        let left_x = area.left + if with_card { 10.0 } else { 4.0 };
+        let dot_col = if copied {
+            emerald
+        } else {
+            self.semantic(Semantic::Battery).1
+        };
+        self.g.symbol(Icon::Check, left_x + 8.0, cy, 0.80, dot_col);
+        let text_left = left_x + 22.0;
+        let avail_w = (right - text_left).max(48.0);
+        let source_lbl = if hud.label.trim().is_empty() {
+            if has_code {
+                "验证码"
+            } else {
+                "验证链接"
+            }
+        } else {
+            hud.label.trim()
+        };
+
+        if has_code {
+            // 如果宽度充足，左侧展示紧凑来源标签 + 等宽醒目验证码
+            let label_w = if avail_w >= 140.0 {
+                (source_lbl.chars().count() as f32 * 11.5).clamp(38.0, 74.0)
+            } else {
+                0.0
+            };
+            if label_w > 0.0 {
+                self.g.text(
+                    source_lbl,
+                    Rect::xywh(text_left, btn_y, label_w, btn_h),
+                    Font::Small,
+                    self.p.secondary,
+                    false,
+                );
+            }
+            let code_x = text_left + if label_w > 0.0 { label_w + 6.0 } else { 0.0 };
+            let code_w = (right - code_x).max(40.0);
+            self.g.text_crisp(
+                &hud.detail,
+                Rect::xywh(code_x, btn_y - 1.0, code_w, btn_h + 2.0),
+                Font::Mono,
+                self.p.ink,
+                false,
+                self.p.light,
+            );
+        } else if let Some(url) = verify_url {
+            let host = url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
+                .unwrap_or(&url)
+                .split('/')
+                .next()
+                .unwrap_or(&url);
+            let display = format!("{source_lbl} · {host}");
+            self.g.text_crisp(
+                &display,
+                Rect::xywh(text_left, btn_y, avail_w, btn_h),
+                Font::Small,
+                self.p.ink,
+                false,
+                self.p.light,
+            );
+        }
+
+        // 5. 底部极细 20s 倒计时进度条
+        let total_ms = if hud.total_duration_ms > 0 {
+            hud.total_duration_ms
+        } else {
+            20_000
+        };
+        let remain = (hud.expires_at_ms.saturating_sub(self.frame.now_ms) as f32
+            / total_ms.max(1) as f32)
+            .clamp(0.0, 1.0);
+        let bar_inset = if with_card { 12.0 } else { 14.0 };
+        let bar_w = (area.right - area.left - bar_inset * 2.0).max(20.0);
+        let bar_y = area.bottom - 2.0;
+        let bar_bg = Rect::xywh(area.left + bar_inset, bar_y, bar_w, 2.0);
+        self.g.rounded(
+            bar_bg,
+            1.0,
+            D2D1_COLOR_F {
+                a: 0.14,
+                ..self.p.ink
+            },
+        );
+        if remain > 0.005 {
+            self.g.rounded(
+                Rect::xywh(area.left + bar_inset, bar_y, (bar_w * remain).max(3.0), 2.0),
+                1.0,
+                D2D1_COLOR_F {
+                    a: 0.85,
+                    ..if copied { emerald } else { accent }
+                },
+            );
         }
     }
 
@@ -3934,145 +4135,437 @@ impl Canvas<'_> {
         }
     }
 
-    /// Stitch Screen 2 (Surface A): Redesigned Dynamic Island "系统" (System Monitor) panel
-    /// with 4 precision arc pods, compact dual I/O strip, and unified 2.4G + Bluetooth
-    /// wireless peripheral battery strip.
+    /// Option B (Minimal Telemetry Waveform) — Zero-box, monochrome-restrained
+    /// Dynamic Island "系统" panel:
+    /// Left 58%: inline CPU/GPU headers + dual Catmull-Rom smooth waveform + integrated RAM bar.
+    /// Right 42%: borderless Network/Disk throughput + 1px hairline + 2.4G/BT peripheral battery list.
     fn system(&self, s: &RuntimeSnapshot) {
-        // 1. Upper telemetry row (CPU / GPU / RAM / Battery or Disk)
-        self.hardware(s, Rect::xywh(16., 54., self.width - 32., 84.), true);
+        let light = self.p.light;
+        let left = 20.0;
+        let right = self.width - 20.0;
+        let top = 56.0;
+        let bottom = (self.height - 20.0).max(232.0);
+        let total_w = (right - left).max(360.0);
 
-        // 2. Middle compact I/O split strip (Network | Disk)
-        let io_w = (self.width - 42.) / 2.;
-        for (i, (label, network)) in [("网络速率", true), ("磁盘读写", false)]
-            .into_iter()
-            .enumerate()
-        {
-            let x = 16. + i as f32 * (io_w + 10.);
-            let pod = Rect::xywh(x, 144., io_w, 40.);
-            self.g.tangible_pod(pod, 11., self.p.light);
-            self.secondary(label, Rect::xywh(x + 11., 148., 64., 16.), Font::Small);
-            let (first, second) = if network {
-                (
-                    format!("↓ {}", format_rate_bps(s.system.download_bps)),
-                    format!("↑ {}", format_rate_bps(s.system.upload_bps)),
-                )
+        // Restrained neutral monochrome palette (semantic accents only on critical/charging states)
+        let ink_primary = self.p.ink;
+        let ink_secondary = self.p.secondary;
+        let ink_muted = D2D1_COLOR_F {
+            a: if light { 0.56 } else { 0.52 },
+            ..ink_primary
+        };
+        let hairline = D2D1_COLOR_F {
+            a: if light { 0.11 } else { 0.09 },
+            ..ink_primary
+        };
+        let track_bg = D2D1_COLOR_F {
+            a: if light { 0.12 } else { 0.10 },
+            ..ink_primary
+        };
+        let pill_bg = D2D1_COLOR_F {
+            a: if light { 0.08 } else { 0.09 },
+            ..ink_primary
+        };
+        let load_accent = |pct: f32, primary: bool| -> D2D1_COLOR_F {
+            if pct >= 94.0 {
+                color(if light { 0xDC2626 } else { 0xF87171 }, 0.96)
+            } else if pct >= 85.0 {
+                color(if light { 0xD97706 } else { 0xFBBF24 }, 0.94)
+            } else if primary {
+                if light {
+                    color(0x111827, 0.90)
+                } else {
+                    color(0xF1F5FF, 0.92)
+                }
+            } else if light {
+                color(0x475569, 0.64)
             } else {
-                (
-                    format!("R {}", format_rate_bps(s.system.disk_read_bps)),
-                    format!("W {}", format_rate_bps(s.system.disk_write_bps)),
-                )
-            };
+                color(0xB4BED6, 0.68)
+            }
+        };
+
+        let divider_x = (left + total_w * 0.575).round();
+        self.g.line(
+            (divider_x, top + 2.0),
+            (divider_x, bottom - 2.0),
+            0.85,
+            hairline,
+        );
+
+        // ── Left 58%: Hero Waveform Zone ─────────────────────────────────────
+        let lx0 = left;
+        let lx1 = divider_x - 16.0;
+        let lw = (lx1 - lx0).max(180.0);
+
+        let cpu = s.system.cpu_percent.clamp(0.0, 100.0);
+        let gpu = s.system.gpu_percent.unwrap_or(0.0).clamp(0.0, 100.0);
+        let has_gpu = s.system.gpu_percent.is_some();
+        let cpu_stroke = load_accent(cpu, true);
+        let gpu_stroke = load_accent(gpu, false);
+
+        // Top inline metric strip: "• CPU 24% 4.2 GHz   • GPU 18% 3.4 GB" (+ optional BAT)
+        let hdr_y = top;
+        let hdr_cy = hdr_y + 10.0;
+        self.g.fill_circle(lx0 + 3.5, hdr_cy, 2.6, cpu_stroke);
+        self.g.text(
+            &format!("CPU {:.0}%", cpu),
+            Rect::xywh(lx0 + 11.0, hdr_y, 68.0, 20.0),
+            Font::BoldMono,
+            if cpu >= 85.0 { cpu_stroke } else { ink_primary },
+            false,
+        );
+        if s.system.cpu_freq_ghz > 0.05 {
             self.g.text(
-                &first,
-                Rect::xywh(x + 11., 164., io_w * 0.5 - 12., 16.),
+                &format!("{:.1} GHz", s.system.cpu_freq_ghz),
+                Rect::xywh(lx0 + 78.0, hdr_y + 1.0, 62.0, 18.0),
                 Font::MicroMono,
-                color(0x38BDF8, 1.0),
+                ink_muted,
                 false,
-            );
-            self.g.text_right(
-                &second,
-                Rect::xywh(x + io_w * 0.5, 164., io_w * 0.5 - 11., 16.),
-                Font::MicroMono,
-                color(0x34D399, 1.0),
             );
         }
 
-        // 3. Lower unified 2.4G & Bluetooth wireless peripheral battery strip
-        let strip_y = 190.;
-        let strip_h = 54.;
-        let strip_w = self.width - 32.;
+        let gpu_x = lx0 + (lw * 0.44).max(138.0);
+        if gpu_x + 76.0 <= lx1 {
+            self.g.fill_circle(gpu_x + 3.5, hdr_cy, 2.6, gpu_stroke);
+            let gpu_label = if has_gpu {
+                format!("GPU {:.0}%", gpu)
+            } else {
+                "GPU --".to_owned()
+            };
+            self.g.text(
+                &gpu_label,
+                Rect::xywh(gpu_x + 11.0, hdr_y, 66.0, 20.0),
+                Font::BoldMono,
+                if has_gpu && gpu >= 85.0 {
+                    gpu_stroke
+                } else {
+                    ink_primary
+                },
+                false,
+            );
+            if s.system.gpu_vram_used_gb > 0.05 && gpu_x + 128.0 <= lx1 {
+                self.g.text(
+                    &format!("{:.1} GB", s.system.gpu_vram_used_gb),
+                    Rect::xywh(
+                        gpu_x + 77.0,
+                        hdr_y + 1.0,
+                        (lx1 - gpu_x - 77.0).max(40.0),
+                        18.0,
+                    ),
+                    Font::MicroMono,
+                    ink_muted,
+                    false,
+                );
+            }
+        }
+        if let Some(bat) = s.system.battery_percent {
+            let bat_col = if bat <= 20 {
+                color(if light { 0xDC2626 } else { 0xF87171 }, 0.96)
+            } else if s.system.battery_charging {
+                color(if light { 0x059669 } else { 0x34D399 }, 0.95)
+            } else {
+                ink_muted
+            };
+            let bat_txt = if s.system.battery_charging {
+                format!("BAT {bat}%+")
+            } else {
+                format!("BAT {bat}%")
+            };
+            self.g.text_right(
+                &bat_txt,
+                Rect::xywh(lx1 - 68.0, hdr_y + 1.0, 68.0, 18.0),
+                Font::MicroMono,
+                bat_col,
+            );
+        }
+
+        // Center calm dual-line anti-aliased Bezier waveform
+        let ram_y = bottom - 21.0;
+        let wave_top = top + 34.0;
+        let wave_bottom = (ram_y - 16.0).max(wave_top + 48.0);
+        let wave_rect = Rect::xywh(lx0, wave_top, lw, wave_bottom - wave_top);
+
+        let mid_y = (wave_rect.top + wave_rect.bottom) * 0.5;
+        self.g.line(
+            (wave_rect.left, mid_y),
+            (wave_rect.right, mid_y),
+            0.6,
+            D2D1_COLOR_F {
+                a: hairline.a * 0.48,
+                ..hairline
+            },
+        );
+        self.g.line(
+            (wave_rect.left, wave_rect.bottom - 0.5),
+            (wave_rect.right, wave_rect.bottom - 0.5),
+            0.75,
+            hairline,
+        );
+
+        let cpu_hist = &self.frame.sys_cpu_history;
+        let gpu_hist = &self.frame.sys_gpu_history;
+        let peak = cpu_hist
+            .iter()
+            .chain(gpu_hist.iter())
+            .copied()
+            .fold(32.0_f32, |acc, v| acc.max(v * 1.28))
+            .min(100.0);
+
+        if has_gpu {
+            self.g.sparkline_smooth_area(
+                wave_rect,
+                gpu_hist,
+                peak,
+                gpu_stroke,
+                1.35,
+                if light { 0.10 } else { 0.11 },
+            );
+        }
+        self.g.sparkline_smooth_area(
+            wave_rect,
+            cpu_hist,
+            peak,
+            cpu_stroke,
+            1.8,
+            if light { 0.16 } else { 0.19 },
+        );
+        // Subtle live leading dot on latest CPU sample
+        if let Some(&last_cpu) = cpu_hist.last() {
+            let pad_y = 1.25;
+            let usable_h = (wave_rect.bottom - wave_rect.top - pad_y * 2.0).max(1.0);
+            let ny = (wave_rect.bottom - pad_y) - (last_cpu / peak).clamp(0.0, 1.0) * usable_h;
+            self.g
+                .fill_circle(wave_rect.right - 1.0, ny, 2.2, cpu_stroke);
+        }
+
+        // Bottom integrated RAM strip
+        let ram_pct = s.system.memory_percent.clamp(0.0, 100.0);
+        let ram_fill = load_accent(ram_pct, true);
+        let ram_label_w = 56.0;
+        let ram_val = if s.system.memory_total_gb > 0.1 {
+            format!(
+                "{:.0}% · {:.1} / {:.0} GB",
+                ram_pct, s.system.memory_used_gb, s.system.memory_total_gb
+            )
+        } else {
+            format!("{:.0}% · {:.1} GB", ram_pct, s.system.memory_used_gb)
+        };
+        let ram_val_w = 122.0_f32.min(lw * 0.44);
+        self.g.text(
+            "内存 RAM",
+            Rect::xywh(lx0, ram_y, ram_label_w, 19.0),
+            Font::Small,
+            ink_secondary,
+            false,
+        );
+        self.g.text_right(
+            &ram_val,
+            Rect::xywh(lx1 - ram_val_w, ram_y + 1.0, ram_val_w, 18.0),
+            Font::MicroMono,
+            if ram_pct >= 85.0 {
+                ram_fill
+            } else {
+                ink_secondary
+            },
+        );
+        let bar_x = lx0 + ram_label_w + 8.0;
+        let bar_w = (lx1 - ram_val_w - 10.0 - bar_x).max(36.0);
+        let bar_h = 4.5;
+        let bar_y = ram_y + 7.5;
+        self.g
+            .rounded(Rect::xywh(bar_x, bar_y, bar_w, bar_h), 2.25, track_bg);
+        let fill_w = (bar_w * (ram_pct / 100.0)).clamp(0.0, bar_w);
+        if fill_w >= 2.0 {
+            self.g
+                .rounded(Rect::xywh(bar_x, bar_y, fill_w, bar_h), 2.25, ram_fill);
+        }
+
+        // ── Right 42%: Quiet Borderless Telemetry Column ─────────────────────
+        let rx0 = divider_x + 16.0;
+        let rx1 = right;
+        let rw = (rx1 - rx0).max(160.0);
+
+        // Upper group: Network & Disk two-row aligned tabular readouts
+        let io_label_w = 34.0;
+        let col_gap = 6.0;
+        let col_w = ((rw - io_label_w - col_gap) * 0.5).max(58.0);
+        let col1_x = rx0 + io_label_w;
+        let col2_x = col1_x + col_w + col_gap;
+
+        let net_y = top + 2.0;
+        self.g.text(
+            "网络",
+            Rect::xywh(rx0, net_y, io_label_w, 19.0),
+            Font::Small,
+            ink_secondary,
+            false,
+        );
+        self.g.text_right(
+            &format!("↓ {}", format_rate_bps(s.system.download_bps)),
+            Rect::xywh(col1_x, net_y + 1.0, col_w, 18.0),
+            Font::MicroMono,
+            ink_primary,
+        );
+        self.g.text_right(
+            &format!("↑ {}", format_rate_bps(s.system.upload_bps)),
+            Rect::xywh(col2_x, net_y + 1.0, col_w, 18.0),
+            Font::MicroMono,
+            ink_secondary,
+        );
+
+        let disk_y = top + 30.0;
+        self.g.text(
+            "磁盘",
+            Rect::xywh(rx0, disk_y, io_label_w, 19.0),
+            Font::Small,
+            ink_secondary,
+            false,
+        );
+        self.g.text_right(
+            &format!("R {}", format_rate_bps(s.system.disk_read_bps)),
+            Rect::xywh(col1_x, disk_y + 1.0, col_w, 18.0),
+            Font::MicroMono,
+            ink_primary,
+        );
+        self.g.text_right(
+            &format!("W {}", format_rate_bps(s.system.disk_write_bps)),
+            Rect::xywh(col2_x, disk_y + 1.0, col_w, 18.0),
+            Font::MicroMono,
+            ink_secondary,
+        );
+
+        // Horizontal hairline divider
+        let mid_div_y = top + 66.0;
+        self.g
+            .line((rx0, mid_div_y), (rx1, mid_div_y), 0.85, hairline);
+
+        // Lower group: Wireless Peripherals (2.4G / BT / USB)
+        let list_top = mid_div_y + 14.0;
+        let list_h = (bottom - list_top).max(52.0);
         if !s.config.toolbox.enable_bluetooth_battery || s.peripheral_batteries.is_empty() {
-            let empty_pod = Rect::xywh(16., strip_y, strip_w, strip_h);
-            self.g.tangible_pod(empty_pod, 12., self.p.light);
+            let cy = list_top + list_h * 0.44;
+            self.g
+                .symbol(Icon::Bluetooth, rx0 + 8.0, cy, 0.78, ink_muted);
             let msg = if s.config.toolbox.enable_privacy_dots
                 && (s.privacy.camera_active || s.privacy.mic_active)
             {
                 match (s.privacy.camera_active, s.privacy.mic_active) {
-                    (true, true) => "摄像头与麦克风使用中 · 等待 2.4G / 蓝牙外设连接",
-                    (true, false) => "摄像头使用中 · 等待 2.4G / 蓝牙外设连接",
-                    _ => "麦克风使用中 · 等待 2.4G / 蓝牙外设连接",
+                    (true, true) => "摄像头与麦克风使用中",
+                    (true, false) => "摄像头使用中",
+                    _ => "麦克风使用中",
                 }
             } else {
-                "2.4G / 蓝牙外设电量 · 等待无线外设连接（支持英菲克/RK/一加耳机/罗技/雷蛇等）"
+                "等待 2.4G / 蓝牙外设连接"
             };
-            self.g.symbol(
-                Icon::Bluetooth,
-                empty_pod.left + 18.,
-                center(empty_pod).1,
-                0.82,
-                self.p.secondary,
-            );
-            self.secondary(
+            self.g.text(
                 msg,
-                Rect::xywh(empty_pod.left + 32., empty_pod.top, strip_w - 44., strip_h),
+                Rect::xywh(rx0 + 22.0, cy - 9.0, (rw - 22.0).max(80.0), 18.0),
                 Font::Small,
+                ink_muted,
+                false,
             );
             return;
         }
 
-        let max_cards = if self.width >= 580. { 4 } else { 3 };
-        let shown = s.peripheral_batteries.len().min(max_cards);
-        let gap = 8.;
-        let card_w = (strip_w - gap * (shown.saturating_sub(1) as f32)) / shown as f32;
+        let max_rows = if list_h >= 94.0 { 3 } else { 2 };
+        let shown = s.peripheral_batteries.len().min(max_rows);
+        let row_h = if shown <= 2 {
+            (list_h / 2.25).clamp(28.0, 36.0)
+        } else {
+            (list_h / 3.1).clamp(24.0, 31.0)
+        };
+        let block_h = row_h * shown as f32;
+        let start_y = list_top + ((list_h - block_h) * 0.35).max(0.0);
+
         for (i, dev) in s.peripheral_batteries.iter().take(shown).enumerate() {
-            let cx0 = 16. + i as f32 * (card_w + gap);
-            let card = Rect::xywh(cx0, strip_y, card_w, strip_h);
-            self.g.tangible_pod(card, 12., self.p.light);
+            let ry = start_y + i as f32 * row_h;
+            let cy = ry + row_h * 0.5;
             let is_charging = dev.charging == xz_core::ChargingState::Charging;
-            let bat_col = if dev.battery_percent <= 20 {
-                color(0xF87171, 0.96)
+            let low = dev.battery_percent <= 20;
+            let dev_accent = if low {
+                color(if light { 0xDC2626 } else { 0xF87171 }, 0.96)
             } else if is_charging {
-                color(0x34D399, 0.96)
+                color(if light { 0x059669 } else { 0x34D399 }, 0.95)
+            } else if light {
+                color(0x1E293B, 0.78)
             } else {
-                color(0x38BDF8, 0.95)
+                color(0xD6DDF0, 0.84)
             };
+
+            self.g.peripheral_icon(
+                dev.kind,
+                rx0 + 8.0,
+                cy,
+                0.78,
+                if low || is_charging {
+                    dev_accent
+                } else {
+                    ink_secondary
+                },
+            );
+
+            // Right-aligned percentage + inline mini capsule battery bar
+            let pct_w = 34.0;
+            let bar_w = if rw >= 210.0 { 36.0 } else { 26.0 };
+            let bar_x = rx1 - pct_w - bar_w - 6.0;
+            let bar_y = cy - 2.25;
             self.g
-                .peripheral_icon(dev.kind, card.left + 15., card.top + 16., 0.84, bat_col);
+                .rounded(Rect::xywh(bar_x, bar_y, bar_w, 4.5), 2.25, track_bg);
+            let bw = (bar_w * (f32::from(dev.battery_percent) / 100.0)).clamp(0.0, bar_w);
+            if bw >= 2.0 {
+                self.g
+                    .rounded(Rect::xywh(bar_x, bar_y, bw, 4.5), 2.25, dev_accent);
+            }
+            if is_charging {
+                self.g.charging_bolt(bar_x - 8.5, cy, 0.68, dev_accent);
+            }
+            self.g.text_right(
+                &format!("{}%", dev.battery_percent),
+                Rect::xywh(rx1 - pct_w, cy - 9.0, pct_w, 18.0),
+                Font::MicroMono,
+                if low || is_charging {
+                    dev_accent
+                } else {
+                    ink_primary
+                },
+            );
+
+            // Device name + subtle protocol pill (2.4G / BT / USB)
             let tag = match dev.transport {
                 xz_core::PeripheralTransport::Wireless24G => "2.4G",
                 xz_core::PeripheralTransport::Bluetooth => "BT",
                 xz_core::PeripheralTransport::Wired => "USB",
             };
-            let badge = Rect::xywh(card.left + 26., card.top + 8., 30., 15.);
-            self.g
-                .rounded(badge, 5., D2D1_COLOR_F { a: 0.16, ..bat_col });
-            self.g.text(tag, badge, Font::MicroMono, bat_col, true);
-            if is_charging {
-                self.g.charging_bolt(
-                    card.right - 40.,
-                    card.top + 16.,
-                    0.78,
-                    color(0x34D399, 0.98),
-                );
-            }
-            self.g.text_right(
-                &format!("{}%", dev.battery_percent),
-                Rect::xywh(card.right - 38., card.top + 7., 30., 17.),
-                Font::Mono,
-                self.p.ink,
-            );
-            self.text(
-                &dev.name,
-                Rect::xywh(
-                    card.left + 10.,
-                    card.top + 26.,
-                    (card_w - 20.).max(32.),
-                    15.,
-                ),
+            let tag_w = if tag.len() >= 4 { 30.0 } else { 22.0 };
+            let right_limit = if is_charging {
+                bar_x - 16.0
+            } else {
+                bar_x - 8.0
+            };
+            let name_x = rx0 + 21.0;
+            let max_name_w = (right_limit - name_x - tag_w - 6.0).max(36.0);
+            let max_chars = ((max_name_w / 7.2).floor() as usize).clamp(5, 16);
+            let short_name = if dev.name.chars().count() > max_chars {
+                let mut t: String = dev.name.chars().take(max_chars.saturating_sub(1)).collect();
+                t.push('…');
+                t
+            } else {
+                dev.name.clone()
+            };
+            self.g.text(
+                &short_name,
+                Rect::xywh(name_x, cy - 9.0, max_name_w, 18.0),
                 Font::Small,
+                ink_primary,
                 false,
             );
-            self.g.segmented_bar(
-                Rect::xywh(
-                    card.left + 10.,
-                    card.bottom - 8.,
-                    (card_w - 20.).max(24.),
-                    3.0,
-                ),
-                f32::from(dev.battery_percent) / 100.0,
-                self.p.border,
-                bat_col,
-            );
+            let est_w = (short_name.chars().count() as f32 * 7.2).min(max_name_w);
+            let tag_x = (name_x + est_w + 5.0).min(right_limit - tag_w);
+            if tag_x >= name_x + 20.0 {
+                let pill = Rect::xywh(tag_x, cy - 7.5, tag_w, 15.0);
+                self.g.rounded(pill, 4.5, pill_bg);
+                self.g.text(tag, pill, Font::MicroMono, ink_muted, true);
+            }
         }
     }
 

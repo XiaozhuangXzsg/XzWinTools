@@ -200,9 +200,31 @@ fn phase_a_config_migrates_zones_and_preferences() {
     assert!(config.personalization.force_simplified_chinese_lyrics);
     assert_eq!(config.notifications.lan_sms_port, 1024);
     assert_eq!(config.notifications.imap_poll_secs, 300);
+    assert!(config.notifications.lan_sms_udp_discovery);
+    assert!(config.notifications.bt_sms_enabled);
+    assert!(!config.notifications.relay_sms_enabled);
+    assert!(config.notifications.relay_sms_url.is_empty());
+    assert_eq!(config.notifications.relay_sms_poll_secs, 8);
     let widget: WidgetInstanceConfig = toml::from_str("plugin_id='legacy'").unwrap();
     assert!(widget.grid_snap);
     assert!(!widget.auto_start);
+}
+
+#[test]
+fn normalizes_https_relay_configuration() {
+    let mut config: AppConfig = toml::from_str(
+        "[notifications]\nrelay_sms_enabled=true\nrelay_sms_url=' https://relay.example.com/ '\nrelay_sms_poll_secs=0",
+    ).unwrap();
+    config.sanitize();
+    assert!(config.notifications.relay_sms_enabled);
+    assert_eq!(
+        config.notifications.relay_sms_url,
+        "https://relay.example.com/"
+    );
+    assert_eq!(config.notifications.relay_sms_poll_secs, 3);
+    config.notifications.relay_sms_poll_secs = 121;
+    config.sanitize();
+    assert_eq!(config.notifications.relay_sms_poll_secs, 120);
 }
 
 impl PeekModuleKind {
@@ -1191,6 +1213,11 @@ pub struct NotificationHubConfig {
     pub auto_copy_otp: bool,
     pub lan_sms_enabled: bool,
     pub lan_sms_port: u16,
+    pub lan_sms_udp_discovery: bool,
+    pub bt_sms_enabled: bool,
+    pub relay_sms_enabled: bool,
+    pub relay_sms_url: String,
+    pub relay_sms_poll_secs: u16,
     pub imap_enabled: bool,
     pub imap_host: String,
     pub imap_port: u16,
@@ -1210,6 +1237,11 @@ impl Default for NotificationHubConfig {
             auto_copy_otp: false,
             lan_sms_enabled: false,
             lan_sms_port: 37921,
+            lan_sms_udp_discovery: true,
+            bt_sms_enabled: true,
+            relay_sms_enabled: false,
+            relay_sms_url: String::new(),
+            relay_sms_poll_secs: 8,
             imap_enabled: false,
             imap_host: String::new(),
             imap_port: 993,
@@ -1266,6 +1298,9 @@ impl AppConfig {
         let p = &mut self.personalization;
         p.lyric_offset_ms = p.lyric_offset_ms.clamp(-5000, 5000);
         self.notifications.lan_sms_port = self.notifications.lan_sms_port.max(1024);
+        self.notifications.relay_sms_url = self.notifications.relay_sms_url.trim().to_owned();
+        self.notifications.relay_sms_poll_secs =
+            self.notifications.relay_sms_poll_secs.clamp(3, 120);
         self.notifications.imap_poll_secs = self.notifications.imap_poll_secs.clamp(10, 300);
         p.custom_font_family = p.custom_font_family.trim().chars().take(64).collect();
         self.toolbox.enable_pomodoro = false;
@@ -1448,17 +1483,34 @@ pub fn resolve_app_root(
     env_home: Option<&Path>,
     exe_path: Option<&Path>,
     exe_dir_writable: bool,
+    portable_requested: bool,
+    user_config: Option<&Path>,
     local_appdata: Option<&Path>,
 ) -> PathBuf {
     if let Some(home) = env_home.filter(|path| !path.as_os_str().is_empty()) {
         return home.to_path_buf();
     }
-    if let Some(dir) = app_exe_dir(exe_path).filter(|_| exe_dir_writable) {
+    if let Some(dir) = app_exe_dir(exe_path)
+        .filter(|dir| exe_dir_writable && wants_portable(dir, portable_requested))
+    {
         return dir.to_path_buf();
     }
-    local_appdata
-        .filter(|path| !path.as_os_str().is_empty())
-        .map_or_else(|| PathBuf::from("."), |path| path.join("XzIsland"))
+    [user_config, local_appdata]
+        .into_iter()
+        .flatten()
+        .find(|path| !path.as_os_str().is_empty())
+        .map(|path| path.join("XzIsland"))
+        .or_else(|| {
+            exe_path
+                .and_then(Path::parent)
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn wants_portable(dir: &Path, portable_requested: bool) -> bool {
+    portable_requested || dir.join("portable.flag").is_file()
 }
 
 fn app_exe_dir(exe_path: Option<&Path>) -> Option<&Path> {
@@ -1479,9 +1531,18 @@ pub fn app_root_dir() -> PathBuf {
         DEFAULT_ROOT
             .get_or_init(|| {
                 let exe = std::env::current_exe().ok();
-                let writable = app_exe_dir(exe.as_deref()).is_some_and(probe_writable);
-                let local = dirs::data_local_dir();
-                resolve_app_root(None, exe.as_deref(), writable, local.as_deref())
+                let portable =
+                    std::env::var_os("XZISLAND_PORTABLE").is_some_and(|value| value == "1");
+                let writable = app_exe_dir(exe.as_deref())
+                    .is_some_and(|dir| wants_portable(dir, portable) && probe_writable(dir));
+                resolve_app_root(
+                    None,
+                    exe.as_deref(),
+                    writable,
+                    portable,
+                    dirs::config_dir().as_deref(),
+                    dirs::data_local_dir().as_deref(),
+                )
             })
             .clone()
     })
@@ -1531,7 +1592,17 @@ pub fn plugins_dir() -> PathBuf {
 }
 
 pub fn ai_dir() -> PathBuf {
-    app_root_dir().join("ai")
+    let root = app_root_dir().join("ai");
+    if root.is_dir() {
+        return root;
+    }
+    std::env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(|exe| app_exe_dir(Some(exe)))
+        .map(|dir| dir.join("ai"))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or(root)
 }
 
 pub fn lyrics_dir() -> PathBuf {
@@ -1553,48 +1624,87 @@ pub fn migrate_legacy_appdata_if_needed() {
     {
         return;
     }
-    if let Some(legacy) = legacy_appdata_dir() {
-        migrate_legacy_dir(&legacy, &app_root_dir());
-    }
+    let exe_source = app_exe_dir(exe.as_deref()).and_then(|dir| {
+        let data = dir.join("data");
+        data.join("config.toml")
+            .is_file()
+            .then(|| (data, dir.join("plugins")))
+    });
+    let roaming_source = legacy_appdata_dir().map(|dir| {
+        let plugins = dir.join("plugins");
+        (dir, plugins)
+    });
+    migrate_sources(
+        [exe_source, roaming_source]
+            .iter()
+            .flatten()
+            .map(|(data, plugins)| (data.as_path(), plugins.as_path())),
+        &app_root_dir(),
+    );
 }
 
 pub fn migrate_legacy_dir(legacy_root: &Path, new_root: &Path) -> bool {
+    let plugins = legacy_root.join("plugins");
+    migrate_sources([(legacy_root, plugins.as_path())], new_root)
+}
+
+fn migrate_sources<'a>(
+    sources: impl IntoIterator<Item = (&'a Path, &'a Path)>,
+    new_root: &Path,
+) -> bool {
     static MIGRATION: Mutex<()> = Mutex::new(());
     let _guard = MIGRATION.lock().unwrap_or_else(|error| error.into_inner());
 
     let data = new_root.join("data");
     let config = data.join("config.toml");
     if config.is_file()
-        || !legacy_root.is_dir()
         || data
             .symlink_metadata()
             .is_ok_and(|metadata| is_linked_directory(&metadata))
     {
         return false;
     }
-    let Ok(legacy_root) = legacy_root.canonicalize() else {
-        return false;
-    };
-    if new_root
-        .canonicalize()
-        .is_ok_and(|root| root == legacy_root)
-    {
-        return false;
-    }
-
     let mut copied = false;
     let mut complete = true;
-    for (source, target) in [
-        (legacy_root.join("shelf.toml"), data.join("shelf.toml")),
-        (legacy_root.join("notes.toml"), data.join("notes.toml")),
-        (legacy_root.join("lyrics"), data.join("lyrics")),
-        (legacy_root.join("plugins"), new_root.join("plugins")),
-    ] {
-        complete &= copy_legacy_entry(&source, &target, &mut copied).is_ok();
+    let plugins = new_root.join("plugins");
+    let mut source_config = None;
+    for (source_data, source_plugins) in sources {
+        if !source_data
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir() && !is_linked_directory(&meta))
+        {
+            continue;
+        }
+        let Ok(source_data) = source_data.canonicalize() else {
+            continue;
+        };
+        if data.canonicalize().is_ok_and(|root| root == source_data) {
+            continue;
+        }
+        let candidate = source_data.join("config.toml");
+        if source_config.is_none() && candidate.is_file() {
+            source_config = Some(candidate);
+        }
+        for name in [
+            "shelf.toml",
+            "notes.toml",
+            "widgets.toml",
+            "todos.toml",
+            "secrets.toml",
+            "secrets.dpapi",
+            "plugin_settings.toml",
+            "lyrics",
+        ] {
+            complete &=
+                copy_legacy_entry(&source_data.join(name), &data.join(name), &mut copied).is_ok();
+        }
+        if source_plugins.canonicalize().ok() != plugins.canonicalize().ok() {
+            complete &= copy_legacy_entry(source_plugins, &plugins, &mut copied).is_ok();
+        }
     }
     // Publish config last so an interrupted migration can fill any remaining gaps.
-    if complete {
-        let _ = copy_legacy_entry(&legacy_root.join("config.toml"), &config, &mut copied);
+    if let Some(source) = source_config.filter(|_| complete) {
+        let _ = copy_legacy_entry(&source, &config, &mut copied);
     }
     copied
 }
@@ -1605,7 +1715,7 @@ fn copy_legacy_entry(source: &Path, target: &Path, copied: &mut bool) -> io::Res
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    if metadata.is_file() {
+    if metadata.is_file() && !is_linked_directory(&metadata) {
         *copied |= copy_legacy_file(source, target)?;
     } else if metadata.is_dir() && !is_linked_directory(&metadata) {
         if let Some(parent) = target.parent() {
@@ -1760,6 +1870,7 @@ struct WidgetStore {
 }
 
 pub fn load_widget_configs() -> Vec<WidgetInstanceConfig> {
+    migrate_legacy_appdata_if_needed();
     let mut store: WidgetStore = load_store(widgets_path());
     for widget in &mut store.widgets {
         widget.sanitize();
@@ -1786,10 +1897,17 @@ pub fn load_widget_config(plugin_id: &str) -> WidgetInstanceConfig {
 }
 
 pub fn save_widget_config(cfg: &WidgetInstanceConfig) -> Result<(), String> {
+    migrate_legacy_appdata_if_needed();
     save_widget_at(widgets_path(), cfg)
 }
 
 fn save_widget_at(path: PathBuf, cfg: &WidgetInstanceConfig) -> Result<(), String> {
+    validate_widget(cfg)?;
+    let _lock = lock_widget_store(&path)?;
+    update_widget_store(path, cfg)
+}
+
+fn validate_widget(cfg: &WidgetInstanceConfig) -> Result<(), String> {
     if cfg.plugin_id.trim().is_empty()
         && cfg
             .widget_kind
@@ -1805,6 +1923,10 @@ fn save_widget_at(path: PathBuf, cfg: &WidgetInstanceConfig) -> Result<(), Strin
     {
         return Err("Widget instance ID is blank.".into());
     }
+    Ok(())
+}
+
+fn lock_widget_store(path: &Path) -> Result<fs::File, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
@@ -1817,6 +1939,10 @@ fn save_widget_at(path: PathBuf, cfg: &WidgetInstanceConfig) -> Result<(), Strin
         .open(path.with_extension("lock"))
         .map_err(|error| error.to_string())?;
     lock.lock().map_err(|error| error.to_string())?;
+    Ok(lock)
+}
+
+fn update_widget_store(path: PathBuf, cfg: &WidgetInstanceConfig) -> Result<(), String> {
     let mut store: WidgetStore = match fs::read_to_string(&path) {
         Ok(raw) => toml::from_str(&raw).map_err(|error| error.to_string())?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => WidgetStore::default(),
@@ -1889,35 +2015,282 @@ fn load_store<T: serde::de::DeserializeOwned + Default>(path: PathBuf) -> T {
 }
 
 fn save_store(path: PathBuf, value: &impl Serialize) -> Result<(), String> {
-    use std::{
-        io::Write,
-        sync::atomic::{AtomicU64, Ordering},
-    };
-
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let text = toml::to_string_pretty(value).map_err(|error| error.to_string())?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    save_store_text(&path, &text)
+}
+
+fn save_store_text(path: &Path, text: &str) -> Result<(), String> {
+    StagedStore::write(path, text.as_bytes())?
+        .replace(path)
+        .map_err(|error| error.to_string())
+}
+
+struct StagedStore(PathBuf);
+
+impl StagedStore {
+    fn write(path: &Path, bytes: &[u8]) -> Result<Self, String> {
+        use std::io::Write;
+
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let temp = path.with_extension(temp_filename());
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let staged = Self(temp);
+        let result = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        result.map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(staged)
     }
-    let temp = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temp)
-        .map_err(|error| error.to_string())?;
-    let result = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
-    drop(file);
-    let result = result.and_then(|()| fs::rename(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
+
+    fn replace(&self, path: &Path) -> io::Result<()> {
+        fs::rename(&self.0, path)
     }
-    result.map_err(|error| error.to_string())
+}
+
+impl Drop for StagedStore {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+fn replace_profile_modules(files: Vec<(PathBuf, String)>) -> Result<(), String> {
+    let mut staged = Vec::with_capacity(files.len());
+    for (path, contents) in files {
+        let backup = match fs::read(&path) {
+            Ok(previous) => Some(StagedStore::write(&path, &previous)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        };
+        let next = StagedStore::write(&path, contents.as_bytes())?;
+        staged.push((path, contents, next, backup));
+    }
+    for (index, (path, _, next, _)) in staged.iter().enumerate() {
+        if let Err(error) = next.replace(path) {
+            let mut failure = format!("{}: {error}", path.display());
+            for (path, written, _, backup) in staged[..index].iter_mut().rev() {
+                let rollback = match fs::read(&*path) {
+                    Ok(bytes) if bytes == written.as_bytes() => match backup {
+                        Some(backup) => backup.replace(path),
+                        None => fs::remove_file(path.as_path()),
+                    },
+                    Ok(_) => continue, // A separate writer already replaced this file.
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = rollback {
+                    use std::fmt::Write as _;
+                    let _ = write!(failure, "\nRollback {}: {error}", path.display());
+                    if let Some(backup) = backup {
+                        let recovery_file = std::mem::take(&mut backup.0);
+                        let _ = write!(failure, " (backup: {})", recovery_file.display());
+                    }
+                }
+            }
+            return Err(failure);
+        }
+    }
+    Ok(())
+}
+
+pub fn plugin_settings_path() -> PathBuf {
+    app_data_dir().join("plugin_settings.toml")
+}
+
+pub type PluginSettingsStore =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, toml::Value>>;
+
+pub fn load_plugin_settings() -> PluginSettingsStore {
+    migrate_legacy_appdata_if_needed();
+    load_store(plugin_settings_path())
+}
+
+pub fn save_plugin_settings(store: &PluginSettingsStore) -> Result<(), String> {
+    migrate_legacy_appdata_if_needed();
+    save_store(plugin_settings_path(), store)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ProfileBundle {
+    schema_version: u32,
+    config: Option<AppConfig>,
+    widgets: Option<WidgetStore>,
+    plugin_settings: Option<PluginSettingsStore>,
+    notes: Option<NotesStore>,
+    shelf: Option<ShelfStore>,
+}
+
+impl ProfileBundle {
+    fn sanitize(&mut self) -> Result<(), String> {
+        if self.schema_version != 1 {
+            return Err(format!(
+                "Unsupported profile schema {}",
+                self.schema_version
+            ));
+        }
+        if let Some(config) = &mut self.config {
+            config.sanitize();
+        }
+        if let Some(store) = &mut self.widgets {
+            for widget in &mut store.widgets {
+                validate_widget(widget)?;
+                widget.sanitize();
+            }
+        }
+        if let Some(store) = &mut self.plugin_settings {
+            for settings in store.values_mut() {
+                settings.retain(|key, _| !credential_key(key));
+                settings.values_mut().for_each(scrub_profile_value);
+            }
+        }
+        if let Some(store) = &mut self.notes {
+            store.notes.truncate(NOTES_LIMIT);
+        }
+        if let Some(store) = &mut self.shelf {
+            store.items.truncate(SHELF_LIMIT);
+        }
+        Ok(())
+    }
+
+    fn count(&self) -> usize {
+        [
+            self.config.is_some(),
+            self.widgets.is_some(),
+            self.plugin_settings.is_some(),
+            self.notes.is_some(),
+            self.shelf.is_some(),
+        ]
+        .into_iter()
+        .filter(|present| *present)
+        .count()
+    }
+}
+
+fn credential_key(key: &str) -> bool {
+    let key: String = key
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    [
+        "password",
+        "passphrase",
+        "passwd",
+        "secret",
+        "token",
+        "apikey",
+        "privatekey",
+        "credential",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
+}
+
+fn scrub_profile_value(value: &mut toml::Value) {
+    match value {
+        toml::Value::Table(table) => {
+            table.retain(|key, _| !credential_key(key));
+            table
+                .iter_mut()
+                .for_each(|(_, value)| scrub_profile_value(value));
+        }
+        toml::Value::Array(items) => items.iter_mut().for_each(scrub_profile_value),
+        _ => {}
+    }
+}
+
+fn read_profile_module<T: serde::de::DeserializeOwned>(
+    data: &Path,
+    name: &str,
+) -> Result<Option<T>, String> {
+    match fs::read_to_string(data.join(name)) {
+        Ok(raw) => toml::from_str(&raw)
+            .map(Some)
+            .map_err(|error| format!("{name}: {error}")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{name}: {error}")),
+    }
+}
+
+/// Exports portable settings. Plugins must store credentials separately from their settings.
+pub fn export_profile_bundle(dest: &Path) -> Result<usize, String> {
+    migrate_legacy_appdata_if_needed();
+    export_profile_at(&app_data_dir(), dest)
+}
+
+fn export_profile_at(data: &Path, dest: &Path) -> Result<usize, String> {
+    let mut bundle = ProfileBundle {
+        schema_version: 1,
+        config: read_profile_module(data, "config.toml")?,
+        widgets: read_profile_module(data, "widgets.toml")?,
+        plugin_settings: read_profile_module(data, "plugin_settings.toml")?,
+        notes: read_profile_module(data, "notes.toml")?,
+        shelf: read_profile_module(data, "shelf.toml")?,
+    };
+    bundle.sanitize()?;
+    save_store(dest.to_path_buf(), &bundle)?;
+    Ok(bundle.count())
+}
+
+pub fn import_profile_bundle(src: &Path) -> Result<usize, String> {
+    import_profile_at(src, &app_data_dir())
+}
+
+fn import_profile_at(src: &Path, data: &Path) -> Result<usize, String> {
+    let mut bundle: ProfileBundle =
+        toml::from_str(&fs::read_to_string(src).map_err(|error| error.to_string())?)
+            .map_err(|error| error.to_string())?;
+    bundle.sanitize()?;
+    let modules = [
+        (
+            "widgets.toml",
+            bundle.widgets.as_ref().map(toml::to_string_pretty),
+        ),
+        (
+            "plugin_settings.toml",
+            bundle.plugin_settings.as_ref().map(toml::to_string_pretty),
+        ),
+        (
+            "notes.toml",
+            bundle.notes.as_ref().map(toml::to_string_pretty),
+        ),
+        (
+            "shelf.toml",
+            bundle.shelf.as_ref().map(toml::to_string_pretty),
+        ),
+        (
+            "config.toml",
+            bundle.config.as_ref().map(toml::to_string_pretty),
+        ),
+    ];
+    // Validate the whole bundle before changing any destination.
+    let mut files = Vec::new();
+    for (name, module) in modules {
+        let Some(module) = module else { continue };
+        let path = data.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() || is_linked_directory(&meta) => {
+                return Err(format!("Invalid profile destination: {}", path.display()));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        files.push((path, module.map_err(|error| error.to_string())?));
+    }
+    let _widget_lock = bundle
+        .widgets
+        .as_ref()
+        .map(|_| lock_widget_store(&data.join("widgets.toml")))
+        .transpose()?;
+    replace_profile_modules(files)?;
+    Ok(bundle.count())
 }
 
 pub fn load_config() -> AppConfig {
@@ -2097,18 +2470,26 @@ mod tests {
     }
 
     #[test]
-    fn app_root_prefers_override_then_writable_executable_dir() {
-        let home = std::path::Path::new("custom");
-        let exe = std::path::Path::new("portable/xz-island.exe");
-        let local = std::path::Path::new("local");
+    fn app_root_prefers_override_then_explicit_portability_then_shared_config() {
+        let root = migration_test_dir("portable");
+        fs::create_dir_all(&root).unwrap();
+        let home = root.join("custom");
+        let exe = root.join("xz-island.exe");
+        let config = root.join("roaming");
+        let resolve = |home: Option<&Path>, exe: &Path, writable, portable| {
+            resolve_app_root(home, Some(exe), writable, portable, Some(&config), None)
+        };
+        assert_eq!(resolve(None, &exe, true, false), config.join("XzIsland"));
         assert_eq!(
-            resolve_app_root(Some(home), Some(exe), false, Some(local)),
-            home
+            resolve(None, &root.join("v2/xz-island.exe"), true, false),
+            config.join("XzIsland")
         );
-        assert_eq!(
-            resolve_app_root(Some(std::path::Path::new("")), Some(exe), true, Some(local)),
-            PathBuf::from("portable")
-        );
+        assert_eq!(resolve(None, &exe, true, true), root);
+        fs::write(root.join("portable.flag"), "").unwrap();
+        assert_eq!(resolve(None, &exe, true, false), root);
+        assert_eq!(resolve(Some(&home), &exe, true, true), home);
+        assert_eq!(resolve(None, &exe, false, true), config.join("XzIsland"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2119,14 +2500,202 @@ mod tests {
             ("target/debug/deps/test.exe", true),
         ] {
             assert_eq!(
-                resolve_app_root(None, Some(std::path::Path::new(exe)), writable, Some(local)),
+                resolve_app_root(
+                    None,
+                    Some(Path::new(exe)),
+                    writable,
+                    true,
+                    None,
+                    Some(local)
+                ),
                 local.join("XzIsland")
             );
         }
         assert_eq!(
-            resolve_app_root(None, None, false, None),
+            resolve_app_root(None, None, false, false, None, None),
             PathBuf::from(".")
         );
+    }
+
+    #[test]
+    fn public_plugin_settings_respect_xzisland_home() {
+        const CHILD: &str = "XZISLAND_TEST_PLUGIN_SETTINGS_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let expected = PathBuf::from(std::env::var_os("XZISLAND_HOME").unwrap());
+            assert_eq!(app_root_dir(), expected);
+            assert_eq!(
+                plugin_settings_path(),
+                expected.join("data/plugin_settings.toml")
+            );
+            let store: PluginSettingsStore = toml::from_str("[example]\nsize = 42").unwrap();
+            save_plugin_settings(&store).unwrap();
+            assert_eq!(load_plugin_settings(), store);
+            let profile = expected.join("profile.toml");
+            assert_eq!(export_profile_bundle(&profile).unwrap(), 1);
+            save_plugin_settings(&PluginSettingsStore::default()).unwrap();
+            assert_eq!(import_profile_bundle(&profile).unwrap(), 1);
+            assert_eq!(load_plugin_settings(), store);
+            return;
+        }
+        let root = migration_test_dir("plugin-home");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::tests::public_plugin_settings_respect_xzisland_home",
+            ])
+            .env("XZISLAND_HOME", &root)
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn profile_round_trip_validates_modules_and_omits_credentials() {
+        let root = migration_test_dir("profile");
+        let data = root.join("old");
+        let restored = root.join("restored");
+        let bundle = root.join("profile.toml");
+        let mut config = AppConfig::default();
+        config.notifications.imap_user = "account@example.com".into();
+        config.personalization.hover_delay_ms = 10_000;
+        save_store(data.join("config.toml"), &config).unwrap();
+        save_store(data.join("widgets.toml"), &WidgetStore::default()).unwrap();
+        save_store(data.join("notes.toml"), &NotesStore::default()).unwrap();
+        save_store(data.join("shelf.toml"), &ShelfStore::default()).unwrap();
+        let plugin: PluginSettingsStore = toml::from_str(
+            "[demo]\ncolor = 'blue'\napi_token = 'private'\n[demo.nested]\npassword = 'private'\nrows = [1, 2]",
+        ).unwrap();
+        let plugin_path = data.join("plugin_settings.toml");
+        save_store(plugin_path.clone(), &PluginSettingsStore::default()).unwrap();
+        save_store(plugin_path.clone(), &plugin).unwrap();
+        assert_eq!(load_store::<PluginSettingsStore>(plugin_path), plugin);
+        fs::write(data.join("secrets.toml"), "private").unwrap();
+        fs::write(data.join("secrets.dpapi"), "private").unwrap();
+        assert_eq!(export_profile_at(&data, &bundle).unwrap(), 5);
+        assert!(!fs::read_to_string(&bundle).unwrap().contains("private"));
+        assert_eq!(import_profile_at(&bundle, &restored).unwrap(), 5);
+        assert_eq!(
+            load_store::<AppConfig>(restored.join("config.toml"))
+                .notifications
+                .imap_user,
+            "account@example.com"
+        );
+        assert_eq!(
+            load_store::<AppConfig>(restored.join("config.toml"))
+                .personalization
+                .hover_delay_ms,
+            500
+        );
+        let plugin = load_store::<PluginSettingsStore>(restored.join("plugin_settings.toml"));
+        assert_eq!(plugin["demo"]["color"].as_str(), Some("blue"));
+        assert_eq!(
+            plugin["demo"]["nested"]["rows"].as_array().unwrap().len(),
+            2
+        );
+        assert!(!restored.join("secrets.toml").exists());
+
+        fs::write(
+            &bundle,
+            "schema_version = 1\n[config]\n[widgets]\nwidgets = false",
+        )
+        .unwrap();
+        assert!(import_profile_at(&bundle, &restored).is_err());
+        assert_eq!(
+            load_store::<AppConfig>(restored.join("config.toml"))
+                .notifications
+                .imap_user,
+            "account@example.com"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn profile_import_rolls_back_when_a_destination_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = migration_test_dir("locked-profile");
+        fs::create_dir_all(&root).unwrap();
+        let notes = root.join("notes.toml");
+        let shelf = root.join("shelf.toml");
+        fs::write(&notes, "old notes").unwrap();
+        fs::write(&shelf, "old shelf").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&shelf)
+            .unwrap();
+        assert!(replace_profile_modules(vec![
+            (notes.clone(), "new notes".into()),
+            (shelf.clone(), "new shelf".into())
+        ])
+        .is_err());
+        assert_eq!(fs::read_to_string(notes).unwrap(), "old notes");
+        assert_eq!(fs::read_to_string(shelf).unwrap(), "old shelf");
+        drop(held);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn migration_copies_old_executable_data_and_keeps_existing_plugins() {
+        let root = migration_test_dir("old-exe");
+        let exe = root.join("v1");
+        let roaming = root.join("XzIsland");
+        fs::create_dir_all(exe.join("data/lyrics")).unwrap();
+        fs::create_dir_all(exe.join("plugins/demo")).unwrap();
+        fs::create_dir_all(roaming.join("plugins/demo")).unwrap();
+        fs::write(exe.join("data/lyrics/song.lrc"), "lyrics").unwrap();
+        fs::write(exe.join("plugins/demo/asset"), "old plugin").unwrap();
+        fs::write(exe.join("plugins/demo/extra"), "missing plugin file").unwrap();
+        fs::write(roaming.join("plugins/demo/asset"), "keep").unwrap();
+        let names = [
+            "config.toml",
+            "widgets.toml",
+            "secrets.toml",
+            "secrets.dpapi",
+            "plugin_settings.toml",
+        ];
+        for name in names {
+            fs::write(exe.join("data").join(name), name).unwrap();
+        }
+        fs::write(roaming.join("notes.toml"), "flat notes").unwrap();
+        assert!(migrate_sources(
+            [
+                (exe.join("data").as_path(), exe.join("plugins").as_path()),
+                (roaming.as_path(), roaming.join("plugins").as_path()),
+            ],
+            &roaming
+        ));
+        assert_eq!(
+            fs::read_to_string(roaming.join("data/notes.toml")).unwrap(),
+            "flat notes"
+        );
+        for name in names {
+            assert_eq!(
+                fs::read_to_string(roaming.join("data").join(name)).unwrap(),
+                name
+            );
+            assert!(exe.join("data").join(name).is_file());
+        }
+        assert_eq!(
+            fs::read_to_string(roaming.join("data/lyrics/song.lrc")).unwrap(),
+            "lyrics"
+        );
+        assert_eq!(
+            fs::read_to_string(roaming.join("plugins/demo/asset")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            fs::read_to_string(roaming.join("plugins/demo/extra")).unwrap(),
+            "missing plugin file"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2138,7 +2707,10 @@ mod tests {
         assert_eq!(todos_path(), app_data_dir().join("todos.toml"));
         assert_eq!(secrets_path(), app_data_dir().join("secrets.toml"));
         assert_eq!(lyrics_dir(), app_data_dir().join("lyrics"));
-        assert_eq!(ai_dir(), app_root_dir().join("ai"));
+        assert_eq!(
+            plugin_settings_path(),
+            app_data_dir().join("plugin_settings.toml")
+        );
         let expected_plugins = std::env::var_os("XZISLAND_PLUGINS_DIR")
             .filter(|path| !path.is_empty())
             .map_or_else(|| app_root_dir().join("plugins"), PathBuf::from);
@@ -2195,12 +2767,15 @@ mod tests {
         let roots = migration_test_dir("skip");
         fs::create_dir_all(&roots).unwrap();
         fs::write(roots.join("config.toml"), "config").unwrap();
-        assert!(!migrate_legacy_dir(&roots, &roots.join(".")));
+        assert!(migrate_legacy_dir(&roots, &roots.join(".")));
+        assert_eq!(
+            fs::read_to_string(roots.join("data/config.toml")).unwrap(),
+            "config"
+        );
         assert!(!migrate_legacy_dir(
             &roots.join("missing"),
             &roots.join("new")
         ));
-        assert!(!roots.join("data").exists());
         std::fs::remove_dir_all(roots).unwrap();
     }
 

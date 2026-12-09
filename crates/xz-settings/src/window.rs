@@ -49,26 +49,30 @@ mod native {
     use xz_bridges::{
         clipboard::write_clipboard_text,
         environment::{
-            broadcast_reload_config, close_window_by_suffix, enumerate_gpu_adapters, get_autostart,
-            is_window_open_by_suffix, set_autostart, trim_working_set, windows_prefers_light_theme,
-            GpuAdapterInfo,
+            broadcast_reload_config, close_window_by_suffix, ensure_lan_sms_firewall_rule,
+            enumerate_gpu_adapters, get_autostart, is_app_registered, is_widget_instance_active,
+            is_window_open_by_suffix, register_windows_app, set_autostart, trim_working_set,
+            unregister_windows_app, windows_prefers_light_theme, GpuAdapterInfo,
         },
         imap_mail::test_imap_connection,
         lan_sms::send_local_test_sms,
+        relay_sms::test_relay_connection,
         secrets::{
-            detect_local_lan_ipv4, load_imap_password, load_or_create_lan_sms_token,
-            rotate_lan_sms_token, save_imap_password,
+            detect_local_lan_ipv4, detect_local_lan_ipv4_candidates, detect_tailscale_ipv4,
+            load_imap_password, load_or_create_lan_sms_token, rotate_lan_sms_token,
+            save_imap_password,
         },
         updater::{check_github_release, ReleaseInfo},
         wallpaper::sample_current_wallpaper,
     };
     use xz_core::{
-        ai_dir, app_data_dir, app_root_dir, config_path, load_config, load_notes,
-        load_widget_config, plugins_dir, save_config, save_notes, save_widget_config, unix_time_ms,
-        validate_public_https_url, AppConfig, ClockTimezone, FontPreset, FpsMode, GpuPreference,
-        GuardSensitivityPreset, IslandSizePreset, MaterialClarityPreset, MediaVisualEffect,
-        MonitorStrategy, PluginCardSnapshot, QuickNote, SpringChannel, WallpaperPalette,
-        WidgetTheme, GITHUB_REPO, MANUAL_FPS_PRESETS, NOTES_LIMIT, TIMEZONE_PRESETS,
+        ai_dir, app_data_dir, app_root_dir, config_path, export_profile_bundle,
+        import_profile_bundle, load_config, load_notes, load_widget_config, plugins_dir,
+        save_config, save_notes, save_widget_config, unix_time_ms, validate_public_https_url,
+        AppConfig, ClockTimezone, FontPreset, FpsMode, GpuPreference, GuardSensitivityPreset,
+        IslandSizePreset, MaterialClarityPreset, MediaVisualEffect, MonitorStrategy,
+        PluginCardSnapshot, QuickNote, SpringChannel, WallpaperPalette, WidgetTheme, GITHUB_REPO,
+        MANUAL_FPS_PRESETS, NOTES_LIMIT, TIMEZONE_PRESETS,
     };
     use xz_plugins::{
         fetch_marketplace_index, import_local_plugin_dir, install_marketplace_plugin,
@@ -82,7 +86,9 @@ mod native {
     };
 
     use crate::native_ui::{
-        dialogs::{pick_folder_dialog, prompt_text_dialog},
+        dialogs::{
+            pick_folder_dialog, pick_open_toml_dialog, pick_save_toml_dialog, prompt_text_dialog,
+        },
         pages::{
             draw_active_page, timezone_options_for_dropdown, MarketplaceFetchState, PageCtx,
             UpdateCheckState, IMAP_PRESETS,
@@ -96,6 +102,7 @@ mod native {
     };
 
     const SETTINGS_TITLE: &str = "XzIsland 设置中心";
+    const SETTINGS_ICO_BYTES: &[u8] = include_bytes!("../../../assets/icons/settings.ico");
     const BUNDLED_MARKETPLACE_JSON: &str = include_str!("../../../marketplace/registry.json");
     const SIDEBAR_W: f32 = 208.0;
     const TOPBAR_H: f32 = 36.0;
@@ -403,6 +410,7 @@ mod native {
         config: AppConfig,
         active_tab: SettingsTab,
         autostart: bool,
+        app_registered: bool,
         system_light: bool,
         wallpaper_palette: WallpaperPalette,
         gpu_adapters: Vec<GpuAdapterInfo>,
@@ -421,11 +429,19 @@ mod native {
         update_rx: Option<mpsc::Receiver<Result<ReleaseInfo, String>>>,
         lan_sms_token: String,
         lan_sms_ip: String,
+        lan_sms_candidates: Vec<String>,
+        tailscale_ip: Option<String>,
         imap_has_password: bool,
         status_banner: Option<(String, bool)>,
         // UI 动效与交互状态
         nav_pill_y: SpringChannel,
         scroll: SpringChannel,
+        adv_material_spring: SpringChannel,
+        adv_island_spring: SpringChannel,
+        inline_drawer_spring: SpringChannel,
+        inline_drawer_open: bool,
+        dropdown_spring: SpringChannel,
+        tab_enter_spring: SpringChannel,
         max_scroll: f32,
         toggle_springs: HashMap<&'static str, SpringChannel>,
         hovered: Option<Action>,
@@ -434,8 +450,11 @@ mod native {
         open_dropdown: Option<OpenDropdownState>,
         inline_editor: Option<InlineEditorState>,
         open_widget_ids: Vec<String>,
+        pending_widget_ops: HashMap<String, (bool, Instant)>,
         last_widget_probe: Instant,
         sidebar_luma: f32,
+        sidebar_luma_ready: bool,
+        sidebar_dark_ink: bool,
         hits: Vec<HitBox>,
         pointer: (f32, f32),
         active_backdrop_until: Option<Instant>,
@@ -450,17 +469,29 @@ mod native {
             let notes = load_notes();
             let gpu_adapters = enumerate_gpu_adapters();
             let autostart = get_autostart();
+            let app_registered = is_app_registered();
             let system_light = windows_prefers_light_theme();
             let wallpaper_palette = sample_current_wallpaper();
             let lan_sms_token = load_or_create_lan_sms_token();
             let lan_sms_ip = detect_local_lan_ipv4();
+            let lan_sms_candidates = detect_local_lan_ipv4_candidates();
+            let tailscale_ip = detect_tailscale_ipv4();
             let imap_has_password = load_imap_password().is_some();
             let memory_mb = xz_bridges::system::current_process_memory_mb();
+            let initial_dark_ink = NativeTheme::resolve(
+                config.personalization.settings_ui_theme,
+                config.personalization.settings_liquid_tone,
+                config.personalization.settings_glass_opacity,
+                system_light,
+                None,
+            )
+            .is_light;
             let mut app = Self {
                 hwnd,
                 config,
                 active_tab: SettingsTab::Appearance,
                 autostart,
+                app_registered,
                 system_light,
                 wallpaper_palette,
                 gpu_adapters,
@@ -479,10 +510,18 @@ mod native {
                 update_rx: None,
                 lan_sms_token,
                 lan_sms_ip,
+                lan_sms_candidates,
+                tailscale_ip,
                 imap_has_password,
                 status_banner: None,
                 nav_pill_y: SpringChannel::new(0.0),
                 scroll: SpringChannel::new(0.0),
+                adv_material_spring: SpringChannel::new(0.0),
+                adv_island_spring: SpringChannel::new(0.0),
+                inline_drawer_spring: SpringChannel::new(0.0),
+                inline_drawer_open: false,
+                dropdown_spring: SpringChannel::new(1.0),
+                tab_enter_spring: SpringChannel::new(1.0),
                 max_scroll: 0.0,
                 toggle_springs: HashMap::new(),
                 hovered: None,
@@ -491,8 +530,11 @@ mod native {
                 open_dropdown: None,
                 inline_editor: None,
                 open_widget_ids: Vec::new(),
+                pending_widget_ops: HashMap::new(),
                 last_widget_probe: Instant::now() - Duration::from_secs(2),
-                sidebar_luma: 0.25,
+                sidebar_luma: if initial_dark_ink { 0.80 } else { 0.22 },
+                sidebar_luma_ready: false,
+                sidebar_dark_ink: initial_dark_ink,
                 hits: Vec::with_capacity(96),
                 pointer: (-100.0, -100.0),
                 active_backdrop_until: Some(Instant::now() + Duration::from_millis(600)),
@@ -506,21 +548,29 @@ mod native {
         }
 
         fn refresh_open_widgets(&mut self) -> bool {
+            let now = Instant::now();
+            self.pending_widget_ops.retain(|_, (_, until)| *until > now);
+            let probe = |id: &str| {
+                if let Some((expected, _)) = self.pending_widget_ops.get(id) {
+                    return *expected;
+                }
+                is_widget_instance_active(id) || is_window_open_by_suffix(&format!("[{id}]"))
+            };
             let mut next = Vec::new();
             for id in BUILTIN_WIDGET_IDS {
-                if is_window_open_by_suffix(&format!("[{id}]")) {
+                if probe(id) {
                     next.push(id.to_string());
                 }
             }
             for pl in &self.plugins {
                 if pl.enabled
                     && pl.manifest.surfaces.floating_widget.enabled
-                    && is_window_open_by_suffix(&format!("[{}]", pl.manifest.id))
+                    && probe(&pl.manifest.id)
                 {
                     next.push(pl.manifest.id.clone());
                 }
             }
-            self.last_widget_probe = Instant::now();
+            self.last_widget_probe = now;
             if next != self.open_widget_ids {
                 self.open_widget_ids = next;
                 true
@@ -529,13 +579,19 @@ mod native {
             }
         }
 
+        fn close_inline_editor(&mut self) {
+            self.inline_drawer_open = false;
+            self.inline_drawer_spring.target = 0.0;
+        }
+
         fn open_inline_editor(&mut self, field: InlineEditField) {
-            if self
-                .inline_editor
-                .as_ref()
-                .is_some_and(|e| e.field == field)
+            if self.inline_drawer_open
+                && self
+                    .inline_editor
+                    .as_ref()
+                    .is_some_and(|e| e.field == field)
             {
-                self.inline_editor = None;
+                self.close_inline_editor();
                 return;
             }
             let n = &self.config.notifications;
@@ -545,6 +601,12 @@ mod native {
                     false,
                     "例如 29384（1024–65535）",
                     "请输入 1024–65535 范围内的本地监听端口，按 Enter 保存、Esc 取消",
+                ),
+                InlineEditField::RelaySmsUrl => (
+                    n.relay_sms_url.clone(),
+                    false,
+                    "例如 https://xz-relay.yourname.workers.dev",
+                    "请输入公网 HTTPS 中继根地址（支持 Ctrl+V 粘贴，留空清除），按 Enter 保存",
                 ),
                 InlineEditField::ImapHost => (
                     n.imap_host.clone(),
@@ -581,10 +643,14 @@ mod native {
                 placeholder,
                 hint,
             });
+            self.inline_drawer_open = true;
+            self.inline_drawer_spring.value = 0.0;
+            self.inline_drawer_spring.velocity = 0.0;
+            self.inline_drawer_spring.target = 1.0;
         }
 
         fn commit_inline_editor(&mut self, graphics: &mut Graphics) {
-            let Some(ed) = self.inline_editor.take() else {
+            let Some(ed) = self.inline_editor.clone() else {
                 return;
             };
             let trimmed = ed.value.trim();
@@ -593,51 +659,75 @@ mod native {
                     Ok(port) if port >= 1024 => {
                         self.config.notifications.lan_sms_port = port;
                         self.persist(graphics);
+                        self.close_inline_editor();
                         self.status_banner =
                             Some((format!("局域网短信监听端口已更新为 {port}"), true));
                     }
                     _ => {
                         self.status_banner =
                             Some(("端口号无效，请输入 1024–65535 之间的整数".into(), false));
-                        self.inline_editor = Some(ed);
                     }
                 },
+                InlineEditField::RelaySmsUrl => {
+                    if trimmed.is_empty() {
+                        self.config.notifications.relay_sms_url.clear();
+                        self.persist(graphics);
+                        self.close_inline_editor();
+                        self.status_banner = Some(("已清空自定义 HTTPS 中继地址".into(), true));
+                    } else {
+                        match validate_public_https_url(trimmed) {
+                            Ok(safe) => {
+                                self.config.notifications.relay_sms_url = safe;
+                                self.persist(graphics);
+                                self.close_inline_editor();
+                                self.status_banner = Some(("HTTPS 中继地址已保存".into(), true));
+                            }
+                            Err(e) => {
+                                self.status_banner =
+                                    Some((format!("仅支持合法公网 HTTPS 地址：{e}"), false));
+                            }
+                        }
+                    }
+                }
                 InlineEditField::ImapHost => {
                     self.config.notifications.imap_host = trimmed.to_string();
                     self.persist(graphics);
+                    self.close_inline_editor();
                     self.status_banner = Some(("IMAP 服务器地址已保存".into(), true));
                 }
                 InlineEditField::ImapPort => match trimmed.parse::<u16>() {
                     Ok(port) if port > 0 => {
                         self.config.notifications.imap_port = port;
                         self.persist(graphics);
+                        self.close_inline_editor();
                         self.status_banner = Some((format!("IMAP 端口已更新为 {port}"), true));
                     }
                     _ => {
                         self.status_banner =
                             Some(("端口号无效，请输入 1–65535 之间的整数".into(), false));
-                        self.inline_editor = Some(ed);
                     }
                 },
                 InlineEditField::ImapUser => {
                     self.config.notifications.imap_user = trimmed.to_string();
                     self.persist(graphics);
+                    self.close_inline_editor();
                     self.status_banner = Some(("IMAP 邮箱账号已保存".into(), true));
                 }
                 InlineEditField::ImapPass => {
                     if trimmed.is_empty() {
+                        self.close_inline_editor();
                         self.status_banner = Some(("授权码为空，未修改原保存凭据".into(), false));
                     } else {
                         match save_imap_password(trimmed) {
                             Ok(()) => {
                                 self.imap_has_password = true;
+                                self.close_inline_editor();
                                 broadcast_reload_config();
                                 self.status_banner =
                                     Some(("授权码已通过 Windows DPAPI 加密保存".into(), true));
                             }
                             Err(e) => {
                                 self.status_banner = Some((format!("保存授权码失败：{e}"), false));
-                                self.inline_editor = Some(ed);
                             }
                         }
                     }
@@ -749,7 +839,7 @@ mod native {
                     .then_some(self.wallpaper_palette.source_rgb),
             );
             t.sync_island_glass_surface(p, &self.wallpaper_palette);
-            t.apply_adaptive_sidebar_legibility(self.sidebar_luma);
+            t.apply_adaptive_sidebar_legibility(self.sidebar_luma, self.sidebar_dark_ink);
             t
         }
 
@@ -793,6 +883,9 @@ mod native {
                 ("notify_phone_link", n.enable_phone_link),
                 ("notify_auto_copy_otp", n.auto_copy_otp),
                 ("notify_lan_sms", n.lan_sms_enabled),
+                ("notify_lan_udp", n.lan_sms_udp_discovery),
+                ("notify_bt_sms", n.bt_sms_enabled),
+                ("notify_relay_sms", n.relay_sms_enabled),
                 ("notify_imap", n.imap_enabled),
                 ("zero_fps_sleep", perf.dormant_zero_fps_sleep),
                 ("battery_throttle", perf.battery_saver_throttle),
@@ -835,6 +928,11 @@ mod native {
         fn is_animating(&self) -> bool {
             self.nav_pill_y.is_moving()
                 || self.scroll.is_moving()
+                || self.adv_material_spring.is_moving()
+                || self.adv_island_spring.is_moving()
+                || self.inline_drawer_spring.is_moving()
+                || self.dropdown_spring.is_moving()
+                || self.tab_enter_spring.is_moving()
                 || self.toggle_springs.values().any(|s| s.is_moving())
         }
 
@@ -846,6 +944,31 @@ mod native {
             }
             if self.scroll.is_moving() {
                 self.scroll.step_tuned(dt, 340.0, 0.88);
+                moved = true;
+            }
+            for s in [
+                &mut self.adv_material_spring,
+                &mut self.adv_island_spring,
+                &mut self.inline_drawer_spring,
+            ] {
+                if s.is_moving() {
+                    s.step_tuned(dt, 440.0, 0.82);
+                    moved = true;
+                }
+            }
+            if !self.inline_drawer_open && self.inline_drawer_spring.value <= 0.02 {
+                self.inline_drawer_spring.value = 0.0;
+                self.inline_drawer_spring.velocity = 0.0;
+                if self.inline_editor.take().is_some() {
+                    moved = true;
+                }
+            }
+            if self.dropdown_spring.is_moving() {
+                self.dropdown_spring.step_tuned(dt, 520.0, 0.78);
+                moved = true;
+            }
+            if self.tab_enter_spring.is_moving() {
+                self.tab_enter_spring.step_tuned(dt, 460.0, 0.84);
                 moved = true;
             }
             for s in self.toggle_springs.values_mut() {
@@ -1192,6 +1315,11 @@ mod native {
                         self.scroll = SpringChannel::new(0.0);
                         self.open_dropdown = None;
                         self.inline_editor = None;
+                        self.inline_drawer_open = false;
+                        self.inline_drawer_spring = SpringChannel::new(0.0);
+                        self.tab_enter_spring.value = 0.0;
+                        self.tab_enter_spring.velocity = 0.0;
+                        self.tab_enter_spring.target = 1.0;
                         if tab == SettingsTab::Widgets {
                             self.refresh_open_widgets();
                         }
@@ -1246,6 +1374,7 @@ mod native {
                 }
                 Action::ToggleAdvMaterial => {
                     self.adv_material_open = !self.adv_material_open;
+                    self.adv_material_spring.target = if self.adv_material_open { 1.0 } else { 0.0 };
                 }
                 Action::OpenDropdown(id, anchor) => {
                     if self.open_dropdown.as_ref().is_some_and(|d| d.id == id) {
@@ -1258,6 +1387,9 @@ mod native {
                             options,
                             scroll: 0.0,
                         });
+                        self.dropdown_spring.value = 0.0;
+                        self.dropdown_spring.velocity = 0.0;
+                        self.dropdown_spring.target = 1.0;
                     }
                 }
                 Action::SelectDropdownOption(id, idx) => {
@@ -1607,11 +1739,24 @@ mod native {
                 }
                 Action::ToggleAdvIsland => {
                     self.adv_island_open = !self.adv_island_open;
+                    self.adv_island_spring.target = if self.adv_island_open { 1.0 } else { 0.0 };
                 }
                 Action::ToggleWidgetWindow(id) => {
                     let suffix = format!("[{id}]");
-                    if is_window_open_by_suffix(&suffix) {
+                    let currently_open = self
+                        .pending_widget_ops
+                        .get(&id)
+                        .filter(|(_, until)| *until > Instant::now())
+                        .map(|(v, _)| *v)
+                        .unwrap_or_else(|| {
+                            is_widget_instance_active(&id) || is_window_open_by_suffix(&suffix)
+                        });
+                    if currently_open {
                         let _ = close_window_by_suffix(&suffix);
+                        self.pending_widget_ops.insert(
+                            id.clone(),
+                            (false, Instant::now() + Duration::from_millis(1250)),
+                        );
                         self.open_widget_ids.retain(|w| w != &id);
                         self.status_banner = Some((format!("已隐藏悬浮窗：{id}"), true));
                     } else if let Ok(exe) = std::env::current_exe() {
@@ -1620,6 +1765,10 @@ mod native {
                             .spawn()
                         {
                             Ok(_) => {
+                                self.pending_widget_ops.insert(
+                                    id.clone(),
+                                    (true, Instant::now() + Duration::from_millis(1250)),
+                                );
                                 if !self.open_widget_ids.iter().any(|w| w == &id) {
                                     self.open_widget_ids.push(id.clone());
                                 }
@@ -1721,6 +1870,44 @@ mod native {
                         !self.config.notifications.lan_sms_enabled;
                     self.persist(graphics);
                 }
+                Action::ToggleLanSmsUdpDiscovery => {
+                    self.config.notifications.lan_sms_udp_discovery =
+                        !self.config.notifications.lan_sms_udp_discovery;
+                    self.persist(graphics);
+                }
+                Action::ToggleBtSms => {
+                    self.config.notifications.bt_sms_enabled =
+                        !self.config.notifications.bt_sms_enabled;
+                    self.persist(graphics);
+                }
+                Action::ToggleRelaySms => {
+                    self.config.notifications.relay_sms_enabled =
+                        !self.config.notifications.relay_sms_enabled;
+                    if !self.config.notifications.relay_sms_enabled
+                        && self
+                            .inline_editor
+                            .as_ref()
+                            .is_some_and(|e| e.field == InlineEditField::RelaySmsUrl)
+                    {
+                        self.close_inline_editor();
+                    }
+                    self.persist(graphics);
+                }
+                Action::TestRelaySms => {
+                    let url = self.config.notifications.relay_sms_url.trim().to_string();
+                    if url.is_empty() {
+                        self.status_banner = Some(("请先填写自定义 HTTPS 中继地址".into(), false));
+                    } else {
+                        match test_relay_connection(&url, &self.lan_sms_token) {
+                            Ok(msg) => {
+                                self.status_banner = Some((format!("中继连接成功：{msg}"), true));
+                            }
+                            Err(e) => {
+                                self.status_banner = Some((format!("中继测试失败：{e}"), false));
+                            }
+                        }
+                    }
+                }
                 Action::ToggleInlineEdit(field) => {
                     self.open_dropdown = None;
                     self.open_inline_editor(field);
@@ -1730,7 +1917,7 @@ mod native {
                     self.commit_inline_editor(graphics);
                 }
                 Action::CancelInlineEdit => {
-                    self.inline_editor = None;
+                    self.close_inline_editor();
                 }
                 Action::ToggleInlinePasswordReveal => {
                     if let Some(ed) = self.inline_editor.as_mut() {
@@ -1760,8 +1947,22 @@ mod native {
                         self.config.notifications.lan_sms_port,
                         &self.lan_sms_token,
                     ) {
-                        Ok(msg) => self.status_banner = Some((format!("已发送测试短信：{msg}"), true)),
+                        Ok(msg) => {
+                            self.status_banner = Some((format!("已发送测试短信：{msg}"), true))
+                        }
                         Err(e) => self.status_banner = Some((format!("发送失败：{e}"), false)),
+                    }
+                }
+                Action::AllowLanSmsFirewall => {
+                    let port = self.config.notifications.lan_sms_port;
+                    match ensure_lan_sms_firewall_rule(port) {
+                        Ok(msg) => {
+                            self.status_banner = Some((msg, true));
+                        }
+                        Err(e) => {
+                            self.status_banner =
+                                Some((format!("放行防火墙端口 {port} 失败：{e}"), false));
+                        }
                     }
                 }
                 Action::ToggleImap => {
@@ -1892,6 +2093,36 @@ mod native {
                         Err(e) => self.status_banner = Some((format!("写入自启失败：{e}"), false)),
                     }
                 }
+                Action::ToggleAppRegistration => {
+                    if self.app_registered {
+                        match unregister_windows_app() {
+                            Ok(()) => {
+                                self.app_registered = false;
+                                self.status_banner = Some((
+                                    "已取消 Windows 注册表登记与开始菜单快捷方式".into(),
+                                    true,
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_banner = Some((format!("取消登记失败：{e}"), false));
+                            }
+                        }
+                    } else if let Ok(exe) = std::env::current_exe() {
+                        match register_windows_app(&exe, env!("CARGO_PKG_VERSION")) {
+                            Ok(()) => {
+                                self.app_registered = true;
+                                self.status_banner = Some((
+                                    "已登记为 Windows 正式应用（控制面板与开始菜单立即可见）"
+                                        .into(),
+                                    true,
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_banner = Some((format!("登记注册表失败：{e}"), false));
+                            }
+                        }
+                    }
+                }
                 Action::ToggleIslandVisible => {
                     self.config.general.island_visible = !self.config.general.island_visible;
                     self.persist(graphics);
@@ -1943,6 +2174,47 @@ mod native {
                         .arg(app_data_dir())
                         .spawn();
                 }
+                Action::ExportProfileBundle => {
+                    if let Some(dest) = pick_save_toml_dialog(
+                        self.hwnd,
+                        "导出 XzIsland 整包配置备份",
+                        "xzisland-profile-backup.toml",
+                    ) {
+                        match export_profile_bundle(std::path::Path::new(&dest)) {
+                            Ok(count) => {
+                                self.status_banner = Some((
+                                    format!("已导出 {count} 份配置文件至 {dest}"),
+                                    true,
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_banner = Some((format!("导出配置失败：{e}"), false));
+                            }
+                        }
+                    }
+                }
+                Action::ImportProfileBundle => {
+                    if let Some(src) =
+                        pick_open_toml_dialog(self.hwnd, "选择 XzIsland 配置备份文件")
+                    {
+                        match import_profile_bundle(std::path::Path::new(&src)) {
+                            Ok(count) => {
+                                self.config = load_config();
+                                self.notes = load_notes();
+                                self.plugins = load_external_plugins(&self.config.plugins);
+                                self.sync_toggles(false);
+                                broadcast_reload_config();
+                                self.status_banner = Some((
+                                    format!("已导入 {count} 份配置并热重载生效"),
+                                    true,
+                                ));
+                            }
+                            Err(e) => {
+                                self.status_banner = Some((format!("导入配置失败：{e}"), false));
+                            }
+                        }
+                    }
+                }
                 Action::CopyAiContext => {
                     let payload = serde_json::json!({
                         "app": "XzIsland Native",
@@ -1965,7 +2237,7 @@ mod native {
         }
 
         fn render(&mut self, graphics: &mut Graphics, win_w: f32, win_h: f32, scale: f32, dt: f32) {
-            let t = self.theme();
+            let mut t = self.theme();
             self.hits.clear();
 
             // 1. 左侧 208px 真实 120-240Hz GPU 实时桌面磨砂 / HLSL 液态玻璃折射
@@ -1973,10 +2245,15 @@ mod native {
             unsafe {
                 let _ = GetWindowRect(self.hwnd, &mut wr);
             }
-            let phys_w = (win_w * scale).round() as i32;
             let phys_h = (win_h * scale).round() as i32;
-            let widget_phys = [wr.left, wr.top, wr.left + phys_w, wr.top + phys_h];
             let sidebar_px = (SIDEBAR_W * scale).round();
+            // 精准采集左侧栏 208px 背后真实桌面亮度，避免被右侧实体工作区背景均值稀释
+            let sidebar_phys = [
+                wr.left,
+                wr.top,
+                wr.left + sidebar_px as i32,
+                wr.top + phys_h,
+            ];
 
             let bezel_dp = if t.is_liquid { 9.0 } else { 0.0 };
             // 将液态玻璃 SDF 右缘延伸至纯实体右栏下方遮挡，保持左/顶/底外缘柔和折射且右侧直切无亮条
@@ -2014,10 +2291,22 @@ mod native {
             };
 
             let gpu_fb =
-                graphics.render_gpu_liquid_glass(widget_phys, self.can_capture, dt, params);
+                graphics.render_gpu_liquid_glass(sidebar_phys, self.can_capture, dt, params);
             if let Some(fb) = gpu_fb {
-                // 平滑追踪左侧栏背后真实桌面亮度，供液态玻璃护眼文字自适应
-                self.sidebar_luma += (fb.luminance - self.sidebar_luma) * 0.25;
+                // 实时追踪左侧栏背后真实桌面亮度并当帧更新文字极性（零帧滞后）
+                if !self.sidebar_luma_ready {
+                    self.sidebar_luma = fb.luminance.clamp(0.0, 1.0);
+                    self.sidebar_luma_ready = true;
+                } else {
+                    self.sidebar_luma += (fb.luminance.clamp(0.0, 1.0) - self.sidebar_luma) * 0.38;
+                }
+                let next_dark_ink =
+                    NativeTheme::resolve_sidebar_dark_ink(self.sidebar_luma, self.sidebar_dark_ink);
+                if next_dark_ink != self.sidebar_dark_ink {
+                    self.sidebar_dark_ink = next_dark_ink;
+                    self.active_backdrop_until = Some(Instant::now() + Duration::from_millis(160));
+                }
+                t = self.theme();
                 graphics.begin_over_gpu();
             } else {
                 graphics.begin();
@@ -2086,6 +2375,53 @@ mod native {
                 });
             }
 
+            // 左侧导航栏底部常驻极简版本号（自适应背景亮暗，点击直达「系统与关于」）
+            let ver_rect = Rect::xywh(nav_x, (win_h - 38.0).max(nav_top + 280.0), nav_w, 26.0);
+            let ver_act = Action::SelectTab(SettingsTab::System);
+            let ver_hovered = self.hovered.as_ref() == Some(&ver_act)
+                && ver_rect.contains(self.pointer.0, self.pointer.1);
+            if ver_hovered {
+                graphics.rounded(ver_rect, 7.0, t.nav_hover_fill.d2d());
+            }
+            let ver_ink = if ver_hovered {
+                t.nav_text_active
+            } else {
+                t.nav_text_inactive
+                    .with_alpha((t.nav_text_inactive.a * 0.86).clamp(0.70, 0.92))
+            };
+            let ver_label = format!("XzIsland  v{}", env!("CARGO_PKG_VERSION"));
+            if t.nav_text_shadow.a > 0.01 {
+                graphics.text(
+                    &ver_label,
+                    Rect::xywh(
+                        ver_rect.left + 12.0,
+                        ver_rect.top + 1.0,
+                        nav_w - 24.0,
+                        ver_rect.bottom - ver_rect.top,
+                    ),
+                    Font::MicroMono,
+                    t.nav_text_shadow.d2d(),
+                    false,
+                );
+            }
+            graphics.text(
+                &ver_label,
+                Rect::xywh(
+                    ver_rect.left + 12.0,
+                    ver_rect.top,
+                    nav_w - 24.0,
+                    ver_rect.bottom - ver_rect.top,
+                ),
+                Font::MicroMono,
+                ver_ink.d2d(),
+                false,
+            );
+            self.hits.push(HitBox {
+                rect: ver_rect,
+                action: ver_act,
+                overlay: false,
+            });
+
             // 3. 右侧全高无缝直切纯实体工作区
             let right_rect = Rect::xywh(SIDEBAR_W, 0.0, (win_w - SIDEBAR_W).max(1.0), win_h);
             graphics.fill_rect(right_rect, t.canvas_bg.d2d());
@@ -2147,6 +2483,7 @@ mod native {
             let page_ctx = PageCtx {
                 config: &self.config,
                 autostart: self.autostart,
+                app_registered: self.app_registered,
                 system_light: self.system_light,
                 wallpaper_palette: &self.wallpaper_palette,
                 gpu_adapters: &self.gpu_adapters,
@@ -2154,7 +2491,11 @@ mod native {
                 notes: &self.notes,
                 memory_mb: self.memory_mb,
                 adv_material_open: self.adv_material_open,
+                adv_material_t: self.adv_material_spring.value,
                 adv_island_open: self.adv_island_open,
+                adv_island_t: self.adv_island_spring.value,
+                inline_drawer_t: self.inline_drawer_spring.value,
+                tab_enter_t: self.tab_enter_spring.value,
                 plugins_subtab: self.plugins_subtab,
                 marketplace_query: &self.marketplace_query,
                 marketplace_state: &self.marketplace_state,
@@ -2162,6 +2503,8 @@ mod native {
                 update_state: &self.update_state,
                 lan_sms_token: &self.lan_sms_token,
                 lan_sms_ip: &self.lan_sms_ip,
+                lan_sms_candidates: &self.lan_sms_candidates,
+                tailscale_ip: self.tailscale_ip.as_deref(),
                 imap_has_password: self.imap_has_password,
                 toggle_progress: &toggle_progress,
                 hovered: self.hovered.as_ref(),
@@ -2219,6 +2562,7 @@ mod native {
                     graphics,
                     &t,
                     popup,
+                    self.dropdown_spring.value,
                     win_h,
                     self.hovered.as_ref(),
                     &mut self.hits,
@@ -2255,18 +2599,68 @@ mod native {
         120
     }
 
+    /// 从内嵌多分辨率 `.ico`（PNG 压缩项）解码指定尺寸的原生 Win32 `HICON`，用于任务栏与窗口图标。
+    fn load_hicon_from_ico(ico: &[u8], desired_px: i32) -> Option<HICON> {
+        if ico.len() < 6 {
+            return None;
+        }
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        if count == 0 || ico.len() < 6 + count * 16 {
+            return None;
+        }
+        let mut best: Option<(i32, usize, usize)> = None;
+        for i in 0..count {
+            let base = 6 + i * 16;
+            let raw_w = ico[base];
+            let w = if raw_w == 0 { 256 } else { raw_w as i32 };
+            let bytes_in_res =
+                u32::from_le_bytes([ico[base + 8], ico[base + 9], ico[base + 10], ico[base + 11]])
+                    as usize;
+            let offset = u32::from_le_bytes([
+                ico[base + 12],
+                ico[base + 13],
+                ico[base + 14],
+                ico[base + 15],
+            ]) as usize;
+            if offset + bytes_in_res > ico.len() || bytes_in_res == 0 {
+                continue;
+            }
+            let score = (w - desired_px).abs() * 2 + i32::from(w < desired_px);
+            if best.is_none_or(|(best_score, _, _)| score < best_score) {
+                best = Some((score, offset, bytes_in_res));
+            }
+        }
+        let (_, offset, len) = best?;
+        let slice = &ico[offset..offset + len];
+        unsafe {
+            CreateIconFromResourceEx(
+                slice,
+                true,
+                0x0003_0000,
+                desired_px,
+                desired_px,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()
+        }
+    }
+
     pub fn run_settings_window() -> Result<(), String> {
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let hinst: HINSTANCE = GetModuleHandleW(None)
                 .map_err(|e| format!("GetModuleHandleW failed: {e}"))?
                 .into();
+            let hicon_big = load_hicon_from_ico(SETTINGS_ICO_BYTES, 48).unwrap_or_default();
+            let hicon_small = load_hicon_from_ico(SETTINGS_ICO_BYTES, 16).unwrap_or_default();
             let class_name = w!("XzIslandNativeSettingsClass");
             let wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinst,
+                hIcon: hicon_big,
+                hIconSm: hicon_small,
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: class_name,
                 ..Default::default()
@@ -2301,6 +2695,24 @@ mod native {
                 None,
             )
             .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
+
+            // 显式绑定任务栏与标题栏图标（六边形光学旋钮环设置中心专属图标）
+            if !hicon_big.is_invalid() {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_BIG as usize),
+                    LPARAM(hicon_big.0 as isize),
+                );
+            }
+            if !hicon_small.is_invalid() {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    WPARAM(ICON_SMALL as usize),
+                    LPARAM(hicon_small.0 as isize),
+                );
+            }
 
             // Win11 原生圆角
             let corner_pref: i32 = 2; // DWMWCP_ROUND
@@ -2369,7 +2781,8 @@ mod native {
                         cur_scale = sc_now;
                         win_w = w_px as f32 / sc_now;
                         win_h = h_px as f32 / sc_now;
-                        let phys = [wr.left, wr.top, wr.right, wr.bottom];
+                        let sidebar_w_px = (SIDEBAR_W * sc_now).round() as i32;
+                        let phys = [wr.left, wr.top, wr.left + sidebar_w_px, wr.bottom];
                         if app.can_capture {
                             let _ = graphics.poll_gpu_backdrop(phys);
                         }
@@ -2600,7 +3013,7 @@ mod native {
                 let phys_rect = [
                     wr.left,
                     wr.top,
-                    wr.left + (win_w * cur_scale).round() as i32,
+                    wr.left + (SIDEBAR_W * cur_scale).round() as i32,
                     wr.top + (win_h * cur_scale).round() as i32,
                 ];
                 let backdrop_active = app.dragging_window.is_some()
@@ -2648,6 +3061,12 @@ mod native {
 
             graphics.release_gpu_backdrop();
             let _ = DestroyWindow(hwnd);
+            if !hicon_big.is_invalid() {
+                let _ = DestroyIcon(hicon_big);
+            }
+            if !hicon_small.is_invalid() {
+                let _ = DestroyIcon(hicon_small);
+            }
             Ok(())
         }
     }

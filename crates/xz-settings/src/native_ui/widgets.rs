@@ -126,6 +126,10 @@ pub enum Action {
     ToggleNotifyPhoneLink,
     ToggleNotifyAutoCopyOtp,
     ToggleLanSms,
+    ToggleLanSmsUdpDiscovery,
+    ToggleBtSms,
+    ToggleRelaySms,
+    TestRelaySms,
     ToggleInlineEdit(InlineEditField),
     FocusInlineInput,
     CommitInlineEdit,
@@ -134,6 +138,7 @@ pub enum Action {
     RotateLanSmsToken,
     CopyLanSmsTemplate(&'static str),
     SendTestLanSms,
+    AllowLanSmsFirewall,
     ToggleImap,
     ApplyImapPreset(&'static str, u16),
     TestImap,
@@ -149,6 +154,7 @@ pub enum Action {
     InstallMarketplacePlugin(String),
     // 系统与关于
     ToggleAutostart,
+    ToggleAppRegistration,
     ToggleIslandVisible,
     ToggleZeroFpsSleep,
     ToggleBatteryThrottle,
@@ -157,6 +163,8 @@ pub enum Action {
     CheckUpdates,
     OpenPublicUrl(String),
     OpenDataFolder,
+    ExportProfileBundle,
+    ImportProfileBundle,
     CopyAiContext,
     // 滑块（拖拽或点击触发）
     Slider(SliderId),
@@ -165,6 +173,7 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum InlineEditField {
     LanSmsPort,
+    RelaySmsUrl,
     ImapHost,
     ImapPort,
     ImapUser,
@@ -961,45 +970,64 @@ pub fn draw_slider_row(
     });
 }
 
-/// 顶层浮动下拉菜单（支持垂直边缘渐变模糊与鼠标滚轮）
+/// 顶层浮动下拉菜单（支持垂直边缘渐变模糊、鼠标滚轮与弹簧展开动效）
 pub fn draw_dropdown_popup(
     g: &Graphics,
     t: &NativeTheme,
     popup: &OpenDropdownState,
+    open_t: f32,
     win_h: f32,
     hovered: Option<&Action>,
     hits: &mut Vec<HitBox>,
 ) -> Rect {
+    let ease = open_t.clamp(0.04, 1.0);
     let row_h = 32.0;
     let pad = 5.0;
     let total_h = popup.options.len() as f32 * row_h + pad * 2.0;
     let max_h = (win_h - 60.0).clamp(80.0, 264.0);
-    let h = total_h.min(max_h);
+    let full_h = total_h.min(max_h);
+    let h = (full_h * ease).max(20.0);
     let w = (popup.anchor.right - popup.anchor.left).max(168.0);
     let x = popup.anchor.right - w;
-    let mut y = popup.anchor.bottom + 4.0;
-    if y + h > win_h - 14.0 {
-        y = (popup.anchor.top - h - 4.0).max(42.0);
-    }
+    let open_upward = popup.anchor.bottom + 4.0 + full_h > win_h - 14.0;
+    let base_y = if open_upward {
+        (popup.anchor.top - full_h - 4.0).max(42.0)
+    } else {
+        popup.anchor.bottom + 4.0
+    };
+    let y = if open_upward {
+        base_y + (full_h - h) + (1.0 - ease) * 4.0
+    } else {
+        base_y - (1.0 - ease) * 4.0
+    };
     let menu_rect = Rect::xywh(x, y, w, h);
 
     // 柔和暗影底板 + 菜单本体
     g.rounded(
         Rect::xywh(x, y + 3.0, w, h),
         8.0,
-        color(0x000000, if t.is_light { 0.14 } else { 0.42 }),
+        color(0x000000, (if t.is_light { 0.14 } else { 0.42 }) * ease),
     );
-    g.rounded(menu_rect, 8.0, t.popup_bg.d2d());
-    g.border_width(menu_rect, 8.0, 1.0, t.popup_border.d2d());
+    g.rounded(
+        menu_rect,
+        8.0,
+        t.popup_bg.with_alpha(t.popup_bg.a * ease).d2d(),
+    );
+    g.border_width(
+        menu_rect,
+        8.0,
+        1.0,
+        t.popup_border.with_alpha(t.popup_border.a * ease).d2d(),
+    );
 
-    let inner = Rect::xywh(x + pad, y + pad, w - pad * 2.0, h - pad * 2.0);
+    let inner = Rect::xywh(x + pad, y + pad, w - pad * 2.0, (h - pad * 2.0).max(1.0));
     let scrollable = total_h > max_h + 1.0;
     let top_fade = if scrollable && popup.scroll > 1.0 {
         14.0
     } else {
         0.0
     };
-    let bot_fade = if scrollable && popup.scroll < (total_h - h - 1.0) {
+    let bot_fade = if scrollable && popup.scroll < (total_h - full_h - 1.0) {
         14.0
     } else {
         0.0
