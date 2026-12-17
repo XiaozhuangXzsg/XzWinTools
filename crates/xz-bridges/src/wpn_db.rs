@@ -253,8 +253,10 @@ impl WpnObserver {
         if file_stamps(&self.path)? != stamp {
             return Err("Notification database changed during snapshot".into());
         }
+        // Open the private temp-dir snapshot read-write (SQLITE_OPEN_READWRITE = 2) so SQLite
+        // can rebuild the WAL-index (-shm) and recover committed frames from the copied -wal.
         self.api
-            .open(&snapshot.0.join(DB_NAME), 1)?
+            .open(&snapshot.0.join(DB_NAME), 2)?
             .newer(self.cursor)
     }
 }
@@ -384,8 +386,13 @@ fn toast_text(app: &str, mut xml: &str) -> Option<(String, String)> {
             (true, "toast") => break,
             (false, "text") if in_toast && !tag.ends_with('/') => text = Some(String::new()),
             (true, "text") if in_toast => {
-                if let Some(content) = text.take().filter(|value| !value.trim().is_empty()) {
-                    pieces.push(content.trim().to_owned());
+                if let Some(mut content) = text.take() {
+                    content.retain(|ch| {
+                        ch != '\u{feff}' && (!ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+                    });
+                    if !content.trim().is_empty() {
+                        pieces.push(content.trim().to_owned());
+                    }
                 }
             }
             (false, "br") if text.is_some() => text.as_mut()?.push('\n'),
@@ -409,6 +416,16 @@ mod tests {
 
     fn execute(db: &Database<'_>, sql: &str) {
         assert!(!db.prepare(sql).unwrap().step().unwrap());
+    }
+
+    #[test]
+    fn strips_bom_and_controls_after_decoding_toast_segments() {
+        let xml = "\u{feff}<toast><text>\u{feff}\0</text><text>\u{feff}标\x01题</text>\
+                   <text><![CDATA[\u{feff}正\x1f文]]>&#8;\tA\r\nB</text></toast>";
+        assert_eq!(
+            toast_text("QQ", xml),
+            Some(("标题".into(), "正文\tA\r\nB".into()))
+        );
     }
 
     #[test]

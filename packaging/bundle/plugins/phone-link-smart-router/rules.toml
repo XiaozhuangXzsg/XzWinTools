@@ -1,0 +1,35 @@
+# Phone Link 智能路由自定义映射规则（按顺序匹配，命中即生效）
+# target 支持内置应用名（wechat / qq / wecom / dingtalk / feishu / telegram / discord / mail / netease / qqmusic / bilibili / youtube / edge / chrome）
+# 或任意本机可执行文件路径（如 "C:\\Program Files\\App\\app.exe"）及 HTTPS 网址。
+
+[[rule]]
+keyword = "企业微信"
+target = "wecom"
+
+[[rule]]
+keyword = "钉钉"
+target = "dingtalk"
+
+[[rule]]
+keyword = "飞书"
+target = "feishu"
+
+[[rule]]
+keyword = "telegram"
+target = "telegram"
+
+[[rule]]
+keyword = "discord"
+target = "discord"
+
+[[rule]]
+keyword = "哔哩哔哩"
+target = "bilibili"
+
+[[rule]]
+keyword = "youtube"
+target = "youtube"
+
+[[rule]]
+keyword = "网易云音乐"
+target = "netease"

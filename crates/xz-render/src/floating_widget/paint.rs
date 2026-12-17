@@ -207,8 +207,30 @@ impl Painter {
         self.graphics.release_gpu_backdrop();
     }
 
-    pub(super) fn set_visual_presence(&mut self, opacity: f32, scale: f32, center_px: (f32, f32)) {
-        self.graphics.set_visual_presence(opacity, scale, center_px);
+    pub(super) fn set_backdrop_source_mode(
+        &mut self,
+        mode: crate::gpu_backdrop::BackdropSourceMode,
+    ) {
+        self.graphics.set_backdrop_source_mode(mode);
+    }
+
+    pub(super) fn is_pure_wallpaper_active(&self) -> bool {
+        self.graphics.is_pure_wallpaper_active()
+    }
+
+    pub(super) fn has_clean_liquid_blur(&self) -> bool {
+        self.graphics.has_clean_liquid_blur()
+    }
+
+    pub(super) fn set_visual_presence_offset(
+        &mut self,
+        opacity: f32,
+        scale: f32,
+        translate_y_px: f32,
+        center_px: (f32, f32),
+    ) {
+        self.graphics
+            .set_visual_presence_offset(opacity, scale, translate_y_px, center_px);
     }
 
     pub(super) fn render_gpu_liquid(
@@ -231,6 +253,9 @@ impl Painter {
         liuli: crate::liuli::LiuliSurface,
         backdrop: Option<(u64, crate::backdrop::ScreenRect)>,
         gpu_drawn: bool,
+        luma_grid: Option<[f32; 16]>,
+        rgb_grid: Option<[[f32; 3]; 16]>,
+        tint_rgba: [f32; 4],
         dpi_scale: f32,
         now: Instant,
     ) -> Result<()> {
@@ -245,6 +270,17 @@ impl Painter {
             unsafe { g.factory.CreateRoundedRectangleGeometry(&shell) }?.cast()?;
         if gpu_drawn {
             g.begin_over_gpu();
+            if let Some(grid) = luma_grid {
+                let mut ctx = crate::dcomp::AdaptiveTextContext::new(
+                    bounds,
+                    grid,
+                    crate::dcomp::color_luma(theme.ink) < 0.45,
+                );
+                if let Some(rgb) = rgb_grid {
+                    ctx = ctx.with_rgb_and_tint(rgb, tint_rgba);
+                }
+                g.set_adaptive_text_context(Some(ctx));
+            }
         } else {
             g.begin();
             g.draw_liuli_rounded_card(
@@ -260,7 +296,7 @@ impl Painter {
             );
         }
 
-        g.mask(&mask, 1.);
+        g.mask_bounded(&mask, bounds, 1.);
         if let Some(cleaner) = &widget.cleaner {
             let phase = cleaner.phase(now);
             if cleaner.showing_readout() && phase < 1. {
@@ -330,6 +366,7 @@ impl Painter {
             g.pop();
         }
         g.pop();
+        g.set_adaptive_text_context(None);
         g.present()
     }
 }
@@ -808,9 +845,9 @@ fn draw_drop(g: &Graphics, x: f32, y: f32, r: f32, ink: D2D1_COLOR_F) -> Result<
         }
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
         sink.Close()?;
-        let brush = g.ctx.CreateSolidColorBrush(&ink, None)?;
-        g.ctx
-            .DrawGeometry(&path, &brush, (r * 0.22).clamp(1.15, 2.5), None);
+        if let Ok(geom) = path.cast::<ID2D1Geometry>() {
+            g.draw_geometry(&geom, (r * 0.22).clamp(1.15, 2.5), ink);
+        }
     }
     g.line(
         (x - 0.29 * r, y + 0.24 * r),

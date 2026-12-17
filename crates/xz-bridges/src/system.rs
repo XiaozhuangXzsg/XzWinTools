@@ -20,10 +20,20 @@ const BYTES_PER_GIB: f32 = 1_073_741_824.0;
 static AUDIO_OUTPUTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn start_system_worker(runtime: SharedRuntime) {
+    start_system_worker_with_wake(runtime, false);
+}
+
+/// Starts the system telemetry worker. When `always_awake` is `true` (e.g. inside
+/// `--widgets-host`), GPU/VRAM/disk/audio metrics continue sampling even while the
+/// host snapshot's `NotchState` remains `Dormant`.
+pub fn start_system_worker_with_wake(runtime: SharedRuntime, always_awake: bool) {
     let runtime = Arc::downgrade(&runtime);
     thread::spawn(move || {
         let mut system = System::new();
         let mut networks = Networks::new_with_refreshed_list();
+        #[cfg(windows)]
+        let mut cpu_sampler = CpuUsageSampler::new();
+        #[cfg(not(windows))]
         system.refresh_cpu_usage();
         let mut last = Instant::now();
         #[cfg(windows)]
@@ -34,20 +44,40 @@ pub fn start_system_worker(runtime: SharedRuntime) {
         let (mut privacy_due, mut bluetooth_due, mut previous_volume) = (last, last, None);
         loop {
             #[cfg(windows)]
-            if !output_sample.wait_until(&runtime, last + Duration::from_secs(1)) {
+            if !output_sample.wait_until(&runtime, last + Duration::from_secs(1), always_awake) {
                 break;
             }
             #[cfg(not(windows))]
-            thread::sleep(Duration::from_secs(1));
+            {
+                let _ = always_awake;
+                thread::sleep(Duration::from_secs(1));
+            }
             let Some(runtime) = runtime.upgrade() else {
                 break;
             };
-            system.refresh_cpu_usage();
-            system.refresh_cpu_frequency();
+            #[cfg(windows)]
+            let cpu_percent = {
+                // Use native Win32 GetSystemTimes directly instead of sysinfo's PDH
+                // `\Processor(_Total)\% Idle Time`, because calling `refresh_cpu_frequency()`
+                // right after `refresh_cpu_usage()` triggers a back-to-back <1ms PDH collection
+                // where sysinfo falls back to `idle = 0.0` and reports `100.0 - 0.0 = 100%`.
+                let pct = cpu_sampler.sample();
+                system.refresh_cpu_frequency();
+                pct
+            };
+            #[cfg(not(windows))]
+            let cpu_percent = {
+                system.refresh_cpu_specifics(
+                    sysinfo::CpuRefreshKind::nothing()
+                        .with_cpu_usage()
+                        .with_frequency(),
+                );
+                system.global_cpu_usage()
+            };
             system.refresh_memory();
             networks.refresh(true);
             let now = Instant::now();
-            let elapsed = now.duration_since(last).as_secs_f32();
+            let elapsed = now.duration_since(last).as_secs_f32().max(0.001);
             last = now;
             let (down, up) = networks.values().fold((0., 0.), |(down, up), data| {
                 (
@@ -60,11 +90,11 @@ pub fn start_system_worker(runtime: SharedRuntime) {
             let on_battery = crate::environment::is_on_battery();
             let memory = current_process_memory_mb();
             #[cfg(windows)]
-            let (optional, privacy, bluetooth) = {
+            let (optional, privacy, audio_reading) = {
                 let Ok(snapshot) = runtime.lock() else {
                     break;
                 };
-                let awake = telemetry_awake(&snapshot);
+                let awake = always_awake || telemetry_awake(&snapshot);
                 let privacy_enabled = snapshot.config.toolbox.enable_privacy_dots;
                 let bluetooth_enabled = snapshot.config.toolbox.enable_bluetooth_battery;
                 drop(snapshot);
@@ -80,24 +110,26 @@ pub fn start_system_worker(runtime: SharedRuntime) {
                 } else {
                     None
                 };
-                let bluetooth = if bluetooth_enabled && now >= bluetooth_due {
+                // Decouple peripheral HID/Bluetooth probing onto an independent background task
+                // so slow wireless dongles can never stall CPU/RAM/GPU/volume telemetry.
+                if bluetooth_enabled && now >= bluetooth_due {
                     bluetooth_due = now + Duration::from_secs(18);
-                    Some(crate::peripherals::probe_all_peripherals())
-                } else {
-                    None
-                };
+                    spawn_peripheral_probe(Arc::downgrade(&runtime));
+                }
                 if !privacy_enabled {
                     privacy_due = now;
                 }
                 if !bluetooth_enabled {
                     bluetooth_due = now;
                 }
-                (optional, privacy, bluetooth)
+                // Run CoreAudio COM query outside `runtime.lock()` to avoid blocking the render thread.
+                let audio_reading = audio(None).ok();
+                (optional, privacy, audio_reading)
             };
             let Ok(mut sample) = runtime.lock() else {
                 break;
             };
-            sample.system.cpu_percent = system.global_cpu_usage();
+            sample.system.cpu_percent = cpu_percent;
             sample.system.cpu_freq_ghz = system
                 .cpus()
                 .iter()
@@ -123,7 +155,10 @@ pub fn start_system_worker(runtime: SharedRuntime) {
             sample.on_battery = on_battery;
             sample.perf.process_memory_mb = memory;
             #[cfg(windows)]
-            if let Some(optional) = optional.as_ref().filter(|_| telemetry_awake(&sample)) {
+            if let Some(optional) = optional
+                .as_ref()
+                .filter(|_| always_awake || telemetry_awake(&sample))
+            {
                 sample.system.gpu_percent = optional.gpu_percent;
                 sample.system.gpu_vram_used_gb = optional.gpu_vram_used_gb;
                 sample.system.gpu_vram_total_gb = optional.gpu_vram_total_gb;
@@ -143,18 +178,9 @@ pub fn start_system_worker(runtime: SharedRuntime) {
                 if !sample.config.toolbox.enable_bluetooth_battery {
                     sample.bluetooth_devices.clear();
                     sample.peripheral_batteries.clear();
-                } else if let Some(peripherals) = bluetooth {
-                    sample.bluetooth_devices = peripherals
-                        .iter()
-                        .map(|p| xz_core::BluetoothBatteryInfo {
-                            name: p.name.clone(),
-                            battery_percent: p.battery_percent,
-                        })
-                        .collect();
-                    sample.peripheral_batteries = peripherals;
                 }
                 // Display brightness remains unavailable until a reliable read-only probe supplies it.
-                if let Ok((volume, muted)) = audio(None) {
+                if let Some((volume, muted)) = audio_reading {
                     if previous_volume
                         .replace((volume, muted))
                         .is_some_and(|previous| previous != (volume, muted))
@@ -171,14 +197,57 @@ pub fn start_system_worker(runtime: SharedRuntime) {
 }
 
 #[cfg(windows)]
+fn spawn_peripheral_probe(runtime: std::sync::Weak<std::sync::Mutex<RuntimeSnapshot>>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static PROBE_INFLIGHT: AtomicBool = AtomicBool::new(false);
+    if PROBE_INFLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("xz-peripherals-probe".into())
+        .spawn(move || {
+            struct Clear;
+            impl Drop for Clear {
+                fn drop(&mut self) {
+                    PROBE_INFLIGHT.store(false, Ordering::Release);
+                }
+            }
+            let _clear = Clear;
+            let peripherals = crate::peripherals::probe_all_peripherals();
+            let Some(runtime) = runtime.upgrade() else {
+                return;
+            };
+            if let Ok(mut sample) = runtime.lock() {
+                if !sample.config.toolbox.enable_bluetooth_battery {
+                    sample.bluetooth_devices.clear();
+                    sample.peripheral_batteries.clear();
+                } else {
+                    sample.bluetooth_devices = peripherals
+                        .iter()
+                        .map(|p| xz_core::BluetoothBatteryInfo {
+                            name: p.name.clone(),
+                            battery_percent: p.battery_percent,
+                        })
+                        .collect();
+                    sample.peripheral_batteries = peripherals;
+                }
+            };
+        });
+}
+
+#[cfg(windows)]
 fn publish_volume_hud(snapshot: &mut RuntimeSnapshot, volume: u8, muted: bool) {
     let now = xz_core::unix_time_ms();
     if snapshot.config.toolbox.enable_transient_hud
-        && !snapshot
-            .hud
-            .as_ref()
-            .is_some_and(|hud| hud.expires_at_ms > now && hud.kind == HudKind::Otp)
+        && !snapshot.hud.as_ref().is_some_and(|hud| {
+            hud.expires_at_ms > now && matches!(hud.kind, HudKind::Otp | HudKind::Notice)
+        })
     {
+        let lang = xz_core::UiLang::from_code(&snapshot.config.general.language);
         snapshot.hud = Some(TransientHud {
             kind: HudKind::Volume,
             value: if muted {
@@ -186,16 +255,101 @@ fn publish_volume_hud(snapshot: &mut RuntimeSnapshot, volume: u8, muted: bool) {
             } else {
                 f32::from(volume) / 100.0
             },
-            label: "音量".into(),
+            label: xz_core::tr(lang, "音量", "Volume").into(),
             detail: if muted {
-                "静音".into()
+                xz_core::tr(lang, "静音", "Muted").into()
             } else {
                 format!("{volume}%")
             },
             expires_at_ms: now + 1600,
             total_duration_ms: 1600,
             verify_url: None,
+            notice_id: None,
+            app_name: String::new(),
         });
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CpuTimes {
+    idle: u64,
+    kernel: u64,
+    user: u64,
+}
+
+#[cfg(windows)]
+fn read_system_cpu_times() -> Option<CpuTimes> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RawFileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemTimes(
+            idle_time: *mut RawFileTime,
+            kernel_time: *mut RawFileTime,
+            user_time: *mut RawFileTime,
+        ) -> i32;
+    }
+    let to_u64 = |ft: RawFileTime| (u64::from(ft.high) << 32) | u64::from(ft.low);
+    let (mut idle, mut kernel, mut user) = (
+        RawFileTime::default(),
+        RawFileTime::default(),
+        RawFileTime::default(),
+    );
+    let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    (ok != 0).then(|| CpuTimes {
+        idle: to_u64(idle),
+        kernel: to_u64(kernel),
+        user: to_u64(user),
+    })
+}
+
+#[cfg(windows)]
+fn compute_cpu_percent_from_times(prev: CpuTimes, cur: CpuTimes) -> Option<f32> {
+    // On Windows, `kernel` includes `idle` time.
+    let d_idle = cur.idle.saturating_sub(prev.idle);
+    let d_kernel = cur.kernel.saturating_sub(prev.kernel);
+    let d_user = cur.user.saturating_sub(prev.user);
+    let total = d_kernel.saturating_add(d_user);
+    if total == 0 {
+        return None;
+    }
+    let busy = total.saturating_sub(d_idle);
+    Some(((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32)
+}
+
+#[cfg(windows)]
+struct CpuUsageSampler {
+    prev: Option<CpuTimes>,
+    last_percent: f32,
+}
+
+#[cfg(windows)]
+impl CpuUsageSampler {
+    fn new() -> Self {
+        Self {
+            prev: read_system_cpu_times(),
+            last_percent: 0.0,
+        }
+    }
+
+    fn sample(&mut self) -> f32 {
+        let Some(cur) = read_system_cpu_times() else {
+            return self.last_percent;
+        };
+        if let Some(prev) = self.prev {
+            if let Some(pct) = compute_cpu_percent_from_times(prev, cur) {
+                self.prev = Some(cur);
+                self.last_percent = pct;
+                return pct;
+            }
+        }
+        self.prev = Some(cur);
+        self.last_percent
     }
 }
 
@@ -219,6 +373,7 @@ impl OutputSample {
         &mut self,
         runtime: &std::sync::Weak<std::sync::Mutex<RuntimeSnapshot>>,
         tick: Instant,
+        always_awake: bool,
     ) -> bool {
         while Instant::now() < tick {
             let Some(shared) = runtime.upgrade() else {
@@ -227,7 +382,7 @@ impl OutputSample {
             let Ok(snapshot) = shared.lock() else {
                 return false;
             };
-            let awake = telemetry_awake(&snapshot);
+            let awake = always_awake || telemetry_awake(&snapshot);
             let playing = awake && snapshot.media.is_playing;
             let default_id = snapshot
                 .audio_outputs
@@ -249,7 +404,7 @@ impl OutputSample {
             } else if refresh_due {
                 self.last_refresh = Some(Instant::now());
                 if let Ok(_update) = AUDIO_OUTPUTS.lock() {
-                    refresh_audio_outputs(&shared, true);
+                    refresh_audio_outputs(&shared, !always_awake);
                 }
             }
 
@@ -274,11 +429,12 @@ impl OutputSample {
                 self.meter = Some(None);
             }
             if let Ok(mut snapshot) = shared.lock() {
-                snapshot.audio_peak = if telemetry_awake(&snapshot) && snapshot.media.is_playing {
-                    peak.and_then(Result::ok).unwrap_or_default()
-                } else {
-                    0.0
-                };
+                snapshot.audio_peak =
+                    if (always_awake || telemetry_awake(&snapshot)) && snapshot.media.is_playing {
+                        peak.and_then(Result::ok).unwrap_or_default()
+                    } else {
+                        0.0
+                    };
             }
             drop(shared);
 
@@ -422,8 +578,9 @@ pub fn apply_audio_command(runtime: &SharedRuntime, cmd: AudioCommand) {
         } else {
             None
         };
-        if let Ok(mut snapshot) = runtime.lock() {
-            if let Ok((volume, muted)) = audio(Some(cmd)) {
+        let reading = audio(Some(cmd)).ok();
+        if let Some((volume, muted)) = reading {
+            if let Ok(mut snapshot) = runtime.lock() {
                 snapshot.system.volume_percent = volume;
                 snapshot.system.muted = muted;
                 snapshot.toggles.muted = muted;
@@ -483,6 +640,156 @@ pub fn current_process_memory_mb() -> f32 {
     0.
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiskVolumeInfo {
+    pub mount_point: String,
+    pub label: String,
+    pub total_gb: f32,
+    pub used_gb: f32,
+    pub free_gb: f32,
+    pub used_percent: f32,
+    pub is_removable: bool,
+}
+
+pub fn list_disk_volumes() -> Vec<DiskVolumeInfo> {
+    let disks = sysinfo::Disks::new_with_refreshed_list();
+    let mut out: Vec<DiskVolumeInfo> = disks
+        .list()
+        .iter()
+        .filter_map(|d| {
+            let total = d.total_space();
+            if total == 0 {
+                return None;
+            }
+            let avail = d.available_space().min(total);
+            let used = total.saturating_sub(avail);
+            let gib = 1_073_741_824.0_f64;
+            let total_gb = (total as f64 / gib) as f32;
+            let used_gb = (used as f64 / gib) as f32;
+            let free_gb = (avail as f64 / gib) as f32;
+            let used_percent = ((used as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32;
+            let mount_point = d.mount_point().to_string_lossy().into_owned();
+            let raw_label = d.name().to_string_lossy().trim().to_owned();
+            let label = if raw_label.is_empty() {
+                mount_point.trim_end_matches('\\').to_owned()
+            } else {
+                raw_label
+            };
+            Some(DiskVolumeInfo {
+                mount_point,
+                label,
+                total_gb,
+                used_gb,
+                free_gb,
+                used_percent,
+                is_removable: d.is_removable(),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+    out
+}
+
+pub fn lock_workstation() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        extern "system" {
+            fn LockWorkStation() -> i32;
+        }
+        unsafe { LockWorkStation() != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub fn open_task_manager() -> bool {
+    #[cfg(windows)]
+    {
+        crate::shell_launch::open_target_detached("taskmgr.exe").is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+pub fn adjust_display_brightness(delta_percent: i32) -> Option<u8> {
+    use std::ffi::c_void;
+    use windows::Win32::{
+        Foundation::POINT,
+        Graphics::Gdi::{MonitorFromPoint, HMONITOR, MONITOR_DEFAULTTOPRIMARY},
+    };
+
+    #[repr(C)]
+    struct PhysicalMonitor {
+        handle: *mut c_void,
+        description: [u16; 128],
+    }
+
+    #[link(name = "dxva2")]
+    extern "system" {
+        fn GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor: HMONITOR, count: *mut u32) -> i32;
+        fn GetPhysicalMonitorsFromHMONITOR(
+            hmonitor: HMONITOR,
+            size: u32,
+            monitors: *mut PhysicalMonitor,
+        ) -> i32;
+        fn GetMonitorBrightness(
+            handle: *mut c_void,
+            min: *mut u32,
+            cur: *mut u32,
+            max: *mut u32,
+        ) -> i32;
+        fn SetMonitorBrightness(handle: *mut c_void, new_val: u32) -> i32;
+        fn DestroyPhysicalMonitors(size: u32, monitors: *mut PhysicalMonitor) -> i32;
+    }
+
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut count = 0u32;
+        if GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) == 0 || count == 0 {
+            return None;
+        }
+        let mut mons: Vec<PhysicalMonitor> = (0..count)
+            .map(|_| PhysicalMonitor {
+                handle: std::ptr::null_mut(),
+                description: [0u16; 128],
+            })
+            .collect();
+        if GetPhysicalMonitorsFromHMONITOR(hmon, count, mons.as_mut_ptr()) == 0 {
+            return None;
+        }
+        let mut result = None;
+        for m in &mons {
+            let (mut min_b, mut cur_b, mut max_b) = (0u32, 0u32, 100u32);
+            if GetMonitorBrightness(m.handle, &mut min_b, &mut cur_b, &mut max_b) != 0
+                && max_b > min_b
+            {
+                let span = (max_b - min_b) as f32;
+                let cur_pct =
+                    (((cur_b.saturating_sub(min_b)) as f32 / span) * 100.0).round() as i32;
+                let next_pct = (cur_pct + delta_percent).clamp(5, 100) as u8;
+                let target = min_b + ((f32::from(next_pct) / 100.0) * span).round() as u32;
+                let target = target.clamp(min_b, max_b);
+                if delta_percent == 0 || SetMonitorBrightness(m.handle, target) != 0 {
+                    result = Some(next_pct);
+                }
+            }
+        }
+        let _ = DestroyPhysicalMonitors(count, mons.as_mut_ptr());
+        result
+    }
+}
+
+#[cfg(not(windows))]
+pub fn adjust_display_brightness(_delta_percent: i32) -> Option<u8> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::format_rate_bps;
@@ -501,5 +808,70 @@ mod tests {
         ] {
             assert_eq!(format_rate_bps(rate), expected);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn computes_windows_cpu_percent_from_system_times() {
+        use super::{compute_cpu_percent_from_times, CpuTimes, CpuUsageSampler};
+
+        let base = CpuTimes {
+            idle: 1_000,
+            kernel: 2_000,
+            user: 500,
+        };
+        // Zero elapsed ticks must return None (preserve previous value) instead of 100%.
+        assert_eq!(compute_cpu_percent_from_times(base, base), None);
+
+        // 1000 total ticks (800 kernel including 750 idle + 200 user) -> 250 busy = 25%.
+        let p25 = compute_cpu_percent_from_times(
+            base,
+            CpuTimes {
+                idle: 1_750,
+                kernel: 2_800,
+                user: 700,
+            },
+        )
+        .unwrap();
+        assert!((p25 - 25.0).abs() < 0.01, "expected 25%, got {p25}");
+
+        // Pure idle (kernel delta == idle delta, user delta == 0) -> 0%.
+        let p0 = compute_cpu_percent_from_times(
+            base,
+            CpuTimes {
+                idle: 2_000,
+                kernel: 3_000,
+                user: 500,
+            },
+        )
+        .unwrap();
+        assert!((p0 - 0.0).abs() < 0.01, "expected 0%, got {p0}");
+
+        // Pure busy (idle delta == 0) -> 100%.
+        let p100 = compute_cpu_percent_from_times(
+            base,
+            CpuTimes {
+                idle: 1_000,
+                kernel: 2_400,
+                user: 1_100,
+            },
+        )
+        .unwrap();
+        assert!((p100 - 100.0).abs() < 0.01, "expected 100%, got {p100}");
+
+        // Live Windows GetSystemTimes smoke test: never panics and stays within [0, 100].
+        let mut sampler = CpuUsageSampler::new();
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        let live = sampler.sample();
+        assert!(
+            live.is_finite() && (0.0..=100.0).contains(&live),
+            "live CPU reading out of range: {live}"
+        );
+        // Back-to-back immediate read must retain last valid reading instead of jumping to 100%.
+        let immediate = sampler.sample();
+        assert!(
+            immediate.is_finite() && (0.0..=100.0).contains(&immediate),
+            "immediate CPU reading out of range: {immediate}"
+        );
     }
 }

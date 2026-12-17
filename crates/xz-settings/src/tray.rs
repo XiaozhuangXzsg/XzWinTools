@@ -131,9 +131,27 @@ pub fn spawn_tray_thread(
                 }
                 on_command(cmd);
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            if !running.load(Ordering::Relaxed) {
+                break;
+            }
+            wait_for_tray_message(250);
         }
     });
+}
+
+#[cfg(windows)]
+fn wait_for_tray_message(timeout_ms: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT,
+    };
+    unsafe {
+        let _ = MsgWaitForMultipleObjectsEx(None, timeout_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_for_tray_message(timeout_ms: u32) {
+    std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms)));
 }
 
 #[cfg(windows)]

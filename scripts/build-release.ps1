@@ -57,6 +57,9 @@ try {
     Copy-Item -LiteralPath $ExeSource -Destination (Join-Path $StageDir "xz-island.exe") -Force
     Copy-Item -Path (Join-Path $RepoRoot "packaging\bundle\plugins") -Destination $StageDir -Recurse -Force
     Copy-Item -Path (Join-Path $RepoRoot "packaging\bundle\ai") -Destination $StageDir -Recurse -Force
+    if (Test-Path (Join-Path $RepoRoot "packaging\browser-companion")) {
+        Copy-Item -Path (Join-Path $RepoRoot "packaging\browser-companion") -Destination $StageDir -Recurse -Force
+    }
 
     foreach ($doc in @("LICENSE", "README.md", "CHANGELOG.md")) {
         $src = Join-Path $RepoRoot $doc

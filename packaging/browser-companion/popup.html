@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>XzIsland CC Companion</title>
+  <style>
+    :root { color-scheme:dark; font:14px/1.5 "Segoe UI Variable Text","Microsoft YaHei UI",sans-serif; color:#f4f7fb }
+    * { box-sizing:border-box }
+    body { width:336px; margin:0; padding:18px; background:radial-gradient(ellipse at 0 0,#223d47,transparent 72%),#151b25 }
+    header,section label { display:flex; align-items:center; justify-content:space-between }
+    h1 { font-size:17px; font-weight:600; margin:0 }
+    #badge { background:#ffffff12; padding:3px 9px; border-radius:9px; font-size:12px; color:#cfecf1 }
+    #status { display:flex; align-items:center; gap:8px; margin:12px 0; font-size:13px }
+    #status::before { content:""; width:8px; height:8px; border-radius:50%; background:#eaba79 }
+    #status[data-ready=true]::before { background:#72e5c1; box-shadow:0 0 9px #72e5c155 }
+    button, input { font:inherit; border:1px solid #ffffff26; border-radius:9px }
+    button { width:100%; padding:9px; background:#ffffff12; color:inherit; font-weight:600; cursor:pointer }
+    button:hover { filter:brightness(1.09) }
+    button:disabled { opacity:.65; cursor:wait }
+    #pair { color:#12332f; background:#8ce3cc }
+    #hint { font-size:12px; color:#c5d3df; min-height:36px; margin:9px 1px 14px }
+    section { background:#ffffff09; border:1px solid #ffffff1c; border-radius:14px; padding:0 12px }
+    section label { padding:11px 0; cursor:pointer }
+    section label+label { border-top:1px solid #ffffff12 }
+    input[type=checkbox] { appearance:none; background:#53606e; width:34px; height:20px; border:0; border-radius:12px; margin:0; cursor:pointer }
+    input[type=checkbox]::before { content:""; display:block; width:16px; height:16px; border-radius:50%; margin:2px; background:#f3f9ff }
+    input:checked { background:#4eab92 }
+    input:checked::before { transform:translateX(14px) }
+    :focus-visible { outline:2px solid #9ddaff; outline-offset:3px }
+    details { margin-top:14px; color:#c5d3df; font-size:13px }
+    summary { cursor:pointer }
+    form label { display:block; margin:10px 0 }
+    form input { display:block; width:100%; margin-top:4px; padding:8px; background:#111923; color:#f4f7fb; font:13px "Cascadia Mono",monospace }
+  </style>
+</head>
+<body>
+  <header><h1>XzIsland 字幕</h1><span id="badge">检测中</span></header>
+  <div id="status" role="status">正在连接本机…</div>
+  <button id="pair">一键自动配对</button>
+  <p id="hint" aria-live="polite"></p>
+  <section aria-label="同步选项">
+    <label>启用同步<input id="enabled" type="checkbox" role="switch"></label>
+    <label>隐藏网页字幕<input id="hidePageCaptions" type="checkbox" role="switch"></label>
+    <label>显示第二行字幕<input id="dualLine" type="checkbox" role="switch"></label>
+  </section>
+  <details>
+    <summary>手动设置令牌与端口</summary>
+    <form>
+      <label>桥接令牌<input id="token" type="password" autocomplete="off" placeholder="留空保留现有令牌" maxlength="32" pattern="[0-9a-fA-F]{32}"></label>
+      <label>本机端口<input id="port" type="number" min="1" max="65535" required></label>
+      <button>保存连接设置</button>
+    </form>
+  </details>
+  <script src="popup.js"></script>
+</body>
+</html>

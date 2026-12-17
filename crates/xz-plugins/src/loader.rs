@@ -257,15 +257,34 @@ fn plugin_snapshot(
     if let Some(http) = &card.http_source {
         validate_public_https_url(&http.url).ok()?;
     }
-    if let Some(mcp) = mcp {
-        if mcp.transport == "https" {
-            let url = mcp.url.as_deref().unwrap_or("");
-            if validate_public_https_url(url).is_err() {
+    for node in &card.nodes {
+        if let UiNode::Action {
+            command, payload, ..
+        } = node
+        {
+            if matches!(
+                command.trim().to_ascii_lowercase().as_str(),
+                "open_url" | "open_link" | "url" | "https"
+            ) && validate_public_https_url(payload).is_err()
+            {
                 return None;
             }
-        } else if mcp.transport == "stdio" && mcp.command.as_deref().unwrap_or("").trim().is_empty()
-        {
-            return None;
+        }
+    }
+    if let Some(mcp) = mcp {
+        match mcp.transport.trim() {
+            "https" => {
+                let url = mcp.url.as_deref().unwrap_or("");
+                if validate_public_https_url(url).is_err() {
+                    return None;
+                }
+            }
+            "stdio" => {
+                if mcp.command.as_deref().unwrap_or("").trim().is_empty() {
+                    return None;
+                }
+            }
+            _ => return None,
         }
     }
 
@@ -411,6 +430,31 @@ url = "http://127.0.0.1:8080/secret"
         assert_eq!(cards.len(), 1);
         assert_eq!(cards[0].manifest.id, "com.custom.net");
         assert_eq!(cards[0].nodes.len(), 1);
+
+        // 4. Unknown MCP transport must be rejected by strict whitelist
+        let bad_mcp = root.join("bad_mcp");
+        fs::create_dir_all(&bad_mcp).unwrap();
+        fs::write(
+            bad_mcp.join("manifest.toml"),
+            r#"
+id = "com.custom.badmcp"
+name = "Bad MCP"
+version = "0.1.0"
+api_version = "1"
+kind = "mcp-bridge"
+entry = "manifest.toml"
+
+[surfaces.expanded]
+enabled = true
+
+[mcp]
+transport = "ws"
+url = "ws://127.0.0.1:9000"
+"#,
+        )
+        .unwrap();
+        let cards_after = scan_plugins_dir(&root, &PluginsConfig::default());
+        assert_eq!(cards_after.len(), 1);
 
         let _ = fs::remove_dir_all(root);
     }

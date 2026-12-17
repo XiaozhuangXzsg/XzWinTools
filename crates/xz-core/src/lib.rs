@@ -1,13 +1,19 @@
 pub mod clock;
 pub mod config;
 pub mod frame_pacer;
+pub mod i18n;
+pub mod notification_store;
 pub mod otp_filter;
 pub mod qr;
 pub mod state;
 pub mod ui_ast;
+pub mod widget_data;
 
 pub use clock::*;
 pub use config::*;
 pub use frame_pacer::*;
+pub use i18n::*;
+pub use notification_store::*;
 pub use state::*;
 pub use ui_ast::*;
+pub use widget_data::*;

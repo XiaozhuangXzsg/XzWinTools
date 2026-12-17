@@ -1,14 +1,19 @@
 use std::sync::{Arc, Mutex};
 use xz_core::RuntimeSnapshot;
 
+pub mod app_launcher;
 pub mod audio_devices;
 pub mod audio_spectrum;
 pub mod bluetooth;
+pub mod browser_cc;
 pub mod bt_sms;
 pub mod cleaner;
 pub mod clipboard;
+pub mod dnd;
+pub mod dock;
 pub mod environment;
 pub mod folder_box;
+pub mod gemini;
 pub mod imap_mail;
 pub mod lan_sms;
 pub mod lyrics;
@@ -19,11 +24,15 @@ pub mod privacy;
 pub mod relay_sms;
 pub mod secrets;
 pub mod shell_icons;
+pub mod shell_launch;
+pub mod sound;
 pub mod system;
+pub mod toast_suppressor;
 #[cfg(windows)]
 mod uia_notify;
 pub mod updater;
 pub mod wallpaper;
+pub mod weather;
 #[cfg(windows)]
 mod wpn_db;
 

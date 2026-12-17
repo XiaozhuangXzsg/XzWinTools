@@ -1,0 +1,43 @@
+# XzIsland Native 官方插件：Phone Link 智能路由（直达本机 Windows 软件）
+id = "com.xzisland.phone_link_smart_router"
+name = "Phone Link 智能路由"
+description = "监听并接管 Windows Phone Link 手机通知点击：禁止弹出远程手机投屏桌面，智能识别微信、QQ、企业微信、钉钉、飞书、Telegram、Discord、邮件、网易云、QQ音乐、B站、YouTube 等 15+ 应用并直达已登录 Windows 本地软件（支持 rules.toml 自定义规则）"
+version = "1.0.0"
+api_version = "1"
+kind = "toml-card"
+entry = "manifest.toml"
+permissions = []
+
+[surfaces.hover_peek]
+enabled = false
+priority = 30
+
+[surfaces.expanded]
+enabled = true
+priority = 38
+
+[surfaces.floating_widget]
+enabled = false
+width = 280.0
+height = 148.0
+
+[card]
+badge_text = "ROUTE"
+summary_text = "Phone Link 通知智能映射至本机已登录 Windows 应用（不打开远程手机桌面）"
+
+[[card.nodes]]
+type = "text"
+text = "启用后，点击灵动岛或通知中心来自 Phone Link 的手机通知时，将自动匹配对应 Windows 客户端并唤醒已登录窗口；编辑本插件目录 rules.toml 可自定义映射。"
+role = "body"
+
+[[card.nodes]]
+type = "metric"
+label = "内置识别"
+value = "15+"
+unit = "主流桌面软件"
+
+[[card.nodes]]
+type = "metric"
+label = "远程投屏"
+value = "已拦截"
+unit = "直达本地端"

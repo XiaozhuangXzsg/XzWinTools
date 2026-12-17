@@ -484,7 +484,10 @@ fn prepare_root(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn copy_plain_tree(source: &Path, target: &Path) -> Result<(), String> {
+    const MAX_LOCAL_PLUGIN_FILES: usize = 512;
     let mut directories = vec![(source.to_owned(), target.to_owned())];
+    let mut copied_files = 0usize;
+    let mut copied_bytes = 0usize;
     while let Some((src, dst)) = directories.pop() {
         plain_directory(&src)?;
         fs::create_dir(&dst).map_err(io_error)?;
@@ -502,6 +505,17 @@ fn copy_plain_tree(source: &Path, target: &Path) -> Result<(), String> {
             if meta.is_dir() {
                 directories.push((entry.path(), dest));
             } else if meta.is_file() {
+                copied_files += 1;
+                if copied_files > MAX_LOCAL_PLUGIN_FILES {
+                    return Err(format!(
+                        "本地插件文件数超出上限（最多 {MAX_LOCAL_PLUGIN_FILES} 个）"
+                    ));
+                }
+                let file_bytes = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+                copied_bytes = copied_bytes.saturating_add(file_bytes);
+                if copied_bytes > MAX_PACKAGE_BYTES {
+                    return Err("本地插件目录总大小超出上限".to_owned());
+                }
                 fs::copy(entry.path(), dest).map_err(io_error)?;
             } else {
                 return Err(format!("插件包含非普通文件：{}", entry.path().display()));

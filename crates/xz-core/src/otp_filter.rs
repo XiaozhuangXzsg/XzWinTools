@@ -35,6 +35,7 @@ pub fn classify_source(app: &str) -> NoticeSource {
     };
 
     if has_word("yourphone")
+        || app.contains("yourphonenotifications_")
         || app.contains("phone link")
         || app.contains("phonelink")
         || app.contains("phoneexperiencehost")
@@ -69,6 +70,7 @@ pub fn classify_source(app: &str) -> NoticeSource {
         || has_word("weixin")
         || app.contains("微信")
         || app.contains("tencentwechat")
+        || app.contains("com.tencent.mm")
     {
         NoticeSource::WeChat
     } else if has_word("sms")
@@ -780,6 +782,15 @@ mod tests {
             extract_sms_otp("Example", "OTP: 714509 or https://example.com/verify").unwrap();
         assert_eq!(notice.kind, NoticeKind::Otp);
         assert!(notice.verify_url.is_some());
+    }
+
+    #[test]
+    fn wechat_package_preserves_phone_link_envelope() {
+        assert_eq!(classify_source("com.tencent.mm"), NoticeSource::WeChat);
+        assert_eq!(
+            classify_source("YourPhoneNotifications_com.tencent.mm"),
+            NoticeSource::PhoneLink
+        );
     }
 
     #[test]

@@ -222,15 +222,12 @@ mod native {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
     use windows::{
-        core::{w, PCWSTR},
+        core::PCWSTR,
         Win32::{
             System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
-            UI::{
-                Shell::{
-                    FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
-                    ShellExecuteW, FOFX_RECYCLEONDELETE, FOF_WANTNUKEWARNING,
-                },
-                WindowsAndMessaging::SW_SHOWNORMAL,
+            UI::Shell::{
+                FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+                FOFX_RECYCLEONDELETE, FOF_WANTNUKEWARNING,
             },
         },
     };
@@ -244,41 +241,15 @@ mod native {
         Ok(units)
     }
 
-    fn execute(file: PCWSTR, parameters: PCWSTR) -> Result<(), String> {
-        let _apartment = crate::Apartment::enter().map_err(|e| e.to_string())?;
-        let result = unsafe {
-            ShellExecuteW(
-                None,
-                w!("open"),
-                file,
-                parameters,
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if result.0 as isize > 32 {
-            Ok(())
-        } else {
-            Err(format!(
-                "Windows shell operation failed ({})",
-                result.0 as isize
-            ))
-        }
-    }
-
     pub(super) fn open(path: &Path) -> Result<(), String> {
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-        let name = wide(path.as_os_str())?;
-        execute(PCWSTR(name.as_ptr()), PCWSTR::null())
+        crate::shell_launch::open_target_detached(&path.to_string_lossy())
     }
 
     pub(super) fn reveal(path: &Path) -> Result<(), String> {
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
-        let mut parameters = OsString::from("/select,\"");
-        parameters.push(path.as_os_str());
-        parameters.push("\"");
-        let parameters = wide(&parameters)?;
-        execute(w!("explorer.exe"), PCWSTR(parameters.as_ptr()))
+        let params = format!("/select,\"{}\"", path.to_string_lossy());
+        crate::shell_launch::open_detached("explorer.exe", &params)
     }
 
     pub(super) fn recycle(path: &Path) -> Result<(), String> {

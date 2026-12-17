@@ -254,9 +254,13 @@ pub fn is_public_ip_address(ip: std::net::IpAddr) -> bool {
 
 pub fn validate_manifest(m: &PluginManifest) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
-    let valid_id = m.id.contains('.')
-        && m.id.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_')
+    let segments: Vec<&str> = m.id.split('.').collect();
+    let valid_id = segments.len() >= 2
+        && segments.iter().all(|seg| {
+            !seg.is_empty()
+                && seg.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')
+                })
         });
     if !valid_id {
         errors.push("Invalid plugin id: must follow lowercase reverse-DNS format.".to_string());
@@ -398,6 +402,33 @@ preset = "temp-dns-cleaner"
         }
         for address in ["1.1.1.1", "2606:4700:4700::1111"] {
             assert!(is_public_ip_address(address.parse().unwrap()), "{address}");
+        }
+    }
+
+    #[test]
+    fn manifest_id_rejects_empty_or_dot_traversal_segments() {
+        for bad in ["..", ".a.b", "a..b", "a.b.", "single"] {
+            let mut m = PluginManifest {
+                id: bad.to_owned(),
+                name: "Test".to_owned(),
+                version: "1.0.0".to_owned(),
+                api_version: "1".to_owned(),
+                description: String::new(),
+                kind: PluginKind::TomlCard,
+                entry: "manifest.toml".to_owned(),
+                permissions: Vec::new(),
+                surfaces: PluginSurfaces {
+                    expanded: SurfaceToggle {
+                        enabled: true,
+                        priority: 10,
+                    },
+                    ..Default::default()
+                },
+                category: None,
+            };
+            assert!(validate_manifest(&m).is_err(), "should reject id={bad}");
+            m.id = "com.example.good-1_2".to_owned();
+            assert!(validate_manifest(&m).is_ok());
         }
     }
 }

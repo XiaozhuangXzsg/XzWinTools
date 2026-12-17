@@ -16,6 +16,7 @@ pub enum NotchTab {
     Clipboard,
     Plugins,
     Workbench,
+    AiChat,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -58,6 +59,7 @@ pub enum HudKind {
     Volume,
     Brightness,
     Otp,
+    Notice,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -69,6 +71,8 @@ pub struct TransientHud {
     pub expires_at_ms: u64,
     pub verify_url: Option<String>,
     pub total_duration_ms: u64,
+    pub notice_id: Option<String>,
+    pub app_name: String,
 }
 
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
@@ -333,6 +337,54 @@ pub struct MediaSnapshot {
     pub duration_sec: f64,
     pub position_sec: f64,
     pub thumbnail_bytes: Vec<u8>,
+    pub artwork_hash: u64,
+}
+
+/// Fast 64-bit FNV-1a hash for artwork bytes deduplication and cache keying.
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(default)]
+pub struct BrowserCcHistoryLine {
+    pub text: String,
+    pub secondary: String,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(default)]
+pub struct BrowserCcSnapshot {
+    pub active: bool,
+    /// e.g. `"Bilibili"` / `"YouTube"` / `"Live Captions"` / `""`
+    pub source: String,
+    /// e.g. `"extension"` / `"uia"` / `"live_captions"`
+    pub channel: String,
+    pub text: String,
+    pub secondary: String,
+    pub updated_ms: u64,
+    /// Recent deduplicated captions (newest last, capped at 6) for expanded island history view.
+    pub history: Vec<BrowserCcHistoryLine>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(default)]
+pub struct AiChatMessage {
+    pub id: String,
+    /// `"user"` or `"model"`
+    pub role: String,
+    pub content: String,
+    pub timestamp_ms: u64,
+    #[serde(skip)]
+    pub streaming: bool,
+    #[serde(skip)]
+    pub error: Option<String>,
 }
 
 /// Timing data for a live SMTC position sample. Kept alongside the runtime's
@@ -407,6 +459,7 @@ fn phase_a_position_interpolates_and_clamps() {
 pub struct LyricLine {
     pub time_ms: u64,
     pub text: String,
+    pub translation: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
@@ -431,6 +484,7 @@ pub struct SystemSnapshot {
     pub media_position: MediaPositionSample,
     pub lan_sms_status: LanSmsStatus,
     pub imap_status: ImapStatus,
+    pub phone_channel_health: PhoneChannelHealth,
     pub notification_details:
         std::sync::Arc<std::collections::BTreeMap<String, NotificationDetails>>,
     pub cpu_percent: f32,
@@ -465,7 +519,8 @@ pub struct NotificationEntry {
     pub read: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum NotificationChannel {
     SystemToast,
     UiaPopup,
@@ -477,11 +532,33 @@ pub enum NotificationChannel {
     Internal,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum ActivePhoneChannel {
+    #[default]
+    None,
+    CompanionApp,
+    PhoneLink,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhoneChannelHealth {
+    pub active_primary: ActivePhoneChannel,
+    pub companion_online: bool,
+    pub companion_latency_ms: Option<u32>,
+    pub phone_link_online: bool,
+    pub phone_link_latency_ms: Option<u32>,
+    pub last_checked_ms: u64,
+    pub deduplicated_count: u64,
+    pub failover_active: bool,
+}
+
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub struct NotificationDetails {
     pub otp_code: Option<String>,
     pub verify_url: Option<String>,
     pub channel: NotificationChannel,
+    pub raw_source: String,
+    pub from_phone_link: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -490,6 +567,8 @@ pub struct NotificationItem {
     pub otp_code: Option<String>,
     pub verify_url: Option<String>,
     pub channel: NotificationChannel,
+    pub raw_source: String,
+    pub from_phone_link: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -511,7 +590,8 @@ pub struct ImapStatus {
     pub last_error: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
 pub struct ClipboardEntry {
     pub id: String,
     pub text: String,
@@ -694,6 +774,7 @@ impl NotchAnimator {
 
     pub fn step(&mut self, dt_sec: f32) -> bool {
         let channels = [
+            (&mut self.width, 400.0, 0.78),
             (&mut self.height, 420.0, 0.72),
             (&mut self.bottom_radius, 330.0, 0.78),
             (&mut self.ear_radius, 360.0, 0.80),
@@ -797,6 +878,9 @@ pub struct RuntimeSnapshot {
     pub audio_spectrum_active: bool,
     pub sleep_timer_remaining_sec: Option<u32>,
     pub lyrics: LyricsSnapshot,
+    pub browser_cc: BrowserCcSnapshot,
+    pub ai_messages: Vec<AiChatMessage>,
+    pub ai_generating: bool,
     pub system: SystemSnapshot,
     pub wallpaper_palette: WallpaperPalette,
     pub notifications: Vec<NotificationEntry>,
@@ -868,7 +952,41 @@ impl RuntimeSnapshot {
             otp_code: details.otp_code,
             verify_url: details.verify_url,
             channel: details.channel,
+            raw_source: details.raw_source,
+            from_phone_link: details.from_phone_link,
         })
+    }
+
+    pub fn remove_notification(&mut self, id: &str) -> bool {
+        let before = self.notifications.len();
+        self.notifications.retain(|entry| entry.id != id);
+        if self.notifications.len() != before {
+            std::sync::Arc::make_mut(&mut self.system.notification_details).remove(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn to_shared_notifications(&self, revision: u64) -> crate::SharedNotificationStore {
+        let items = self
+            .notifications
+            .iter()
+            .filter_map(|entry| self.notification_item(&entry.id))
+            .map(|item| crate::SharedNotificationRecord::from_item(&item))
+            .collect();
+        crate::SharedNotificationStore { revision, items }
+    }
+
+    pub fn sync_from_shared_notifications(&mut self, store: &crate::SharedNotificationStore) {
+        self.notifications.clear();
+        let details = std::sync::Arc::make_mut(&mut self.system.notification_details);
+        details.clear();
+        for rec in &store.items {
+            let (entry, detail) = rec.to_entry_and_details();
+            details.insert(entry.id.clone(), detail);
+            self.notifications.push(entry);
+        }
     }
 
     pub fn mark_notification_read(&mut self, id: &str) -> bool {
@@ -936,6 +1054,9 @@ impl RuntimeSnapshot {
             audio_spectrum_active: false,
             sleep_timer_remaining_sec: None,
             lyrics: LyricsSnapshot::default(),
+            browser_cc: BrowserCcSnapshot::default(),
+            ai_messages: Vec::new(),
+            ai_generating: false,
             system: SystemSnapshot {
                 cpu_percent: 0.0,
                 memory_used_gb: 0.0,
@@ -1327,4 +1448,22 @@ fn cleans_music_suffixes_and_placeholder_artists() {
         clean_media_metadata("Song - Spotify", "Artist - QQ音乐", "qqmusic"),
         ("Song".into(), "Artist".into())
     );
+}
+
+#[cfg(test)]
+#[test]
+fn width_step_moves_toward_target_and_settles() {
+    let mut anim = NotchAnimator::new(&PersonalizationConfig::default());
+    let start = anim.width.value;
+    anim.width.target = start + 80.0;
+    assert!(anim.step(0.016));
+    assert!(start < anim.width.value && anim.width.value < anim.width.target);
+    for _ in 0..180 {
+        if !anim.is_animating() {
+            break;
+        }
+        anim.step(0.016);
+    }
+    assert!(!anim.is_animating());
+    assert_eq!(anim.width.value, anim.width.target);
 }

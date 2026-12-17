@@ -9,7 +9,7 @@ pub use native::run_settings_window;
 #[cfg(windows)]
 mod native {
     use std::{
-        cell::RefCell,
+        cell::{Cell, RefCell},
         collections::{HashMap, VecDeque},
         mem::size_of,
         sync::mpsc,
@@ -38,9 +38,9 @@ mod native {
                     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
                 },
                 Input::KeyboardAndMouse::{
-                    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, VK_BACK,
-                    VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN,
-                    VK_RIGHT, VK_UP,
+                    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent,
+                    TME_LEAVE, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+                    VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
                 },
                 WindowsAndMessaging::*,
             },
@@ -50,36 +50,42 @@ mod native {
         clipboard::write_clipboard_text,
         environment::{
             broadcast_reload_config, close_window_by_suffix, ensure_lan_sms_firewall_rule,
-            enumerate_gpu_adapters, get_autostart, is_app_registered, is_widget_instance_active,
-            is_window_open_by_suffix, register_windows_app, set_autostart, trim_working_set,
-            unregister_windows_app, windows_prefers_light_theme, GpuAdapterInfo,
+            enumerate_gpu_adapters, get_autostart, is_app_registered, list_open_widget_window_ids,
+            register_windows_app, set_autostart, trim_working_set, unregister_windows_app,
+            windows_prefers_light_theme, GpuAdapterInfo,
         },
         imap_mail::test_imap_connection,
-        lan_sms::send_local_test_sms,
+        lan_sms::{build_lan_sms_pairing_payload, send_local_test_sms},
         relay_sms::test_relay_connection,
         secrets::{
             detect_local_lan_ipv4, detect_local_lan_ipv4_candidates, detect_tailscale_ipv4,
-            load_imap_password, load_or_create_lan_sms_token, rotate_lan_sms_token,
-            save_imap_password,
+            has_gemini_api_key, load_imap_password, load_or_create_lan_sms_token,
+            rotate_lan_sms_token, save_imap_password,
         },
         updater::{check_github_release, ReleaseInfo},
         wallpaper::sample_current_wallpaper,
+        weather::{load_cached_weather, WeatherSnapshot},
     };
     use xz_core::{
-        ai_dir, app_data_dir, app_root_dir, config_path, export_profile_bundle,
-        import_profile_bundle, load_config, load_notes, load_widget_config, plugins_dir,
+        ai_dir, app_data_dir, app_root_dir, cc_pair_window_remaining_secs, config_path,
+        export_profile_bundle, import_profile_bundle, load_config, load_notes,
+        load_shared_browser_cc, load_widget_config, load_widget_configs, plugins_dir,
+        qr::{encode_qr, QrMatrix},
         save_config, save_notes, save_widget_config, unix_time_ms, validate_public_https_url,
-        AppConfig, ClockTimezone, FontPreset, FpsMode, GpuPreference, GuardSensitivityPreset,
-        IslandSizePreset, MaterialClarityPreset, MediaVisualEffect, MonitorStrategy,
-        PluginCardSnapshot, QuickNote, SpringChannel, WallpaperPalette, WidgetTheme, GITHUB_REPO,
-        MANUAL_FPS_PRESETS, NOTES_LIMIT, TIMEZONE_PRESETS,
+        AppConfig, BrowserCcSnapshot, ClockTimezone, FontPreset, FpsMode, GpuPreference,
+        GuardSensitivityPreset, IslandSizePreset, LiquidGlassEngine, MaterialClarityPreset,
+        MediaVisualEffect, MonitorStrategy, PluginCardSnapshot, QuickNote, SpringChannel,
+        WallpaperPalette, WidgetInstanceConfig, WidgetTheme, COLLAPSE_DELAY_MS_RANGE,
+        EXPANDED_HEIGHT_RANGE, GITHUB_REPO, GLASS_REFRACTION_RANGE, HOVER_HEIGHT_RANGE,
+        LIQUID_GLASS_OPACITY_RANGE, MANUAL_FPS_PRESETS, MAX_TRIGGER_SPEED_RANGE,
+        MEDIA_BEAT_INTENSITY_RANGE, NOTES_LIMIT, TIMEZONE_PRESETS,
     };
     use xz_plugins::{
         fetch_marketplace_index, import_local_plugin_dir, install_marketplace_plugin,
         load_external_plugins, uninstall_plugin_by_id, MarketplaceIndex,
     };
     use xz_render::{
-        dcomp::{Font, Graphics},
+        dcomp::{is_device_lost_error, AdaptiveTextContext, Font, Graphics},
         exclude_from_capture,
         geometry::Rect,
         liquid_shader::LiquidGlassParams,
@@ -93,7 +99,7 @@ mod native {
             draw_active_page, timezone_options_for_dropdown, MarketplaceFetchState, PageCtx,
             UpdateCheckState, IMAP_PRESETS,
         },
-        theme::NativeTheme,
+        theme::{NativeTheme, Rgba},
         widgets::{
             draw_caption_buttons, draw_dropdown_popup, draw_nav_icon, Action, DropdownId,
             DropdownOption, HitBox, InlineEditField, InlineEditorState, OpenDropdownState,
@@ -109,14 +115,12 @@ mod native {
     const HEADER_H: f32 = 76.0;
     const TIMER_LIVE_SIZEMOVE: usize = 9001;
 
-    const BUILTIN_WIDGET_IDS: [&str; 6] = [
-        "builtin.file_box",
-        "builtin.file_box:work",
-        "builtin.sys_monitor",
-        "builtin.notes_todo",
-        "builtin.mini_media",
-        "builtin.desktop_lyrics",
-    ];
+    use xz_core::BUILTIN_WIDGET_IDS;
+
+    fn reload_config_window_message() -> u32 {
+        static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("XzIsland.ReloadConfig")) })
+    }
 
     enum WinEvent {
         Move(f32, f32),
@@ -124,12 +128,16 @@ mod native {
         Down(f32, f32),
         DoubleClick(f32, f32),
         Up(f32, f32),
+        CancelDrag,
         Wheel(i16, f32, f32),
         Resize(u32, u32, u32),
+        DpiChanged(u32, u32, u32),
         Moved,
         KeyDown(u16),
         Char(char),
         SettingChange,
+        ExternalConfigReload,
+        WidgetsChanged,
         Close,
     }
 
@@ -137,6 +145,10 @@ mod native {
         static EVENTS: RefCell<VecDeque<WinEvent>> = const { RefCell::new(VecDeque::new()) };
         static WIN_METRICS: RefCell<(f32, f32, f32)> = const { RefCell::new((1000.0, 680.0, 1.0)) };
         static TRACKING_LEAVE: RefCell<bool> = const { RefCell::new(false) };
+        static LIVE_SIZEMOVE_IN_FLIGHT: Cell<bool> = const { Cell::new(false) };
+        static POINTER_PRESSED: Cell<bool> = const { Cell::new(false) };
+        static IN_DPI_RESIZE: Cell<bool> = const { Cell::new(false) };
+        static DRAG_GRAB_ANCHOR: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
         static LIVE_SIZEMOVE_CB: RefCell<Option<*mut dyn FnMut()>> = const { RefCell::new(None) };
     }
 
@@ -176,10 +188,9 @@ mod native {
 
         fn set_high_res(&mut self, enable: bool) {
             if enable && !self.active {
-                unsafe {
-                    let _ = timeBeginPeriod(1);
+                if unsafe { timeBeginPeriod(1) } == 0 {
+                    self.active = true;
                 }
-                self.active = true;
             } else if !enable && self.active {
                 unsafe {
                     let _ = timeEndPeriod(1);
@@ -276,31 +287,73 @@ mod native {
                 let w_px = (lp.0 & 0xFFFF) as u32;
                 let h_px = ((lp.0 >> 16) & 0xFFFF) as u32;
                 if w_px > 0 && h_px > 0 {
-                    let dpi = GetDpiForWindow(hwnd).max(96);
-                    let sc = dpi as f32 / 96.0;
-                    WIN_METRICS
-                        .with(|m| *m.borrow_mut() = (w_px as f32 / sc, h_px as f32 / sc, sc));
-                    push(WinEvent::Resize(w_px, h_px, dpi));
+                    if IN_DPI_RESIZE.get() {
+                        let sc = WIN_METRICS.with(|m| m.borrow().2).max(0.5);
+                        let dpi = (sc * 96.0).round().max(96.0) as u32;
+                        push(WinEvent::Resize(w_px, h_px, dpi));
+                    } else {
+                        let dpi = GetDpiForWindow(hwnd).max(96);
+                        let sc = dpi as f32 / 96.0;
+                        WIN_METRICS
+                            .with(|m| *m.borrow_mut() = (w_px as f32 / sc, h_px as f32 / sc, sc));
+                        push(WinEvent::Resize(w_px, h_px, dpi));
+                    }
                 }
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                let dpi = (wp.0 & 0xFFFF) as u32;
-                let suggested = &*(lp.0 as *const RECT);
+                let new_dpi = ((wp.0 & 0xFFFF) as u32).max(96);
+                let new_scale = new_dpi as f32 / 96.0;
+                let suggested = *(lp.0 as *const RECT);
+                let is_zoomed = IsZoomed(hwnd).as_bool();
+                let (cur_logical_w, cur_logical_h, _) = WIN_METRICS.with(|m| *m.borrow());
+                let drag_anchor = DRAG_GRAB_ANCHOR.get().and_then(|(rx, gy)| {
+                    let mut cur = POINT::default();
+                    GetCursorPos(&mut cur).ok().map(|()| (cur, rx, gy))
+                });
+                let (target_rect, next_lw, next_lh) = compute_dpi_change_rect(
+                    (cur_logical_w, cur_logical_h),
+                    new_dpi,
+                    suggested,
+                    is_zoomed,
+                    drag_anchor,
+                );
+                // Update WIN_METRICS BEFORE SetWindowPos so WM_GETMINMAXINFO inside SetWindowPos
+                // computes ptMinTrackSize using the TARGET monitor's DPI rather than the old DPI
+                // (prevents high-DPI -> low-DPI drags from inflating the window permanently).
+                WIN_METRICS.with(|m| *m.borrow_mut() = (next_lw, next_lh, new_scale));
+                struct DpiResizeGuard;
+                impl Drop for DpiResizeGuard {
+                    fn drop(&mut self) {
+                        IN_DPI_RESIZE.set(false);
+                    }
+                }
+                IN_DPI_RESIZE.set(true);
+                let _dpi_guard = DpiResizeGuard;
+                let target_w = (target_rect.right - target_rect.left).max(1);
+                let target_h = (target_rect.bottom - target_rect.top).max(1);
                 let _ = SetWindowPos(
                     hwnd,
                     None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
+                    target_rect.left,
+                    target_rect.top,
+                    target_w,
+                    target_h,
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
-                let w_px = (suggested.right - suggested.left).max(1) as u32;
-                let h_px = (suggested.bottom - suggested.top).max(1) as u32;
-                let sc = dpi.max(96) as f32 / 96.0;
-                WIN_METRICS.with(|m| *m.borrow_mut() = (w_px as f32 / sc, h_px as f32 / sc, sc));
-                push(WinEvent::Resize(w_px, h_px, dpi.max(96)));
+                let mut client = RECT::default();
+                let (w_px, h_px) = if GetClientRect(hwnd, &mut client).is_ok()
+                    && client.right > client.left
+                    && client.bottom > client.top
+                {
+                    (
+                        (client.right - client.left) as u32,
+                        (client.bottom - client.top) as u32,
+                    )
+                } else {
+                    (target_w as u32, target_h as u32)
+                };
+                push(WinEvent::DpiChanged(w_px, h_px, new_dpi));
                 LRESULT(0)
             }
             WM_MOVE => {
@@ -316,12 +369,19 @@ mod native {
                 LRESULT(0)
             }
             WM_TIMER => {
-                if wp.0 == TIMER_LIVE_SIZEMOVE {
-                    LIVE_SIZEMOVE_CB.with(|cell| {
-                        if let Some(cb) = *cell.borrow() {
-                            (*cb)();
+                if wp.0 == TIMER_LIVE_SIZEMOVE && !LIVE_SIZEMOVE_IN_FLIGHT.replace(true) {
+                    struct RestoreCallback(Option<*mut dyn FnMut()>);
+                    impl Drop for RestoreCallback {
+                        fn drop(&mut self) {
+                            LIVE_SIZEMOVE_CB.with(|slot| *slot.borrow_mut() = self.0);
+                            LIVE_SIZEMOVE_IN_FLIGHT.set(false);
                         }
-                    });
+                    }
+                    // Release the RefCell borrow before calling into re-entrant Win32 code.
+                    let guard = RestoreCallback(LIVE_SIZEMOVE_CB.with(RefCell::take));
+                    if let Some(cb) = guard.0 {
+                        (*cb)();
+                    }
                 }
                 LRESULT(0)
             }
@@ -352,6 +412,7 @@ mod native {
             }
             WM_LBUTTONDOWN => {
                 let _ = SetCapture(hwnd);
+                POINTER_PRESSED.set(true);
                 let (x, y) = to_dp(lp);
                 push(WinEvent::Down(x, y));
                 LRESULT(0)
@@ -361,8 +422,23 @@ mod native {
                 push(WinEvent::DoubleClick(x, y));
                 LRESULT(0)
             }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if POINTER_PRESSED.replace(false) {
+                    push(WinEvent::CancelDrag);
+                }
+                if msg == WM_CANCELMODE && GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_LBUTTONUP => {
-                let _ = ReleaseCapture();
+                // ReleaseCapture synchronously sends WM_CAPTURECHANGED.
+                if !POINTER_PRESSED.replace(false) {
+                    return LRESULT(0);
+                }
+                if GetCapture() == hwnd {
+                    let _ = ReleaseCapture();
+                }
                 let (x, y) = to_dp(lp);
                 push(WinEvent::Up(x, y));
                 LRESULT(0)
@@ -401,13 +477,44 @@ mod native {
                 push(WinEvent::Close);
                 LRESULT(0)
             }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
+            _ => {
+                let rel_msg = reload_config_window_message();
+                let wid_msg = xz_render::widgets_changed_message();
+                if rel_msg != 0 && msg == rel_msg {
+                    push(WinEvent::ExternalConfigReload);
+                    LRESULT(0)
+                } else if wid_msg != 0 && msg == wid_msg {
+                    push(WinEvent::WidgetsChanged);
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wp, lp)
+                }
+            }
         }
+    }
+
+    enum BgOpOutcome {
+        Banner(String, bool),
+        ImportedPlugin(Result<Box<PluginCardSnapshot>, String>),
+    }
+
+    type FontSignature = (u32, bool, FontPreset, String);
+
+    fn font_signature_of(cfg: &AppConfig) -> FontSignature {
+        let p = &cfg.personalization;
+        (
+            p.font_scale.to_bits(),
+            p.bold_text,
+            p.font_preset,
+            p.custom_font_family.clone(),
+        )
     }
 
     struct NativeSettingsApp {
         hwnd: HWND,
         config: AppConfig,
+        last_font_sig: FontSignature,
+        slider_dirty_at: Option<Instant>,
         active_tab: SettingsTab,
         autostart: bool,
         app_registered: bool,
@@ -420,10 +527,13 @@ mod native {
         adv_material_open: bool,
         adv_island_open: bool,
         plugins_subtab: usize,
+        widget_filter: usize,
+        expanded_widget_id: Option<String>,
         marketplace_query: String,
         marketplace_state: MarketplaceFetchState,
         marketplace_rx: Option<mpsc::Receiver<Result<(MarketplaceIndex, String), String>>>,
         marketplace_op_rx: Option<mpsc::Receiver<(String, Result<PluginCardSnapshot, String>)>>,
+        bg_op_rx: Option<mpsc::Receiver<BgOpOutcome>>,
         installing_plugin_id: Option<String>,
         update_state: UpdateCheckState,
         update_rx: Option<mpsc::Receiver<Result<ReleaseInfo, String>>>,
@@ -432,6 +542,13 @@ mod native {
         lan_sms_candidates: Vec<String>,
         tailscale_ip: Option<String>,
         imap_has_password: bool,
+        gemini_has_key: bool,
+        cached_weather: WeatherSnapshot,
+        browser_cc: BrowserCcSnapshot,
+        cc_pair_remaining_secs: u64,
+        lan_sms_qr_cache: Option<(String, QrMatrix)>,
+        widget_configs: HashMap<String, WidgetInstanceConfig>,
+        last_disk_cache_refresh: Instant,
         status_banner: Option<(String, bool)>,
         // UI 动效与交互状态
         nav_pill_y: SpringChannel,
@@ -453,6 +570,8 @@ mod native {
         pending_widget_ops: HashMap<String, (bool, Instant)>,
         last_widget_probe: Instant,
         sidebar_luma: f32,
+        sidebar_luma_grid: [f32; 16],
+        sidebar_rgb_grid: [[f32; 3]; 16],
         sidebar_luma_ready: bool,
         sidebar_dark_ink: bool,
         hits: Vec<HitBox>,
@@ -477,6 +596,15 @@ mod native {
             let lan_sms_candidates = detect_local_lan_ipv4_candidates();
             let tailscale_ip = detect_tailscale_ipv4();
             let imap_has_password = load_imap_password().is_some();
+            let gemini_has_key = has_gemini_api_key();
+            let cached_weather = load_cached_weather().unwrap_or_default();
+            let browser_cc = load_shared_browser_cc();
+            let cc_pair_remaining_secs = cc_pair_window_remaining_secs();
+            let widget_configs = load_widget_configs()
+                .into_iter()
+                .map(|wc| (wc.plugin_id.clone(), wc))
+                .collect();
+            let last_font_sig = font_signature_of(&config);
             let memory_mb = xz_bridges::system::current_process_memory_mb();
             let initial_dark_ink = NativeTheme::resolve(
                 config.personalization.settings_ui_theme,
@@ -489,6 +617,8 @@ mod native {
             let mut app = Self {
                 hwnd,
                 config,
+                last_font_sig,
+                slider_dirty_at: None,
                 active_tab: SettingsTab::Appearance,
                 autostart,
                 app_registered,
@@ -501,10 +631,13 @@ mod native {
                 adv_material_open: false,
                 adv_island_open: false,
                 plugins_subtab: 0,
+                widget_filter: 0,
+                expanded_widget_id: None,
                 marketplace_query: String::new(),
                 marketplace_state: MarketplaceFetchState::Idle,
                 marketplace_rx: None,
                 marketplace_op_rx: None,
+                bg_op_rx: None,
                 installing_plugin_id: None,
                 update_state: UpdateCheckState::Idle,
                 update_rx: None,
@@ -513,6 +646,13 @@ mod native {
                 lan_sms_candidates,
                 tailscale_ip,
                 imap_has_password,
+                gemini_has_key,
+                cached_weather,
+                browser_cc,
+                cc_pair_remaining_secs,
+                lan_sms_qr_cache: None,
+                widget_configs,
+                last_disk_cache_refresh: Instant::now(),
                 status_banner: None,
                 nav_pill_y: SpringChannel::new(0.0),
                 scroll: SpringChannel::new(0.0),
@@ -533,6 +673,8 @@ mod native {
                 pending_widget_ops: HashMap::new(),
                 last_widget_probe: Instant::now() - Duration::from_secs(2),
                 sidebar_luma: if initial_dark_ink { 0.80 } else { 0.22 },
+                sidebar_luma_grid: [if initial_dark_ink { 0.80 } else { 0.22 }; 16],
+                sidebar_rgb_grid: [[if initial_dark_ink { 0.80 } else { 0.22 }; 3]; 16],
                 sidebar_luma_ready: false,
                 sidebar_dark_ink: initial_dark_ink,
                 hits: Vec::with_capacity(96),
@@ -543,23 +685,118 @@ mod native {
                 should_close: false,
             };
             app.sync_toggles(true);
+            app.ensure_lan_sms_qr();
             app.refresh_open_widgets();
             app
+        }
+
+        fn ensure_lan_sms_qr(&mut self) {
+            let payload = build_lan_sms_pairing_payload(
+                &self.lan_sms_ip,
+                self.config.notifications.lan_sms_port,
+                &self.lan_sms_token,
+            );
+            let unchanged = self
+                .lan_sms_qr_cache
+                .as_ref()
+                .is_some_and(|(cached, _)| cached == &payload);
+            if !unchanged {
+                self.lan_sms_qr_cache = encode_qr(&payload).map(|qr| (payload, qr));
+            }
+        }
+
+        fn refresh_disk_caches(&mut self, force_all: bool) -> bool {
+            let mut changed = false;
+            self.last_disk_cache_refresh = Instant::now();
+            if force_all || self.active_tab == SettingsTab::Widgets {
+                let next_widgets: HashMap<String, WidgetInstanceConfig> = load_widget_configs()
+                    .into_iter()
+                    .map(|wc| (wc.plugin_id.clone(), wc))
+                    .collect();
+                if next_widgets != self.widget_configs {
+                    self.widget_configs = next_widgets;
+                    changed = true;
+                }
+                let next_wx = load_cached_weather().unwrap_or_default();
+                if next_wx.city != self.cached_weather.city
+                    || (next_wx.temp_c - self.cached_weather.temp_c).abs() > 0.05
+                    || next_wx.sunrise != self.cached_weather.sunrise
+                {
+                    self.cached_weather = next_wx;
+                    changed = true;
+                }
+            }
+            if force_all || self.active_tab == SettingsTab::Island {
+                let next_cc = load_shared_browser_cc();
+                if next_cc != self.browser_cc {
+                    self.browser_cc = next_cc;
+                    changed = true;
+                }
+                let next_rem = cc_pair_window_remaining_secs();
+                if next_rem != self.cc_pair_remaining_secs {
+                    self.cc_pair_remaining_secs = next_rem;
+                    changed = true;
+                }
+            }
+            if force_all {
+                let has_key = has_gemini_api_key();
+                if has_key != self.gemini_has_key {
+                    self.gemini_has_key = has_key;
+                    changed = true;
+                }
+                let has_imap = load_imap_password().is_some();
+                if has_imap != self.imap_has_password {
+                    self.imap_has_password = has_imap;
+                    changed = true;
+                }
+                self.ensure_lan_sms_qr();
+            }
+            changed
+        }
+
+        fn spawn_bg_op<F>(&mut self, pending_msg: &str, work: F)
+        where
+            F: FnOnce() -> BgOpOutcome + Send + 'static,
+        {
+            if self.bg_op_rx.is_some() {
+                self.status_banner = Some(("已有后台任务正在执行，请稍候…".into(), false));
+                return;
+            }
+            self.status_banner = Some((pending_msg.to_owned(), true));
+            let (tx, rx) = mpsc::channel();
+            self.bg_op_rx = Some(rx);
+            let wake_hwnd = self.hwnd.0 as isize;
+            let _ = std::thread::Builder::new()
+                .name("xz-settings-bg".into())
+                .spawn(move || {
+                    let outcome = work();
+                    let _ = tx.send(outcome);
+                    let _ = unsafe {
+                        PostMessageW(HWND(wake_hwnd as *mut _), WM_NULL, WPARAM(0), LPARAM(0))
+                    };
+                });
         }
 
         fn refresh_open_widgets(&mut self) -> bool {
             let now = Instant::now();
             self.pending_widget_ops.retain(|_, (_, until)| *until > now);
+            let host_open = xz_render::query_host_open_widgets();
+            let window_ids = list_open_widget_window_ids();
             let probe = |id: &str| {
                 if let Some((expected, _)) = self.pending_widget_ops.get(id) {
                     return *expected;
                 }
-                is_widget_instance_active(id) || is_window_open_by_suffix(&format!("[{id}]"))
+                if let Some(list) = &host_open {
+                    if list.iter().any(|item| item == id) {
+                        return true;
+                    }
+                }
+                window_ids.contains(id)
             };
             let mut next = Vec::new();
             for id in BUILTIN_WIDGET_IDS {
                 if probe(id) {
-                    next.push(id.to_string());
+                    next.push((*id).to_string());
                 }
             }
             for pl in &self.plugins {
@@ -631,6 +868,36 @@ mod native {
                     true,
                     "粘贴或输入 IMAP 专用授权码（DPAPI 加密保存）",
                     "支持 Ctrl+V 直接粘贴授权码，点击右侧「显示」可核对明文，按 Enter 保存",
+                ),
+                InlineEditField::SoundCustomWav => (
+                    n.sound_custom_wav_path.clone(),
+                    false,
+                    "例如 C:\\Sounds\\chime.wav（4MB 内 16-bit PCM WAV）",
+                    "粘贴本地 .wav 绝对路径，留空则回退内置合成音，按 Enter 保存",
+                ),
+                InlineEditField::GeminiApiKey => (
+                    String::new(),
+                    true,
+                    "粘贴 Gemini API Key（DPAPI 加密保存，留空清除）",
+                    "支持 Ctrl+V 粘贴，将通过 Windows DPAPI 加密存入 secrets.toml，按 Enter 保存",
+                ),
+                InlineEditField::GeminiBaseUrl => (
+                    self.config.ai.base_url.clone(),
+                    false,
+                    "默认 https://generativelanguage.googleapis.com",
+                    "可填写自定义 HTTPS 反代根地址适配国内网络，留空恢复官方地址，按 Enter 保存",
+                ),
+                InlineEditField::GeminiModel => (
+                    self.config.ai.model.clone(),
+                    false,
+                    "例如 gemini-2.5-flash",
+                    "输入任意兼容的 Gemini 模型名称，按 Enter 保存",
+                ),
+                InlineEditField::GeminiSystemPrompt => (
+                    self.config.ai.system_prompt.clone(),
+                    false,
+                    "定义 AI 助手的语气与职责",
+                    "输入系统提示词，按 Enter 保存",
                 ),
             };
             let cursor = value.chars().count();
@@ -732,6 +999,56 @@ mod native {
                         }
                     }
                 }
+                InlineEditField::SoundCustomWav => {
+                    self.config.notifications.sound_custom_wav_path = trimmed.to_string();
+                    self.persist(graphics);
+                    self.close_inline_editor();
+                    self.status_banner = Some(("自定义提示音 WAV 路径已保存".into(), true));
+                }
+                InlineEditField::GeminiApiKey => {
+                    match xz_bridges::secrets::save_gemini_api_key(trimmed) {
+                        Ok(()) => {
+                            self.gemini_has_key = !trimmed.is_empty();
+                            self.close_inline_editor();
+                            broadcast_reload_config();
+                            self.status_banner = Some((
+                                if trimmed.is_empty() {
+                                    "已清除保存的 Gemini API Key".into()
+                                } else {
+                                    "Gemini API Key 已通过 DPAPI 加密保存".into()
+                                },
+                                true,
+                            ));
+                        }
+                        Err(e) => {
+                            self.status_banner = Some((format!("保存密钥失败：{e}"), false));
+                        }
+                    }
+                }
+                InlineEditField::GeminiBaseUrl => {
+                    if trimmed.is_empty() {
+                        self.config.ai.base_url = xz_core::GeminiConfig::default().base_url;
+                    } else {
+                        self.config.ai.base_url = trimmed.trim_end_matches('/').to_owned();
+                    }
+                    self.persist(graphics);
+                    self.close_inline_editor();
+                    self.status_banner = Some(("Gemini Base URL 已保存".into(), true));
+                }
+                InlineEditField::GeminiModel => {
+                    if !trimmed.is_empty() {
+                        self.config.ai.model = trimmed.to_owned();
+                        self.persist(graphics);
+                    }
+                    self.close_inline_editor();
+                    self.status_banner = Some(("Gemini 模型已更新".into(), true));
+                }
+                InlineEditField::GeminiSystemPrompt => {
+                    self.config.ai.system_prompt = trimmed.to_owned();
+                    self.persist(graphics);
+                    self.close_inline_editor();
+                    self.status_banner = Some(("Gemini 系统提示词已保存".into(), true));
+                }
             }
         }
 
@@ -746,11 +1063,18 @@ mod native {
             if clean.is_empty() {
                 return false;
             }
+            let max_chars = match ed.field {
+                InlineEditField::GeminiSystemPrompt => 1024,
+                InlineEditField::GeminiBaseUrl
+                | InlineEditField::RelaySmsUrl
+                | InlineEditField::SoundCustomWav => 512,
+                _ => 256,
+            };
             let mut chars: Vec<char> = ed.value.chars().collect();
             let pos = ed.cursor.min(chars.len());
             let mut added = 0usize;
             for ch in clean.chars() {
-                if chars.len() >= 256 {
+                if chars.len() >= max_chars {
                     break;
                 }
                 chars.insert(pos + added, ch);
@@ -783,9 +1107,9 @@ mod native {
                         return true;
                     }
                     x if x == b'A' as u16 => {
+                        // Move cursor to end instead of destructively wiping long keys/prompts.
                         if let Some(ed) = self.inline_editor.as_mut() {
-                            ed.value.clear();
-                            ed.cursor = 0;
+                            ed.cursor = ed.value.chars().count();
                         }
                         return true;
                     }
@@ -797,7 +1121,7 @@ mod native {
                 return true;
             }
             if vk == VK_ESCAPE.0 {
-                self.inline_editor = None;
+                self.close_inline_editor();
                 return true;
             }
             let Some(ed) = self.inline_editor.as_mut() else {
@@ -867,9 +1191,37 @@ mod native {
                 ("peek_activity", p.peek_on_activity),
                 ("smart_immersive_lyrics", p.smart_immersive_lyrics),
                 ("online_lyrics", p.enable_online_lyrics),
+                ("show_lyric_translation", p.show_lyric_translation),
                 ("force_simplified_lyrics", p.force_simplified_chinese_lyrics),
+                ("gemini_ai_enabled", self.config.ai.enabled),
                 ("desktop_lyrics", p.enable_desktop_lyrics),
                 ("desktop_lyrics_locked", p.desktop_lyrics_locked),
+                ("desktop_lyrics_transparent", p.desktop_lyrics_transparent),
+                ("desktop_lyrics_karaoke", p.desktop_lyrics_karaoke),
+                ("browser_cc_enabled", self.config.browser_cc.enabled),
+                (
+                    "browser_cc_show_island",
+                    self.config.browser_cc.show_on_island,
+                ),
+                (
+                    "browser_cc_auto_pop",
+                    self.config.browser_cc.auto_pop_dormant_notch,
+                ),
+                ("browser_cc_uia", self.config.browser_cc.enable_uia_fallback),
+                (
+                    "browser_cc_live_captions",
+                    self.config.browser_cc.enable_live_captions_fallback,
+                ),
+                (
+                    "browser_cc_hide_page",
+                    self.config.browser_cc.hide_page_captions,
+                ),
+                ("suppress_system_toasts", n.suppress_system_toasts),
+                ("intercept_toast_windows", n.intercept_toast_windows),
+                ("suppress_chat_popups", n.suppress_chat_popups),
+                ("notify_sound", n.sound_enabled),
+                ("notify_sound_diff", n.sound_differentiate_kinds),
+                ("shelf_auto_remove", tb.auto_remove_shelf_after_drag),
                 ("clock_24h", p.clock.use_24h),
                 ("clock_seconds", p.clock.show_seconds),
                 ("file_shelf", tb.enable_file_shelf),
@@ -907,16 +1259,26 @@ mod native {
             }
         }
 
+        fn maybe_rebuild_fonts(&mut self, graphics: &mut Graphics) {
+            let sig = font_signature_of(&self.config);
+            if sig != self.last_font_sig {
+                self.last_font_sig = sig;
+                let p = &self.config.personalization;
+                let _ = graphics.rebuild_fonts(
+                    p.font_scale,
+                    p.bold_text,
+                    p.font_preset,
+                    &p.custom_font_family,
+                );
+            }
+        }
+
         fn persist(&mut self, graphics: &mut Graphics) {
+            self.slider_dirty_at = None;
             self.config.sanitize();
             self.sync_toggles(false);
-            let p = &self.config.personalization;
-            let _ = graphics.rebuild_fonts(
-                p.font_scale,
-                p.bold_text,
-                p.font_preset,
-                &p.custom_font_family,
-            );
+            self.ensure_lan_sms_qr();
+            self.maybe_rebuild_fonts(graphics);
             self.memory_mb = xz_bridges::system::current_process_memory_mb();
             if let Err(err) = save_config(&self.config) {
                 self.status_banner = Some((format!("保存配置失败：{err}"), false));
@@ -1052,6 +1414,37 @@ mod native {
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
+            if let Some(rx) = &self.bg_op_rx {
+                match rx.try_recv() {
+                    Ok(outcome) => {
+                        self.bg_op_rx = None;
+                        match outcome {
+                            BgOpOutcome::Banner(msg, ok) => {
+                                self.status_banner = Some((msg, ok));
+                            }
+                            BgOpOutcome::ImportedPlugin(Ok(card)) => {
+                                self.config
+                                    .plugins
+                                    .disabled_plugin_ids
+                                    .retain(|id| id != &card.manifest.id);
+                                self.plugins = load_external_plugins(&self.config.plugins);
+                                self.persist(graphics);
+                                self.status_banner =
+                                    Some((format!("已导入插件「{}」", card.manifest.name), true));
+                            }
+                            BgOpOutcome::ImportedPlugin(Err(e)) => {
+                                self.status_banner = Some((format!("导入失败：{e}"), false));
+                            }
+                        }
+                        changed = true;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.bg_op_rx = None;
+                        changed = true;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
             changed
         }
 
@@ -1091,6 +1484,29 @@ mod native {
                         selected: cur == v,
                     })
                     .collect()
+                }
+                DropdownId::LiquidGlassEngine => [
+                    ("Crystal · 水晶透镜（高透折射）", LiquidGlassEngine::Crystal),
+                    ("Liquid · 边缘膨胀高透", LiquidGlassEngine::Liquid),
+                    ("Glisse · iOS 26 物理折射", LiquidGlassEngine::Glisse),
+                    ("Lens · 光学透镜色散", LiquidGlassEngine::Lens),
+                    ("Classic · 经典毛玻璃", LiquidGlassEngine::Classic),
+                ]
+                .into_iter()
+                .map(|(l, v)| DropdownOption {
+                    label: l.into(),
+                    selected: p.liquid_glass_engine == v,
+                })
+                .collect(),
+                DropdownId::WeatherProvider => {
+                    let lang = xz_core::UiLang::from_code(&self.config.general.language);
+                    xz_core::WeatherProvider::ALL
+                        .into_iter()
+                        .map(|v| DropdownOption {
+                            label: v.label(lang).into(),
+                            selected: p.weather_provider == v,
+                        })
+                        .collect()
                 }
                 DropdownId::FontPreset => [
                     ("现代混排", FontPreset::ModernMix),
@@ -1161,6 +1577,13 @@ mod native {
                     .into_iter()
                     .map(|(label, selected)| DropdownOption { label, selected })
                     .collect(),
+                DropdownId::GeminiModelPreset => xz_bridges::gemini::GEMINI_PRESET_MODELS
+                    .iter()
+                    .map(|(id, label)| DropdownOption {
+                        label: (*label).into(),
+                        selected: self.config.ai.model == *id,
+                    })
+                    .collect(),
                 DropdownId::ImapPreset => {
                     let cur_host = self.config.notifications.imap_host.trim();
                     let cur_port = self.config.notifications.imap_port;
@@ -1184,6 +1607,39 @@ mod native {
                             DropdownOption { label, selected }
                         })
                         .collect()
+                }
+                DropdownId::PhoneMessageMode => {
+                    let lang = xz_core::UiLang::from_code(&self.config.general.language);
+                    xz_core::PhoneMessageMode::ALL
+                        .into_iter()
+                        .map(|m| DropdownOption {
+                            label: m.label(lang).to_owned(),
+                            selected: self.config.notifications.phone_message_mode == m,
+                        })
+                        .collect()
+                }
+                DropdownId::NotifySoundPreset => {
+                    let lang = xz_core::UiLang::from_code(&self.config.general.language);
+                    xz_core::NotificationSoundPreset::ALL
+                        .into_iter()
+                        .map(|p| DropdownOption {
+                            label: p.label(lang).to_owned(),
+                            selected: self.config.notifications.sound_preset == p,
+                        })
+                        .collect()
+                }
+                DropdownId::UiLanguage => {
+                    let cur = xz_core::UiLang::from_code(&self.config.general.language);
+                    [
+                        ("简体中文 (zh-CN)", xz_core::UiLang::ZhCn),
+                        ("English (en-US)", xz_core::UiLang::EnUs),
+                    ]
+                    .into_iter()
+                    .map(|(l, v)| DropdownOption {
+                        label: l.into(),
+                        selected: cur == v,
+                    })
+                    .collect()
                 }
                 DropdownId::MonitorStrategy => [
                     ("仅主显示器", MonitorStrategy::Primary),
@@ -1234,46 +1690,13 @@ mod native {
             }
         }
 
-        fn apply_slider(&mut self, sid: SliderId, rect: Rect, x: f32, graphics: &mut Graphics) {
+        fn apply_slider(&mut self, sid: SliderId, rect: Rect, x: f32) {
             let track_l = rect.left + 8.0;
             let track_w = (rect.right - rect.left - 16.0).max(1.0);
             let n = ((x - track_l) / track_w).clamp(0.0, 1.0);
-            let p = &mut self.config.personalization;
-            let d = &mut self.config.display;
-            match sid {
-                SliderId::IslandWidth => p.island_width = ((360.0 + n * 600.0) / 4.0).round() * 4.0,
-                SliderId::SettingsGlassOpacity => p.settings_glass_opacity = 0.45 + n * 0.47,
-                SliderId::GlassRefraction => p.glass_refraction = n,
-                SliderId::LiuliBlurStrength => p.liuli_blur_strength = (4.0 + n * 32.0).round(),
-                SliderId::LiuliGlassOpacity => p.liuli_glass_opacity = 0.18 + n * 0.70,
-                SliderId::LiuliSaturation => p.liuli_saturation = 1.0 + n * 1.2,
-                SliderId::LiuliRimGlow => p.liuli_rim_glow = n * 1.5,
-                SliderId::GlassOpacity => p.glass_opacity = 0.35 + n * 0.63,
-                SliderId::BlurDownscale => p.blur_downscale = (6.0 + n * 14.0).round() as u32,
-                SliderId::DormantHeight => p.dormant_height = (4.0 + n * 10.0).round(),
-                SliderId::HoverHeight => p.hover_height = (32.0 + n * 32.0).round(),
-                SliderId::ExpandedHeight => {
-                    p.expanded_height = ((200.0 + n * 160.0) / 4.0).round() * 4.0
-                }
-                SliderId::EarRadius => p.ear_radius = (6.0 + n * 22.0).round(),
-                SliderId::BottomRadius => p.bottom_radius = (12.0 + n * 20.0).round(),
-                SliderId::HoverDelayMs => {
-                    p.hover_delay_ms = ((n * 500.0) / 10.0).round() as u32 * 10
-                }
-                SliderId::CollapseDelayMs => {
-                    p.collapse_delay_ms = 120 + ((n * 1080.0) / 20.0).round() as u32 * 20
-                }
-                SliderId::MediaBeatIntensity => {
-                    p.media_beat_intensity = (n * 2.0 * 20.0).round() / 20.0
-                }
-                SliderId::HoverTriggerWidth => {
-                    d.hover_trigger_width_ratio = ((0.25 + n * 0.75) * 20.0).round() / 20.0
-                }
-                SliderId::MaxTriggerSpeed => {
-                    d.max_trigger_speed_px_s = 100.0 + ((n * 1100.0) / 20.0).round() * 20.0
-                }
-            }
-            self.persist(graphics);
+            apply_slider_normalized(&mut self.config, sid, n);
+            self.config.sanitize();
+            self.slider_dirty_at = Some(Instant::now());
         }
 
         fn trigger_marketplace_refresh(&mut self) {
@@ -1322,6 +1745,11 @@ mod native {
                         self.tab_enter_spring.target = 1.0;
                         if tab == SettingsTab::Widgets {
                             self.refresh_open_widgets();
+                            self.refresh_disk_caches(false);
+                        } else if tab == SettingsTab::Island {
+                            self.refresh_disk_caches(false);
+                        } else if tab == SettingsTab::Notifications {
+                            self.ensure_lan_sms_qr();
                         }
                         if tab == SettingsTab::Plugins
                             && matches!(self.marketplace_state, MarketplaceFetchState::Idle)
@@ -1405,6 +1833,20 @@ mod native {
                                 .personalization
                                 .apply_material_clarity_preset(preset);
                         }
+                        DropdownId::LiquidGlassEngine => {
+                            self.config.personalization.liquid_glass_engine = match idx {
+                                1 => LiquidGlassEngine::Liquid,
+                                2 => LiquidGlassEngine::Glisse,
+                                3 => LiquidGlassEngine::Lens,
+                                4 => LiquidGlassEngine::Classic,
+                                _ => LiquidGlassEngine::Crystal,
+                            };
+                        }
+                        DropdownId::WeatherProvider => {
+                            if let Some(&prov) = xz_core::WeatherProvider::ALL.get(idx) {
+                                self.config.personalization.weather_provider = prov;
+                            }
+                        }
                         DropdownId::FontPreset => {
                             self.config.personalization.font_preset = match idx {
                                 1 => FontPreset::NotoSans,
@@ -1460,6 +1902,15 @@ mod native {
                                 };
                             }
                         }
+                        DropdownId::GeminiModelPreset => {
+                            if let Some(&(model_id, _)) =
+                                xz_bridges::gemini::GEMINI_PRESET_MODELS.get(idx)
+                            {
+                                self.config.ai.model = model_id.to_owned();
+                                self.status_banner =
+                                    Some((format!("已切换 Gemini 模型：{model_id}"), true));
+                            }
+                        }
                         DropdownId::ImapPreset => {
                             if let Some(&(name, host, port, hint)) = IMAP_PRESETS.get(idx) {
                                 if host.is_empty() {
@@ -1471,6 +1922,23 @@ mod native {
                                         Some((format!("已应用 {name}（{host}:{port}）· {hint}"), true));
                                 }
                             }
+                        }
+                        DropdownId::PhoneMessageMode => {
+                            if let Some(&mode) = xz_core::PhoneMessageMode::ALL.get(idx) {
+                                self.config.notifications.phone_message_mode = mode;
+                            }
+                        }
+                        DropdownId::NotifySoundPreset => {
+                            if let Some(&preset) = xz_core::NotificationSoundPreset::ALL.get(idx) {
+                                self.config.notifications.sound_preset = preset;
+                            }
+                        }
+                        DropdownId::UiLanguage => {
+                            self.config.general.language = if idx == 1 {
+                                "en-US".to_owned()
+                            } else {
+                                "zh-CN".to_owned()
+                            };
                         }
                         DropdownId::MonitorStrategy => {
                             self.config.display.monitor_strategy = if idx == 1 {
@@ -1609,15 +2077,28 @@ mod native {
                         !self.config.personalization.enable_online_lyrics;
                     self.persist(graphics);
                 }
+                Action::ToggleLyricTranslation => {
+                    self.config.personalization.show_lyric_translation =
+                        !self.config.personalization.show_lyric_translation;
+                    self.persist(graphics);
+                }
                 Action::ToggleSimplifiedLyrics => {
                     self.config.personalization.force_simplified_chinese_lyrics =
                         !self.config.personalization.force_simplified_chinese_lyrics;
                     self.persist(graphics);
                 }
                 Action::ToggleDesktopLyrics => {
-                    self.config.personalization.enable_desktop_lyrics =
-                        !self.config.personalization.enable_desktop_lyrics;
+                    let next = !self.config.personalization.enable_desktop_lyrics;
+                    self.config.personalization.enable_desktop_lyrics = next;
                     self.persist(graphics);
+                    let _ = xz_render::dispatch_builtin_widget_command(
+                        if next { "SHOW" } else { "HIDE" },
+                        "builtin.desktop_lyrics",
+                    );
+                    self.pending_widget_ops.insert(
+                        "builtin.desktop_lyrics".to_owned(),
+                        (next, Instant::now() + Duration::from_millis(800)),
+                    );
                 }
                 Action::ToggleDesktopLyricsLocked => {
                     self.config.personalization.desktop_lyrics_locked =
@@ -1634,6 +2115,10 @@ mod native {
                     self.persist(graphics);
                 }
                 Action::TogglePeekModule(kind) => {
+                    // Merge latest island_style from disk before persisting so toggling a
+                    // peek module never reverts Capsule style back to Notch!
+                    let disk = load_config();
+                    self.config.personalization.island_style = disk.personalization.island_style;
                     if let Some(it) = self
                         .config
                         .personalization
@@ -1678,6 +2163,117 @@ mod native {
                 Action::ToggleFileShelf => {
                     self.config.toolbox.enable_file_shelf = !self.config.toolbox.enable_file_shelf;
                     self.persist(graphics);
+                }
+                Action::ToggleShelfAutoRemove => {
+                    self.config.toolbox.auto_remove_shelf_after_drag =
+                        !self.config.toolbox.auto_remove_shelf_after_drag;
+                    self.persist(graphics);
+                }
+                Action::ToggleDesktopLyricsTransparent => {
+                    self.config.personalization.desktop_lyrics_transparent =
+                        !self.config.personalization.desktop_lyrics_transparent;
+                    self.persist(graphics);
+                }
+                Action::ToggleDesktopLyricsKaraoke => {
+                    self.config.personalization.desktop_lyrics_karaoke =
+                        !self.config.personalization.desktop_lyrics_karaoke;
+                    self.persist(graphics);
+                }
+                Action::ToggleBrowserCc => {
+                    self.config.browser_cc.enabled = !self.config.browser_cc.enabled;
+                    self.persist(graphics);
+                }
+                Action::ToggleBrowserCcShowOnIsland => {
+                    self.config.browser_cc.show_on_island = !self.config.browser_cc.show_on_island;
+                    self.persist(graphics);
+                }
+                Action::ToggleBrowserCcAutoPop => {
+                    self.config.browser_cc.auto_pop_dormant_notch =
+                        !self.config.browser_cc.auto_pop_dormant_notch;
+                    self.persist(graphics);
+                }
+                Action::ToggleBrowserCcUiaFallback => {
+                    self.config.browser_cc.enable_uia_fallback =
+                        !self.config.browser_cc.enable_uia_fallback;
+                    self.persist(graphics);
+                }
+                Action::ToggleBrowserCcLiveCaptionsFallback => {
+                    self.config.browser_cc.enable_live_captions_fallback =
+                        !self.config.browser_cc.enable_live_captions_fallback;
+                    self.persist(graphics);
+                }
+                Action::ToggleBrowserCcHidePageCaptions => {
+                    self.config.browser_cc.hide_page_captions =
+                        !self.config.browser_cc.hide_page_captions;
+                    self.persist(graphics);
+                }
+                Action::StartBrowserCcPairing => match xz_core::open_cc_pair_window(60) {
+                    Ok(secs) => {
+                        let _ = xz_bridges::browser_cc::ensure_bridge_token();
+                        self.cc_pair_remaining_secs = secs;
+                        self.status_banner = Some((
+                            format!(
+                                "已开启 {secs} 秒扩展配对窗口：请在 Chrome / Edge 扩展弹窗点击「一键自动配对」"
+                            ),
+                            true,
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_banner = Some((format!("开启配对窗口失败：{e}"), false));
+                    }
+                },
+                Action::OpenBrowserCcFolder => {
+                    let dir = xz_core::browser_companion_dir();
+                    if dir.exists() {
+                        let _ = xz_bridges::shell_launch::open_target_detached(
+                            &dir.to_string_lossy(),
+                        );
+                        self.status_banner = Some((
+                            "已打开浏览器伴侣扩展目录，请在扩展页开启开发者模式后加载".into(),
+                            true,
+                        ));
+                    } else {
+                        self.status_banner = Some((
+                            format!("未找到扩展目录：{}", dir.display()),
+                            false,
+                        ));
+                    }
+                }
+                Action::CopyBrowserCcToken => {
+                    let token = xz_bridges::browser_cc::ensure_bridge_token();
+                    let _ = write_clipboard_text(&token);
+                    self.status_banner = Some((
+                        "已复制 CC 字幕伴侣扩展本地认证令牌（127.0.0.1）".into(),
+                        true,
+                    ));
+                }
+                Action::ToggleGeminiEnabled => {
+                    self.config.ai.enabled = !self.config.ai.enabled;
+                    if !self.config.ai.enabled {
+                        let _ = xz_render::dispatch_builtin_widget_command(
+                            "CLOSE",
+                            "builtin.gemini_chat",
+                        );
+                        self.open_widget_ids.retain(|w| w != "builtin.gemini_chat");
+                    }
+                    self.persist(graphics);
+                    self.status_banner = Some((
+                        if self.config.ai.enabled {
+                            "已启用 Gemini AI 对话助手".into()
+                        } else {
+                            "已关闭 Gemini AI 对话助手（已隐藏 AI 页签与悬浮窗）".into()
+                        },
+                        true,
+                    ));
+                }
+                Action::TestGeminiConnection => {
+                    let ai_cfg = self.config.ai.clone();
+                    self.spawn_bg_op("正在测试 Gemini 连接与密钥…", move || {
+                        match xz_bridges::gemini::test_connection(&ai_cfg) {
+                            Ok(msg) => BgOpOutcome::Banner(msg, true),
+                            Err(err) => BgOpOutcome::Banner(format!("连接测试失败：{err}"), false),
+                        }
+                    });
                 }
                 Action::ToggleScratchpad => {
                     self.config.toolbox.enable_scratchpad = !self.config.toolbox.enable_scratchpad;
@@ -1742,41 +2338,67 @@ mod native {
                     self.adv_island_spring.target = if self.adv_island_open { 1.0 } else { 0.0 };
                 }
                 Action::ToggleWidgetWindow(id) => {
-                    let suffix = format!("[{id}]");
-                    let currently_open = self
-                        .pending_widget_ops
-                        .get(&id)
-                        .filter(|(_, until)| *until > Instant::now())
-                        .map(|(v, _)| *v)
-                        .unwrap_or_else(|| {
-                            is_widget_instance_active(&id) || is_window_open_by_suffix(&suffix)
-                        });
-                    if currently_open {
-                        let _ = close_window_by_suffix(&suffix);
-                        self.pending_widget_ops.insert(
-                            id.clone(),
-                            (false, Instant::now() + Duration::from_millis(1250)),
-                        );
-                        self.open_widget_ids.retain(|w| w != &id);
-                        self.status_banner = Some((format!("已隐藏悬浮窗：{id}"), true));
-                    } else if let Ok(exe) = std::env::current_exe() {
-                        match std::process::Command::new(exe)
-                            .args(["--widget", id.as_str()])
-                            .spawn()
-                        {
-                            Ok(_) => {
-                                self.pending_widget_ops.insert(
-                                    id.clone(),
-                                    (true, Instant::now() + Duration::from_millis(1250)),
-                                );
-                                if !self.open_widget_ids.iter().any(|w| w == &id) {
-                                    self.open_widget_ids.push(id.clone());
+                    let is_builtin =
+                        id.starts_with("builtin.") || id == "com.xzisland.mac_dock";
+                    let mapped_id = if id == "com.xzisland.mac_dock" {
+                        xz_render::MAC_DOCK_WIDGET_ID.to_owned()
+                    } else {
+                        id.clone()
+                    };
+                    let currently_open = self.open_widget_ids.iter().any(|w| w == &mapped_id);
+                    if is_builtin {
+                        let ok = xz_render::dispatch_builtin_widget_command("TOGGLE", &mapped_id);
+                        if ok {
+                            let next_open = !currently_open;
+                            self.pending_widget_ops.insert(
+                                mapped_id.clone(),
+                                (next_open, Instant::now() + Duration::from_millis(800)),
+                            );
+                            if next_open {
+                                if !self.open_widget_ids.iter().any(|w| w == &mapped_id) {
+                                    self.open_widget_ids.push(mapped_id.clone());
                                 }
-                                self.status_banner = Some((format!("已显示悬浮窗：{id}"), true));
-                            }
-                            Err(e) => {
                                 self.status_banner =
-                                    Some((format!("启动悬浮窗失败：{e}"), false));
+                                    Some((format!("已显示悬浮窗：{mapped_id}"), true));
+                            } else {
+                                self.open_widget_ids.retain(|w| w != &mapped_id);
+                                self.status_banner =
+                                    Some((format!("已隐藏悬浮窗：{mapped_id}"), true));
+                            }
+                        } else {
+                            self.status_banner =
+                                Some((format!("调度悬浮窗失败：{mapped_id}"), false));
+                        }
+                    } else {
+                        let suffix = format!("[{id}]");
+                        if currently_open {
+                            let _ = close_window_by_suffix(&suffix);
+                            self.pending_widget_ops.insert(
+                                id.clone(),
+                                (false, Instant::now() + Duration::from_millis(1250)),
+                            );
+                            self.open_widget_ids.retain(|w| w != &id);
+                            self.status_banner = Some((format!("已隐藏悬浮窗：{id}"), true));
+                        } else if let Ok(exe) = std::env::current_exe() {
+                            match std::process::Command::new(exe)
+                                .args(["--widget", id.as_str()])
+                                .spawn()
+                            {
+                                Ok(_) => {
+                                    self.pending_widget_ops.insert(
+                                        id.clone(),
+                                        (true, Instant::now() + Duration::from_millis(1250)),
+                                    );
+                                    if !self.open_widget_ids.iter().any(|w| w == &id) {
+                                        self.open_widget_ids.push(id.clone());
+                                    }
+                                    self.status_banner =
+                                        Some((format!("已显示悬浮窗：{id}"), true));
+                                }
+                                Err(e) => {
+                                    self.status_banner =
+                                        Some((format!("启动悬浮窗失败：{e}"), false));
+                                }
                             }
                         }
                     }
@@ -1792,25 +2414,71 @@ mod native {
                         WidgetTheme::PureBlackGlass => WidgetTheme::LiquidGlassDark,
                     };
                     let _ = save_widget_config(&wc);
+                    self.widget_configs.insert(id, wc);
                     broadcast_reload_config();
                 }
                 Action::WidgetToggleTopmost(id) => {
                     let mut wc = load_widget_config(&id);
                     wc.always_on_top = !wc.always_on_top;
                     let _ = save_widget_config(&wc);
+                    self.widget_configs.insert(id, wc);
                     broadcast_reload_config();
                 }
                 Action::WidgetToggleAutoStart(id) => {
                     let mut wc = load_widget_config(&id);
                     wc.auto_start = !wc.auto_start;
                     let _ = save_widget_config(&wc);
+                    self.widget_configs.insert(id, wc);
                     broadcast_reload_config();
                 }
                 Action::WidgetToggleGridSnap(id) => {
                     let mut wc = load_widget_config(&id);
                     wc.grid_snap = !wc.grid_snap;
                     let _ = save_widget_config(&wc);
+                    self.widget_configs.insert(id, wc);
                     broadcast_reload_config();
+                }
+                Action::SetWidgetFilter(idx) => {
+                    self.widget_filter = idx;
+                    self.expanded_widget_id = None;
+                    self.scroll.target = 0.0;
+                }
+                Action::ToggleWidgetExpand(id) => {
+                    if self.expanded_widget_id.as_deref() == Some(id.as_str()) {
+                        self.expanded_widget_id = None;
+                    } else {
+                        self.expanded_widget_id = Some(id);
+                    }
+                }
+                Action::WidgetToggleCompactStyle(id) => {
+                    let mut wc = load_widget_config(&id);
+                    wc.compact_style = !wc.compact_style;
+                    let _ = save_widget_config(&wc);
+                    self.widget_configs.insert(id, wc);
+                    broadcast_reload_config();
+                }
+                Action::WidgetEditCity(id) => {
+                    let mut wc = load_widget_config(&id);
+                    let cur = wc.city.clone().unwrap_or_default();
+                    if let Some(txt) = prompt_text_dialog(
+                        self.hwnd,
+                        "设置天气与日照城市",
+                        "请输入城市名（如 上海、北京、重庆、Tokyo；留空则恢复自动 IP 定位）：",
+                        &cur,
+                        false,
+                        dark_mode,
+                    ) {
+                        let trimmed = txt.trim().to_owned();
+                        wc.city = (!trimmed.is_empty()).then_some(trimmed);
+                        let _ = save_widget_config(&wc);
+                        let banner = match &wc.city {
+                            Some(c) => format!("已更新城市为：{c}"),
+                            None => "已恢复自动 IP 定位".into(),
+                        };
+                        self.widget_configs.insert(id, wc);
+                        broadcast_reload_config();
+                        self.status_banner = Some((banner, true));
+                    }
                 }
                 Action::WidgetResetLayout(id) => {
                     let mut wc = load_widget_config(&id);
@@ -1819,6 +2487,7 @@ mod native {
                     wc.width = None;
                     wc.height = None;
                     let _ = save_widget_config(&wc);
+                    self.widget_configs.insert(id.clone(), wc);
                     broadcast_reload_config();
                     self.status_banner = Some((format!("已重置悬浮窗 {id} 默认位置"), true));
                 }
@@ -1827,6 +2496,7 @@ mod native {
                         let mut wc = load_widget_config(&id);
                         wc.folder_path = Some(dir.clone());
                         let _ = save_widget_config(&wc);
+                        self.widget_configs.insert(id, wc);
                         broadcast_reload_config();
                         self.status_banner = Some((format!("已更新目录：{dir}"), true));
                     }
@@ -1858,6 +2528,68 @@ mod native {
                 Action::ToggleNotifyPhoneLink => {
                     self.config.notifications.enable_phone_link =
                         !self.config.notifications.enable_phone_link;
+                    self.persist(graphics);
+                }
+                Action::ToggleSuppressSystemToasts => {
+                    let next = !self.config.notifications.suppress_system_toasts;
+                    self.config.notifications.suppress_system_toasts = next;
+                    let status = xz_bridges::dnd::set_managed_dnd(next);
+                    self.persist(graphics);
+                    self.status_banner = Some((
+                        match status {
+                            xz_bridges::dnd::DndStatus::ActiveManaged => {
+                                "已开启系统勿扰接管（退出 XzIsland 时自动还原）".into()
+                            }
+                            xz_bridges::dnd::DndStatus::Inactive => {
+                                "已关闭接管并还原系统通知设置".into()
+                            }
+                            xz_bridges::dnd::DndStatus::Unsupported => {
+                                "当前 Windows 版本不支持自动勿扰 WNF 接口".into()
+                            }
+                        },
+                        status != xz_bridges::dnd::DndStatus::Unsupported,
+                    ));
+                }
+                Action::ToggleInterceptToastWindows => {
+                    self.config.notifications.intercept_toast_windows =
+                        !self.config.notifications.intercept_toast_windows;
+                    self.persist(graphics);
+                }
+                Action::ToggleSuppressChatPopups => {
+                    self.config.notifications.suppress_chat_popups =
+                        !self.config.notifications.suppress_chat_popups;
+                    self.persist(graphics);
+                }
+                Action::ToggleNotifySound => {
+                    self.config.notifications.sound_enabled =
+                        !self.config.notifications.sound_enabled;
+                    self.persist(graphics);
+                }
+                Action::ToggleNotifySoundDiff => {
+                    self.config.notifications.sound_differentiate_kinds =
+                        !self.config.notifications.sound_differentiate_kinds;
+                    self.persist(graphics);
+                }
+                Action::PreviewNotifySound => {
+                    let n = &self.config.notifications;
+                    xz_bridges::sound::play_preview_sound(
+                        xz_bridges::notifications::map_sound_preset(n.sound_preset),
+                        xz_bridges::sound::NoticeSoundKind::Chat,
+                        n.sound_differentiate_kinds,
+                        f32::from(n.sound_volume_percent) / 100.0,
+                        &n.sound_custom_wav_path,
+                    );
+                }
+                Action::StepHealthCheckSecs(delta) => {
+                    let cur = self.config.notifications.health_check_interval_secs as i32;
+                    let next = cur + i32::from(delta);
+                    self.config.notifications.health_check_interval_secs =
+                        if next > 120 { 10 } else { next.clamp(10, 120) as u16 };
+                    self.persist(graphics);
+                }
+                Action::ToggleUiLanguage => {
+                    let cur = xz_core::UiLang::from_code(&self.config.general.language);
+                    self.config.general.language = cur.toggle().code().to_owned();
                     self.persist(graphics);
                 }
                 Action::ToggleNotifyAutoCopyOtp => {
@@ -1898,14 +2630,13 @@ mod native {
                     if url.is_empty() {
                         self.status_banner = Some(("请先填写自定义 HTTPS 中继地址".into(), false));
                     } else {
-                        match test_relay_connection(&url, &self.lan_sms_token) {
-                            Ok(msg) => {
-                                self.status_banner = Some((format!("中继连接成功：{msg}"), true));
+                        let token = self.lan_sms_token.clone();
+                        self.spawn_bg_op("正在测试云端中继连通性…", move || {
+                            match test_relay_connection(&url, &token) {
+                                Ok(msg) => BgOpOutcome::Banner(format!("中继连接成功：{msg}"), true),
+                                Err(e) => BgOpOutcome::Banner(format!("中继测试失败：{e}"), false),
                             }
-                            Err(e) => {
-                                self.status_banner = Some((format!("中继测试失败：{e}"), false));
-                            }
-                        }
+                        });
                     }
                 }
                 Action::ToggleInlineEdit(field) => {
@@ -1927,6 +2658,7 @@ mod native {
                 Action::RotateLanSmsToken => match rotate_lan_sms_token() {
                     Ok(tok) => {
                         self.lan_sms_token = tok;
+                        self.ensure_lan_sms_qr();
                         broadcast_reload_config();
                         self.status_banner = Some(("已轮换局域网短信安全令牌".into(), true));
                     }
@@ -1943,33 +2675,32 @@ mod native {
                     self.status_banner = Some(("已复制快捷指令请求模板到剪贴板".into(), true));
                 }
                 Action::SendTestLanSms => {
-                    match send_local_test_sms(
-                        self.config.notifications.lan_sms_port,
-                        &self.lan_sms_token,
-                    ) {
-                        Ok(msg) => {
-                            self.status_banner = Some((format!("已发送测试短信：{msg}"), true))
+                    let port = self.config.notifications.lan_sms_port;
+                    let token = self.lan_sms_token.clone();
+                    self.spawn_bg_op("正在发送本机测试短信…", move || {
+                        match send_local_test_sms(port, &token) {
+                            Ok(msg) => BgOpOutcome::Banner(format!("已发送测试短信：{msg}"), true),
+                            Err(e) => BgOpOutcome::Banner(format!("发送失败：{e}"), false),
                         }
-                        Err(e) => self.status_banner = Some((format!("发送失败：{e}"), false)),
-                    }
+                    });
                 }
                 Action::AllowLanSmsFirewall => {
                     let port = self.config.notifications.lan_sms_port;
-                    match ensure_lan_sms_firewall_rule(port) {
-                        Ok(msg) => {
-                            self.status_banner = Some((msg, true));
+                    self.spawn_bg_op("正在放行 Windows 防火墙端口…", move || {
+                        match ensure_lan_sms_firewall_rule(port) {
+                            Ok(msg) => BgOpOutcome::Banner(msg, true),
+                            Err(e) => BgOpOutcome::Banner(
+                                format!("放行防火墙端口 {port} 失败：{e}"),
+                                false,
+                            ),
                         }
-                        Err(e) => {
-                            self.status_banner =
-                                Some((format!("放行防火墙端口 {port} 失败：{e}"), false));
-                        }
-                    }
+                    });
                 }
                 Action::ToggleImap => {
                     self.config.notifications.imap_enabled =
                         !self.config.notifications.imap_enabled;
                     if !self.config.notifications.imap_enabled {
-                        self.inline_editor = None;
+                        self.close_inline_editor();
                     }
                     self.persist(graphics);
                 }
@@ -1979,12 +2710,22 @@ mod native {
                     self.persist(graphics);
                 }
                 Action::TestImap => {
-                    let n = &self.config.notifications;
+                    let host = self.config.notifications.imap_host.clone();
+                    let port = self.config.notifications.imap_port;
+                    let user = self.config.notifications.imap_user.clone();
                     match load_imap_password() {
-                        Some(pass) => match test_imap_connection(&n.imap_host, n.imap_port, &n.imap_user, &pass) {
-                            Ok(info) => self.status_banner = Some((format!("IMAP 连接成功：{info}"), true)),
-                            Err(e) => self.status_banner = Some((format!("IMAP 连接失败：{e}"), false)),
-                        },
+                        Some(pass) => {
+                            self.spawn_bg_op("正在测试 IMAP 邮箱连接…", move || {
+                                match test_imap_connection(&host, port, &user, &pass) {
+                                    Ok(info) => {
+                                        BgOpOutcome::Banner(format!("IMAP 连接成功：{info}"), true)
+                                    }
+                                    Err(e) => {
+                                        BgOpOutcome::Banner(format!("IMAP 连接失败：{e}"), false)
+                                    }
+                                }
+                            });
+                        }
                         None => self.status_banner = Some(("请先设置邮箱授权码".into(), false)),
                     }
                 }
@@ -2002,21 +2743,13 @@ mod native {
                 }
                 Action::ImportLocalPluginFolder => {
                     if let Some(dir) = pick_folder_dialog(self.hwnd, "选择本地插件目录（含 plugin.toml）") {
-                        match import_local_plugin_dir(std::path::Path::new(&dir), &plugins_dir()) {
-                            Ok(card) => {
-                                self.config
-                                    .plugins
-                                    .disabled_plugin_ids
-                                    .retain(|id| id != &card.manifest.id);
-                                self.plugins = load_external_plugins(&self.config.plugins);
-                                self.persist(graphics);
-                                self.status_banner = Some((
-                                    format!("已导入插件「{}」", card.manifest.name),
-                                    true,
-                                ));
-                            }
-                            Err(e) => self.status_banner = Some((format!("导入失败：{e}"), false)),
-                        }
+                        let dst = plugins_dir();
+                        self.spawn_bg_op("正在校验并导入本地插件…", move || {
+                            BgOpOutcome::ImportedPlugin(
+                                import_local_plugin_dir(std::path::Path::new(&dir), &dst)
+                                    .map(Box::new),
+                            )
+                        });
                     }
                 }
                 Action::OpenPluginsFolder => {
@@ -2236,7 +2969,14 @@ mod native {
             }
         }
 
-        fn render(&mut self, graphics: &mut Graphics, win_w: f32, win_h: f32, scale: f32, dt: f32) {
+        fn render(
+            &mut self,
+            graphics: &mut Graphics,
+            win_w: f32,
+            win_h: f32,
+            scale: f32,
+            dt: f32,
+        ) -> windows::core::Result<()> {
             let mut t = self.theme();
             self.hits.clear();
 
@@ -2262,7 +3002,7 @@ mod native {
             } else {
                 0.0
             };
-            let params = LiquidGlassParams {
+            let params = |t: &NativeTheme| LiquidGlassParams {
                 bounds_px: [0.0, 0.0, sidebar_px + right_bleed_px, phys_h as f32],
                 widget_screen_pos_px: [wr.left, wr.top],
                 dpi_scale: scale,
@@ -2287,34 +3027,64 @@ mod native {
                     0.0
                 },
                 live_blend: 1.0,
+                engine: self.config.personalization.liquid_glass_engine,
                 ..Default::default()
             };
 
             let gpu_fb =
-                graphics.render_gpu_liquid_glass(sidebar_phys, self.can_capture, dt, params);
-            if let Some(fb) = gpu_fb {
-                // 实时追踪左侧栏背后真实桌面亮度并当帧更新文字极性（零帧滞后）
+                graphics.render_gpu_liquid_glass(sidebar_phys, self.can_capture, dt, params(&t));
+            let sidebar_adaptive = if let Some(fb) = gpu_fb {
+                // 实时追踪左侧栏背后真实桌面亮度 + 4×4 RGB 色度并当帧更新文字极性（零帧滞后）
                 if !self.sidebar_luma_ready {
                     self.sidebar_luma = fb.luminance.clamp(0.0, 1.0);
+                    self.sidebar_luma_grid = fb.luma_grid;
+                    self.sidebar_rgb_grid = fb.rgb_grid;
                     self.sidebar_luma_ready = true;
                 } else {
                     self.sidebar_luma += (fb.luminance.clamp(0.0, 1.0) - self.sidebar_luma) * 0.38;
+                    for (dst, &src) in self.sidebar_luma_grid.iter_mut().zip(fb.luma_grid.iter()) {
+                        *dst = (*dst + (src - *dst) * 0.38).clamp(0.0, 1.0);
+                    }
+                    for (dst, &src) in self.sidebar_rgb_grid.iter_mut().zip(fb.rgb_grid.iter()) {
+                        for ch in 0..3 {
+                            dst[ch] = (dst[ch] + (src[ch] - dst[ch]) * 0.38).clamp(0.0, 1.0);
+                        }
+                    }
                 }
                 let next_dark_ink =
                     NativeTheme::resolve_sidebar_dark_ink(self.sidebar_luma, self.sidebar_dark_ink);
-                if next_dark_ink != self.sidebar_dark_ink {
-                    self.sidebar_dark_ink = next_dark_ink;
-                    self.active_backdrop_until = Some(Instant::now() + Duration::from_millis(160));
-                }
+                let changed = next_dark_ink != self.sidebar_dark_ink;
+                self.sidebar_dark_ink = next_dark_ink;
                 t = self.theme();
+                if changed {
+                    // The first pass sampled luminance with the old tint. Update only the
+                    // glass before drawing text, without advancing the blend a second time.
+                    let _ = graphics.render_gpu_liquid_glass(
+                        sidebar_phys,
+                        self.can_capture,
+                        0.0,
+                        params(&t),
+                    );
+                }
                 graphics.begin_over_gpu();
+                graphics.set_adaptive_text_context(Some(
+                    AdaptiveTextContext::new(
+                        Rect::xywh(0.0, 0.0, SIDEBAR_W, win_h),
+                        self.sidebar_luma_grid,
+                        self.sidebar_dark_ink,
+                    )
+                    .with_rgb_and_tint(self.sidebar_rgb_grid, t.sidebar_tint.arr()),
+                ));
+                true
             } else {
                 graphics.begin();
+                graphics.set_adaptive_text_context(None);
                 graphics.fill_rect(
                     Rect::xywh(0.0, 0.0, SIDEBAR_W, win_h),
                     t.sidebar_tint.with_alpha(0.94).d2d(),
                 );
-            }
+                false
+            };
 
             // 2. 左侧 208px 极简导航栏（对标 NTQQ 参考图：纯净间距、细线图标、柔和圆角选中胶囊）
             let nav_top = 34.0;
@@ -2344,25 +3114,58 @@ mod native {
                 } else {
                     t.nav_text_inactive
                 };
-                if t.nav_text_shadow.a > 0.01 {
-                    draw_nav_icon(
-                        graphics,
-                        tab,
-                        r.left + 20.0,
-                        ry + nav_row_h * 0.5 + 1.0,
-                        t.nav_text_shadow,
-                    );
-                    graphics.text(
-                        tab.title(),
-                        Rect::xywh(r.left + 38.0, ry + 1.0, nav_w - 46.0, nav_row_h),
-                        Font::Ui,
-                        t.nav_text_shadow.d2d(),
-                        false,
-                    );
+                let ui_lang = xz_core::UiLang::from_code(&self.config.general.language);
+                let icon_cx = r.left + 20.0;
+                let icon_cy = ry + nav_row_h * 0.5;
+                if sidebar_adaptive {
+                    let icon_rect = Rect::xywh(icon_cx - 9.0, icon_cy - 9.0, 18.0, 18.0);
+                    if let Some((adapted_fill, halo_opt)) =
+                        graphics.adaptive_ink_for_rect(icon_rect, ink.d2d())
+                    {
+                        if let Some(h) = halo_opt {
+                            draw_nav_icon(
+                                graphics,
+                                tab,
+                                icon_cx,
+                                icon_cy + 0.9,
+                                Rgba {
+                                    r: h.r,
+                                    g: h.g,
+                                    b: h.b,
+                                    a: h.a,
+                                },
+                            );
+                        }
+                        draw_nav_icon(
+                            graphics,
+                            tab,
+                            icon_cx,
+                            icon_cy,
+                            Rgba {
+                                r: adapted_fill.r,
+                                g: adapted_fill.g,
+                                b: adapted_fill.b,
+                                a: adapted_fill.a,
+                            },
+                        );
+                    } else {
+                        draw_nav_icon(graphics, tab, icon_cx, icon_cy, ink);
+                    }
+                } else {
+                    if t.nav_text_shadow.a > 0.01 {
+                        draw_nav_icon(graphics, tab, icon_cx, icon_cy + 1.0, t.nav_text_shadow);
+                        graphics.text(
+                            tab.title_for(ui_lang),
+                            Rect::xywh(r.left + 38.0, ry + 1.0, nav_w - 46.0, nav_row_h),
+                            Font::Ui,
+                            t.nav_text_shadow.d2d(),
+                            false,
+                        );
+                    }
+                    draw_nav_icon(graphics, tab, icon_cx, icon_cy, ink);
                 }
-                draw_nav_icon(graphics, tab, r.left + 20.0, ry + nav_row_h * 0.5, ink);
                 graphics.text(
-                    tab.title(),
+                    tab.title_for(ui_lang),
                     Rect::xywh(r.left + 38.0, ry, nav_w - 46.0, nav_row_h),
                     Font::Ui,
                     ink.d2d(),
@@ -2390,7 +3193,7 @@ mod native {
                     .with_alpha((t.nav_text_inactive.a * 0.86).clamp(0.70, 0.92))
             };
             let ver_label = format!("XzIsland  v{}", env!("CARGO_PKG_VERSION"));
-            if t.nav_text_shadow.a > 0.01 {
+            if !sidebar_adaptive && t.nav_text_shadow.a > 0.01 {
                 graphics.text(
                     &ver_label,
                     Rect::xywh(
@@ -2421,6 +3224,7 @@ mod native {
                 action: ver_act,
                 overlay: false,
             });
+            graphics.set_adaptive_text_context(None);
 
             // 3. 右侧全高无缝直切纯实体工作区
             let right_rect = Rect::xywh(SIDEBAR_W, 0.0, (win_w - SIDEBAR_W).max(1.0), win_h);
@@ -2443,17 +3247,44 @@ mod native {
                 &mut self.hits,
             );
 
-            // 页面主标题 + 极淡顶部分隔线
+            // 右侧为不透明纯实体区域：开启 ClearType 提升 100%-125% DPI 小字锐度，绘制后切回 Grayscale
+            graphics.set_text_antialias_cleartype(true);
+            // 页面主标题 + 极简中英切换胶囊 + 极淡顶部分隔线
+            let ui_lang = xz_core::UiLang::from_code(&self.config.general.language);
             let content_pad = 32.0;
             let content_x = SIDEBAR_W + content_pad;
             let content_w = (win_w - SIDEBAR_W - content_pad * 2.0).max(240.0);
             graphics.text(
-                self.active_tab.title(),
-                Rect::xywh(content_x, 30.0, content_w, 32.0),
+                self.active_tab.title_for(ui_lang),
+                Rect::xywh(content_x, 30.0, (content_w - 110.0).max(160.0), 32.0),
                 Font::Title,
                 t.text_primary.d2d(),
                 false,
             );
+            let lang_pill = Rect::xywh((win_w - 166.0).max(content_x + 140.0), 33.0, 62.0, 24.0);
+            let lang_hov = self.hovered.as_ref() == Some(&Action::ToggleUiLanguage);
+            graphics.rounded(
+                lang_pill,
+                12.0,
+                if lang_hov {
+                    t.nav_hover_fill.d2d()
+                } else {
+                    t.card_bg.d2d()
+                },
+            );
+            graphics.border_width(lang_pill, 12.0, 1.0, t.card_border.d2d());
+            graphics.text(
+                if ui_lang.is_en() { "EN/中" } else { "中/EN" },
+                lang_pill,
+                Font::MicroMono,
+                t.text_primary.d2d(),
+                true,
+            );
+            self.hits.push(HitBox {
+                rect: lang_pill,
+                action: Action::ToggleUiLanguage,
+                overlay: false,
+            });
             graphics.line(
                 (SIDEBAR_W, HEADER_H - 4.0),
                 (win_w, HEADER_H - 4.0),
@@ -2497,6 +3328,8 @@ mod native {
                 inline_drawer_t: self.inline_drawer_spring.value,
                 tab_enter_t: self.tab_enter_spring.value,
                 plugins_subtab: self.plugins_subtab,
+                widget_filter: self.widget_filter,
+                expanded_widget_id: self.expanded_widget_id.as_deref(),
                 marketplace_query: &self.marketplace_query,
                 marketplace_state: &self.marketplace_state,
                 installing_plugin_id: self.installing_plugin_id.as_deref(),
@@ -2506,6 +3339,12 @@ mod native {
                 lan_sms_candidates: &self.lan_sms_candidates,
                 tailscale_ip: self.tailscale_ip.as_deref(),
                 imap_has_password: self.imap_has_password,
+                gemini_has_key: self.gemini_has_key,
+                cached_weather: &self.cached_weather,
+                browser_cc: &self.browser_cc,
+                cc_pair_remaining_secs: self.cc_pair_remaining_secs,
+                lan_sms_qr: self.lan_sms_qr_cache.as_ref().map(|(_, qr)| qr),
+                widget_configs: &self.widget_configs,
                 toggle_progress: &toggle_progress,
                 hovered: self.hovered.as_ref(),
                 open_dropdown: self.open_dropdown.as_ref(),
@@ -2557,6 +3396,7 @@ mod native {
             }
 
             // 5. 顶层浮动下拉菜单
+            graphics.set_text_antialias_cleartype(false);
             if let Some(popup) = &self.open_dropdown {
                 let _ = draw_dropdown_popup(
                     graphics,
@@ -2569,7 +3409,7 @@ mod native {
                 );
             }
 
-            let _ = graphics.present();
+            graphics.present()
         }
     }
 
@@ -2732,20 +3572,50 @@ mod native {
             let _ = SetWindowPos(hwnd, None, cx, cy, phys_w, phys_h, SWP_NOZORDER);
             WIN_METRICS.with(|m| *m.borrow_mut() = (init_w_dp, init_h_dp, scale));
 
-            let config = load_config();
-            let p = &config.personalization;
-            let mut graphics = Graphics::new(
+            struct SettingsWindowGuard {
+                hwnd: HWND,
+                hicon_big: HICON,
+                hicon_small: HICON,
+            }
+            impl Drop for SettingsWindowGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = DestroyWindow(self.hwnd);
+                        if !self.hicon_big.is_invalid() {
+                            let _ = DestroyIcon(self.hicon_big);
+                        }
+                        if !self.hicon_small.is_invalid() {
+                            let _ = DestroyIcon(self.hicon_small);
+                        }
+                    }
+                }
+            }
+            // Declared BEFORE `graphics` so Rust always drops `Graphics` (IDCompositionTarget)
+            // before destroying the HWND — even on early `?`, TDR break, or panic unwind.
+            let _window_guard = SettingsWindowGuard {
                 hwnd,
-                phys_w.max(1) as u32,
-                phys_h.max(1) as u32,
-                dpi,
-                config.performance.gpu_preference,
-                p.font_scale,
-                p.bold_text,
-                p.font_preset,
-                &p.custom_font_family,
-            )
-            .map_err(|e| format!("DirectComposition Graphics init failed: {e}"))?;
+                hicon_big,
+                hicon_small,
+            };
+
+            let config = load_config();
+            let create_graphics = |cfg: &AppConfig, width, height, dpi| {
+                let p = &cfg.personalization;
+                Graphics::new(
+                    hwnd,
+                    width,
+                    height,
+                    dpi,
+                    cfg.performance.gpu_preference,
+                    p.font_scale,
+                    p.bold_text,
+                    p.font_preset,
+                    &p.custom_font_family,
+                )
+            };
+            let mut graphics =
+                create_graphics(&config, phys_w.max(1) as u32, phys_h.max(1) as u32, dpi)
+                    .map_err(|e| format!("DirectComposition Graphics init failed: {e}"))?;
 
             let can_capture = exclude_from_capture(hwnd);
             let mut app = NativeSettingsApp::new(hwnd, config, can_capture);
@@ -2758,9 +3628,25 @@ mod native {
             let mut cur_scale = scale;
             let mut dirty = true;
             let mut last_frame = Instant::now();
+            let mut last_present = last_frame - Duration::from_millis(20);
             let mut timer_guard = TimerPeriodGuard::new();
 
-            loop {
+            let mut graphics_error = None;
+            let mut recovery_attempts = 0;
+            let mut minimized = false;
+            let mut idle_since = Instant::now();
+            let mut idle_trimmed = false;
+            let mut last_sizemove_rect = RECT::default();
+            let mut cached_hz = monitor_refresh_hz(hwnd);
+            let mut last_hz_check = Instant::now();
+            struct LiveSizeMoveGuard;
+            impl Drop for LiveSizeMoveGuard {
+                fn drop(&mut self) {
+                    LIVE_SIZEMOVE_CB.with(|c| *c.borrow_mut() = None);
+                }
+            }
+
+            let outcome = 'window: loop {
                 let mut msg = MSG::default();
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
@@ -2769,37 +3655,51 @@ mod native {
                     }
                     let _ = TranslateMessage(&msg);
                     // 在四边系统缩放模态循环期间（阻塞于 DispatchMessageW 内部），
-                    // 由 8ms WM_TIMER 回调即时同步尺寸并实时刷新左侧半透明背景，彻底告别卡死冻结。
+                    // 仅当窗口矩形实际变动或背景产生新帧时才触发实时渲染，避免 125Hz 空刷。
                     let mut live_tick = || {
+                        if graphics_error.is_some() || IsIconic(hwnd).as_bool() {
+                            return;
+                        }
                         let mut wr = RECT::default();
                         let _ = GetWindowRect(hwnd, &mut wr);
+                        let moved_or_resized = wr != last_sizemove_rect;
+                        last_sizemove_rect = wr;
                         let w_px = (wr.right - wr.left).max(1) as u32;
                         let h_px = (wr.bottom - wr.top).max(1) as u32;
                         let dpi_now = GetDpiForWindow(hwnd).max(96);
                         let sc_now = dpi_now as f32 / 96.0;
-                        let _ = graphics.resize(w_px, h_px, dpi_now);
-                        cur_scale = sc_now;
-                        win_w = w_px as f32 / sc_now;
-                        win_h = h_px as f32 / sc_now;
+                        if moved_or_resized {
+                            cur_scale = sc_now;
+                            win_w = w_px as f32 / sc_now;
+                            win_h = h_px as f32 / sc_now;
+                            if let Err(err) = graphics.resize(w_px, h_px, dpi_now) {
+                                graphics_error = Some(err);
+                                return;
+                            }
+                        }
                         let sidebar_w_px = (SIDEBAR_W * sc_now).round() as i32;
                         let phys = [wr.left, wr.top, wr.left + sidebar_w_px, wr.bottom];
-                        if app.can_capture {
-                            let _ = graphics.poll_gpu_backdrop(phys);
+                        let bg_changed = app.can_capture && graphics.poll_gpu_backdrop(phys);
+                        if moved_or_resized || bg_changed {
+                            match app.render(&mut graphics, win_w, win_h, cur_scale, 1.0 / 120.0) {
+                                Ok(()) => recovery_attempts = 0,
+                                Err(err) => graphics_error = Some(err),
+                            }
                         }
-                        app.render(&mut graphics, win_w, win_h, cur_scale, 1.0 / 120.0);
                     };
                     let cb_ptr: *mut dyn FnMut() = &mut live_tick;
-                    // SAFETY: cb_ptr 仅在本次 DispatchMessageW 同步调用期间有效，返回前立刻清零。
+                    // SAFETY: cb_ptr 仅在本次 DispatchMessageW 同步调用期间有效，由 RAII 守卫确保退出时必清零。
                     let cb_static: *mut (dyn FnMut() + 'static) = std::mem::transmute::<
                         *mut dyn FnMut(),
                         *mut (dyn FnMut() + 'static),
                     >(cb_ptr);
                     LIVE_SIZEMOVE_CB.with(|c| *c.borrow_mut() = Some(cb_static));
+                    let _guard = LiveSizeMoveGuard;
                     DispatchMessageW(&msg);
-                    LIVE_SIZEMOVE_CB.with(|c| *c.borrow_mut() = None);
                 }
 
                 let drained: Vec<WinEvent> = EVENTS.with(|q| q.borrow_mut().drain(..).collect());
+                let mut pending_drag_pos: Option<(i32, i32)> = None;
                 for ev in drained {
                     match ev {
                         WinEvent::Move(mx, my) => {
@@ -2809,21 +3709,10 @@ mod native {
                                 if GetCursorPos(&mut cur_pt).is_ok() {
                                     let nx = start_win.x + (cur_pt.x - start_cursor.x);
                                     let ny = start_win.y + (cur_pt.y - start_cursor.y);
-                                    let _ = SetWindowPos(
-                                        hwnd,
-                                        None,
-                                        nx,
-                                        ny,
-                                        0,
-                                        0,
-                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                                    );
-                                    app.active_backdrop_until =
-                                        Some(Instant::now() + Duration::from_millis(450));
-                                    dirty = true;
+                                    pending_drag_pos = Some((nx, ny));
                                 }
                             } else if let Some((sid, rect)) = app.dragging_slider {
-                                app.apply_slider(sid, rect, mx, &mut graphics);
+                                app.apply_slider(sid, rect, mx);
                                 dirty = true;
                             } else {
                                 let next_hov = app.hit_at(mx, my).map(|(a, _)| a);
@@ -2849,7 +3738,7 @@ mod native {
                             if let Some((act, rect)) = hit {
                                 if let Action::Slider(sid) = act {
                                     app.dragging_slider = Some((sid, rect));
-                                    app.apply_slider(sid, rect, mx, &mut graphics);
+                                    app.apply_slider(sid, rect, mx);
                                     dirty = true;
                                 }
                             } else if app.open_dropdown.is_some() {
@@ -2880,6 +3769,9 @@ mod native {
                                     }
                                     let mut wr = RECT::default();
                                     if GetWindowRect(hwnd, &mut wr).is_ok() {
+                                        let grab_ratio_x = (mx / win_w.max(1.0)).clamp(0.05, 0.95);
+                                        let grab_y_dp = my.clamp(0.0, TOPBAR_H);
+                                        DRAG_GRAB_ANCHOR.set(Some((grab_ratio_x, grab_y_dp)));
                                         app.dragging_window = Some((
                                             cur_pt,
                                             POINT {
@@ -2899,13 +3791,28 @@ mod native {
                                 dirty = true;
                             }
                         }
+                        WinEvent::CancelDrag => {
+                            pending_drag_pos = None;
+                            app.dragging_window = None;
+                            DRAG_GRAB_ANCHOR.set(None);
+                            if app.dragging_slider.take().is_some() && app.slider_dirty_at.is_some()
+                            {
+                                app.persist(&mut graphics);
+                            }
+                            app.active_backdrop_until = None;
+                            dirty = true;
+                        }
                         WinEvent::Up(mx, my) => {
                             app.pointer = (mx, my);
                             if app.dragging_window.take().is_some() {
+                                DRAG_GRAB_ANCHOR.set(None);
                                 app.active_backdrop_until =
                                     Some(Instant::now() + Duration::from_millis(350));
                                 dirty = true;
                             } else if app.dragging_slider.take().is_some() {
+                                if app.slider_dirty_at.is_some() {
+                                    app.persist(&mut graphics);
+                                }
                                 dirty = true;
                             } else if let Some((act, _)) = app.hit_at(mx, my) {
                                 if !matches!(act, Action::Slider(_)) {
@@ -2928,10 +3835,58 @@ mod native {
                             }
                         }
                         WinEvent::Resize(w_px, h_px, new_dpi) => {
-                            let _ = graphics.resize(w_px, h_px, new_dpi);
+                            if graphics_error.is_none() && !IsIconic(hwnd).as_bool() {
+                                graphics_error = graphics.resize(w_px, h_px, new_dpi).err();
+                            }
                             cur_scale = new_dpi as f32 / 96.0;
-                            win_w = w_px as f32 / cur_scale;
-                            win_h = h_px as f32 / cur_scale;
+                            let (lw, lh, _) = WIN_METRICS.with(|m| *m.borrow());
+                            win_w = if lw > 0.0 {
+                                lw
+                            } else {
+                                w_px as f32 / cur_scale
+                            };
+                            win_h = if lh > 0.0 {
+                                lh
+                            } else {
+                                h_px as f32 / cur_scale
+                            };
+                            app.open_dropdown = None;
+                            app.active_backdrop_until =
+                                Some(Instant::now() + Duration::from_millis(450));
+                            dirty = true;
+                        }
+                        WinEvent::DpiChanged(w_px, h_px, new_dpi) => {
+                            if graphics_error.is_none() && !IsIconic(hwnd).as_bool() {
+                                graphics_error = graphics.resize(w_px, h_px, new_dpi).err();
+                            }
+                            cur_scale = new_dpi as f32 / 96.0;
+                            let (lw, lh, _) = WIN_METRICS.with(|m| *m.borrow());
+                            win_w = if lw > 0.0 {
+                                lw
+                            } else {
+                                w_px as f32 / cur_scale
+                            };
+                            win_h = if lh > 0.0 {
+                                lh
+                            } else {
+                                h_px as f32 / cur_scale
+                            };
+                            if app.dragging_window.is_some() {
+                                let mut cur_pt = POINT::default();
+                                let mut wr = RECT::default();
+                                if GetCursorPos(&mut cur_pt).is_ok()
+                                    && GetWindowRect(hwnd, &mut wr).is_ok()
+                                {
+                                    app.dragging_window = Some((
+                                        cur_pt,
+                                        POINT {
+                                            x: wr.left,
+                                            y: wr.top,
+                                        },
+                                    ));
+                                }
+                                pending_drag_pos = None;
+                            }
                             app.open_dropdown = None;
                             app.active_backdrop_until =
                                 Some(Instant::now() + Duration::from_millis(450));
@@ -2977,6 +3932,33 @@ mod native {
                                 dirty = true;
                             }
                         }
+                        WinEvent::ExternalConfigReload => {
+                            // Keep settings in sync with tray / island style switches so editing
+                            // peek modules or notes never overwrites Capsule back to Notch!
+                            let latest = load_config();
+                            if latest != app.config {
+                                app.config = latest;
+                                app.sync_toggles(false);
+                                app.maybe_rebuild_fonts(&mut graphics);
+                                dirty = true;
+                            }
+                            let latest_notes = load_notes();
+                            if latest_notes != app.notes {
+                                app.notes = latest_notes;
+                                dirty = true;
+                            }
+                            if app.refresh_disk_caches(true) {
+                                dirty = true;
+                            }
+                        }
+                        WinEvent::WidgetsChanged => {
+                            if app.refresh_open_widgets() {
+                                dirty = true;
+                            }
+                            if app.refresh_disk_caches(false) {
+                                dirty = true;
+                            }
+                        }
                         WinEvent::Close => {
                             app.should_close = true;
                         }
@@ -2984,7 +3966,55 @@ mod native {
                 }
 
                 if app.should_close {
-                    break;
+                    if app.slider_dirty_at.is_some() {
+                        app.persist(&mut graphics);
+                    }
+                    graphics.release_gpu_backdrop();
+                    break Ok(());
+                }
+
+                if IsIconic(hwnd).as_bool() {
+                    timer_guard.set_high_res(false);
+                    if !minimized {
+                        minimized = true;
+                        graphics.trim_gpu_memory();
+                        trim_working_set();
+                    }
+                    let _ = MsgWaitForMultipleObjectsEx(
+                        None,
+                        u32::MAX,
+                        QS_ALLINPUT,
+                        MWMO_INPUTAVAILABLE,
+                    );
+                    continue;
+                }
+                if std::mem::take(&mut minimized) {
+                    dirty = true;
+                }
+
+                // Handle failures outside the modal callback, after draining size changes.
+                if let Some(mut err) = graphics_error.take() {
+                    if !is_device_lost_error(&err) {
+                        break Err(format!("Settings graphics failed: {err}"));
+                    }
+                    timer_guard.set_high_res(false);
+                    graphics.release_gpu_backdrop();
+                    drop(graphics);
+                    let width = (win_w * cur_scale).round().max(1.0) as u32;
+                    let height = (win_h * cur_scale).round().max(1.0) as u32;
+                    let dpi = GetDpiForWindow(hwnd).max(96);
+                    graphics = loop {
+                        if recovery_attempts >= 3 {
+                            break 'window Err(format!("Settings GPU recovery failed: {err}"));
+                        }
+                        recovery_attempts += 1;
+                        std::thread::sleep(Duration::from_millis(150));
+                        match create_graphics(&app.config, width, height, dpi) {
+                            Ok(rebuilt) => break rebuilt,
+                            Err(failure) => err = failure,
+                        }
+                    };
+                    dirty = true;
                 }
 
                 let now = Instant::now();
@@ -2997,6 +4027,14 @@ mod native {
                 if app.poll_async(&mut graphics) {
                     dirty = true;
                 }
+                if app.dragging_slider.is_none()
+                    && app
+                        .slider_dirty_at
+                        .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(150))
+                {
+                    app.persist(&mut graphics);
+                    dirty = true;
+                }
                 if app.step_springs(dt) {
                     dirty = true;
                 }
@@ -3006,25 +4044,106 @@ mod native {
                 {
                     dirty = true;
                 }
+                if matches!(app.active_tab, SettingsTab::Widgets | SettingsTab::Island)
+                    && now.duration_since(app.last_disk_cache_refresh)
+                        >= Duration::from_millis(1500)
+                    && app.refresh_disk_caches(false)
+                {
+                    dirty = true;
+                }
 
-                // 左侧实时桌面磨砂/液态玻璃高刷追踪（拖动/动效期满刷，静则 65ms 低开销检查）
-                let mut wr = RECT::default();
-                let _ = GetWindowRect(hwnd, &mut wr);
-                let phys_rect = [
-                    wr.left,
-                    wr.top,
-                    wr.left + (SIDEBAR_W * cur_scale).round() as i32,
-                    wr.top + (win_h * cur_scale).round() as i32,
-                ];
-                let backdrop_active = app.dragging_window.is_some()
-                    || app.active_backdrop_until.is_some_and(|u| now < u);
-                let hz = monitor_refresh_hz(hwnd);
-                let poll_interval = if backdrop_active {
+                let mut surface_resized_now = false;
+                if let Some((nx, ny)) = pending_drag_pos {
+                    let prev_dpi = GetDpiForWindow(hwnd).max(96);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        nx,
+                        ny,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    let after_dpi = GetDpiForWindow(hwnd).max(96);
+                    if after_dpi != prev_dpi && app.dragging_window.is_some() {
+                        // Re-anchor custom drag immediately after a synchronous WM_DPICHANGED
+                        // resize inside SetWindowPos so the next Move never pulls the window back.
+                        let mut cur_pt = POINT::default();
+                        let mut wr = RECT::default();
+                        if GetCursorPos(&mut cur_pt).is_ok() && GetWindowRect(hwnd, &mut wr).is_ok()
+                        {
+                            app.dragging_window = Some((
+                                cur_pt,
+                                POINT {
+                                    x: wr.left,
+                                    y: wr.top,
+                                },
+                            ));
+                        }
+                    }
+                    app.active_backdrop_until = Some(Instant::now() + Duration::from_millis(450));
+                    dirty = true;
+                }
+
+                // Always synchronize DirectComposition surface with the live HWND client rect & DPI
+                // before rendering so synchronous WM_DPICHANGED / WM_SIZE inside SetWindowPos can
+                // never leave an undersized backbuffer with transparent blank regions.
+                if graphics_error.is_none() && !IsIconic(hwnd).as_bool() {
+                    let mut client = RECT::default();
+                    if GetClientRect(hwnd, &mut client).is_ok()
+                        && client.right > client.left
+                        && client.bottom > client.top
+                    {
+                        let cw = (client.right - client.left) as u32;
+                        let ch = (client.bottom - client.top) as u32;
+                        let live_dpi = GetDpiForWindow(hwnd).max(96);
+                        let live_scale = live_dpi as f32 / 96.0;
+                        let prev_w = (win_w * cur_scale).round() as u32;
+                        let prev_h = (win_h * cur_scale).round() as u32;
+                        if cw != prev_w || ch != prev_h || (live_scale - cur_scale).abs() > 0.001 {
+                            if let Err(err) = graphics.resize(cw, ch, live_dpi) {
+                                graphics_error = Some(err);
+                                continue;
+                            }
+                            cur_scale = live_scale;
+                            let (lw, lh, _) = WIN_METRICS.with(|m| *m.borrow());
+                            win_w = if lw > 0.0 { lw } else { cw as f32 / live_scale };
+                            win_h = if lh > 0.0 { lh } else { ch as f32 / live_scale };
+                            surface_resized_now = true;
+                            dirty = true;
+                        }
+                    }
+                }
+
+                // 左侧实时桌面磨砂/液态玻璃追踪（拖动/动效期满刷，静态动态背景封顶 60 FPS，静止低频巡检）
+                let motion_active = app.is_animating()
+                    || app.dragging_slider.is_some()
+                    || app.dragging_window.is_some();
+                let backdrop_active = app.active_backdrop_until.is_some_and(|u| now < u);
+                if motion_active
+                    || backdrop_active
+                    || now.duration_since(last_hz_check) >= Duration::from_secs(2)
+                {
+                    cached_hz = monitor_refresh_hz(hwnd);
+                    last_hz_check = now;
+                }
+                let hz = cached_hz;
+                let poll_interval = if motion_active {
                     Duration::from_micros((1_000_000 / hz as u64).max(3_500))
+                } else if backdrop_active {
+                    Duration::from_micros(1_000_000 / u64::from(hz.clamp(30, 60)))
                 } else {
                     Duration::from_millis(65)
                 };
                 if app.can_capture && now.duration_since(app.last_live_poll) >= poll_interval {
+                    let mut wr = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut wr);
+                    let phys_rect = [
+                        wr.left,
+                        wr.top,
+                        wr.left + (SIDEBAR_W * cur_scale).round() as i32,
+                        wr.top + (win_h * cur_scale).round() as i32,
+                    ];
                     app.last_live_poll = now;
                     if graphics.poll_gpu_backdrop(phys_rect) {
                         dirty = true;
@@ -3032,42 +4151,292 @@ mod native {
                     }
                 }
 
-                if dirty {
-                    app.render(&mut graphics, win_w, win_h, cur_scale, dt);
+                let frame_interval = if motion_active {
+                    Duration::from_micros((1_000_000 / hz as u64).max(3_500))
+                } else if backdrop_active {
+                    Duration::from_micros(1_000_000 / u64::from(hz.clamp(30, 60)))
+                } else {
+                    Duration::from_millis(4)
+                };
+                if dirty
+                    && (surface_resized_now || now.duration_since(last_present) >= frame_interval)
+                {
+                    if let Err(err) = app.render(&mut graphics, win_w, win_h, cur_scale, dt) {
+                        graphics_error = Some(err);
+                        continue;
+                    }
+                    recovery_attempts = 0;
                     dirty = false;
+                    last_present = now;
+                    idle_since = now;
+                    idle_trimmed = false;
                 }
 
-                let active_high_hz = app.is_animating()
+                // If synchronous Win32 callbacks (e.g. WM_DPICHANGED inside SetWindowPos) pushed
+                // events into thread-local `EVENTS`, process them immediately instead of sleeping
+                // in MsgWaitForMultipleObjectsEx waiting for the next OS input message.
+                if EVENTS.with(|q| !q.borrow().is_empty()) {
+                    continue;
+                }
+
+                let motion_now = app.is_animating()
                     || app.dragging_slider.is_some()
-                    || app.dragging_window.is_some()
-                    || app
-                        .active_backdrop_until
-                        .is_some_and(|u| Instant::now() < u);
+                    || app.dragging_window.is_some();
+                let backdrop_now = app
+                    .active_backdrop_until
+                    .is_some_and(|u| Instant::now() < u);
+                let active_high_hz = motion_now || backdrop_now;
                 let has_async = app.update_rx.is_some()
                     || app.marketplace_rx.is_some()
-                    || app.marketplace_op_rx.is_some();
+                    || app.marketplace_op_rx.is_some()
+                    || app.bg_op_rx.is_some()
+                    || app.slider_dirty_at.is_some();
 
                 timer_guard.set_high_res(active_high_hz);
-                let wait_ms = if active_high_hz {
+                let idle_limit = Duration::from_secs(10);
+                if active_high_hz || has_async {
+                    idle_since = now;
+                    idle_trimmed = false;
+                } else if !idle_trimmed && idle_since.elapsed() >= idle_limit {
+                    graphics.trim_idle_light();
+                    trim_working_set();
+                    idle_trimmed = true;
+                }
+                let wait_ms = if dirty {
+                    frame_interval
+                        .saturating_sub(last_present.elapsed())
+                        .as_millis()
+                        .clamp(1, 16) as u32
+                } else if motion_now {
                     (1000 / hz).max(4)
+                } else if backdrop_now {
+                    (1000 / hz.clamp(30, 60)).max(16)
                 } else if has_async {
                     32
-                } else {
+                } else if app.can_capture {
                     65
+                } else if app.active_tab == SettingsTab::Widgets {
+                    650
+                } else if !idle_trimmed {
+                    idle_limit.saturating_sub(idle_since.elapsed()).as_millis() as u32 + 1
+                } else {
+                    u32::MAX
                 };
                 let _ =
                     MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            }
+            };
 
-            graphics.release_gpu_backdrop();
-            let _ = DestroyWindow(hwnd);
-            if !hicon_big.is_invalid() {
-                let _ = DestroyIcon(hicon_big);
+            outcome
+        }
+    }
+
+    fn compute_dpi_change_rect(
+        logical_size: (f32, f32),
+        new_dpi: u32,
+        suggested: RECT,
+        is_zoomed: bool,
+        drag_anchor: Option<(POINT, f32, f32)>,
+    ) -> (RECT, f32, f32) {
+        let new_scale = new_dpi.max(96) as f32 / 96.0;
+        if is_zoomed {
+            let w_px = (suggested.right - suggested.left).max(1) as f32;
+            let h_px = (suggested.bottom - suggested.top).max(1) as f32;
+            return (suggested, w_px / new_scale, h_px / new_scale);
+        }
+        let lw = logical_size.0.max(780.0);
+        let lh = logical_size.1.max(540.0);
+        let target_w = (lw * new_scale).round().max(1.0) as i32;
+        let target_h = (lh * new_scale).round().max(1.0) as i32;
+        let (left, top) = if let Some((cursor, ratio_x, grab_y_dp)) = drag_anchor {
+            (
+                cursor.x - (target_w as f32 * ratio_x.clamp(0.05, 0.95)).round() as i32,
+                cursor.y - (grab_y_dp.clamp(0.0, TOPBAR_H) * new_scale).round() as i32,
+            )
+        } else {
+            (suggested.left, suggested.top)
+        };
+        (
+            RECT {
+                left,
+                top,
+                right: left + target_w,
+                bottom: top + target_h,
+            },
+            lw,
+            lh,
+        )
+    }
+
+    fn apply_slider_normalized(cfg: &mut AppConfig, sid: SliderId, n: f32) {
+        let n = n.clamp(0.0, 1.0);
+        let p = &mut cfg.personalization;
+        let d = &mut cfg.display;
+        let (hh_min, hh_max) = HOVER_HEIGHT_RANGE;
+        let (eh_min, eh_max) = EXPANDED_HEIGHT_RANGE;
+        let (cd_min, cd_max) = COLLAPSE_DELAY_MS_RANGE;
+        let (sp_min, sp_max) = MAX_TRIGGER_SPEED_RANGE;
+        let (mb_min, mb_max) = MEDIA_BEAT_INTENSITY_RANGE;
+        let (op_min, op_max) = LIQUID_GLASS_OPACITY_RANGE;
+        let (rf_min, rf_max) = GLASS_REFRACTION_RANGE;
+        match sid {
+            SliderId::IslandWidth => p.island_width = ((360.0 + n * 600.0) / 4.0).round() * 4.0,
+            SliderId::LiquidGlassClarity => p.apply_liquid_glass_clarity(n),
+            SliderId::LiquidGlassOpacity => {
+                p.liquid_glass_opacity = ((op_min + n * (op_max - op_min)) * 100.0).round() / 100.0;
             }
-            if !hicon_small.is_invalid() {
-                let _ = DestroyIcon(hicon_small);
+            SliderId::SettingsGlassOpacity => p.settings_glass_opacity = 0.45 + n * 0.47,
+            SliderId::GlassRefraction => {
+                p.glass_refraction = ((rf_min + n * (rf_max - rf_min)) * 100.0).round() / 100.0;
             }
-            Ok(())
+            SliderId::LiuliBlurStrength => p.liuli_blur_strength = (4.0 + n * 32.0).round(),
+            SliderId::LiuliGlassOpacity => p.liuli_glass_opacity = 0.18 + n * 0.70,
+            SliderId::LiuliSaturation => p.liuli_saturation = 1.0 + n * 1.2,
+            SliderId::LiuliRimGlow => p.liuli_rim_glow = n * 1.5,
+            SliderId::GlassOpacity => p.glass_opacity = 0.35 + n * 0.63,
+            SliderId::BlurDownscale => p.blur_downscale = (6.0 + n * 14.0).round() as u32,
+            SliderId::DormantHeight => p.dormant_height = (4.0 + n * 10.0).round(),
+            SliderId::HoverHeight => p.hover_height = (hh_min + n * (hh_max - hh_min)).round(),
+            SliderId::ExpandedHeight => {
+                p.expanded_height = ((eh_min + n * (eh_max - eh_min)) / 4.0).round() * 4.0
+            }
+            SliderId::EarRadius => p.ear_radius = (6.0 + n * 22.0).round(),
+            SliderId::BottomRadius => p.bottom_radius = (12.0 + n * 20.0).round(),
+            SliderId::HoverDelayMs => p.hover_delay_ms = ((n * 500.0) / 10.0).round() as u32 * 10,
+            SliderId::CollapseDelayMs => {
+                let span = (cd_max - cd_min) as f32;
+                p.collapse_delay_ms = cd_min + ((n * span) / 20.0).round() as u32 * 20;
+            }
+            SliderId::MediaBeatIntensity => {
+                let val = mb_min + n * (mb_max - mb_min);
+                p.media_beat_intensity = (val * 20.0).round() / 20.0;
+            }
+            SliderId::HoverTriggerWidth => {
+                d.hover_trigger_width_ratio = ((0.25 + n * 0.75) * 20.0).round() / 20.0
+            }
+            SliderId::MaxTriggerSpeed => {
+                d.max_trigger_speed_px_s = sp_min + ((n * (sp_max - sp_min)) / 20.0).round() * 20.0
+            }
+            SliderId::NotifySoundVolume => {
+                cfg.notifications.sound_volume_percent = (n * 100.0).round() as u8;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sliders_match_core_sanitize_ranges_at_both_endpoints() {
+            let mut lo = AppConfig::default();
+            lo.sanitize();
+            let mut hi = lo.clone();
+            for sid in [
+                SliderId::LiquidGlassOpacity,
+                SliderId::GlassRefraction,
+                SliderId::HoverHeight,
+                SliderId::ExpandedHeight,
+                SliderId::CollapseDelayMs,
+                SliderId::MaxTriggerSpeed,
+                SliderId::MediaBeatIntensity,
+            ] {
+                apply_slider_normalized(&mut lo, sid, 0.0);
+                apply_slider_normalized(&mut hi, sid, 1.0);
+            }
+            let (lo_before, hi_before) = (lo.clone(), hi.clone());
+            lo.sanitize();
+            hi.sanitize();
+            assert_eq!(
+                lo.personalization.liquid_glass_opacity,
+                LIQUID_GLASS_OPACITY_RANGE.0
+            );
+            assert_eq!(
+                hi.personalization.liquid_glass_opacity,
+                LIQUID_GLASS_OPACITY_RANGE.1
+            );
+            assert_eq!(
+                lo.personalization.glass_refraction,
+                GLASS_REFRACTION_RANGE.0
+            );
+            assert_eq!(
+                hi.personalization.glass_refraction,
+                GLASS_REFRACTION_RANGE.1
+            );
+            assert_eq!(lo.personalization.hover_height, HOVER_HEIGHT_RANGE.0);
+            assert_eq!(hi.personalization.hover_height, HOVER_HEIGHT_RANGE.1);
+            assert_eq!(lo.personalization.expanded_height, EXPANDED_HEIGHT_RANGE.0);
+            assert_eq!(hi.personalization.expanded_height, EXPANDED_HEIGHT_RANGE.1);
+            assert_eq!(
+                lo.personalization.collapse_delay_ms,
+                COLLAPSE_DELAY_MS_RANGE.0
+            );
+            assert_eq!(
+                hi.personalization.collapse_delay_ms,
+                COLLAPSE_DELAY_MS_RANGE.1
+            );
+            assert_eq!(lo.display.max_trigger_speed_px_s, MAX_TRIGGER_SPEED_RANGE.0);
+            assert_eq!(hi.display.max_trigger_speed_px_s, MAX_TRIGGER_SPEED_RANGE.1);
+            assert_eq!(
+                lo.personalization.media_beat_intensity,
+                MEDIA_BEAT_INTENSITY_RANGE.0
+            );
+            assert_eq!(
+                hi.personalization.media_beat_intensity,
+                MEDIA_BEAT_INTENSITY_RANGE.1
+            );
+            assert_eq!(lo, lo_before);
+            assert_eq!(hi, hi_before);
+        }
+
+        #[test]
+        fn dpi_round_trip_preserves_exact_logical_and_physical_window_size() {
+            let initial_logical = (1000.0_f32, 680.0_f32);
+            let dummy_suggested = RECT {
+                left: 100,
+                top: 80,
+                right: 1320,
+                bottom: 910,
+            };
+            let cursor = POINT { x: 2400, y: 200 };
+            // 150% -> 100% -> 125% -> 150% round trip
+            let (r_100, lw1, lh1) = compute_dpi_change_rect(
+                initial_logical,
+                96,
+                dummy_suggested,
+                false,
+                Some((cursor, 0.35, 16.0)),
+            );
+            assert_eq!(
+                (r_100.right - r_100.left, r_100.bottom - r_100.top),
+                (1000, 680)
+            );
+            assert_eq!((lw1, lh1), initial_logical);
+
+            let (r_125, lw2, lh2) = compute_dpi_change_rect(
+                (lw1, lh1),
+                120,
+                dummy_suggested,
+                false,
+                Some((cursor, 0.35, 16.0)),
+            );
+            assert_eq!(
+                (r_125.right - r_125.left, r_125.bottom - r_125.top),
+                (1250, 850)
+            );
+            assert_eq!((lw2, lh2), initial_logical);
+
+            let (r_150, lw3, lh3) = compute_dpi_change_rect(
+                (lw2, lh2),
+                144,
+                dummy_suggested,
+                false,
+                Some((cursor, 0.35, 16.0)),
+            );
+            assert_eq!(
+                (r_150.right - r_150.left, r_150.bottom - r_150.top),
+                (1500, 1020)
+            );
+            assert_eq!((lw3, lh3), initial_logical);
         }
     }
 }

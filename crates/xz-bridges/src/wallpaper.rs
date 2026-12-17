@@ -119,15 +119,24 @@ fn relative_luminance(rgb: [u8; 3]) -> f32 {
 fn legible_accent(hue: f32, tint: [u8; 3], dark: bool) -> u32 {
     let base = relative_luminance(tint) + 0.05;
     let (mut tone, step): (f32, f32) = if dark { (0.78, 0.01) } else { (0.38, -0.01) };
-    loop {
+    let mut best_rgb = tone_rgb(hue, 0.80, tone);
+    for _ in 0..101 {
         let rgb = tone_rgb(hue, 0.80, tone);
+        best_rgb = rgb;
         let accent = relative_luminance(rgb) + 0.05;
         if (if dark { accent / base } else { base / accent }) >= 4.5 {
             return pack_rgb(rgb);
         }
-        tone = (tone + step).clamp(0.0, 1.0);
+        let next = (tone + step).clamp(0.0, 1.0);
+        if (next - tone).abs() < f32::EPSILON {
+            break;
+        }
+        tone = next;
     }
+    pack_rgb(best_rgb)
 }
+
+const WALLPAPER_FALLBACK_STAMP: u64 = 1;
 
 /// Samples the current user wallpaper, or returns the canonical palette when unavailable.
 pub fn sample_current_wallpaper() -> WallpaperPalette {
@@ -138,15 +147,29 @@ pub fn sample_current_wallpaper() -> WallpaperPalette {
 pub fn sample_wallpaper_if_changed(last_stamp: u64) -> Option<WallpaperPalette> {
     #[cfg(windows)]
     if let Some((path, stamp)) = native::current_wallpaper() {
-        if stamp == last_stamp {
+        let safe_stamp = if stamp == 0 || stamp == WALLPAPER_FALLBACK_STAMP {
+            stamp.wrapping_add(2)
+        } else {
+            stamp
+        };
+        if safe_stamp == last_stamp {
             return None;
         }
-        return Some(native::decode_palette(&path, stamp).unwrap_or_default());
+        return Some(
+            native::decode_palette(&path, safe_stamp).unwrap_or_else(|| WallpaperPalette {
+                wallpaper_stamp: safe_stamp,
+                ..WallpaperPalette::default()
+            }),
+        );
     }
 
-    #[cfg(not(windows))]
-    let _ = last_stamp;
-    Some(WallpaperPalette::default())
+    if last_stamp == WALLPAPER_FALLBACK_STAMP {
+        return None;
+    }
+    Some(WallpaperPalette {
+        wallpaper_stamp: WALLPAPER_FALLBACK_STAMP,
+        ..WallpaperPalette::default()
+    })
 }
 
 #[cfg(windows)]
@@ -357,5 +380,30 @@ mod tests {
         let palette = palette.expect("WIC decodes a 24-bit BMP into 32-bit BGRA");
         assert_eq!(palette.source_rgb, 0xF0A010);
         assert_eq!(palette.wallpaper_stamp, 42);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn extreme_tints_reach_contrast_or_the_tone_limit() {
+    let black = [0; 3];
+    let white = [255; 3];
+    assert_eq!(legible_accent(210.0, black, false), pack_rgb(black));
+    assert_eq!(legible_accent(210.0, white, true), pack_rgb(white));
+    let light = unpack_rgb(legible_accent(210.0, black, true));
+    let dark = unpack_rgb(legible_accent(210.0, white, false));
+    assert!((relative_luminance(light) + 0.05) / 0.05 >= 4.5);
+    assert!(1.05 / (relative_luminance(dark) + 0.05) >= 4.5);
+}
+
+#[cfg(test)]
+#[test]
+fn wallpaper_fallback_stamp_is_stable() {
+    assert_eq!(WALLPAPER_FALLBACK_STAMP, 1);
+    #[cfg(not(windows))]
+    {
+        let first = sample_wallpaper_if_changed(0).unwrap();
+        assert_eq!(first.wallpaper_stamp, WALLPAPER_FALLBACK_STAMP);
+        assert!(sample_wallpaper_if_changed(first.wallpaper_stamp).is_none());
     }
 }

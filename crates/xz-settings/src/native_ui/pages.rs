@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 
-use xz_bridges::{
-    environment::GpuAdapterInfo, lan_sms::build_lan_sms_pairing_payload, updater::ReleaseInfo,
-};
+use xz_bridges::{environment::GpuAdapterInfo, updater::ReleaseInfo, weather::WeatherSnapshot};
 use xz_core::{
-    app_data_dir, current_clock_datetime, load_widget_config, qr::encode_qr, AppConfig,
+    app_data_dir, current_clock_datetime, qr::QrMatrix, AppConfig, BrowserCcSnapshot,
     ClockTimezone, CoreThemeFamily, FontPreset, FpsMode, GpuPreference, GuardSensitivityPreset,
-    IslandSizePreset, IslandStyle, LiquidGlassTone, MaterialClarityPreset, MediaVisualEffect,
-    MonitorStrategy, PeekModuleKind, PluginCardSnapshot, QuickNote, ThemeMode, WallpaperPalette,
-    GITHUB_RELEASES_URL, TIMEZONE_PRESETS,
+    IslandSizePreset, IslandStyle, LiquidGlassEngine, LiquidGlassTone, MaterialClarityPreset,
+    MediaVisualEffect, MonitorStrategy, PeekModuleKind, PluginCardSnapshot, QuickNote, ThemeMode,
+    WallpaperPalette, WidgetInstanceConfig, COLLAPSE_DELAY_MS_RANGE, EXPANDED_HEIGHT_RANGE,
+    GITHUB_RELEASES_URL, GLASS_REFRACTION_RANGE, HOVER_HEIGHT_RANGE, LIQUID_GLASS_OPACITY_RANGE,
+    MAX_TRIGGER_SPEED_RANGE, MEDIA_BEAT_INTENSITY_RANGE, TIMEZONE_PRESETS,
 };
 use xz_plugins::MarketplaceIndex;
 use xz_render::{
@@ -159,6 +159,8 @@ pub struct PageCtx<'a> {
     pub inline_drawer_t: f32,
     pub tab_enter_t: f32,
     pub plugins_subtab: usize,
+    pub widget_filter: usize,
+    pub expanded_widget_id: Option<&'a str>,
     pub marketplace_query: &'a str,
     pub marketplace_state: &'a MarketplaceFetchState,
     pub installing_plugin_id: Option<&'a str>,
@@ -168,6 +170,12 @@ pub struct PageCtx<'a> {
     pub lan_sms_candidates: &'a [String],
     pub tailscale_ip: Option<&'a str>,
     pub imap_has_password: bool,
+    pub gemini_has_key: bool,
+    pub cached_weather: &'a WeatherSnapshot,
+    pub browser_cc: &'a BrowserCcSnapshot,
+    pub cc_pair_remaining_secs: u64,
+    pub lan_sms_qr: Option<&'a QrMatrix>,
+    pub widget_configs: &'a HashMap<String, WidgetInstanceConfig>,
     pub toggle_progress: &'a HashMap<&'static str, f32>,
     pub hovered: Option<&'a Action>,
     pub open_dropdown: Option<&'a OpenDropdownState>,
@@ -184,8 +192,22 @@ impl<'a> PageCtx<'a> {
             .unwrap_or(if fallback { 1.0 } else { 0.0 })
     }
 
-    fn is_hov(&self, act: &Action) -> bool {
+    pub fn is_hov(&self, act: &Action) -> bool {
         self.hovered == Some(act)
+    }
+
+    pub fn is_drop_hov(&self, id: DropdownId) -> bool {
+        matches!(self.hovered, Some(Action::OpenDropdown(h, _)) if *h == id)
+    }
+
+    pub fn widget_config(&self, id: &str) -> WidgetInstanceConfig {
+        self.widget_configs
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| WidgetInstanceConfig {
+                plugin_id: id.to_owned(),
+                ..WidgetInstanceConfig::default()
+            })
     }
 
     fn is_drop_open(&self, id: DropdownId) -> bool {
@@ -196,7 +218,7 @@ impl<'a> PageCtx<'a> {
         self.inline_editor.filter(|ed| ed.field == field)
     }
 
-    fn is_widget_open(&self, id: &str) -> bool {
+    pub fn is_widget_open(&self, id: &str) -> bool {
         self.open_widget_ids.iter().any(|w| w == id)
     }
 }
@@ -398,18 +420,12 @@ fn draw_appearance_page(
     // 若展开高级材质微调（弹簧平滑高度 + 裁剪展开/收起）
     let adv_mat_t = ctx.adv_material_t.clamp(0.0, 1.0);
     if adv_mat_t > 0.01 {
-        let sliders: [(&str, String, f32, SliderId); 8] = [
+        let sliders: [(&str, String, f32, SliderId); 7] = [
             (
                 "左侧磨砂穿透度",
                 format!("{:.0}%", p.settings_glass_opacity * 100.0),
                 (p.settings_glass_opacity - 0.45) / (0.92 - 0.45),
                 SliderId::SettingsGlassOpacity,
-            ),
-            (
-                "液态玻璃折射与高光",
-                format!("{:.0}%", p.glass_refraction * 100.0),
-                p.glass_refraction,
-                SliderId::GlassRefraction,
             ),
             (
                 "琉璃模糊强度",
@@ -485,7 +501,7 @@ fn draw_appearance_page(
 
     let extra_sync_rows = if p.sync_theme_with_island { 0 } else { 2 };
     let extra_custom_font = usize::from(p.font_preset == FontPreset::Custom);
-    let total_rows = 6 + extra_sync_rows + extra_custom_font;
+    let total_rows = 9 + extra_sync_rows + extra_custom_font;
     let row_h = 52.0;
     let card3 = Rect::xywh(x, *y, w, total_rows as f32 * row_h);
     draw_card_frame(g, t, card3);
@@ -515,7 +531,60 @@ fn draw_appearance_page(
         clarity_label,
         DropdownId::MaterialClarity,
         ctx.is_drop_open(DropdownId::MaterialClarity),
-        ctx.is_hov(&Action::OpenDropdown(DropdownId::MaterialClarity, r)),
+        ctx.is_drop_hov(DropdownId::MaterialClarity),
+        div,
+        hits,
+    );
+
+    // 液态玻璃光学引擎（Crystal / Liquid / Glisse / Lens / Classic 实时切换）
+    let (r, div) = next_row(&mut rem);
+    let engine_label = match p.liquid_glass_engine {
+        LiquidGlassEngine::Crystal => "Crystal · 水晶透镜（高透折射）",
+        LiquidGlassEngine::Liquid => "Liquid · 边缘膨胀高透",
+        LiquidGlassEngine::Glisse => "Glisse · iOS 26 物理折射",
+        LiquidGlassEngine::Lens => "Lens · 光学透镜色散",
+        LiquidGlassEngine::Classic => "Classic · 经典毛玻璃",
+    };
+    draw_dropdown_row(
+        g,
+        t,
+        r,
+        "液态玻璃光学引擎",
+        Some("全局实时切换灵动岛、悬浮窗、设置栏与程序坞的 HLSL 折射管线"),
+        engine_label,
+        DropdownId::LiquidGlassEngine,
+        ctx.is_drop_open(DropdownId::LiquidGlassEngine),
+        ctx.is_drop_hov(DropdownId::LiquidGlassEngine),
+        div,
+        hits,
+    );
+
+    // 液态玻璃不透明度（0% 全透水晶 ~ 85% 浓郁半实玻璃，全局实时同步）
+    let (r, div) = next_row(&mut rem);
+    let (op_min, op_max) = LIQUID_GLASS_OPACITY_RANGE;
+    draw_slider_row(
+        g,
+        t,
+        r,
+        "液态玻璃不透明度",
+        &format!("{:.0}%", p.liquid_glass_opacity * 100.0),
+        ((p.liquid_glass_opacity - op_min) / (op_max - op_min)).clamp(0.0, 1.0),
+        SliderId::LiquidGlassOpacity,
+        div,
+        hits,
+    );
+
+    // 液态玻璃折射度（0% 平面零畸变 ~ 100% 强水滴曲边折射，全局实时同步）
+    let (r, div) = next_row(&mut rem);
+    let (rf_min, rf_max) = GLASS_REFRACTION_RANGE;
+    draw_slider_row(
+        g,
+        t,
+        r,
+        "液态玻璃折射度",
+        &format!("{:.0}%", p.glass_refraction * 100.0),
+        ((p.glass_refraction - rf_min) / (rf_max - rf_min)).clamp(0.0, 1.0),
+        SliderId::GlassRefraction,
         div,
         hits,
     );
@@ -644,7 +713,7 @@ fn draw_appearance_page(
         fp_label,
         DropdownId::FontPreset,
         ctx.is_drop_open(DropdownId::FontPreset),
-        ctx.is_hov(&Action::OpenDropdown(DropdownId::FontPreset, r)),
+        ctx.is_drop_hov(DropdownId::FontPreset),
         div,
         hits,
     );
@@ -689,7 +758,7 @@ fn draw_appearance_page(
         fs_label,
         DropdownId::FontScale,
         ctx.is_drop_open(DropdownId::FontScale),
-        ctx.is_hov(&Action::OpenDropdown(DropdownId::FontScale, r)),
+        ctx.is_drop_hov(DropdownId::FontScale),
         div,
         hits,
     );
@@ -897,6 +966,11 @@ fn draw_island_page(
 
     let adv_isl_t = ctx.adv_island_t.clamp(0.0, 1.0);
     if adv_isl_t > 0.01 {
+        let (hh_min, hh_max) = HOVER_HEIGHT_RANGE;
+        let (eh_min, eh_max) = EXPANDED_HEIGHT_RANGE;
+        let (cd_min, cd_max) = COLLAPSE_DELAY_MS_RANGE;
+        let (sp_min, sp_max) = MAX_TRIGGER_SPEED_RANGE;
+        let (mb_min, mb_max) = MEDIA_BEAT_INTENSITY_RANGE;
         let sliders: [(&str, String, f32, SliderId); 10] = [
             (
                 "微刘海厚度",
@@ -907,13 +981,13 @@ fn draw_island_page(
             (
                 "悬停胶囊高度",
                 format!("{:.0} px", p.hover_height),
-                (p.hover_height - 32.0) / 32.0,
+                (p.hover_height - hh_min) / (hh_max - hh_min),
                 SliderId::HoverHeight,
             ),
             (
                 "展开大窗高度",
                 format!("{:.0} px", p.expanded_height),
-                (p.expanded_height - 200.0) / 160.0,
+                (p.expanded_height - eh_min) / (eh_max - eh_min),
                 SliderId::ExpandedHeight,
             ),
             (
@@ -937,7 +1011,7 @@ fn draw_island_page(
             (
                 "移出收起延时",
                 format!("{} ms", p.collapse_delay_ms),
-                (p.collapse_delay_ms as f32 - 120.0) / 1080.0,
+                (p.collapse_delay_ms as f32 - cd_min as f32) / (cd_max - cd_min) as f32,
                 SliderId::CollapseDelayMs,
             ),
             (
@@ -949,13 +1023,13 @@ fn draw_island_page(
             (
                 "快速横扫过滤速度",
                 format!("{:.0} px/s", d.max_trigger_speed_px_s),
-                (d.max_trigger_speed_px_s - 100.0) / 1100.0,
+                (d.max_trigger_speed_px_s - sp_min) / (sp_max - sp_min),
                 SliderId::MaxTriggerSpeed,
             ),
             (
                 "音频律动响应强度",
                 format!("{:.0}%", p.media_beat_intensity * 100.0),
-                p.media_beat_intensity / 2.0,
+                (p.media_beat_intensity - mb_min) / (mb_max - mb_min),
                 SliderId::MediaBeatIntensity,
             ),
         ];
@@ -989,7 +1063,7 @@ fn draw_island_page(
     // 3. 媒体歌词与时钟工具箱
     draw_section_label(g, t, x, *y, w, "媒体歌词、时钟与工作台");
     *y += 26.0;
-    let card3_rows = 12;
+    let card3_rows = 16;
     draw_card_frame(g, t, Rect::xywh(x, *y, w, card3_rows as f32 * row_h));
     let mut cur = *y;
 
@@ -1050,14 +1124,21 @@ fn draw_island_page(
         ),
         (
             "online_lyrics",
-            "在线同步歌词（网易云 / QQ 音乐 / LRCLIB）",
-            None,
+            "全语言在线同步歌词（网易云 / QQ 音乐 / LRCLIB）",
+            Some("全面支持中/英/日/韩歌词模糊匹配与假名保护"),
             p.enable_online_lyrics,
             Action::ToggleOnlineLyrics,
         ),
         (
+            "show_lyric_translation",
+            "显示外语歌词双语翻译",
+            Some("网易云/QQ 音乐含翻译轨时，副行柔和显示中文翻译"),
+            p.show_lyric_translation,
+            Action::ToggleLyricTranslation,
+        ),
+        (
             "force_simplified_lyrics",
-            "强制简体中文歌词",
+            "仅中文歌词转简体（保护日语汉字）",
             None,
             p.force_simplified_chinese_lyrics,
             Action::ToggleSimplifiedLyrics,
@@ -1071,10 +1152,24 @@ fn draw_island_page(
         ),
         (
             "desktop_lyrics_locked",
-            "桌面歌词鼠标穿透锁定",
-            None,
+            "桌面歌词鼠标穿透锁定（全局快捷键 Ctrl+Alt+L 解锁）",
+            Some("开启后鼠标完全穿透歌词条，可在托盘 / 灵动岛 / 设置或 Ctrl+Alt+L 解锁"),
             p.desktop_lyrics_locked,
             Action::ToggleDesktopLyricsLocked,
+        ),
+        (
+            "desktop_lyrics_transparent",
+            "桌面歌词全透明无边框背景（QQ 音乐风格）",
+            Some("纯透明底 + 双层高对比描边投影，关闭可切回液态玻璃胶囊底"),
+            p.desktop_lyrics_transparent,
+            Action::ToggleDesktopLyricsTransparent,
+        ),
+        (
+            "desktop_lyrics_karaoke",
+            "桌面歌词卡拉 OK 逐字进度扫色",
+            None,
+            p.desktop_lyrics_karaoke,
+            Action::ToggleDesktopLyricsKaraoke,
         ),
         (
             "clock_24h",
@@ -1092,10 +1187,17 @@ fn draw_island_page(
         ),
         (
             "file_shelf",
-            "文件中转架（拖入刘海/胶囊即暂放，打开锁定不缩回）",
-            None,
+            "文件中转架（支持原生 OLE 拖入与拖出至微信/QQ/资源管理器）",
+            Some("默认复制模式不删原文件，按住 Shift 拖出为移动"),
             tb.enable_file_shelf,
             Action::ToggleFileShelf,
+        ),
+        (
+            "shelf_auto_remove",
+            "拖出文件后自动移出暂存架",
+            Some("关闭则保留暂存条目方便多次拖放"),
+            tb.auto_remove_shelf_after_drag,
+            Action::ToggleShelfAutoRemove,
         ),
         (
             "bluetooth_battery",
@@ -1123,12 +1225,161 @@ fn draw_island_page(
             sub,
             ctx.tog(key, val),
             ctx.is_hov(&act),
-            idx < 9,
+            idx < 13,
             act,
             hits,
         );
         cur += row_h;
     }
+    *y = cur + 18.0;
+
+    // 3.5 YouTube / B站三通道实时字幕捕捉
+    draw_section_label(g, t, x, *y, w, "YouTube / B站实时字幕捕捉（三通道融合）");
+    *y += 26.0;
+    let cc_cfg = &ctx.config.browser_cc;
+    let cc_live = ctx.browser_cc;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let cc_fresh = cc_live.active
+        && !cc_live.text.trim().is_empty()
+        && (cc_live.updated_ms == 0 || now_ms.saturating_sub(cc_live.updated_ms) <= 6_500);
+    let pair_rem = ctx.cc_pair_remaining_secs;
+    let cc_status_sub = if cc_fresh {
+        let ch = match cc_live.channel.as_str() {
+            "extension" => "伴侣扩展",
+            "uia" => "原生 UIA",
+            "live_captions" => "Win11 实时字幕",
+            _ => "CC",
+        };
+        format!(
+            "活跃捕捉中：{}（{}） · {}",
+            cc_live.source,
+            ch,
+            cc_live.text.chars().take(24).collect::<String>()
+        )
+    } else if pair_rem > 0 {
+        format!("配对窗口已开启（剩余 {pair_rem} 秒）· 请点击浏览器扩展弹窗「一键自动配对」")
+    } else {
+        "优先级：MV3 伴侣扩展（后台/双语）> 原生 UIA（免装扩展）> Win11 实时字幕".to_owned()
+    };
+    let cc_rows = 9usize;
+    draw_card_frame(g, t, Rect::xywh(x, *y, w, cc_rows as f32 * row_h));
+    let mut cur = *y;
+    for (key, title, sub, val, act) in [
+        (
+            "browser_cc_enabled",
+            "启用 YouTube / B站实时字幕捕捉",
+            Some(cc_status_sub.as_str()),
+            cc_cfg.enabled,
+            Action::ToggleBrowserCc,
+        ),
+        (
+            "browser_cc_show_island",
+            "灵动岛本体显示实时字幕",
+            Some("胶囊/悬停窄岛单行展示，展开歌词页展示双语与近 6 条上下文"),
+            cc_cfg.show_on_island,
+            Action::ToggleBrowserCcShowOnIsland,
+        ),
+        (
+            "browser_cc_auto_pop",
+            "有字幕时未固定微刘海自动展开",
+            Some("默认关闭不打扰；开启后有视频字幕自动拉宽，停止约 5 秒后缩回"),
+            cc_cfg.auto_pop_dormant_notch,
+            Action::ToggleBrowserCcAutoPop,
+        ),
+        (
+            "browser_cc_uia",
+            "免扩展原生 UIA 兜底",
+            Some("扫描可见的 Chrome / Edge / Brave / Arc / Firefox / Vivaldi 视频窗口"),
+            cc_cfg.enable_uia_fallback,
+            Action::ToggleBrowserCcUiaFallback,
+        ),
+        (
+            "browser_cc_live_captions",
+            "Win11 系统实时字幕兜底（Live Captions）",
+            Some("按 Win+Ctrl+L 开启系统实时字幕后，无 CC 的生肉视频与直播也能上岛"),
+            cc_cfg.enable_live_captions_fallback,
+            Action::ToggleBrowserCcLiveCaptionsFallback,
+        ),
+        (
+            "browser_cc_hide_page",
+            "通知伴侣扩展隐藏网页原字幕",
+            Some("避免浏览器自带字幕与灵动岛/桌面歌词条重叠"),
+            cc_cfg.hide_page_captions,
+            Action::ToggleBrowserCcHidePageCaptions,
+        ),
+    ] {
+        draw_toggle_row(
+            g,
+            t,
+            Rect::xywh(x, cur, w, row_h),
+            title,
+            sub,
+            ctx.tog(key, val),
+            ctx.is_hov(&act),
+            true,
+            act,
+            hits,
+        );
+        cur += row_h;
+    }
+    let pair_btn = if pair_rem > 0 {
+        format!("配对中 ({pair_rem}s)")
+    } else {
+        "开启 60 秒配对".to_owned()
+    };
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, row_h),
+        "浏览器伴侣一键自动配对",
+        Some("仅放行本机 chrome-extension:// / edge-extension:// 来源自动获取令牌"),
+        &pair_btn,
+        pair_rem > 0,
+        ctx.is_hov(&Action::StartBrowserCcPairing),
+        true,
+        Action::StartBrowserCcPairing,
+        hits,
+    );
+    cur += row_h;
+    let companion_dir = xz_core::browser_companion_dir();
+    let companion_hint = format!(
+        "在扩展页开启开发者模式后加载解压目录：{}",
+        companion_dir.display()
+    );
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, row_h),
+        "打开浏览器伴侣扩展目录",
+        Some(&companion_hint),
+        "打开目录",
+        false,
+        ctx.is_hov(&Action::OpenBrowserCcFolder),
+        true,
+        Action::OpenBrowserCcFolder,
+        hits,
+    );
+    cur += row_h;
+    let token_hint = format!(
+        "本地桥接 127.0.0.1:{} · 如不方便自动配对，可复制令牌粘贴到扩展弹窗",
+        cc_cfg.bridge_port
+    );
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, row_h),
+        "手动复制伴侣扩展认证令牌（回退）",
+        Some(&token_hint),
+        "复制令牌",
+        false,
+        ctx.is_hov(&Action::CopyBrowserCcToken),
+        false,
+        Action::CopyBrowserCcToken,
+        hits,
+    );
+    cur += row_h;
     *y = cur + 18.0;
 
     // 4. 歌词偏移与微模块快捷管理
@@ -1212,7 +1463,165 @@ fn draw_island_page(
         Action::PromptAddNote,
         hits,
     );
-    *y = cur + 58.0;
+    *y = cur + 62.0;
+
+    // 5. Gemini AI 聊天助手配置（纯 Rust WinHTTP 流式输出 + DPAPI 密钥加密 + 自定义反代）
+    draw_section_label(
+        g,
+        t,
+        x,
+        *y,
+        w,
+        "Gemini AI 对话助手（灵动岛 AI 页签 & 桌面悬浮窗）",
+    );
+    *y += 26.0;
+    let ai = &ctx.config.ai;
+    let ai_has_key = ctx.gemini_has_key;
+    let inline_t = ctx.inline_drawer_t.clamp(0.0, 1.0);
+    let ai_drawer_open = ctx.inline_for(InlineEditField::GeminiApiKey).is_some()
+        || ctx.inline_for(InlineEditField::GeminiBaseUrl).is_some()
+        || ctx.inline_for(InlineEditField::GeminiModel).is_some()
+        || ctx
+            .inline_for(InlineEditField::GeminiSystemPrompt)
+            .is_some();
+    let ai_drawer_h = if ai_drawer_open {
+        INLINE_EDITOR_HEIGHT * inline_t
+    } else {
+        0.0
+    };
+    let ai_card_h = 6.0 * row_h + ai_drawer_h;
+    draw_card_frame(g, t, Rect::xywh(x, *y, w, ai_card_h));
+    let mut ay = *y;
+    draw_toggle_row(
+        g,
+        t,
+        Rect::xywh(x, ay, w, row_h),
+        "启用 Gemini AI 对话助手",
+        Some("开启后在灵动岛顶栏显示 AI 页签并允许独立 AI 悬浮窗（支持原地中文输入与流式回复）"),
+        ctx.tog("gemini_ai_enabled", ai.enabled),
+        ctx.is_hov(&Action::ToggleGeminiEnabled),
+        true,
+        Action::ToggleGeminiEnabled,
+        hits,
+    );
+    ay += row_h;
+    let key_sub = if ai_has_key {
+        "已通过 Windows DPAPI 加密保存于本地 secrets.toml（不会明文落盘）"
+    } else {
+        "尚未填写密钥：支持从 Google AI Studio 获取或配合第三方反代使用"
+    };
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, ay, w, row_h),
+        "Gemini API Key",
+        Some(key_sub),
+        if ai_has_key {
+            "更新密钥"
+        } else {
+            "填写密钥"
+        },
+        !ai_has_key,
+        ctx.is_hov(&Action::ToggleInlineEdit(InlineEditField::GeminiApiKey)),
+        true,
+        Action::ToggleInlineEdit(InlineEditField::GeminiApiKey),
+        hits,
+    );
+    ay += row_h;
+    if let Some(ed) = ctx.inline_for(InlineEditField::GeminiApiKey) {
+        let dh = INLINE_EDITOR_HEIGHT * inline_t;
+        let d_rect = Rect::xywh(x, ay, w, dh);
+        g.with_clip(d_rect, || {
+            let mut local_hits = Vec::new();
+            draw_inline_editor_drawer(g, t, d_rect, ed, ctx.hovered, true, &mut local_hits);
+            if inline_t > 0.7 {
+                hits.extend(local_hits);
+            }
+        });
+        ay += dh;
+    }
+    draw_dropdown_row(
+        g,
+        t,
+        Rect::xywh(x, ay, w, row_h),
+        "默认对话模型",
+        Some("可在灵动岛 AI 页签或悬浮窗顶部随时一键切换"),
+        &ai.model,
+        DropdownId::GeminiModelPreset,
+        ctx.is_drop_open(DropdownId::GeminiModelPreset),
+        ctx.is_drop_hov(DropdownId::GeminiModelPreset),
+        true,
+        hits,
+    );
+    ay += row_h;
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, ay, w, row_h),
+        "自定义反代 Base URL",
+        Some(&ai.base_url),
+        "编辑地址",
+        false,
+        ctx.is_hov(&Action::ToggleInlineEdit(InlineEditField::GeminiBaseUrl)),
+        true,
+        Action::ToggleInlineEdit(InlineEditField::GeminiBaseUrl),
+        hits,
+    );
+    ay += row_h;
+    if let Some(ed) = ctx.inline_for(InlineEditField::GeminiBaseUrl) {
+        let dh = INLINE_EDITOR_HEIGHT * inline_t;
+        let d_rect = Rect::xywh(x, ay, w, dh);
+        g.with_clip(d_rect, || {
+            let mut local_hits = Vec::new();
+            draw_inline_editor_drawer(g, t, d_rect, ed, ctx.hovered, true, &mut local_hits);
+            if inline_t > 0.7 {
+                hits.extend(local_hits);
+            }
+        });
+        ay += dh;
+    }
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, ay, w, row_h),
+        "系统角色提示词",
+        Some(&ai.system_prompt),
+        "编辑提示",
+        false,
+        ctx.is_hov(&Action::ToggleInlineEdit(
+            InlineEditField::GeminiSystemPrompt,
+        )),
+        true,
+        Action::ToggleInlineEdit(InlineEditField::GeminiSystemPrompt),
+        hits,
+    );
+    ay += row_h;
+    if let Some(ed) = ctx.inline_for(InlineEditField::GeminiSystemPrompt) {
+        let dh = INLINE_EDITOR_HEIGHT * inline_t;
+        let d_rect = Rect::xywh(x, ay, w, dh);
+        g.with_clip(d_rect, || {
+            let mut local_hits = Vec::new();
+            draw_inline_editor_drawer(g, t, d_rect, ed, ctx.hovered, true, &mut local_hits);
+            if inline_t > 0.7 {
+                hits.extend(local_hits);
+            }
+        });
+        ay += dh;
+    }
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, ay, w, row_h),
+        "连通性与密钥验证",
+        Some("发送一次极短测试请求验证网络、代理与 API Key 是否可用"),
+        "测试连接",
+        true,
+        ctx.is_hov(&Action::TestGeminiConnection),
+        false,
+        Action::TestGeminiConnection,
+        hits,
+    );
+    *y = ay + row_h + 18.0;
 }
 
 fn draw_widgets_page(
@@ -1224,167 +1633,30 @@ fn draw_widgets_page(
     w: f32,
     hits: &mut Vec<HitBox>,
 ) {
-    draw_section_label(
+    let lang = xz_core::UiLang::from_code(&ctx.config.general.language);
+    let prov = ctx.config.personalization.weather_provider;
+    let card_h = 54.0;
+    let card = Rect::xywh(x, *y, w, card_h);
+    draw_card_frame(g, t, card);
+    draw_dropdown_row(
         g,
         t,
-        x,
-        *y,
-        w,
-        "内置桌面悬浮窗（支持 120–240Hz 高刷与屏幕四边磁吸）",
+        card,
+        xz_core::tr(lang, "天气预报数据源平台", "Weather Forecast Platform"),
+        Some(xz_core::tr(
+            lang,
+            "零 Key 实时切换中国气象局 CMA / Open-Meteo / MET Norway / Wttr.in（支持国内区县搜索与故障自动切换）",
+            "Switch CMA China / Open-Meteo / MET Norway / Wttr.in with automatic failover",
+        )),
+        prov.label(lang),
+        DropdownId::WeatherProvider,
+        ctx.is_drop_open(DropdownId::WeatherProvider),
+        ctx.is_drop_hov(DropdownId::WeatherProvider),
+        false,
+        hits,
     );
-    *y += 26.0;
-
-    let catalog = [
-        ("builtin.file_box", "桌面文件收纳盒（主实例）", true),
-        ("builtin.file_box:work", "工作区文件收纳盒", true),
-        (
-            "builtin.sys_monitor",
-            "系统监控悬浮窗（含 2.4G/蓝牙外设）",
-            false,
-        ),
-        ("builtin.notes_todo", "桌面速记与待办悬浮窗", false),
-        ("builtin.mini_media", "迷你音乐播放悬浮窗", false),
-        ("builtin.desktop_lyrics", "独立桌面歌词条", false),
-    ];
-
-    let mut entries: Vec<(String, String, bool)> = catalog
-        .into_iter()
-        .map(|(id, title, has_folder)| (id.to_string(), title.to_string(), has_folder))
-        .collect();
-    for pl in ctx.plugins {
-        if pl.enabled && pl.manifest.surfaces.floating_widget.enabled {
-            entries.push((
-                pl.manifest.id.clone(),
-                format!("{}（插件悬浮窗）", pl.manifest.name),
-                false,
-            ));
-        }
-    }
-
-    for (id, title, has_folder) in entries {
-        let wcfg = load_widget_config(&id);
-        let is_open = ctx.is_widget_open(&id);
-        let theme_name = format!("{:?}", wcfg.theme);
-        let rows = if has_folder { 4 } else { 3 };
-        let rh = 46.0;
-        let card = Rect::xywh(x, *y, w, 40.0 + rows as f32 * rh);
-        draw_card_frame(g, t, card);
-
-        // 状态小圆点 + 悬浮窗标题
-        let dot_color = if is_open {
-            t.success
-        } else {
-            t.text_muted.with_alpha(0.45)
-        };
-        g.fill_circle(x + 20.0, *y + 20.0, 3.6, dot_color.d2d());
-        g.text(
-            &title,
-            Rect::xywh(x + 30.0, *y + 9.0, (w - 226.0).max(120.0), 22.0),
-            Font::Ui,
-            t.text_primary.d2d(),
-            false,
-        );
-
-        let reset_act = Action::WidgetResetLayout(id.clone());
-        let reset_rect = Rect::xywh(x + w - 88.0, *y + 8.0, 74.0, 24.0);
-        let toggle_act = Action::ToggleWidgetWindow(id.clone());
-        let toggle_rect = Rect::xywh(reset_rect.left - 98.0, *y + 8.0, 90.0, 24.0);
-        draw_compact_button(
-            g,
-            t,
-            toggle_rect,
-            if is_open {
-                "隐藏悬浮窗"
-            } else {
-                "显示悬浮窗"
-            },
-            !is_open,
-            ctx.is_hov(&toggle_act),
-            toggle_act,
-            hits,
-        );
-        draw_compact_button(
-            g,
-            t,
-            reset_rect,
-            "重置位置",
-            false,
-            ctx.is_hov(&reset_act),
-            reset_act,
-            hits,
-        );
-
-        let mut cur = *y + 40.0;
-        let cyc_act = Action::WidgetCycleTheme(id.clone());
-        draw_action_row(
-            g,
-            t,
-            Rect::xywh(x, cur, w, rh),
-            "悬浮窗材质主题",
-            Some(&format!("当前：{theme_name}")),
-            "切换主题",
-            false,
-            ctx.is_hov(&cyc_act),
-            true,
-            cyc_act,
-            hits,
-        );
-        cur += rh;
-
-        let top_act = Action::WidgetToggleTopmost(id.clone());
-        draw_toggle_row(
-            g,
-            t,
-            Rect::xywh(x, cur, w, rh),
-            "始终置顶于普通窗口之上",
-            None,
-            if wcfg.always_on_top { 1.0 } else { 0.0 },
-            ctx.is_hov(&top_act),
-            true,
-            top_act,
-            hits,
-        );
-        cur += rh;
-
-        let auto_act = Action::WidgetToggleAutoStart(id.clone());
-        draw_toggle_row(
-            g,
-            t,
-            Rect::xywh(x, cur, w, rh),
-            "随主程序启动自动展开",
-            None,
-            if wcfg.auto_start { 1.0 } else { 0.0 },
-            ctx.is_hov(&auto_act),
-            has_folder,
-            auto_act,
-            hits,
-        );
-        cur += rh;
-
-        if has_folder {
-            let folder_sub = wcfg
-                .folder_path
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("默认映射桌面目录（点击选择文件夹）");
-            let pick_act = Action::WidgetPickFolder(id.clone());
-            draw_action_row(
-                g,
-                t,
-                Rect::xywh(x, cur, w, rh),
-                "映射目录路径",
-                Some(folder_sub),
-                "选择文件夹",
-                false,
-                ctx.is_hov(&pick_act),
-                false,
-                pick_act,
-                hits,
-            );
-        }
-
-        *y += card.bottom - card.top + 14.0;
-    }
+    *y += card_h + 14.0;
+    super::widget_gallery::draw_widgets_gallery_page(g, t, ctx, x, y, w, hits);
 }
 
 fn draw_notifications_page(
@@ -1399,7 +1671,289 @@ fn draw_notifications_page(
     let n = &ctx.config.notifications;
     let row_h = 50.0;
 
-    draw_section_label(g, t, x, *y, w, "系统与聊天通知聚合");
+    let lang = xz_core::UiLang::from_code(&ctx.config.general.language);
+    draw_section_label(
+        g,
+        t,
+        x,
+        *y,
+        w,
+        xz_core::tr(
+            lang,
+            "通知拦截接管与灵动岛提示音效",
+            "Notification Takeover & Dynamic Island Sound",
+        ),
+    );
+    *y += 26.0;
+    let show_wav_row = n.sound_preset == xz_core::NotificationSoundPreset::CustomWav;
+    let wav_open = show_wav_row && ctx.inline_for(InlineEditField::SoundCustomWav).is_some();
+    let wav_drawer_h = if wav_open {
+        INLINE_EDITOR_HEIGHT * ctx.inline_drawer_t
+    } else {
+        0.0
+    };
+    let sound_rows = if show_wav_row { 9 } else { 8 };
+    let sound_card_h = sound_rows as f32 * row_h + wav_drawer_h;
+    draw_card_frame(g, t, Rect::xywh(x, *y, w, sound_card_h));
+    let mut sy = *y;
+    let dnd_sub = match xz_bridges::dnd::current_dnd_status() {
+        xz_bridges::dnd::DndStatus::ActiveManaged => xz_core::tr(
+            lang,
+            "已接管：系统勿扰生效中（仍接收全部通知，退出自动还原）",
+            "Active: System DND enabled (notifications still received, restored on exit)",
+        ),
+        xz_bridges::dnd::DndStatus::Unsupported => xz_core::tr(
+            lang,
+            "当前系统版本不支持自动勿扰 WNF 接口",
+            "System WNF DND interface unavailable on this build",
+        ),
+        xz_bridges::dnd::DndStatus::Inactive => xz_core::tr(
+            lang,
+            "运行时自动开启系统勿扰隐藏右下角弹窗与系统音，退出软件自动还原",
+            "Auto-enable Windows DND while running to hide native banners & chimes, restored on exit",
+        ),
+    };
+    draw_toggle_row(
+        g,
+        t,
+        Rect::xywh(x, sy, w, row_h),
+        xz_core::tr(
+            lang,
+            "接管 Windows 系统通知（避免双弹窗）",
+            "Take Over Windows Notifications",
+        ),
+        Some(dnd_sub),
+        ctx.tog("suppress_system_toasts", n.suppress_system_toasts),
+        ctx.is_hov(&Action::ToggleSuppressSystemToasts),
+        true,
+        Action::ToggleSuppressSystemToasts,
+        hits,
+    );
+    sy += row_h;
+    draw_toggle_row(
+        g,
+        t,
+        Rect::xywh(x, sy, w, row_h),
+        xz_core::tr(
+            lang,
+            "强力隐身右下角系统 Toast 横幅（<5ms WinEventHook）",
+            "Instant-Hide Native Toast Banners (<5ms Hook)",
+        ),
+        Some(xz_core::tr(
+            lang,
+            "三层协同拦截白名单穿透弹窗，完整保留 wpndatabase 记录（退出自动卸钩）",
+            "Hides residual Windows toast banners while keeping wpndatabase logs intact",
+        )),
+        ctx.tog("intercept_toast_windows", n.intercept_toast_windows),
+        ctx.is_hov(&Action::ToggleInterceptToastWindows),
+        true,
+        Action::ToggleInterceptToastWindows,
+        hits,
+    );
+    sy += row_h;
+    draw_toggle_row(
+        g,
+        t,
+        Rect::xywh(x, sy, w, row_h),
+        xz_core::tr(
+            lang,
+            "拦截并隐藏 QQ / 微信原生右下角弹窗",
+            "Hide QQ / WeChat Native Popups",
+        ),
+        Some(xz_core::tr(
+            lang,
+            "捕获消息至灵动岛后自动隐藏原软件右下角小弹窗（不影响主窗口）",
+            "Hide small chat toast popups after forwarding to Dynamic Island",
+        )),
+        ctx.tog("suppress_chat_popups", n.suppress_chat_popups),
+        ctx.is_hov(&Action::ToggleSuppressChatPopups),
+        true,
+        Action::ToggleSuppressChatPopups,
+        hits,
+    );
+    sy += row_h;
+    draw_toggle_row(
+        g,
+        t,
+        Rect::xywh(x, sy, w, row_h),
+        xz_core::tr(lang, "启用灵动岛通知提示音", "Enable Notification Sound"),
+        Some(xz_core::tr(
+            lang,
+            "纯 Rust 实时合成液态玻璃音效，零外部音频依赖",
+            "Pure Rust synthesized Liquid Glass chimes",
+        )),
+        ctx.tog("notify_sound", n.sound_enabled),
+        ctx.is_hov(&Action::ToggleNotifySound),
+        true,
+        Action::ToggleNotifySound,
+        hits,
+    );
+    sy += row_h;
+    draw_dropdown_row(
+        g,
+        t,
+        Rect::xywh(x, sy, w, row_h),
+        xz_core::tr(lang, "提示音风格预设", "Sound Preset"),
+        None,
+        n.sound_preset.label(lang),
+        DropdownId::NotifySoundPreset,
+        ctx.is_drop_open(DropdownId::NotifySoundPreset),
+        false,
+        true,
+        hits,
+    );
+    sy += row_h;
+    draw_action_row(
+        g,
+        t,
+        Rect::xywh(x, sy, w, row_h),
+        xz_core::tr(lang, "试听当前灵动岛提示音", "Preview Notification Sound"),
+        Some(xz_core::tr(
+            lang,
+            "点击立刻播放当前风格与音量对应的合成提示音",
+            "Play the active chime preset at the configured volume",
+        )),
+        xz_core::tr(lang, "试听", "Preview"),
+        false,
+        ctx.is_hov(&Action::PreviewNotifySound),
+        true,
+        Action::PreviewNotifySound,
+        hits,
+    );
+    sy += row_h;
+    draw_toggle_row(
+        g,
+        t,
+        Rect::xywh(x, sy, w, row_h),
+        xz_core::tr(
+            lang,
+            "按消息类型区分音调（验证码 / 聊天 / 普通）",
+            "Differentiate Tone by Notice Kind",
+        ),
+        None,
+        ctx.tog("notify_sound_diff", n.sound_differentiate_kinds),
+        ctx.is_hov(&Action::ToggleNotifySoundDiff),
+        true,
+        Action::ToggleNotifySoundDiff,
+        hits,
+    );
+    sy += row_h;
+    draw_slider_row(
+        g,
+        t,
+        Rect::xywh(x, sy, w, row_h),
+        xz_core::tr(lang, "提示音独立音量", "Notification Sound Volume"),
+        &format!("{}%", n.sound_volume_percent),
+        f32::from(n.sound_volume_percent) / 100.0,
+        SliderId::NotifySoundVolume,
+        show_wav_row,
+        hits,
+    );
+    sy += row_h;
+    if show_wav_row {
+        let wav_preview = if n.sound_custom_wav_path.is_empty() {
+            xz_core::tr(
+                lang,
+                "未设置（自动回退至极简轻敲）",
+                "Not set (falls back to Minimal Tap)",
+            )
+        } else {
+            n.sound_custom_wav_path.as_str()
+        };
+        draw_action_row(
+            g,
+            t,
+            Rect::xywh(x, sy, w, row_h),
+            xz_core::tr(lang, "自定义本地 WAV 文件路径", "Custom Local WAV Path"),
+            Some(wav_preview),
+            xz_core::tr(lang, "编辑路径", "Edit Path"),
+            false,
+            ctx.is_hov(&Action::ToggleInlineEdit(InlineEditField::SoundCustomWav)),
+            wav_open,
+            Action::ToggleInlineEdit(InlineEditField::SoundCustomWav),
+            hits,
+        );
+        sy += row_h;
+        if let Some(ed) = ctx.inline_for(InlineEditField::SoundCustomWav) {
+            let wav_t = ctx.inline_drawer_t.clamp(0.0, 1.0);
+            let d_rect = Rect::xywh(x, sy, w, wav_drawer_h);
+            g.with_clip(d_rect, || {
+                let mut local_hits = Vec::new();
+                draw_inline_editor_drawer(g, t, d_rect, ed, ctx.hovered, false, &mut local_hits);
+                if wav_t > 0.7 {
+                    hits.extend(local_hits);
+                }
+            });
+        }
+    }
+    *y += sound_card_h + 18.0;
+
+    draw_section_label(
+        g,
+        t,
+        x,
+        *y,
+        w,
+        xz_core::tr(
+            lang,
+            "手机消息双通道模式（自制接力 App + Windows Phone Link）",
+            "Dual Phone Messaging (Companion App + Windows Phone Link)",
+        ),
+    );
+    *y += 26.0;
+    draw_card_frame(g, t, Rect::xywh(x, *y, w, row_h * 2.0));
+    draw_dropdown_row(
+        g,
+        t,
+        Rect::xywh(x, *y, w, row_h),
+        xz_core::tr(lang, "手机消息接收模式", "Phone Message Mode"),
+        Some(xz_core::tr(
+            lang,
+            "双通道并行择快、30 秒跨通道指纹去重，单边断连自动容灾切换",
+            "Dual fastest-wins with 30s cross-channel dedup & automatic failover",
+        )),
+        n.phone_message_mode.label(lang),
+        DropdownId::PhoneMessageMode,
+        ctx.is_drop_open(DropdownId::PhoneMessageMode),
+        false,
+        true,
+        hits,
+    );
+    let hc_row = Rect::xywh(x, *y + row_h, w, row_h);
+    let hc_label = if lang.is_en() {
+        format!(
+            "Every {}s (LAN / BT / Phone Link)",
+            n.health_check_interval_secs
+        )
+    } else {
+        format!(
+            "每 {} 秒巡检一次（自动择优低延迟通道）",
+            n.health_check_interval_secs
+        )
+    };
+    draw_action_row(
+        g,
+        t,
+        hc_row,
+        xz_core::tr(lang, "双通道健康检查周期", "Channel Health Check Interval"),
+        Some(&hc_label),
+        xz_core::tr(lang, "+10秒", "+10s"),
+        false,
+        ctx.is_hov(&Action::StepHealthCheckSecs(10)),
+        false,
+        Action::StepHealthCheckSecs(10),
+        hits,
+    );
+    *y += row_h * 2.0 + 18.0;
+
+    draw_section_label(
+        g,
+        t,
+        x,
+        *y,
+        w,
+        xz_core::tr(lang, "系统与聊天通知聚合", "System & Chat Notifications"),
+    );
     *y += 26.0;
     let toggles = [
         (
@@ -1503,9 +2057,7 @@ fn draw_notifications_page(
     );
     if n.lan_sms_enabled {
         cur += 52.0;
-        let payload =
-            build_lan_sms_pairing_payload(ctx.lan_sms_ip, n.lan_sms_port, ctx.lan_sms_token);
-        if let Some(qr) = encode_qr(&payload) {
+        if let Some(qr) = ctx.lan_sms_qr {
             draw_qr_matrix(
                 g,
                 Rect::xywh(x + 16.0, cur + 14.0, 146.0, 146.0),
@@ -2227,17 +2779,47 @@ fn draw_system_page(
     let perf = &ctx.config.performance;
     let row_h = 52.0;
 
-    // 1. 启动与显示
-    draw_section_label(g, t, x, *y, w, "启动与显示");
+    let lang = xz_core::UiLang::from_code(&ctx.config.general.language);
+    // 1. 启动、语言与显示
+    draw_section_label(
+        g,
+        t,
+        x,
+        *y,
+        w,
+        xz_core::tr(lang, "启动、语言与显示", "Startup, Language & Display"),
+    );
     *y += 26.0;
-    draw_card_frame(g, t, Rect::xywh(x, *y, w, row_h * 4.0));
+    draw_card_frame(g, t, Rect::xywh(x, *y, w, row_h * 5.0));
     let mut cur = *y;
+    draw_dropdown_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, row_h),
+        xz_core::tr(lang, "界面语言 / Language", "Interface Language"),
+        Some(xz_core::tr(
+            lang,
+            "实时切换灵动岛、设置中心、悬浮窗与托盘的中英文界面",
+            "Live bilingual switch across Dynamic Island, Settings, Widgets & Tray",
+        )),
+        lang.label(),
+        DropdownId::UiLanguage,
+        ctx.is_drop_open(DropdownId::UiLanguage),
+        false,
+        true,
+        hits,
+    );
+    cur += row_h;
     draw_toggle_row(
         g,
         t,
         Rect::xywh(x, cur, w, row_h),
-        "Windows 开机自动启动",
-        Some("写入当前用户注册表自启项，托盘静默常驻"),
+        xz_core::tr(lang, "Windows 开机自动启动", "Launch on Windows Startup"),
+        Some(xz_core::tr(
+            lang,
+            "写入当前用户注册表自启项，托盘静默常驻",
+            "Writes HKCU Run entry for silent tray startup",
+        )),
         ctx.tog("autostart", ctx.autostart),
         ctx.is_hov(&Action::ToggleAutostart),
         true,
@@ -2312,16 +2894,8 @@ fn draw_system_page(
     draw_card_frame(g, t, Rect::xywh(x, *y, w, row_h * 6.0));
     let mut cur = *y;
     let fps_label = match perf.fps_mode {
-        FpsMode::Auto => "智能自适应高刷",
-        FpsMode::Manual(f) => match f {
-            30 => "锁定 30 FPS",
-            60 => "锁定 60 FPS",
-            90 => "锁定 90 FPS",
-            120 => "锁定 120 FPS",
-            144 => "锁定 144 FPS",
-            165 => "锁定 165 FPS",
-            _ => "锁定 240 FPS",
-        },
+        FpsMode::Auto => "智能自适应高刷".to_owned(),
+        FpsMode::Manual(f) => format!("锁定 {f} FPS"),
     };
     draw_dropdown_row(
         g,
@@ -2329,10 +2903,10 @@ fn draw_system_page(
         Rect::xywh(x, cur, w, row_h),
         "渲染帧率上限",
         Some("静态待机自动进入 0 FPS 阻塞休眠"),
-        fps_label,
+        &fps_label,
         DropdownId::FpsMode,
         ctx.is_drop_open(DropdownId::FpsMode),
-        false,
+        ctx.is_drop_hov(DropdownId::FpsMode),
         true,
         hits,
     );

@@ -1361,15 +1361,79 @@ mod native {
         Some(info)
     }
 
+    fn overlapped_hid_write(handle: HANDLE, event: HANDLE, buf: &[u8], timeout_ms: u32) -> bool {
+        unsafe {
+            if ResetEvent(event).is_err() {
+                return false;
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: event,
+                ..Default::default()
+            };
+            if let Err(error) = WriteFile(handle, Some(buf), None, Some(&mut ov)) {
+                if error.code() != ERROR_IO_PENDING.to_hresult() {
+                    return false;
+                }
+                if WaitForSingleObject(event, timeout_ms) != WAIT_OBJECT_0 {
+                    let _ = CancelIo(handle);
+                    let mut ignored = 0u32;
+                    let _ = GetOverlappedResult(handle, &ov, &mut ignored, true);
+                    return false;
+                }
+            }
+            let mut written = 0u32;
+            GetOverlappedResult(handle, &ov, &mut written, false).is_ok() && written > 0
+        }
+    }
+
+    fn overlapped_hid_read(handle: HANDLE, event: HANDLE, buf: &mut [u8], timeout_ms: u32) -> u32 {
+        unsafe {
+            if ResetEvent(event).is_err() {
+                return 0;
+            }
+            let mut ov = OVERLAPPED {
+                hEvent: event,
+                ..Default::default()
+            };
+            if let Err(error) = ReadFile(handle, Some(buf), None, Some(&mut ov)) {
+                if error.code() != ERROR_IO_PENDING.to_hresult() {
+                    return 0;
+                }
+                if WaitForSingleObject(event, timeout_ms) != WAIT_OBJECT_0 {
+                    let _ = CancelIo(handle);
+                    let mut ignored = 0u32;
+                    let _ = GetOverlappedResult(handle, &ov, &mut ignored, true);
+                    return 0;
+                }
+            }
+            let mut read = 0u32;
+            if GetOverlappedResult(handle, &ov, &mut read, false).is_ok() {
+                read
+            } else {
+                0
+            }
+        }
+    }
+
     fn probe_logitech_hidpp(ep: &HidEndpoint) -> Vec<PeripheralBatteryInfo> {
         let mut out = Vec::new();
-        let Some(handle) = open_hid(&ep.path, (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0) else {
+        let Some(handle) = open_shared_hid(
+            &ep.path,
+            (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+            FILE_FLAG_OVERLAPPED,
+        ) else {
             return out;
         };
+        let Ok(event_raw) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else {
+            return out;
+        };
+        let event = OwnedHandle(event_raw);
         let long = ep.caps.output_report_byte_length >= 20;
         let in_len = usize::from(ep.caps.input_report_byte_length).max(if long { 20 } else { 7 });
         let sw_id = 0x0A;
-        // Probe direct device (0xFF) plus receiver slots 1..=2 to keep polling snappy.
+        const HIDPP_TIMEOUT_MS: u32 = 220;
+        // Probe direct device (0xFF) plus receiver slots 1..=2 with bounded overlapped I/O so
+        // sleeping or absent slots never hang the telemetry worker.
         for dev_idx in [0xFFu8, 0x01, 0x02] {
             for (feat_hi, feat_lo, func, unified) in [
                 (0x10u8, 0x04u8, 1u8, true),  // Unified Battery (0x1004)
@@ -1377,33 +1441,24 @@ mod native {
             ] {
                 let root_req =
                     build_hidpp_request(long, dev_idx, 0x00, 0x00, sw_id, &[feat_hi, feat_lo]);
-                let mut written = 0u32;
-                if unsafe { WriteFile(handle.0, Some(&root_req), Some(&mut written), None) }
-                    .is_err()
-                {
+                if !overlapped_hid_write(handle.0, event.0, &root_req, HIDPP_TIMEOUT_MS) {
                     break;
                 }
                 let mut root_resp = vec![0u8; in_len];
-                let mut read = 0u32;
-                if unsafe { ReadFile(handle.0, Some(&mut root_resp), Some(&mut read), None) }
-                    .is_err()
-                    || read < 5
-                {
+                let read = overlapped_hid_read(handle.0, event.0, &mut root_resp, HIDPP_TIMEOUT_MS);
+                if read < 5 {
                     continue;
                 }
                 let Some(feat_idx) = parse_hidpp_feature_index(&root_resp, dev_idx) else {
                     continue;
                 };
                 let bat_req = build_hidpp_request(long, dev_idx, feat_idx, func, sw_id, &[]);
-                if unsafe { WriteFile(handle.0, Some(&bat_req), Some(&mut written), None) }.is_err()
-                {
+                if !overlapped_hid_write(handle.0, event.0, &bat_req, HIDPP_TIMEOUT_MS) {
                     continue;
                 }
                 let mut bat_resp = vec![0u8; in_len];
-                if unsafe { ReadFile(handle.0, Some(&mut bat_resp), Some(&mut read), None) }
-                    .is_err()
-                    || read < 7
-                {
+                let read = overlapped_hid_read(handle.0, event.0, &mut bat_resp, HIDPP_TIMEOUT_MS);
+                if read < 7 {
                     continue;
                 }
                 let parsed = if unified {

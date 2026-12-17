@@ -378,18 +378,25 @@ impl NativeTheme {
         );
         match self.family {
             CoreThemeFamily::LiquidGlass => {
-                // 严格对齐 renderer.rs 主岛液态玻璃参数，彻底去除深蓝偏色与刺眼蓝边
+                // 严格对齐 renderer.rs 主岛液态玻璃参数，实时响应用户液态玻璃不透明度与折射度
                 self.sidebar_tint = Rgba {
                     r: liuli.acrylic_tint.r,
                     g: liuli.acrylic_tint.g,
                     b: liuli.acrylic_tint.b,
-                    a: (liuli.acrylic_tint.a * 0.42).clamp(0.06, 0.22),
+                    a: xz_render::liquid_shader::liquid_glass_tint_alpha(
+                        p.liquid_glass_opacity,
+                        self.is_light,
+                    ),
                 };
-                self.sidebar_blur_sigma =
-                    ((p.liuli_blur_strength - 4.0) / 32.0 * 4.8 + 1.8).clamp(1.6, 7.2);
+                let optics = xz_render::liquid_shader::resolve_liquid_optics(
+                    p.liquid_glass_engine,
+                    p.liuli_blur_strength,
+                    p.glass_refraction,
+                );
+                self.sidebar_blur_sigma = optics.blur_sigma;
                 self.sidebar_saturation = p.liuli_saturation.clamp(1.12, 2.05);
-                self.sidebar_ior = 1.48;
-                self.sidebar_dispersion = 0.14;
+                self.sidebar_ior = optics.ior;
+                self.sidebar_dispersion = optics.dispersion;
                 self.sidebar_rim_top = Rgba {
                     r: liuli.rim_top.r,
                     g: liuli.rim_top.g,
@@ -467,57 +474,43 @@ impl NativeTheme {
             self.nav_hover_fill = Rgba::hex(0x0F172A, 0.055);
             let light_mist = Rgba::hex(0xF5F8FC, 1.0);
             if self.is_liquid {
-                let target_a = if self.is_light {
-                    (self.sidebar_tint.a + mid_boost * 0.10).clamp(0.10, 0.28)
-                } else {
-                    (0.12 + mid_boost * 0.14).clamp(0.10, 0.26)
-                };
-                self.sidebar_tint = self.sidebar_tint.lerp(light_mist, 0.78);
+                let target_a = (self.sidebar_tint.a + mid_boost * 0.06).clamp(0.0, 0.68);
+                self.sidebar_tint = self.sidebar_tint.lerp(light_mist, 0.72);
                 self.sidebar_tint.a = target_a;
             } else {
-                // 琉璃磨砂在纯白背景上转译为清透冰雾，绝不蒙出浑浊脏灰
-                let target_a = (0.30 + mid_boost * 0.16).clamp(0.28, 0.48);
-                self.sidebar_tint = self.sidebar_tint.lerp(light_mist, 0.76);
+                // 琉璃磨砂在纯白背景上转译为清透冰雾，绝不蒙出浑浊脏灰或过白乳雾
+                let target_a = (0.26 + mid_boost * 0.14).clamp(0.24, 0.40);
+                self.sidebar_tint = self.sidebar_tint.lerp(light_mist, 0.70);
                 self.sidebar_tint.a = target_a;
             }
         } else {
-            // 暗色背景：文字与图标切换为清晰冰白/柔银，浅色主题移到暗壁纸上时自动护眼补偿
+            // 暗色背景：文字与图标切换为清晰冰白/柔银，深色背景绝不发白发灰
             let mid_boost = ((luma - 0.30) / 0.26).clamp(0.0, 1.0);
             self.nav_text_active = Rgba::hex(0xF4F7FC, 0.96);
             self.nav_text_inactive = Rgba::hex(0xCBD5E1, 0.88);
-            self.nav_text_shadow = Rgba::hex(0x000000, 0.26 + mid_boost * 0.14);
-            self.nav_active_fill = Rgba::hex(0xFFFFFF, 0.14 + mid_boost * 0.03);
+            self.nav_text_shadow = Rgba::hex(0x000000, 0.24 + mid_boost * 0.12);
+            self.nav_active_fill = Rgba::hex(0xFFFFFF, 0.13 + mid_boost * 0.03);
             self.nav_active_border = if self.is_liquid {
                 Rgba::hex(0xFFFFFF, 0.12)
             } else {
                 Rgba::hex(0xFFFFFF, 0.0)
             };
             self.nav_hover_fill = Rgba::hex(0xFFFFFF, 0.07);
-            if self.is_light || mid_boost > 0.05 {
-                let dark_mist = Rgba::hex(0x111622, 1.0);
+            let dark_mist = Rgba::hex(0x0A0E16, 1.0);
+            if self.is_light || mid_boost > 0.04 || self.sidebar_tint.r > 0.35 {
                 if self.is_liquid {
-                    let mix = if self.is_light {
-                        0.80
-                    } else {
-                        mid_boost * 0.45
-                    };
-                    let target_a = if self.is_light {
-                        (0.16 + mid_boost * 0.14).clamp(0.14, 0.30)
-                    } else {
-                        (self.sidebar_tint.a + mid_boost * 0.10).clamp(0.08, 0.28)
-                    };
-                    self.sidebar_tint = self.sidebar_tint.lerp(dark_mist, mix);
-                    self.sidebar_tint.a = target_a;
+                    let target_a = (self.sidebar_tint.a + mid_boost * 0.06).clamp(0.0, 0.85);
+                    self.sidebar_tint = dark_mist.with_alpha(target_a);
                 } else {
                     let mix = if self.is_light {
-                        0.78
+                        0.92
                     } else {
-                        mid_boost * 0.35
+                        (0.45 + mid_boost * 0.35).clamp(0.45, 0.85)
                     };
                     let target_a = if self.is_light {
-                        (0.36 + mid_boost * 0.14).clamp(0.32, 0.52)
+                        (0.28 + mid_boost * 0.10).clamp(0.24, 0.40)
                     } else {
-                        (self.sidebar_tint.a + mid_boost * 0.08).clamp(0.26, 0.56)
+                        (self.sidebar_tint.a + mid_boost * 0.06).clamp(0.20, 0.44)
                     };
                     self.sidebar_tint = self.sidebar_tint.lerp(dark_mist, mix);
                     self.sidebar_tint.a = target_a;

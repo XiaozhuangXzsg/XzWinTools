@@ -328,3 +328,32 @@
   - **Direct2D Catmull-Rom 三次贝塞尔平滑波形**：`Graphics::sparkline_smooth_area` 基于 `ID2D1GeometrySink::AddBezier` 绘制平滑抗锯齿双线实时波形（CPU 主波形 + GPU 次波形）与柔滑垂直面积渐变，自适应量程避免低负载贴底，零堆分配 32 点固定数组缓冲且严格不打破 0 FPS 休眠；
   - **极致中性单色阶调**：常规指标统一采用与深/浅主题自适应的冰白/冷银（深色）与深岩墨/板岩（浅色），仅在低电量（≤20% 柔红）、充电中（柔绿）与高负载（≥85% 柔琥珀 / ≥94% 柔红）时浮现极克制语义色；
   - **无边框 I/O 与无线外设电量列**：右侧（灵动岛）与底栏（桌面悬浮窗 `builtin.sys_monitor`）统一精排等宽网络/磁盘吞吐速率及 `2.4G / BT / USB` 无线外设电量列表（支持 `Inphic IN9` 等 2.4G 鼠标与蓝牙耳机）。
+
+---
+
+## 22. v6.0.0 双光学液态玻璃引擎（Glisse & Lens）、macOS 桌面小组件重塑与纯 Rust Mac Dock
+
+- **全进程 Per-Monitor DPI V2 + 真实物理矩形对齐**：
+  - 进程启动第一时间在 `xz-app` 调用 `SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2)`，`gpu_backdrop.rs` 优先采用 `IDXGIOutput::GetDesc().DesktopCoordinates`，所有内置及插件桌面悬浮窗改用实时 `GetWindowRect` + `GetDpiForWindow`，根除高 DPI/多屏下悬浮窗背景采样错位问题。
+- **三套零分支 D3D11 HLSL `ps_5_0` 光学引擎实时切换（`LiquidGlassEngine::{Glisse, Lens, Classic}`）**：
+  - **`Glisse`（默认，移植自 `0kzh/glisse`）**：超椭圆 Squircle (`e=4`) 转角折射法线 + `0.30*min(w,h)`（上限 `36dp`）精确 Snell 边缘弯曲 + 12% 红蓝色散 + 实测 iOS 26.1 `.glassEffect()` `1.22dp` 对角边缘高光，同时外轮廓与 Direct2D 圆角零误差贴合；
+  - **`Lens`（移植自 `ruiqichenbiec/design-systems/lens`）**：`bevel = min(min(b)*0.48, 19dp)` 凸透镜折射 + 中央微凸 `faceNormal` + IOR `1.45` 厚透镜偏移 + `edge^2.8` 边缘色散 + Fresnel 环境反射与内焦散光带；
+  - **`Classic`**：保留原有经典 5 层琉璃液态玻璃管线；设置中心「材质与排版」提供实时下拉切换，全局同步灵动岛、全部悬浮窗、设置左栏与 Mac Dock。
+- **macOS 原生桌面小组件与 `emilkowalski/skills` 微交互**：
+  - 全量小组件采用 `22dp` macOS 连续圆角、悬停渐显静谧顶栏、临界阻尼弹簧（`damping ≈ 0.94–1.0`）、`scale(0.97)` 按压即时回弹、`0.94→1.0` 非零缩放浮现与双极性实时亮度自适应护眼文字；
+  - 新增「时钟日历 (`builtin.clock_calendar`)」macOS 经典双栏小组件（左：模拟瑞士表盘/点击切大号数字时钟；右：当月极简月历 + 今日强调圆胶囊）；同步重塑提醒事项（无边框分割线清单）与音乐微件；灵动岛时钟模块彻底去除系统性能指标，专注纯粹时间与日期。
+- **MyDockFinder 级纯 Rust `Mac 程序坞`（`builtin.mac_dock` / `packaging/bundle/plugins/mac-dock/`）**：
+  - 独立 DirectComposition 底部悬浮 Dock，共享全局 Glisse/Lens 光学折射引擎；内置 60–240Hz 余弦抛物线悬停放大、应用启动弹性跳动、实时运行窗口追踪与底部指示点、悬浮气泡提示、拖拽排序、`WM_DROPFILES` 拖入固定、独立动态空/满废纸篓（右键清倒）、全屏/贴底自动隐藏，以及默认关闭、退出通过 RAII `TaskbarVisibilityGuard` 保证 100% 自动恢复的原生任务栏隐藏选项。
+
+---
+
+## 23. v6.1.0 实时区域折射防透壁纸、真实窗后亮度采样、macOS 26/27 小组件全家桶与设置预览画廊（Stitch Screens `f0995971e40c4e5fb37013485151f06c` & `c80ae34c6e144617b3203a7c6d8611f1`）
+
+- **置顶悬浮窗绝不穿透显示壁纸（`gpu_backdrop.rs::RegionalCapture`）**：
+  - 区分 `allow_wallpaper_fallback` 策略：桌面底层窗允许回退壁纸，而所有置顶窗（桌面歌词、Mac Dock、设置中心、主岛与用户开启置顶的小组件）在 DXGI `DuplicateOutput` 触及多进程会话上限或双显卡跨适配器不可用时，自动切换至带 `WDA_EXCLUDEFROMCAPTURE` 的轻量局部 `BitBlt` 区域实时纹理采集与 16 点指纹节流，100% 折射底层真实打开的软件窗口。
+- **真实实屏亮度测量与深色背景防发白**：
+  - 淘汰仅采样静态桌面壁纸亮度的旧逻辑，改由 16 点 GPU `CopySubresourceRegion`（64 字节超低开销）与 `RegionalCapture` 实时采样当前窗口背后真实屏幕像素亮度；收紧 `theme.rs::apply_adaptive_sidebar_legibility` 深色背景雾度校准，彻底根除浅壁纸 + 深色窗口场景下设置左栏异常发白问题；补齐全组件 `WM_DPICHANGED` 跨屏热迁移。
+- **全套 7 款 macOS 26/27 液态玻璃旗舰小组件（`.stitch/designs/stitch-v610-macos27-widgets.png`）**：
+  - 统一升级 `24dp` 连续液态玻璃圆角，新增纯 Rust 零 Key HTTPS `Open-Meteo` 天气与日照桥接（自动 IP 定位 + 手动城市 + 30 分钟缓存），落地 **天气预报（大卡 6 小时/5 日温差条 + 方形详情）**、**日出日落太阳弧线**、**设备电量（本机 + 2.4G/蓝牙外设）**、**世界时钟**、**紧凑四色系统胶囊**、**快捷控制方砖**与**照片精选相框**；同步升级时钟日历圆形日期微格与音乐微件方形封面模式。
+- **设置中心 macOS Widget Gallery 双栏图标与直接实时预览画廊（`.stitch/designs/stitch-v610-settings-gallery.png`）**：
+  - [widget_gallery.rs](crates/xz-settings/src/native_ui/widget_gallery.rs) 为全部 15 款内置悬浮窗与外部插件绘制专属定制几何矢量图标与高保真 Direct2D 直接实时微缩预览舞台，集成 4 类筛选胶囊、macOS 27 液态玻璃通透度连续滑块与原地向下平滑展开的内联精细配置抽屉。

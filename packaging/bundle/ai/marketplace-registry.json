@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-06",
+  "updated_at": "2026-12-11",
   "plugins": [
     {
       "id": "com.xzisland.temp_dns_cleaner",
@@ -26,6 +26,37 @@
         {
           "path": "manifest.toml",
           "sha256": "c807e60a01b23147ccc6274d43e6d984c1318e6bd97abc46f18a96bd91f83f10"
+        }
+      ]
+    },
+    {
+      "id": "com.xzisland.phone_link_smart_router",
+      "slug": "phone-link-smart-router",
+      "name": "Phone Link 智能路由",
+      "version": "1.0.0",
+      "author": "XiaozhuangXzsg",
+      "description": "监听并接管 Windows Phone Link 手机通知点击：禁止弹出远程手机投屏桌面，智能识别微信、QQ、企业微信、钉钉、飞书、Telegram、Discord、邮件、网易云、QQ音乐、B站、YouTube 等 15+ 应用并直达已登录 Windows 本地软件（支持 rules.toml 自定义规则）",
+      "kind": "toml-card",
+      "permissions": [],
+      "supports_floating_widget": false,
+      "supports_island": true,
+      "category": "island-module",
+      "tags": [
+        "phone-link",
+        "notifications",
+        "router",
+        "wechat",
+        "qq",
+        "official"
+      ],
+      "files": [
+        {
+          "path": "manifest.toml",
+          "sha256": "947a850c507fc1eb0a69f44ed43d6193c5a5db76944d512a97b544771ff263d5"
+        },
+        {
+          "path": "rules.toml",
+          "sha256": "a36f0c24d99f4f48165fade2a1a516e3fad4fe93280a21edc29cbfa46f5f1246"
         }
       ]
     }

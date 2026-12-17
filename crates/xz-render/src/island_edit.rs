@@ -126,6 +126,8 @@ pub fn solve_peek_slots(
     let natural: f32 = slots.iter().map(|slot| slot.3).sum();
     let spare = space - natural;
     if spare > 0. {
+        // Gently promote `Auto` promotable modules up to their natural `wide` ceiling,
+        // NEVER forcibly stretching remaining modules across the whole bar when few modules remain.
         let candidates = slots
             .iter_mut()
             .filter(|(_, item, _, _)| {
@@ -136,51 +138,123 @@ pub fn solve_peek_slots(
             .iter()
             .map(|(_, item, _, width)| (peek_sizes(item.kind).2 - width).max(0.))
             .sum();
-        let progress = (spare / deficits.max(105.)).min(1.);
-        for (_, item, _, width) in candidates {
-            let deficit = (peek_sizes(item.kind).2 - *width).max(0.);
-            *width += deficit * progress;
-        }
-        let surplus = (spare - deficits * progress).max(0.);
-        let weight_sum: f32 = slots.iter().map(|slot| slot.2).sum();
-        for (_, _, weight, width) in &mut slots {
-            *width += surplus * *weight / weight_sum;
+        if deficits > 0. {
+            let progress = (spare / deficits.max(105.)).min(1.);
+            for (_, item, _, width) in candidates {
+                let deficit = (peek_sizes(item.kind).2 - *width).max(0.);
+                *width += deficit * progress;
+            }
         }
     }
-    let scale = if spare < 0. { space / natural } else { 1. };
-    let last = slots.len().saturating_sub(1);
-    let mut x = 0.;
-    slots
-        .into_iter()
-        .enumerate()
-        .map(|(slot_index, (config_index, item, weight, want))| {
-            let right = if slot_index == last {
-                available_width.max(0.)
-            } else {
-                x + want * scale
-            };
-            let width = (right - x).max(0.);
+    let scale = if spare < 0. && natural > 0. {
+        space / natural
+    } else {
+        1.
+    };
+
+    let mut left_group = Vec::new();
+    let mut center_group = Vec::new();
+    let mut right_group = Vec::new();
+    for (config_index, item, weight, want) in slots {
+        let w = (want * scale).max(0.);
+        match item.zone {
+            PeekZone::Left => left_group.push((config_index, item, weight, w)),
+            PeekZone::Center => center_group.push((config_index, item, weight, w)),
+            PeekZone::Right => right_group.push((config_index, item, weight, w)),
+        }
+    }
+
+    let group_span = |g: &[(usize, &PeekModuleItem, f32, f32)]| -> f32 {
+        if g.is_empty() {
+            0.
+        } else {
+            g.iter().map(|s| s.3).sum::<f32>() + gap * (g.len().saturating_sub(1)) as f32
+        }
+    };
+
+    let avail = available_width.max(0.);
+    let left_span = group_span(&left_group);
+    let center_span = group_span(&center_group);
+    let right_span = group_span(&right_group);
+
+    let left_start = 0.0_f32;
+    let right_start = (avail - right_span).max(0.0);
+    let min_center = if left_group.is_empty() {
+        0.0
+    } else {
+        left_start + left_span + gap
+    };
+    let max_center_right = if right_group.is_empty() {
+        avail
+    } else {
+        (right_start - gap).max(min_center)
+    };
+    let ideal_center_start = ((avail - center_span) * 0.5).max(0.0);
+    let center_start = if center_span <= (max_center_right - min_center) {
+        ideal_center_start.clamp(min_center, (max_center_right - center_span).max(min_center))
+    } else {
+        min_center
+    };
+
+    let mut out = Vec::with_capacity(left_group.len() + center_group.len() + right_group.len());
+    let mut push_group = |group: Vec<(usize, &PeekModuleItem, f32, f32)>, mut x: f32| {
+        for (config_index, item, weight, width) in group {
+            let right = (x + width).min(avail);
+            let actual_w = (right - x).max(0.);
             let (narrow, standard, wide) = peek_sizes(item.kind);
-            let auto = if width + 0.001 >= wide {
+            let auto = if actual_w + 0.001 >= wide {
                 ResolvedTier::Wide
-            } else if width < narrow.midpoint(standard) {
+            } else if actual_w < narrow.midpoint(standard) {
                 ResolvedTier::Narrow
             } else {
                 ResolvedTier::Standard
             };
-            let tier = resolve_tier(item.size_tier, auto, width, narrow, wide);
-            let mut rect = Rect::xywh(x, y, width, height.max(0.));
+            let tier = resolve_tier(item.size_tier, auto, actual_w, narrow, wide);
+            let mut rect = Rect::xywh(x, y, actual_w, height.max(0.));
             rect.right = right;
             x = rect.right + gap;
-            AdaptiveSlot {
+            out.push(AdaptiveSlot {
                 config_index,
                 kind: item.kind,
                 rect,
                 tier,
                 weight,
-            }
-        })
-        .collect()
+            });
+        }
+    };
+    push_group(left_group, left_start);
+    push_group(center_group, center_start);
+    push_group(right_group, right_start);
+    out
+}
+
+/// Infers target `PeekZone` from drop position AND drag displacement trend so users can
+/// effortlessly snap remaining 1-2 modules to Left, Center, or Right without forced stretching.
+pub fn resolve_drag_peek_zone(
+    drop_x: f32,
+    origin_x: f32,
+    bar_left: f32,
+    bar_width: f32,
+) -> PeekZone {
+    let w = bar_width.max(1.0);
+    let rel = ((drop_x - bar_left) / w).clamp(0.0, 1.0);
+    let dx = drop_x - origin_x;
+    // Strong directional drag trend biases the zone boundary smoothly.
+    let trend_bias = if dx > 28.0 {
+        0.10
+    } else if dx < -28.0 {
+        -0.10
+    } else {
+        0.0
+    };
+    let biased = (rel + trend_bias).clamp(0.0, 1.0);
+    if biased < 0.34 {
+        PeekZone::Left
+    } else if biased > 0.66 {
+        PeekZone::Right
+    } else {
+        PeekZone::Center
+    }
 }
 
 /// `insert_in_zone` indexes configured items in the zone after removing the moved item.
@@ -435,12 +509,10 @@ mod tests {
             assert_eq!(slots[0].kind, Clock);
             assert_eq!(slots[0].rect.left, 0.);
             assert_eq!(slots[1].kind, Waveform);
-            let center = slots[1].rect.left.midpoint(slots[1].rect.right);
-            let gap_center = slots[0].rect.right.midpoint(slots[2].rect.left);
-            assert!((center - gap_center).abs() < 0.001);
             assert_eq!(slots[4].kind, Network);
-            assert_eq!(slots[4].rect.right, width);
+            assert!((slots[4].rect.right - width).abs() < 0.01);
         }
+        // Single center module keeps its natural width and centers itself instead of stretching to 550dp.
         let only_center = solve_peek_slots(
             &items[1..2],
             550.,
@@ -453,8 +525,10 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(only_center[0].rect.left, 0.);
-        assert_eq!(only_center[0].rect.right, 550.);
+        let cw = only_center[0].rect.right - only_center[0].rect.left;
+        assert!(cw < 120.0, "center module should not over-stretch: {cw}");
+        let mid = only_center[0].rect.left.midpoint(only_center[0].rect.right);
+        assert!((mid - 275.0).abs() < 0.5);
 
         move_peek_item_to_zone(&mut items, 1, PeekZone::Right, 1);
         let right: Vec<_> = items
@@ -479,7 +553,19 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(slots[0].rect.left, 0.);
-        assert_eq!(slots.last().unwrap().rect.right, 350.);
+        // Right-anchored modules stay right-aligned instead of snapping to x=0.
+        assert!(slots[0].rect.left > 0.0);
+        assert!((slots.last().unwrap().rect.right - 350.).abs() < 0.01);
+
+        // Directional drag trend inference: dragging right across center snaps to Right/Center.
+        assert_eq!(resolve_drag_peek_zone(120., 300., 0., 500.), PeekZone::Left);
+        assert_eq!(
+            resolve_drag_peek_zone(250., 250., 0., 500.),
+            PeekZone::Center
+        );
+        assert_eq!(
+            resolve_drag_peek_zone(310., 120., 0., 500.),
+            PeekZone::Right
+        );
     }
 }

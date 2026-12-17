@@ -162,11 +162,15 @@ impl BackdropWorker {
     }
 
     fn set_capture(&self, capture: Option<Capture>, animated: bool) {
-        let mut settings = self.control.settings.lock().unwrap();
+        let mut settings = self
+            .control
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if settings.capture != capture {
             settings.capture = capture;
             settings.generation = settings.generation.wrapping_add(1);
-            *self.frame.lock().unwrap() = None;
+            *self.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
         } else if settings.animated == animated {
             return;
         }
@@ -198,7 +202,11 @@ fn liuli_blur(strength: f32) -> (u32, u8, usize) {
 
 impl Drop for BackdropWorker {
     fn drop(&mut self) {
-        self.control.settings.lock().unwrap().shutdown = true;
+        self.control
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown = true;
         self.control.wake.notify_one();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -209,7 +217,7 @@ impl Drop for BackdropWorker {
 fn capture_loop(control: &Control, output: &Mutex<Option<BackdropFrame>>) {
     // StretchBlt source coordinates are physical desktop pixels.
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let mut settings = control.settings.lock().unwrap();
+    let mut settings = control.settings.lock().unwrap_or_else(|e| e.into_inner());
     let mut last_start: Option<Instant> = None;
     let mut seq = 0;
     let mut scratch = Vec::new();
@@ -220,7 +228,10 @@ fn capture_loop(control: &Control, output: &Mutex<Option<BackdropFrame>>) {
             scratch = Vec::new();
             pixels = Vec::new();
             last_start = None;
-            settings = control.wake.wait(settings).unwrap();
+            settings = control
+                .wake
+                .wait(settings)
+                .unwrap_or_else(|e| e.into_inner());
             continue;
         };
         let now = Instant::now();
@@ -229,7 +240,11 @@ fn capture_loop(control: &Control, output: &Mutex<Option<BackdropFrame>>) {
             .map(|last| interval.saturating_sub(now - last))
             .filter(|delay| !delay.is_zero())
         {
-            settings = control.wake.wait_timeout(settings, delay).unwrap().0;
+            settings = control
+                .wake
+                .wait_timeout(settings, delay)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
             continue;
         }
         let generation = settings.generation;
@@ -237,9 +252,12 @@ fn capture_loop(control: &Control, output: &Mutex<Option<BackdropFrame>>) {
         drop(settings);
         seq += 1;
         let frame = capture_frame(capture, seq, &mut pixels, &mut scratch);
-        settings = control.settings.lock().unwrap();
+        settings = control.settings.lock().unwrap_or_else(|e| e.into_inner());
         if !settings.shutdown && settings.generation == generation {
-            let old = std::mem::replace(&mut *output.lock().unwrap(), frame);
+            let old = std::mem::replace(
+                &mut *output.lock().unwrap_or_else(|e| e.into_inner()),
+                frame,
+            );
             if let Some(old) = old {
                 pixels = old.bgra;
             }

@@ -1,0 +1,44 @@
+# XzIsland Native 官方插件：Mac Dock（高仿 MyDockFinder 纯 Rust 液态玻璃程序坞）
+id = "com.xzisland.mac_dock"
+name = "Mac 程序坞"
+description = "高仿 MyDockFinder 与 macOS Sequoia/Tahoe 液态玻璃底部程序坞：共享 Glisse/Lens 物理折射引擎、60-240Hz 抛物线悬停放大、实时运行窗口追踪与高亮指示点、拖拽排序与拖入固定、独立废纸篓状态及可逆原生任务栏隐藏"
+version = "1.0.0"
+api_version = "1"
+kind = "toml-card"
+entry = "manifest.toml"
+permissions = []
+
+[surfaces.hover_peek]
+enabled = false
+priority = 35
+
+[surfaces.expanded]
+enabled = true
+priority = 50
+
+[surfaces.floating_widget]
+enabled = true
+width = 520.0
+height = 96.0
+preset = "mac-dock"
+
+[card]
+badge_text = "DOCK"
+summary_text = "纯 Rust DirectComposition 液态玻璃程序坞（抛物线放大 · 窗口追踪 · 废纸篓）"
+
+[[card.nodes]]
+type = "text"
+text = "点击「拉起悬浮窗」或于设置中心「桌面悬浮窗」一键开启底部 Mac 程序坞；支持拖入 .exe/.lnk 固定、拖拽排序、右键管理原生任务栏显隐（退出自动恢复）"
+role = "body"
+
+[[card.nodes]]
+type = "metric"
+label = "光学引擎"
+value = "Glisse / Lens"
+unit = "共享"
+
+[[card.nodes]]
+type = "metric"
+label = "放大动效"
+value = "60-240"
+unit = "Hz 抛物线"

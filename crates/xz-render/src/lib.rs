@@ -12,16 +12,36 @@ mod desktop_layer;
 mod desktop_widgets;
 #[cfg(windows)]
 pub use desktop_widgets::{builtin_window_title, run_builtin_widget, BuiltinWidgetKind};
+#[cfg(windows)]
+pub mod widget_host;
+#[cfg(windows)]
+pub(crate) mod widget_snap;
+#[cfg(windows)]
+pub use widget_host::{
+    broadcast_widgets_changed, dispatch_builtin_widget_command, forward_command_to_existing_host,
+    is_widget_host_running, query_host_open_widgets, run_widgets_host, widgets_changed_message,
+    WIDGET_HOST_MUTEX,
+};
 mod floating_widget;
 pub use floating_widget::{run_floating_widget, WIDGET_TITLE_PREFIX};
 pub mod geometry;
 #[cfg(windows)]
 pub mod gpu_backdrop;
+#[cfg(windows)]
+pub mod ime_input;
 pub mod island_edit;
 #[cfg(windows)]
 pub mod liquid_shader;
 #[cfg(windows)]
 pub mod liuli;
+#[cfg(windows)]
+pub mod liuli_dialog;
+#[cfg(windows)]
+pub use liuli_dialog::{show_liuli_city_search_dialog, show_liuli_text_dialog, TextDialogSpec};
+#[cfg(windows)]
+pub mod mac_dock;
+#[cfg(windows)]
+pub use mac_dock::{mac_dock_window_title, run_mac_dock, MAC_DOCK_WIDGET_ID};
 #[cfg(windows)]
 pub(crate) mod ole_dnd;
 #[cfg(windows)]
@@ -41,6 +61,8 @@ pub type SharedPlugins = Arc<Mutex<Vec<PluginCardSnapshot>>>;
 pub enum RenderWakeup {
     ReloadConfig,
     ReloadPlugins,
+    ReloadNotifications,
+    Redraw,
     ShowTrayMenu(i32, i32),
     ToggleVisibility,
     Shutdown,

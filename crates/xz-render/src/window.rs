@@ -7,8 +7,8 @@ use crate::{
     },
     ole_dnd::{self, OleDropEvent, OleDropGuard, WM_OLE_DND_NOTIFY},
     renderer::{
-        self, center, home_modules_or_legacy, Action, EditFrame, Frame, Hit, Slot, SlotVisual,
-        VolumeScrubFrame,
+        self, center, home_modules_or_legacy, Action, DrawOutputs, EditFrame, Frame, Hit, Slot,
+        SlotVisual, VolumeScrubFrame,
     },
     tray_popup::{self, Popup},
     NotchCallbacks, RenderWakeup, SharedPlugins,
@@ -52,18 +52,15 @@ use windows::{
             },
             Shell::{
                 DragAcceptFiles, DragFinish, DragQueryFileW, SHOpenFolderAndSelectItems,
-                SHParseDisplayName, ShellExecuteW, HDROP,
+                SHParseDisplayName, HDROP,
             },
             WindowsAndMessaging::*,
         },
     },
 };
 use xz_bridges::{
-    clipboard::{start_clipboard_worker, write_clipboard_text},
-    environment,
-    notifications::probe_notifications,
-    system::apply_audio_command,
-    AudioCommand, MediaCommand, SharedRuntime,
+    clipboard::write_clipboard_text, environment, notifications::probe_notifications,
+    system::apply_audio_command, AudioCommand, MediaCommand, SharedRuntime,
 };
 use xz_core::{
     clamp_module_weight, AppConfig, ClockTimezone, DisplayConfig, FrameBudget, FramePacer, HudKind,
@@ -80,6 +77,7 @@ const DORMANT_POLL: Duration = Duration::from_millis(60);
 const OPEN_POLL: Duration = Duration::from_millis(16);
 const SHOW_TRAY_MENU: u32 = WM_APP + 1;
 const BROWSER_WHEEL_WAKE: u32 = WM_APP + 2;
+const REDRAW_WAKE: u32 = WM_APP + 3;
 const GLOW_BREATH: Duration = Duration::from_millis(1200);
 
 enum Event {
@@ -94,6 +92,11 @@ enum Event {
     Move(i32, i32, Instant),
     Release(i32, i32, Instant),
     KeyDown(VIRTUAL_KEY),
+    RawKeyDown(u16),
+    Char(u16),
+    ImeComp(String),
+    ImeEnd,
+    Deactivate,
     Cancel,
     DropFiles(Vec<PathBuf>),
 }
@@ -250,6 +253,9 @@ thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static HIT_SHAPE: RefCell<Option<(Placement, Shape)>> = const { RefCell::new(None) };
     static PASSTHROUGH_ACTIVE: Cell<bool> = const { Cell::new(true) };
+    static ISLAND_IME_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static ISLAND_IME_CARET_PX: Cell<(i32, i32)> = const { Cell::new((48, 224)) };
+    static ISLAND_AI_INPUT_RECT_PX: Cell<[i32; 4]> = const { Cell::new([0; 4]) };
 }
 
 #[cfg(test)]
@@ -274,6 +280,15 @@ pub(crate) fn post(command: RenderWakeup) -> Result<()> {
         RenderWakeup::ReloadPlugins => 1,
         RenderWakeup::ToggleVisibility => 2,
         RenderWakeup::Shutdown => 3,
+        RenderWakeup::ReloadNotifications => unsafe {
+            let msg = xz_bridges::notifications::notifications_changed_window_message();
+            let hwnd = FindWindowW(CLASS, PCWSTR::null())?;
+            return PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
+        },
+        RenderWakeup::Redraw => unsafe {
+            let hwnd = FindWindowW(CLASS, PCWSTR::null())?;
+            return PostMessageW(hwnd, REDRAW_WAKE, WPARAM(0), LPARAM(0));
+        },
         RenderWakeup::ShowTrayMenu(x, y) => unsafe {
             let hwnd = FindWindowW(CLASS, PCWSTR::null())?;
             return PostMessageW(hwnd, SHOW_TRAY_MENU, WPARAM(x as usize), LPARAM(y as isize));
@@ -299,12 +314,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
             )));
             LRESULT(0)
         }
+        REDRAW_WAKE => {
+            queue(Event::Wake(RenderWakeup::Redraw));
+            LRESULT(0)
+        }
         BROWSER_WHEEL_WAKE => {
             queue(Event::BrowserWheelWake((wp.0 as u16) as i16));
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            let hit_ai_input = ISLAND_AI_INPUT_RECT_PX
+                .with(|r| crate::ime_input::cursor_in_client_rect_px(hwnd, r.get()));
+            if ISLAND_IME_ACTIVE.with(Cell::get) || hit_ai_input {
+                if hit_ai_input {
+                    ISLAND_IME_ACTIVE.with(|flag| flag.set(true));
+                    crate::ime_input::force_focus_window_for_ime(hwnd);
+                }
+                LRESULT(MA_ACTIVATE as isize)
+            } else {
+                LRESULT(MA_NOACTIVATE as isize)
+            }
+        }
         WM_NCHITTEST => {
             if PASSTHROUGH_ACTIVE.with(Cell::get) {
                 return LRESULT(HTTRANSPARENT as isize);
@@ -360,9 +391,40 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
             queue(Event::Wheel((wp.0 >> 16) as i16, x, y));
             LRESULT(0)
         }
-        WM_KEYDOWN if matches!(VIRTUAL_KEY(wp.0 as u16), VK_ESCAPE | VK_LEFT | VK_RIGHT) => {
-            queue(Event::KeyDown(VIRTUAL_KEY(wp.0 as u16)));
+        WM_KEYDOWN => {
+            if ISLAND_IME_ACTIVE.with(Cell::get) {
+                queue(Event::RawKeyDown(wp.0 as u16));
+                return LRESULT(0);
+            }
+            if matches!(VIRTUAL_KEY(wp.0 as u16), VK_ESCAPE | VK_LEFT | VK_RIGHT) {
+                queue(Event::KeyDown(VIRTUAL_KEY(wp.0 as u16)));
+                return LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wp, lp) }
+        }
+        WM_CHAR if ISLAND_IME_ACTIVE.with(Cell::get) => {
+            queue(Event::Char(wp.0 as u16));
             LRESULT(0)
+        }
+        crate::ime_input::WM_IME_STARTCOMPOSITION if ISLAND_IME_ACTIVE.with(Cell::get) => {
+            let (cx, cy) = ISLAND_IME_CARET_PX.with(Cell::get);
+            crate::ime_input::position_ime_window(hwnd, cx, cy);
+            unsafe { DefWindowProcW(hwnd, message, wp, lp) }
+        }
+        crate::ime_input::WM_IME_COMPOSITION if ISLAND_IME_ACTIVE.with(Cell::get) => {
+            let (cx, cy) = ISLAND_IME_CARET_PX.with(Cell::get);
+            crate::ime_input::position_ime_window(hwnd, cx, cy);
+            let comp = crate::ime_input::read_ime_composition(hwnd);
+            queue(Event::ImeComp(comp));
+            unsafe { DefWindowProcW(hwnd, message, wp, lp) }
+        }
+        crate::ime_input::WM_IME_ENDCOMPOSITION if ISLAND_IME_ACTIVE.with(Cell::get) => {
+            queue(Event::ImeEnd);
+            unsafe { DefWindowProcW(hwnd, message, wp, lp) }
+        }
+        WM_ACTIVATE if (wp.0 & 0xFFFF) == 0 && ISLAND_IME_ACTIVE.with(Cell::get) => {
+            queue(Event::Deactivate);
+            unsafe { DefWindowProcW(hwnd, message, wp, lp) }
         }
         WM_DROPFILES => {
             queue(Event::DropFiles(dropped_paths(HDROP(wp.0 as *mut _))));
@@ -379,6 +441,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
         }
         _ => {
             if message >= 0xC000 {
+                let notif_msg = xz_bridges::notifications::notifications_changed_window_message();
+                if notif_msg != 0 && message == notif_msg {
+                    queue(Event::Wake(RenderWakeup::ReloadNotifications));
+                    return LRESULT(0);
+                }
+                let widgets_msg = crate::widget_host::widgets_changed_message();
+                if widgets_msg != 0 && message == widgets_msg {
+                    queue(Event::Wake(RenderWakeup::ReloadPlugins));
+                    return LRESULT(0);
+                }
                 if let Some(index) = messages().iter().position(|id| *id == message) {
                     queue(Event::Wake(
                         [
@@ -622,6 +694,18 @@ impl Host {
         }
     }
 
+    fn set_keyboard_focus(&self, enable: bool, force_refocus: bool) {
+        let was = ISLAND_IME_ACTIVE.with(Cell::get);
+        ISLAND_IME_ACTIVE.with(|flag| flag.set(enable));
+        if enable {
+            if !was || force_refocus {
+                crate::ime_input::force_focus_window_for_ime(self.hwnd);
+            }
+        } else {
+            crate::ime_input::restore_noactivate_style(self.hwnd);
+        }
+    }
+
     fn passthrough(&self, enable: bool) {
         PASSTHROUGH_ACTIVE.with(|flag| flag.set(enable));
         unsafe {
@@ -814,23 +898,36 @@ impl Drop for TimerResolution {
     }
 }
 
-pub(crate) struct Timer(Option<HANDLE>);
+pub(crate) struct Timer {
+    handle: Option<HANDLE>,
+    high_res: bool,
+}
 
 impl Timer {
     pub(crate) fn new() -> Self {
         let create = |flags| unsafe {
             CreateWaitableTimerExW(None, PCWSTR::null(), flags, TIMER_ALL_ACCESS.0)
         };
-        Self(
-            create(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)
-                .or_else(|_| create(0))
-                .ok(),
-        )
+        if let Ok(h) = create(CREATE_WAITABLE_TIMER_HIGH_RESOLUTION) {
+            Self {
+                handle: Some(h),
+                high_res: true,
+            }
+        } else {
+            Self {
+                handle: create(0).ok(),
+                high_res: false,
+            }
+        }
+    }
+
+    pub(crate) fn is_high_res(&self) -> bool {
+        self.high_res
     }
 
     pub(crate) fn wait(&self, delay: Duration, precise: bool) -> Result<()> {
         let ticks = -((delay.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64);
-        let signal = self.0.filter(|handle| {
+        let signal = self.handle.filter(|handle| {
             precise && unsafe { SetWaitableTimer(*handle, &ticks, 0, None, None, false) }.is_ok()
         });
         let ms = delay
@@ -849,6 +946,9 @@ impl Timer {
                 MWMO_INPUTAVAILABLE,
             )
         };
+        if let Some(handle) = signal {
+            let _ = unsafe { windows::Win32::System::Threading::CancelWaitableTimer(handle) };
+        }
         if result == WAIT_FAILED {
             Err(Error::from_win32())
         } else {
@@ -859,7 +959,7 @@ impl Timer {
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        if let Some(timer) = self.0 {
+        if let Some(timer) = self.handle {
             let _ = unsafe { CloseHandle(timer) };
         }
     }
@@ -1152,6 +1252,7 @@ struct Interaction {
     surface_drag: Option<SurfaceDrag>,
     seek_preview: SpringChannel,
     audio_scroll: SpringChannel,
+    notifications_scroll: SpringChannel,
     clipboard_scroll: SpringChannel,
     plugin_list_scroll: SpringChannel,
     plugin_detail_scroll: SpringChannel,
@@ -1200,13 +1301,25 @@ struct Interaction {
     volume_scrub_open: SpringChannel,
     last_volume_scrub: Option<VolumeScrubFrame>,
     widgets_popover: bool,
+    widgets_popover_scroll: f32,
+    widgets_popover_max_scroll: f32,
+    ai_scroll: f32,
+    ai_max_scroll: f32,
+    ai_input: crate::ime_input::InlineTextBuffer,
+    ai_input_focused: bool,
+    ai_focus_requested: bool,
+    ai_caret_dp: (f32, f32),
     open_widgets: Vec<String>,
     pending_widget_ops: std::collections::HashMap<String, (bool, Instant)>,
     last_widget_probe: Instant,
     otp_active: bool,
     otp_auto_expanded: bool,
+    cc_auto_expanded: bool,
     otp_copied_until_ms: u64,
     otp_seen_key: Option<(u64, String)>,
+    otp_dismissed_key: Option<(u64, String)>,
+    cc_dismissed_text: Option<String>,
+    prev_ai_generating: bool,
     sys_cpu_history: [f32; 32],
     sys_gpu_history: [f32; 32],
     sys_history_seeded: bool,
@@ -1307,21 +1420,35 @@ fn swap_slots(
     let p = &mut s.config.personalization;
     match (from.0, to.0) {
         (Slot::Peek(a), Slot::Peek(b)) => {
-            let zone_a = p.peek_bar.items[a].zone;
-            let zone_b = p.peek_bar.items[b].zone;
-            p.peek_bar.items.swap(a, b);
-            p.peek_bar.items[a].zone = zone_a;
-            p.peek_bar.items[b].zone = zone_b;
+            if a < p.peek_bar.items.len() && b < p.peek_bar.items.len() {
+                let zone_a = p.peek_bar.items[a].zone;
+                let zone_b = p.peek_bar.items[b].zone;
+                p.peek_bar.items.swap(a, b);
+                p.peek_bar.items[a].zone = zone_a;
+                p.peek_bar.items[b].zone = zone_b;
+            } else {
+                return;
+            }
         }
         (Slot::Column(a), Slot::Column(b)) => {
             if p.home_layout.modules.is_empty() {
-                p.home_layout.columns.swap(a, b);
+                if a < p.home_layout.columns.len() && b < p.home_layout.columns.len() {
+                    p.home_layout.columns.swap(a, b);
+                } else {
+                    return;
+                }
             } else if a < p.home_layout.modules.len() && b < p.home_layout.modules.len() {
                 p.home_layout.modules.swap(a, b);
                 sync_home_columns(&mut p.home_layout);
+            } else {
+                return;
             }
         }
-        (Slot::Tile(a), Slot::Tile(b)) => p.home_layout.quick_tiles.swap(a, b),
+        (Slot::Tile(a), Slot::Tile(b))
+            if a < p.home_layout.quick_tiles.len() && b < p.home_layout.quick_tiles.len() =>
+        {
+            p.home_layout.quick_tiles.swap(a, b);
+        }
         _ => return,
     }
     let (a, b) = (center(from.1), center(to.1));
@@ -1388,6 +1515,7 @@ impl Interaction {
             surface_drag: None,
             seek_preview: SpringChannel::new(0.),
             audio_scroll: SpringChannel::new(0.),
+            notifications_scroll: SpringChannel::new(0.),
             clipboard_scroll: SpringChannel::new(0.),
             plugin_list_scroll: SpringChannel::new(0.),
             plugin_detail_scroll: SpringChannel::new(0.),
@@ -1433,13 +1561,25 @@ impl Interaction {
             volume_scrub_open: SpringChannel::new(0.),
             last_volume_scrub: None,
             widgets_popover: false,
+            widgets_popover_scroll: 0.0,
+            widgets_popover_max_scroll: 420.0,
+            ai_scroll: 0.0,
+            ai_max_scroll: 0.0,
+            ai_input: crate::ime_input::InlineTextBuffer::new("", false, false),
+            ai_input_focused: false,
+            ai_focus_requested: false,
+            ai_caret_dp: (32.0, 224.0),
             open_widgets: Vec::new(),
             pending_widget_ops: std::collections::HashMap::new(),
             last_widget_probe: Instant::now() - Duration::from_secs(2),
             otp_active: false,
             otp_auto_expanded: false,
+            cc_auto_expanded: false,
             otp_copied_until_ms: 0,
             otp_seen_key: None,
+            otp_dismissed_key: None,
+            cc_dismissed_text: None,
+            prev_ai_generating: false,
             sys_cpu_history: [0.0; 32],
             sys_gpu_history: [0.0; 32],
             sys_history_seeded: false,
@@ -1474,24 +1614,27 @@ impl Interaction {
     fn refresh_open_widgets(&mut self, cards: &[xz_core::PluginCardSnapshot]) -> bool {
         let now = Instant::now();
         self.pending_widget_ops.retain(|_, (_, until)| *until > now);
+        let host_open = crate::widget_host::query_host_open_widgets();
         let probe = |id: &str| {
             if let Some((expected, _)) = self.pending_widget_ops.get(id) {
                 return *expected;
+            }
+            if let Some(list) = &host_open {
+                if list.iter().any(|item| item == id) {
+                    return true;
+                }
+            }
+            if id == crate::mac_dock::MAC_DOCK_WIDGET_ID {
+                return environment::is_widget_instance_active(id)
+                    || environment::is_window_open_by_suffix("Mac 程序坞");
             }
             environment::is_widget_instance_active(id)
                 || environment::is_window_open_by_suffix(&format!("[{id}]"))
         };
         let mut next = Vec::new();
-        for id in [
-            "builtin.file_box",
-            "builtin.file_box:work",
-            "builtin.sys_monitor",
-            "builtin.notes_todo",
-            "builtin.mini_media",
-            "builtin.desktop_lyrics",
-        ] {
+        for id in xz_core::BUILTIN_WIDGET_IDS {
             if probe(id) {
-                next.push(id.to_string());
+                next.push((*id).to_string());
             }
         }
         for card in cards {
@@ -1554,17 +1697,17 @@ impl Interaction {
             {
                 self.otp_copied_until_ms = now_ms + 600;
                 hud.expires_at_ms = now_ms + 650;
-                self.otp_seen_key = Some((
-                    hud.expires_at_ms,
-                    format!("{}|{}", hud.detail, hud.verify_url.as_deref().unwrap_or("")),
-                ));
+                self.otp_seen_key = Some(otp_hud_key(hud));
             }
         }
         effect
     }
 
     fn handle_dismiss_otp(&mut self, s: &mut RuntimeSnapshot) {
-        if s.hud.as_ref().is_some_and(|hud| hud.kind == HudKind::Otp) {
+        if s.hud
+            .as_ref()
+            .is_some_and(|hud| matches!(hud.kind, HudKind::Otp | HudKind::Notice))
+        {
             s.hud = None;
         }
         self.otp_copied_until_ms = 0;
@@ -1712,6 +1855,9 @@ impl Interaction {
         if tab == NotchTab::Workbench && !s.config.toolbox.enable_workbench_tab {
             return;
         }
+        if tab == NotchTab::AiChat && !s.config.ai.enabled {
+            return;
+        }
         let changed_tab = s.active_tab != tab;
         if changed_tab && tab == NotchTab::Clipboard {
             self.clipboard_scroll = SpringChannel::new(0.);
@@ -1725,6 +1871,10 @@ impl Interaction {
         if tab != NotchTab::Home && self.edit.layer == Some(EditLayer::Home) {
             self.edit = EditState::default();
         }
+        if tab != NotchTab::AiChat {
+            self.ai_input_focused = false;
+            self.ai_input.clear_ime_comp();
+        }
         s.active_tab = tab;
         self.page = 0;
         if tab != NotchTab::Home {
@@ -1737,15 +1887,35 @@ impl Interaction {
             self.tab_enter.target = 100.;
             self.tab_enter.velocity = 220.;
         }
-        self.tab_slide.target = tab as u8 as f32 * 100.;
+        let idx = renderer::tab_index(
+            tab,
+            s.config.toolbox.enable_workbench_tab,
+            s.config.ai.enabled,
+        )
+        .unwrap_or(0);
+        self.tab_slide.target = idx as f32 * 100.;
     }
 
     fn tick_toolbox(&mut self, s: &mut RuntimeSnapshot, now: Instant, now_ms: u64) -> bool {
         let mut changed = false;
-        if !s.config.toolbox.enable_workbench_tab && s.active_tab == NotchTab::Workbench {
+        if (!s.config.toolbox.enable_workbench_tab && s.active_tab == NotchTab::Workbench)
+            || (!s.config.ai.enabled && s.active_tab == NotchTab::AiChat)
+        {
             self.select_tab(s, NotchTab::Home);
             self.hits.clear();
             changed = true;
+        } else if self.tab_scrub.is_none() {
+            if let Some(idx) = renderer::tab_index(
+                s.active_tab,
+                s.config.toolbox.enable_workbench_tab,
+                s.config.ai.enabled,
+            ) {
+                let want = idx as f32 * 100.;
+                if (self.tab_slide.target - want).abs() > 0.5 {
+                    self.tab_slide.target = want;
+                    changed = true;
+                }
+            }
         }
         if let Some(deadline) = self.pomodoro_deadline {
             let remaining = deadline.saturating_duration_since(now);
@@ -1781,12 +1951,16 @@ impl Interaction {
             hud.expires_at_ms <= now_ms
                 || match hud.kind {
                     HudKind::Otp => !s.config.toolbox.enable_otp_detect,
+                    HudKind::Notice => false,
                     HudKind::Volume | HudKind::Brightness => !s.config.toolbox.enable_transient_hud,
                 }
         }) {
-            let was_otp = s.hud.as_ref().is_some_and(|hud| hud.kind == HudKind::Otp);
+            let was_priority = s
+                .hud
+                .as_ref()
+                .is_some_and(|hud| matches!(hud.kind, HudKind::Otp | HudKind::Notice));
             s.hud = None;
-            if was_otp {
+            if was_priority {
                 self.otp_copied_until_ms = 0;
                 self.otp_active = false;
                 self.otp_seen_key = None;
@@ -1798,16 +1972,14 @@ impl Interaction {
             .hud
             .as_ref()
             .filter(|hud| {
-                hud.kind == HudKind::Otp
-                    && s.config.toolbox.enable_otp_detect
-                    && hud.expires_at_ms > now_ms
+                hud.expires_at_ms > now_ms
+                    && match hud.kind {
+                        HudKind::Otp => s.config.toolbox.enable_otp_detect,
+                        HudKind::Notice => true,
+                        _ => false,
+                    }
             })
-            .map(|hud| {
-                (
-                    hud.expires_at_ms,
-                    format!("{}|{}", hud.detail, hud.verify_url.as_deref().unwrap_or("")),
-                )
-            });
+            .map(otp_hud_key);
         self.otp_active = otp_now.is_some();
         if let Some(key) = otp_now {
             if self.otp_seen_key.as_ref() != Some(&key) {
@@ -1817,6 +1989,7 @@ impl Interaction {
             }
         } else {
             self.otp_seen_key = None;
+            self.otp_dismissed_key = None;
         }
         changed
     }
@@ -1860,7 +2033,7 @@ impl Interaction {
 
     fn scrub_to(&mut self, s: &mut RuntimeSnapshot, local: (f32, f32)) {
         if let (Some(scrub), Some(press)) = (&mut self.tab_scrub, &self.tracker) {
-            scrub.dragging |= (local.0 - press.origin.0).abs() >= 3.;
+            scrub.dragging |= (local.0 - press.origin.0).abs() >= 4.5;
             if scrub.dragging {
                 let position = scrub.position(local.0);
                 let tab = scrub.tab_at(position);
@@ -1925,14 +2098,39 @@ impl Interaction {
             }
         }
         let p = &s.config.personalization;
+        let cc_live_now = renderer::active_browser_cc(s, renderer::unix_now_ms()).is_some();
+        if !cc_live_now
+            || self
+                .cc_dismissed_text
+                .as_deref()
+                .is_some_and(|old| old != s.browser_cc.text.trim())
+        {
+            self.cc_dismissed_text = None;
+        }
+        let otp_auto_pop_allowed = self.otp_active
+            && !s.fullscreen_active
+            && !s.toggles.focus_mode
+            && self.otp_seen_key != self.otp_dismissed_key;
+        let cc_auto_pop_allowed = cc_live_now
+            && s.config.browser_cc.auto_pop_dormant_notch
+            && !s.fullscreen_active
+            && !s.toggles.focus_mode
+            && p.island_style == IslandStyle::Notch
+            && self.cc_dismissed_text.is_none();
         let shelf_locked = s.state == NotchState::ExpandedPanel
             && s.active_tab == NotchTab::Workbench
             && s.workbench_view == WorkbenchView::FileShelf
             && s.config.toolbox.enable_file_shelf;
         if s.state == NotchState::Dormant {
             self.leave = None;
-            if self.otp_active {
+            self.cc_auto_expanded = false;
+            if otp_auto_pop_allowed {
                 self.otp_auto_expanded = true;
+                self.hover.since = None;
+                return NotchState::HoverPeek;
+            }
+            if cc_auto_pop_allowed {
+                self.cc_auto_expanded = true;
                 self.hover.since = None;
                 return NotchState::HoverPeek;
             }
@@ -1953,6 +2151,9 @@ impl Interaction {
             }
         } else if self.otp_active && self.otp_auto_expanded && s.state == NotchState::HoverPeek {
             // 验证码/验证链接自动弹出期间保持展示，直到复制、打开链接、点击 × 或 20s 倒计时结束
+            self.leave = None;
+            return NotchState::HoverPeek;
+        } else if cc_auto_pop_allowed && self.cc_auto_expanded && s.state == NotchState::HoverPeek {
             self.leave = None;
             return NotchState::HoverPeek;
         } else if !inside
@@ -2057,10 +2258,51 @@ impl Interaction {
                     self.collapse_to_peek(s);
                 }
             }
+            Event::RawKeyDown(vk) if self.ai_input_focused && !s.ai_generating => {
+                match self.ai_input.handle_keydown(vk) {
+                    crate::ime_input::TextKeyOutcome::Submit => {
+                        let prompt = self.ai_input.text.trim().to_owned();
+                        if !prompt.is_empty() && !s.ai_generating {
+                            self.ai_input.clear();
+                            self.ai_input_focused = false;
+                            self.ai_input.clear_ime_comp();
+                            self.ai_scroll = 2400.0;
+                            return Effect::AiSend(prompt);
+                        }
+                    }
+                    crate::ime_input::TextKeyOutcome::Cancel => {
+                        self.ai_input_focused = false;
+                        self.ai_input.clear_ime_comp();
+                    }
+                    crate::ime_input::TextKeyOutcome::Changed
+                    | crate::ime_input::TextKeyOutcome::None => {}
+                }
+                return Effect::None;
+            }
+            Event::Char(unit) if self.ai_input_focused && !s.ai_generating => {
+                self.ai_input.push_utf16_unit(unit);
+                return Effect::None;
+            }
+            Event::ImeComp(comp) if self.ai_input_focused && !s.ai_generating => {
+                self.ai_input.set_ime_comp(comp);
+                return Effect::None;
+            }
+            Event::ImeEnd if self.ai_input_focused => {
+                self.ai_input.clear_ime_comp();
+                return Effect::None;
+            }
+            Event::Deactivate => {
+                self.ai_input_focused = false;
+                self.ai_input.clear_ime_comp();
+                return Effect::None;
+            }
             Event::KeyDown(key @ (VK_LEFT | VK_RIGHT))
                 if s.state == NotchState::ExpandedPanel && !self.edit.active =>
             {
-                let tabs = renderer::visible_tabs(s.config.toolbox.enable_workbench_tab);
+                let tabs = renderer::visible_tabs(
+                    s.config.toolbox.enable_workbench_tab,
+                    s.config.ai.enabled,
+                );
                 let tab = if let Some(index) = tabs.iter().position(|&tab| tab == s.active_tab) {
                     let offset = if key == VK_LEFT { tabs.len() - 1 } else { 1 };
                     tabs[(index + offset) % tabs.len()]
@@ -2072,6 +2314,26 @@ impl Interaction {
             }
             Event::Down(x, y, now) => {
                 let local = (x as f32 / pos.scale(), y as f32 / pos.scale());
+                if s.state == NotchState::ExpandedPanel && !self.edit.active {
+                    let top_hit = self
+                        .hits
+                        .iter()
+                        .rev()
+                        .find(|h| h.rect.contains(local.0, local.1))
+                        .map(|h| &h.action);
+                    let hit_ai_compose =
+                        !self.widgets_popover && matches!(top_hit, Some(Action::AiCompose));
+                    let hit_ai_send =
+                        !self.widgets_popover && matches!(top_hit, Some(Action::AiSend));
+                    if hit_ai_compose && !s.ai_generating {
+                        self.ai_input_focused = true;
+                        self.ai_focus_requested = true;
+                        self.ai_input.blink_since = Instant::now();
+                    } else if !hit_ai_send && self.ai_input_focused {
+                        self.ai_input_focused = false;
+                        self.ai_input.clear_ime_comp();
+                    }
+                }
                 if self.edit.active {
                     if let Some(hit) =
                         self.hits.iter().rev().find(|hit| {
@@ -2302,8 +2564,8 @@ impl Interaction {
                                 .tracker
                                 .as_ref()
                                 .map_or(local, |tracker| tracker.origin);
-                            let moved = moved
-                                || (local.0 - press.0).hypot(local.1 - origin_y) * pos.scale() > 5.;
+                            let moved =
+                                moved || (local.0 - press.0).hypot(local.1 - origin_y) > 6.0;
                             if moved {
                                 self.clipboard_scroll.target = (scroll
                                     + (origin_y - local.1) / renderer::CLIPBOARD_ROW_HEIGHT)
@@ -2335,8 +2597,8 @@ impl Interaction {
                                 .tracker
                                 .as_ref()
                                 .map_or(local, |tracker| tracker.origin);
-                            let moved = moved
-                                || (local.0 - press.0).hypot(local.1 - origin_y) * pos.scale() > 5.;
+                            let moved =
+                                moved || (local.0 - press.0).hypot(local.1 - origin_y) > 6.0;
                             if moved {
                                 if detail {
                                     let max_scroll = self
@@ -2439,11 +2701,14 @@ impl Interaction {
                                 }
                             } else if dist >= 6.0 {
                                 if let Some(item) = s.shelf.get(index) {
-                                    Effect::DragOutShelf(item.path.clone())
+                                    Effect::DragOutShelf(index, item.path.clone())
                                 } else {
                                     Effect::None
                                 }
                             } else {
+                                // Preserve active drag state while pointer moves within 6dp slop!
+                                self.surface_drag =
+                                    Some(SurfaceDrag::ShelfDragOut { index, origin });
                                 Effect::None
                             }
                         }
@@ -2478,8 +2743,11 @@ impl Interaction {
                                     if let Some(view) = next {
                                         self.select_workbench_view(s, *view);
                                     }
-                                } else if dx.hypot(dy) * pos.scale() <= 5. {
-                                    return self.event(Event::Click(x, y), pos, s, cards);
+                                } else if dx.hypot(dy) <= 6.0 {
+                                    let (cx, cy) = self.tracker.as_ref().map_or((x, y), |t| {
+                                        (t.screen_origin.0 - pos.x, t.screen_origin.1 - pos.y)
+                                    });
+                                    return self.event(Event::Click(cx, cy), pos, s, cards);
                                 }
                             }
                             Effect::None
@@ -2489,8 +2757,8 @@ impl Interaction {
                         self.finish_press(s);
                         return effect;
                     }
-                    if matches!(effect, Effect::SetVolume(_) | Effect::DragOutShelf(_)) {
-                        if matches!(effect, Effect::DragOutShelf(_)) {
+                    if matches!(effect, Effect::SetVolume(_) | Effect::DragOutShelf(..)) {
+                        if matches!(effect, Effect::DragOutShelf(..)) {
                             self.finish_press(s);
                         }
                         return effect;
@@ -2523,6 +2791,54 @@ impl Interaction {
                     let click = self.tracker.as_ref().and_then(|tracker| {
                         (!scrubbed && tracker.clicks(now)).then_some(tracker.screen_origin)
                     });
+                    // Intelligent directional drag trend for Peek modules: even with only 1-2
+                    // modules remaining, dragging left/center/right snaps cleanly to that zone.
+                    if let Some(tracker) = &self.tracker {
+                        if tracker.dragging && tracker.last_swap.is_none() {
+                            if let Some(Slot::Peek(idx)) = tracker.slot {
+                                let (bar_left, bar_w) = HIT_SHAPE
+                                    .with_borrow(|hit| {
+                                        hit.as_ref().map(|(_, shape)| {
+                                            (
+                                                shape.bounds.left + 16.0,
+                                                (shape.bounds.right - shape.bounds.left - 32.0)
+                                                    .max(160.0),
+                                            )
+                                        })
+                                    })
+                                    .unwrap_or_else(|| {
+                                        let w = s.config.personalization.island_width.max(320.0);
+                                        (16.0, (w - 32.0).max(160.0))
+                                    });
+                                let target_zone = crate::island_edit::resolve_drag_peek_zone(
+                                    local.0,
+                                    tracker.origin.0,
+                                    bar_left,
+                                    bar_w,
+                                );
+                                if let Some(item) = s.config.personalization.peek_bar.items.get(idx)
+                                {
+                                    if item.zone != target_zone {
+                                        let p = &s.config.personalization;
+                                        self.original_order.get_or_insert_with(|| {
+                                            (p.peek_bar.clone(), p.home_layout.clone())
+                                        });
+                                        let items = &mut s.config.personalization.peek_bar.items;
+                                        let end = items
+                                            .iter()
+                                            .filter(|it| it.zone == target_zone)
+                                            .count();
+                                        crate::island_edit::move_peek_item_to_zone(
+                                            items,
+                                            idx,
+                                            target_zone,
+                                            end,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     self.track_drag(now, s);
                     self.finish_press(s);
                     if let Some((x, y)) = click {
@@ -2604,6 +2920,45 @@ impl Interaction {
                 }
             }
             Event::Wheel(delta, _, y) if self.tracker.is_none() => {
+                if self.widgets_popover && s.state == NotchState::ExpandedPanel {
+                    let delta_dp = f32::from(delta) / 120. * 46.0;
+                    let max_s = self.widgets_popover_max_scroll.max(0.0);
+                    self.widgets_popover_scroll =
+                        (self.widgets_popover_scroll.min(max_s) - delta_dp).clamp(0.0, max_s);
+                    return Effect::None;
+                }
+                if s.state == NotchState::ExpandedPanel && s.active_tab == NotchTab::AiChat {
+                    let delta_dp = f32::from(delta) / 120. * 44.0;
+                    let max_s = self.ai_max_scroll.max(0.0);
+                    self.ai_scroll = (self.ai_scroll.min(max_s) - delta_dp).clamp(0.0, max_s);
+                    return Effect::None;
+                }
+                if s.state == NotchState::ExpandedPanel
+                    && s.active_tab == NotchTab::Notifications
+                    && y as f32 / pos.scale() > 48.
+                {
+                    let delta_dp = f32::from(delta) / 120. * 44.0;
+                    let max_s =
+                        renderer::max_notifications_scroll(s, self.notification_filter.as_deref());
+                    let desired = self.notifications_scroll.target - delta_dp;
+                    if desired < 0.0 {
+                        self.notifications_scroll.target = 0.0;
+                        // Gentle upward rubber-band velocity kick so hitting the top feels elastic.
+                        self.notifications_scroll.velocity =
+                            (self.notifications_scroll.velocity - delta_dp.abs() * 5.2).max(-380.0);
+                    } else if desired > max_s {
+                        self.notifications_scroll.target = max_s;
+                        // Gentle downward rubber-band velocity kick so hitting the bottom feels elastic.
+                        self.notifications_scroll.velocity =
+                            (self.notifications_scroll.velocity + delta_dp.abs() * 5.2).min(380.0);
+                    } else {
+                        self.notifications_scroll.target = desired;
+                        self.notifications_scroll.velocity = (self.notifications_scroll.velocity
+                            - delta_dp * 1.8)
+                            .clamp(-520.0, 520.0);
+                    }
+                    return Effect::None;
+                }
                 if s.state == NotchState::ExpandedPanel && s.active_tab == NotchTab::Clipboard {
                     self.clipboard_scroll.target = (self.clipboard_scroll.target
                         - f32::from(delta) / 120.)
@@ -2644,12 +2999,6 @@ impl Interaction {
                 if scrollable && self.audio_pane {
                     self.audio_scroll.target = (self.audio_scroll.target - steps as f32)
                         .clamp(0., renderer::max_audio_scroll(s));
-                } else if scrollable && s.active_tab == NotchTab::Notifications {
-                    self.page = self
-                        .page
-                        .saturating_add_signed(-steps as isize)
-                        .min(renderer::pages(s, cards) - 1);
-                    self.hits.clear();
                 } else if p.wheel_resize_island || browser_wheel_control {
                     let visible_bar = p.island_style == IslandStyle::Capsule || p.peek_pinned;
                     let previous = s.state;
@@ -2666,6 +3015,19 @@ impl Interaction {
                     }
                     if s.state != previous {
                         self.suppress_hover = s.state == NotchState::Dormant;
+                        if s.state == NotchState::Dormant {
+                            if self.otp_auto_expanded {
+                                self.otp_dismissed_key = self.otp_seen_key.clone();
+                                self.otp_auto_expanded = false;
+                            }
+                            if self.cc_auto_expanded {
+                                let txt = s.browser_cc.text.trim();
+                                if !txt.is_empty() {
+                                    self.cc_dismissed_text = Some(txt.to_owned());
+                                }
+                                self.cc_auto_expanded = false;
+                            }
+                        }
                         self.leave = None;
                         self.hover.since = None;
                         self.hits.clear();
@@ -2715,7 +3077,7 @@ impl Interaction {
                     self.exit_edit_mode(s);
                     return Effect::None;
                 }
-                if let Some(hit) = self.hits.iter().find(|hit| {
+                if let Some(hit) = self.hits.iter().rev().find(|hit| {
                     matches!(
                         hit.action,
                         Action::TogglePeekPin
@@ -2723,6 +3085,8 @@ impl Interaction {
                             | Action::CopyOtp(_)
                             | Action::OpenVerifyUrl(_)
                             | Action::DismissOtpHud
+                            | Action::OpenNotificationsTab
+                            | Action::OpenLiveCaptionsView
                     ) && hit.rect.contains(lx, ly)
                 }) {
                     match &hit.action {
@@ -2741,6 +3105,36 @@ impl Interaction {
                         }
                         Action::DismissOtpHud => {
                             self.handle_dismiss_otp(s);
+                            return Effect::None;
+                        }
+                        Action::OpenNotificationsTab => {
+                            if s.hud.as_ref().is_some_and(|hud| {
+                                matches!(hud.kind, HudKind::Otp | HudKind::Notice)
+                            }) {
+                                s.hud = None;
+                            }
+                            self.otp_active = false;
+                            self.otp_auto_expanded = false;
+                            self.otp_seen_key = None;
+                            self.select_tab(s, NotchTab::Notifications);
+                            s.state = NotchState::ExpandedPanel;
+                            self.hover.since = None;
+                            self.leave = None;
+                            self.page = 0;
+                            self.hits.clear();
+                            return Effect::None;
+                        }
+                        Action::OpenLiveCaptionsView => {
+                            self.cc_auto_expanded = false;
+                            self.select_tab(s, NotchTab::Home);
+                            self.lyrics_mode = true;
+                            self.audio_pane = false;
+                            self.lyrics_blend.target = 100.;
+                            s.state = NotchState::ExpandedPanel;
+                            self.hover.since = None;
+                            self.leave = None;
+                            self.page = 0;
+                            self.hits.clear();
                             return Effect::None;
                         }
                         _ => {}
@@ -2835,10 +3229,29 @@ impl Interaction {
                         _ => {}
                     }
                 }
-                if let Some(hit) = self.hits.iter().find(|hit| {
-                    !matches!(hit.action, Action::Slot(_) | Action::AudioList(_))
-                        && hit.rect.contains(x, y)
-                }) {
+                // Prioritize floating HUD overlay banner actions (rendered last on top of tab body & footer)
+                // so OTP/Notice copy, link open, dismiss, or jump-to-notifications are never hijacked by
+                // underlying media/AI/footer hit zones.
+                let matched_hit = self
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|hit| {
+                        matches!(
+                            hit.action,
+                            Action::CopyOtp(_)
+                                | Action::OpenVerifyUrl(_)
+                                | Action::DismissOtpHud
+                                | Action::OpenNotificationsTab
+                        ) && hit.rect.contains(x, y)
+                    })
+                    .or_else(|| {
+                        self.hits.iter().find(|hit| {
+                            !matches!(hit.action, Action::Slot(_) | Action::AudioList(_))
+                                && hit.rect.contains(x, y)
+                        })
+                    });
+                if let Some(hit) = matched_hit {
                     if let Some(i) = control_index(
                         &hit.action,
                         &s.config.personalization.home_layout.quick_tiles,
@@ -2862,6 +3275,13 @@ impl Interaction {
                                 self.audio_pane = false;
                             }
                             self.lyrics_blend.target = if self.lyrics_mode { 100. } else { 0. };
+                            self.hits.clear();
+                        }
+                        Action::OpenLiveCaptionsView => {
+                            self.select_tab(s, NotchTab::Home);
+                            self.lyrics_mode = true;
+                            self.audio_pane = false;
+                            self.lyrics_blend.target = 100.;
                             self.hits.clear();
                         }
                         Action::TogglePeekPin => {
@@ -2937,16 +3357,48 @@ impl Interaction {
                         Action::MarkAllRead => {
                             s.mark_all_notifications_read();
                             self.hits.clear();
+                            return Effect::SyncNotifications;
                         }
                         Action::MarkNotificationRead(id) => {
                             s.mark_notification_read(id);
+                            self.hits.clear();
+                            return Effect::SyncNotifications;
+                        }
+                        Action::OpenNotificationApp(id) => {
+                            let item = s.notification_item(id);
+                            s.mark_notification_read(id);
+                            self.hits.clear();
+                            if let Some(item) = item {
+                                return Effect::OpenNotificationApp(item);
+                            }
+                            return Effect::SyncNotifications;
+                        }
+                        Action::RemoveNotification(id) => {
+                            s.remove_notification(id);
+                            self.hits.clear();
+                            return Effect::SyncNotifications;
+                        }
+                        Action::OpenNotificationsTab => {
+                            if s.hud.as_ref().is_some_and(|hud| {
+                                matches!(hud.kind, HudKind::Otp | HudKind::Notice)
+                            }) {
+                                s.hud = None;
+                            }
+                            self.otp_active = false;
+                            self.otp_auto_expanded = false;
+                            self.otp_seen_key = None;
+                            self.select_tab(s, NotchTab::Notifications);
+                            s.state = NotchState::ExpandedPanel;
+                            self.leave = None;
                             self.hits.clear();
                         }
                         Action::ClearNotifications => {
                             s.clear_all_notifications();
                             self.notification_filter = None;
                             self.page = 0;
+                            self.notifications_scroll.target = 0.0;
                             self.hits.clear();
+                            return Effect::SyncNotifications;
                         }
                         Action::FilterNotificationApp(app) => {
                             if self.notification_filter.as_deref() == Some(app.as_str()) {
@@ -2955,6 +3407,7 @@ impl Interaction {
                                 self.notification_filter = Some(app.clone());
                             }
                             self.page = 0;
+                            self.notifications_scroll.target = 0.0;
                             self.hits.clear();
                         }
                         Action::Settings => return Effect::Settings,
@@ -3043,6 +3496,14 @@ impl Interaction {
                             self.hits.clear();
                         }
                         Action::ToggleDesktopLyrics => {
+                            if s.config.personalization.enable_desktop_lyrics
+                                && s.config.personalization.desktop_lyrics_locked
+                            {
+                                s.config.personalization.desktop_lyrics_locked = false;
+                                persist_personalization(s);
+                                self.hits.clear();
+                                return Effect::None;
+                            }
                             let enable = !s.config.personalization.enable_desktop_lyrics;
                             s.config.personalization.enable_desktop_lyrics = enable;
                             persist_personalization(s);
@@ -3088,6 +3549,53 @@ impl Interaction {
                         }
                         Action::PluginResetSize(id) => {
                             return Effect::UpdateWidget(id.clone(), WidgetQuickOp::ResetSize);
+                        }
+                        Action::AiCompose => {
+                            if !s.ai_generating {
+                                self.ai_input_focused = true;
+                                self.ai_focus_requested = true;
+                                self.ai_input.blink_since = Instant::now();
+                            }
+                        }
+                        Action::AiSend => {
+                            let prompt = self.ai_input.text.trim().to_owned();
+                            if !prompt.is_empty() && !s.ai_generating {
+                                self.ai_input.clear();
+                                self.ai_scroll = 2400.0;
+                                return Effect::AiSend(prompt);
+                            }
+                            if !s.ai_generating {
+                                self.ai_input_focused = true;
+                                self.ai_focus_requested = true;
+                                self.ai_input.blink_since = Instant::now();
+                            }
+                        }
+                        Action::AiStop => {
+                            return Effect::AiStop;
+                        }
+                        Action::AiClear => {
+                            s.ai_messages.clear();
+                            s.ai_generating = false;
+                            self.ai_scroll = 0.0;
+                            self.hits.clear();
+                            return Effect::AiClear;
+                        }
+                        Action::AiCycleModel => {
+                            let presets = xz_bridges::gemini::GEMINI_PRESET_MODELS;
+                            let cur = presets
+                                .iter()
+                                .position(|(m, _)| *m == s.config.ai.model)
+                                .unwrap_or(0);
+                            let next = presets[(cur + 1) % presets.len()].0.to_owned();
+                            s.config.ai.model = next;
+                            let _ = xz_core::save_config(&s.config);
+                            self.hits.clear();
+                        }
+                        Action::AiOpenWidget => {
+                            return Effect::LaunchWidget("builtin.gemini_chat".into());
+                        }
+                        Action::AiCopy(text) => {
+                            return Effect::Copy(text.clone());
                         }
                         Action::EditDone
                         | Action::EditOpenAdd
@@ -3263,15 +3771,27 @@ fn ensure_home_modules_populated(s: &mut RuntimeSnapshot) {
     }
 }
 
+fn ordered_enabled_peek_indices(items: &[xz_core::config::PeekModuleItem]) -> Vec<usize> {
+    let mut indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.enabled)
+        .map(|(idx, _)| idx)
+        .collect();
+    indices.sort_by_key(|&idx| match items[idx].zone {
+        xz_core::config::PeekZone::Left => 0u8,
+        xz_core::config::PeekZone::Center => 1u8,
+        xz_core::config::PeekZone::Right => 2u8,
+    });
+    indices
+}
+
 fn collect_layer_weights(s: &RuntimeSnapshot, layer: EditLayer) -> Vec<f32> {
     let p = &s.config.personalization;
     match layer {
-        EditLayer::Peek => p
-            .peek_bar
-            .items
-            .iter()
-            .filter(|item| item.enabled)
-            .map(|item| item.width_weight)
+        EditLayer::Peek => ordered_enabled_peek_indices(&p.peek_bar.items)
+            .into_iter()
+            .map(|idx| p.peek_bar.items[idx].width_weight)
             .collect(),
         EditLayer::Home => home_modules_or_legacy(&p.home_layout)
             .into_iter()
@@ -3288,13 +3808,9 @@ fn active_slot_position(
 ) -> Option<usize> {
     let p = &s.config.personalization;
     match layer {
-        EditLayer::Peek => p
-            .peek_bar
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.enabled)
-            .position(|(idx, _)| idx == config_index),
+        EditLayer::Peek => ordered_enabled_peek_indices(&p.peek_bar.items)
+            .into_iter()
+            .position(|idx| idx == config_index),
         EditLayer::Home => home_modules_or_legacy(&p.home_layout)
             .into_iter()
             .enumerate()
@@ -3307,11 +3823,11 @@ fn apply_layer_weights(s: &mut RuntimeSnapshot, layer: EditLayer, weights: &[f32
     let mut cursor = weights.iter().copied();
     match layer {
         EditLayer::Peek => {
-            for item in &mut s.config.personalization.peek_bar.items {
-                if item.enabled {
-                    if let Some(w) = cursor.next() {
-                        item.width_weight = clamp_module_weight(w);
-                    }
+            let order = ordered_enabled_peek_indices(&s.config.personalization.peek_bar.items);
+            for idx in order {
+                if let Some(w) = cursor.next() {
+                    s.config.personalization.peek_bar.items[idx].width_weight =
+                        clamp_module_weight(w);
                 }
             }
         }
@@ -3553,13 +4069,18 @@ enum Effect {
     SetOutputDevice(String),
     Copy(String),
     OpenShelf(String, bool),
-    DragOutShelf(String),
+    DragOutShelf(usize, String),
     OpenUrl(String),
+    SyncNotifications,
+    OpenNotificationApp(xz_core::NotificationItem),
     LaunchWidget(String),
     CloseWidget(String),
     ToggleWidget(String),
     CloseAllWidgets,
     UpdateWidget(String, WidgetQuickOp),
+    AiSend(String),
+    AiStop,
+    AiClear,
 }
 
 enum WidgetQuickOp {
@@ -3594,36 +4115,134 @@ impl Effect {
                 }
             }
             Self::OpenShelf(path, reveal) => open_shelf_item(&path, reveal),
-            Self::DragOutShelf(path) => {
-                let p = PathBuf::from(path);
+            Self::DragOutShelf(index, path) => {
+                let p = PathBuf::from(&path);
                 if p.exists() {
-                    let _ = ole_dnd::start_file_drag_out(&[p]);
+                    let outcome = ole_dnd::start_file_drag_out(&[p]);
+                    if outcome.dropped {
+                        if let Ok(mut s) = runtime.lock() {
+                            if (outcome.moved || s.config.toolbox.auto_remove_shelf_after_drag)
+                                && index < s.shelf.len()
+                                && s.shelf[index].path == path
+                            {
+                                let mut items = s.shelf.clone();
+                                items.remove(index);
+                                commit_shelf(&mut s, items);
+                            }
+                        }
+                    }
                 }
             }
             Self::OpenUrl(url) => open_public_https_url(&url),
+            Self::SyncNotifications => {
+                xz_bridges::notifications::sync_runtime_notifications_to_store(runtime);
+            }
+            Self::OpenNotificationApp(item) => {
+                xz_bridges::notifications::sync_runtime_notifications_to_store(runtime);
+                let runtime_bg = std::sync::Arc::clone(runtime);
+                let _ = std::thread::Builder::new()
+                    .name("xz-island-notif-launch".into())
+                    .spawn(move || {
+                        let outcome = xz_bridges::app_launcher::open_notification_target(
+                            &item.entry.app_name,
+                            &item.raw_source,
+                            &item.entry.title,
+                            &item.entry.body,
+                            item.verify_url.as_deref(),
+                            item.from_phone_link,
+                        );
+                        if let xz_bridges::app_launcher::LaunchOutcome::UnsupportedOnWindows(name) =
+                            outcome
+                        {
+                            if let Ok(mut s) = runtime_bg.lock() {
+                                let lang = xz_core::UiLang::from_code(&s.config.general.language);
+                                let now = xz_core::unix_time_ms();
+                                s.hud = Some(xz_core::TransientHud {
+                                    kind: HudKind::Notice,
+                                    value: 1.0,
+                                    label: name.clone(),
+                                    detail: xz_core::tr(
+                                        lang,
+                                        "未检测到该软件的 Windows 客户端",
+                                        "No compatible Windows app found",
+                                    )
+                                    .into(),
+                                    expires_at_ms: now + 3500,
+                                    total_duration_ms: 3500,
+                                    verify_url: None,
+                                    notice_id: None,
+                                    app_name: name,
+                                });
+                            }
+                        }
+                    });
+            }
             Self::LaunchWidget(id) => {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe)
-                        .args(["--widget", id.as_str()])
-                        .spawn();
-                }
-            }
-            Self::CloseWidget(id) => {
-                let suffix = format!("[{id}]");
-                let _ = environment::close_window_by_suffix(&suffix);
-            }
-            Self::ToggleWidget(id) => {
-                let suffix = format!("[{id}]");
-                if environment::is_window_open_by_suffix(&suffix) {
-                    let _ = environment::close_window_by_suffix(&suffix);
+                if id.starts_with("builtin.") || id == "com.xzisland.mac_dock" {
+                    let mapped = if id == "com.xzisland.mac_dock" {
+                        crate::mac_dock::MAC_DOCK_WIDGET_ID
+                    } else {
+                        id.as_str()
+                    };
+                    let _ = crate::widget_host::dispatch_builtin_widget_command("OPEN", mapped);
                 } else if let Ok(exe) = std::env::current_exe() {
                     let _ = std::process::Command::new(exe)
                         .args(["--widget", id.as_str()])
                         .spawn();
                 }
             }
+            Self::CloseWidget(id) => {
+                if id.starts_with("builtin.") || id == "com.xzisland.mac_dock" {
+                    let mapped = if id == "com.xzisland.mac_dock" {
+                        crate::mac_dock::MAC_DOCK_WIDGET_ID
+                    } else {
+                        id.as_str()
+                    };
+                    let _ = crate::widget_host::dispatch_builtin_widget_command("CLOSE", mapped);
+                } else {
+                    let suffix = format!("[{id}]");
+                    let _ = environment::close_window_by_suffix(&suffix);
+                }
+            }
+            Self::ToggleWidget(id) => {
+                if id.starts_with("builtin.") || id == "com.xzisland.mac_dock" {
+                    let mapped = if id == "com.xzisland.mac_dock" {
+                        crate::mac_dock::MAC_DOCK_WIDGET_ID
+                    } else {
+                        id.as_str()
+                    };
+                    let _ = crate::widget_host::dispatch_builtin_widget_command("TOGGLE", mapped);
+                } else {
+                    let suffix = format!("[{id}]");
+                    if environment::is_window_open_by_suffix(&suffix) {
+                        let _ = environment::close_window_by_suffix(&suffix);
+                    } else if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe)
+                            .args(["--widget", id.as_str()])
+                            .spawn();
+                    }
+                }
+            }
             Self::CloseAllWidgets => {
+                let _ = crate::widget_host::dispatch_builtin_widget_command("CLOSE_ALL", "");
                 environment::close_windows_with_title_prefix(crate::WIDGET_TITLE_PREFIX);
+            }
+            Self::AiSend(prompt) => {
+                spawn_island_ai_send(runtime.clone(), prompt);
+            }
+            Self::AiStop => {
+                cancel_active_island_ai();
+                if let Ok(mut s) = runtime.lock() {
+                    s.ai_generating = false;
+                }
+            }
+            Self::AiClear => {
+                cancel_active_island_ai();
+                if let Ok(mut s) = runtime.lock() {
+                    s.ai_messages.clear();
+                    s.ai_generating = false;
+                }
+                let _ = xz_core::save_shared_ai_chat(&xz_core::SharedAiChatStore::default());
             }
             Self::UpdateWidget(id, op) => {
                 let mut cfg = xz_core::load_widget_config(&id);
@@ -3646,21 +4265,141 @@ impl Effect {
     }
 }
 
+fn otp_hud_key(hud: &xz_core::TransientHud) -> (u64, String) {
+    (
+        hud.expires_at_ms,
+        format!(
+            "{:?}|{}|{}|{}",
+            hud.kind,
+            hud.label,
+            hud.detail,
+            hud.verify_url.as_deref().unwrap_or("")
+        ),
+    )
+}
+
+fn island_ai_cancel_slot(
+) -> &'static std::sync::Mutex<(u64, Option<std::sync::Arc<std::sync::atomic::AtomicBool>>)> {
+    static SLOT: OnceLock<
+        std::sync::Mutex<(u64, Option<std::sync::Arc<std::sync::atomic::AtomicBool>>)>,
+    > = OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new((0, None)))
+}
+
+fn cancel_active_island_ai() {
+    if let Ok(mut guard) = island_ai_cancel_slot().lock() {
+        guard.0 = guard.0.wrapping_add(1);
+        if let Some(flag) = guard.1.take() {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+}
+
+fn begin_island_ai_generation() -> (u64, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut guard = island_ai_cancel_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = guard.1.take() {
+        prev.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    guard.0 = guard.0.wrapping_add(1).max(1);
+    let gen = guard.0;
+    guard.1 = Some(flag.clone());
+    (gen, flag)
+}
+
+fn is_current_island_ai_generation(gen: u64) -> bool {
+    island_ai_cancel_slot().lock().is_ok_and(|g| g.0 == gen)
+}
+
+fn spawn_island_ai_send(runtime: SharedRuntime, prompt: String) {
+    let trimmed = prompt.trim().to_owned();
+    if trimmed.is_empty() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("xz-island-ai-send".into())
+        .spawn(move || {
+            let now = xz_core::unix_time_ms();
+            let (gen, cancel) = begin_island_ai_generation();
+            let model_msg_id = format!("m-{now}-{gen}");
+            let (cfg, history) = {
+                let Ok(mut s) = runtime.lock() else {
+                    return;
+                };
+                s.ai_messages.push(xz_core::AiChatMessage {
+                    id: format!("u-{now}-{gen}"),
+                    role: "user".to_owned(),
+                    content: trimmed.clone(),
+                    timestamp_ms: now,
+                    streaming: false,
+                    error: None,
+                });
+                let hist = s.ai_messages.clone();
+                s.ai_messages.push(xz_core::AiChatMessage {
+                    id: model_msg_id.clone(),
+                    role: "model".to_owned(),
+                    content: String::new(),
+                    timestamp_ms: now + 1,
+                    streaming: true,
+                    error: None,
+                });
+                s.ai_generating = true;
+                (s.config.ai.clone(), hist)
+            };
+            let _ = crate::RenderWakeup::Redraw.post();
+
+            let rt_delta = runtime.clone();
+            let msg_id_delta = model_msg_id.clone();
+            let res = xz_bridges::gemini::stream_chat(&cfg, &history, cancel, move |delta| {
+                if !is_current_island_ai_generation(gen) {
+                    return;
+                }
+                if let Ok(mut s) = rt_delta.lock() {
+                    if let Some(msg) = s.ai_messages.iter_mut().find(|m| m.id == msg_id_delta) {
+                        msg.content.push_str(&delta);
+                        msg.streaming = true;
+                    }
+                }
+                let _ = crate::RenderWakeup::Redraw.post();
+            });
+            if !is_current_island_ai_generation(gen) {
+                return;
+            }
+            if let Ok(mut s) = runtime.lock() {
+                if let Some(msg) = s.ai_messages.iter_mut().find(|m| m.id == model_msg_id) {
+                    msg.streaming = false;
+                    match res {
+                        Ok(full) => {
+                            if !full.is_empty() {
+                                msg.content = full;
+                            }
+                        }
+                        Err(err) => {
+                            msg.error = Some(err.clone());
+                            if msg.content.is_empty() {
+                                msg.content = format!("请求失败：{err}");
+                            }
+                        }
+                    }
+                }
+                s.ai_generating = false;
+                let prev = xz_core::load_shared_ai_chat();
+                let _ = xz_core::save_shared_ai_chat(&xz_core::SharedAiChatStore {
+                    revision: prev.revision.wrapping_add(1),
+                    messages: s.ai_messages.clone(),
+                });
+            }
+            let _ = crate::RenderWakeup::Redraw.post();
+        });
+}
+
 fn open_public_https_url(url: &str) {
     let Ok(valid) = xz_core::validate_public_https_url(url) else {
         return;
     };
-    let wide: Vec<_> = valid.encode_utf16().chain([0]).collect();
-    unsafe {
-        let _ = ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    let _ = xz_bridges::shell_launch::open_target_detached(&valid);
 }
 
 fn open_shelf_item(path: &str, reveal: bool) {
@@ -3668,26 +4407,19 @@ fn open_shelf_item(path: &str, reveal: bool) {
     if !path.is_absolute() || !path.exists() {
         return;
     }
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-    let name = PCWSTR(wide.as_ptr());
-    unsafe {
-        if reveal {
+    if reveal {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let name = PCWSTR(wide.as_ptr());
+        unsafe {
             let mut pidl = std::ptr::null_mut();
             if SHParseDisplayName(name, None, &mut pidl, 0, None).is_ok() && !pidl.is_null() {
                 let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
                 CoTaskMemFree(Some(pidl.cast()));
             }
-        } else {
-            let _ = ShellExecuteW(
-                None,
-                w!("open"),
-                name,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
         }
+    } else {
+        let _ = xz_bridges::shell_launch::open_target_detached(&path.to_string_lossy());
     }
 }
 
@@ -3726,6 +4458,7 @@ fn pump() -> Option<Vec<Event>> {
             if message.message == WM_QUIT {
                 return None;
             }
+            let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
@@ -3769,14 +4502,11 @@ fn snapshot_for_render(
             } else {
                 String::new()
             },
-            source_app: if show_lyrics {
-                s.media.source_app.clone()
-            } else {
-                String::new()
-            },
+            source_app: s.media.source_app.clone(),
             duration_sec: s.media.duration_sec,
             position_sec: s.media.position_sec,
             thumbnail_bytes: Vec::new(),
+            artwork_hash: s.media.artwork_hash,
         },
         media_sessions: s.media_sessions.clone(),
         active_media_session: s.active_media_session,
@@ -3799,6 +4529,13 @@ fn snapshot_for_render(
         } else {
             Default::default()
         },
+        browser_cc: s.browser_cc.clone(),
+        ai_messages: if s.active_tab == NotchTab::AiChat {
+            s.ai_messages.clone()
+        } else {
+            Vec::new()
+        },
+        ai_generating: s.ai_generating,
         system: s.system.clone(),
         notifications,
         clipboard: s
@@ -3819,7 +4556,9 @@ fn snapshot_for_render(
         } else {
             Vec::new()
         },
-        notes: if workbench {
+        notes: if workbench
+            || (content == NotchState::ExpandedPanel && s.active_tab == NotchTab::Home)
+        {
             s.notes.clone()
         } else {
             Vec::new()
@@ -3846,6 +4585,7 @@ fn frame_signature(
         frame.unread,
         frame.theme as u8,
         frame.liquid_light,
+        (frame.liquid_luma * 20.0).round() as u8,
         frame.peek_pinned,
     )
         .hash(&mut hash);
@@ -3936,6 +4676,17 @@ fn frame_signature(
     s.toggles.hash(&mut hash);
     s.pomodoro.hash(&mut hash);
     s.privacy.hash(&mut hash);
+    (
+        s.config.browser_cc.enabled,
+        s.config.browser_cc.show_on_island,
+        s.browser_cc.active,
+        &s.browser_cc.source,
+        &s.browser_cc.channel,
+        &s.browser_cc.text,
+        &s.browser_cc.secondary,
+        s.browser_cc.history.len(),
+    )
+        .hash(&mut hash);
     s.bluetooth_devices.hash(&mut hash);
     s.peripheral_batteries.hash(&mut hash);
     s.display_brightness.hash(&mut hash);
@@ -3947,6 +4698,9 @@ fn frame_signature(
         s.config.personalization.liuli_saturation.to_bits(),
         s.config.personalization.liuli_glass_opacity.to_bits(),
         s.config.personalization.liuli_rim_glow.to_bits(),
+        s.config.personalization.liquid_glass_opacity.to_bits(),
+        s.config.personalization.glass_refraction.to_bits(),
+        s.config.personalization.liquid_glass_engine as u8,
     )
         .hash(&mut hash);
     let sys = &s.system;
@@ -3993,7 +4747,10 @@ fn frame_signature(
                     s.audio_outputs.hash(&mut hash);
                 }
             }
-            NotchTab::Notifications => s.notifications.hash(&mut hash),
+            NotchTab::Notifications => {
+                s.notifications.hash(&mut hash);
+                frame.notifications_scroll.to_bits().hash(&mut hash);
+            }
             NotchTab::Clipboard => {
                 s.clipboard.len().hash(&mut hash);
                 for item in &s.clipboard {
@@ -4014,6 +4771,11 @@ fn frame_signature(
                 frame.sys_history_tick.hash(&mut hash);
             }
             NotchTab::Plugins => {}
+            NotchTab::AiChat => {
+                s.ai_generating.hash(&mut hash);
+                s.ai_messages.hash(&mut hash);
+                frame.ai_scroll.to_bits().hash(&mut hash);
+            }
         }
     }
     if frame.lyrics_mode || frame.lyrics_blend > 0. || frame.immersive_music {
@@ -4062,12 +4824,14 @@ pub(crate) fn run(
     let can_capture = exclude_from_capture(host.hwnd);
     let backdrop = BackdropWorker::new();
     let mut luminance = LuminanceTracker::default();
+    let mut island_liquid_luma = 0.24_f32;
+    let mut island_liquid_luma_ready = false;
+    let mut island_liquid_light = false;
     let mut last_sample = None;
     let mut last_glint: Option<(f32, f32)> = None;
     let mut last_region = None;
     let timer = Timer::new();
     let mut timer_resolution = TimerResolution::default();
-    start_clipboard_worker(runtime.clone());
     probe_notifications(runtime.clone());
 
     let mut animator = NotchAnimator::new(&runtime_lock(&runtime)?.config.personalization);
@@ -4092,6 +4856,8 @@ pub(crate) fn run(
     let mut left_drag_from_below_top = false;
     let mut active_backdrop_until: Option<Instant> = None;
     let mut last_live_poll = start;
+    let mut gpu_liquid_failed = false;
+    let mut last_ai_blink_phase = false;
 
     while let Some(events) = pump() {
         let now = Instant::now();
@@ -4174,6 +4940,9 @@ pub(crate) fn run(
                             Command::Fps(mode) => {
                                 update_config(&runtime, |cfg| cfg.performance.fps_mode = mode)
                             }
+                            Command::UnlockLyrics => update_config(&runtime, |cfg| {
+                                cfg.personalization.desktop_lyrics_locked = false;
+                            }),
                             Command::Visibility => update_config(&runtime, |cfg| {
                                 cfg.general.island_visible = !cfg.general.island_visible;
                             }),
@@ -4214,15 +4983,29 @@ pub(crate) fn run(
                         let mut s = runtime_lock(&runtime)?;
                         interaction.finish_press(&mut s);
                         s.config = xz_core::load_config();
+                        if !s.ai_generating {
+                            let chat = xz_core::load_shared_ai_chat();
+                            if !chat.messages.is_empty() || s.ai_messages.is_empty() {
+                                s.ai_messages = chat.messages;
+                            }
+                        }
                         unsafe { DragAcceptFiles(host.hwnd, s.config.toolbox.enable_file_shelf) };
                         interaction.hover.since = None;
+                        interaction.hits.clear();
                         reload_graphics_config = true;
                         drop(s);
                         inspect_display = true;
                         force_geometry = true;
                     }
                     (callbacks.on_reload_plugins)();
+                    if let Ok(cards) = plugins.lock() {
+                        interaction.refresh_open_widgets(&cards);
+                    }
                 }
+                Event::Wake(RenderWakeup::ReloadNotifications) => {
+                    xz_bridges::notifications::reload_runtime_notifications_from_store(&runtime);
+                }
+                Event::Wake(RenderWakeup::Redraw) => {}
                 Event::Wake(RenderWakeup::ToggleVisibility) => {
                     let mut s = runtime_lock(&runtime)?;
                     s.config.general.island_visible = !s.config.general.island_visible;
@@ -4343,6 +5126,7 @@ pub(crate) fn run(
         inspect_display &= force_geometry || interaction.surface_drag.is_none();
         if inspect_display {
             next_display = now + DISPLAY_CHECK;
+            let _ = crate::widget_host::check_and_recover_widget_host();
             let fullscreen = environment::is_fullscreen_active();
             let next = {
                 let mut s = runtime_lock(&runtime)?;
@@ -4365,18 +5149,35 @@ pub(crate) fn run(
             }
             if resized || reload_graphics_config {
                 let config = runtime_lock(&runtime)?.config.clone();
-                if resized || active_gpu_pref != config.performance.gpu_preference {
+                let need_recreate =
+                    graphics.is_none() || active_gpu_pref != config.performance.gpu_preference;
+                if need_recreate {
                     drop(graphics.take());
                     graphics = Some(create(placement, &config)?);
                     active_gpu_pref = config.performance.gpu_preference;
-                } else if let Some(graphics) = &mut graphics {
-                    let p = &config.personalization;
-                    graphics.rebuild_fonts(
-                        p.font_scale,
-                        p.bold_text,
-                        p.font_preset,
-                        &p.custom_font_family,
-                    )?;
+                    gpu_liquid_failed = false;
+                } else if let Some(g) = &mut graphics {
+                    if resized
+                        && g.resize(
+                            placement.width.max(1) as u32,
+                            placement.height.max(1) as u32,
+                            placement.dpi,
+                        )
+                        .is_err()
+                    {
+                        drop(graphics.take());
+                        graphics = Some(create(placement, &config)?);
+                        active_gpu_pref = config.performance.gpu_preference;
+                        gpu_liquid_failed = false;
+                    } else {
+                        let p = &config.personalization;
+                        g.rebuild_fonts(
+                            p.font_scale,
+                            p.bold_text,
+                            p.font_preset,
+                            &p.custom_font_family,
+                        )?;
+                    }
                 }
                 dirty = true;
             }
@@ -4397,8 +5198,11 @@ pub(crate) fn run(
                 } else {
                     Event::Release(client.0, client.1, now)
                 };
-                let effect =
-                    interaction.event(event, placement, &mut *runtime_lock(&runtime)?, &[]);
+                let effect = {
+                    let mut s = runtime_lock(&runtime)?;
+                    let cards = plugins.lock().map(|g| g.clone()).unwrap_or_default();
+                    interaction.event(event, placement, &mut s, &cards)
+                };
                 let stop_capture = !down || matches!(effect, Effect::Style(_));
                 effect.run(&runtime, &callbacks);
                 if stop_capture && unsafe { GetCapture() } == host.hwnd {
@@ -4490,7 +5294,11 @@ pub(crate) fn run(
                 } else {
                     s.state
                 }
-            } else if woke_from_browser_wheel {
+            } else if woke_from_browser_wheel
+                || (interaction.ai_input_focused
+                    && s.state == NotchState::ExpandedPanel
+                    && s.active_tab == NotchTab::AiChat)
+            {
                 interaction.leave = None;
                 interaction.hover.since = None;
                 s.state
@@ -4559,6 +5367,14 @@ pub(crate) fn run(
                 .plugin_detail_scroll
                 .target
                 .clamp(0., max_plugin_detail);
+            interaction.notifications_scroll.target =
+                interaction.notifications_scroll.target.clamp(
+                    0.,
+                    renderer::max_notifications_scroll(
+                        &s,
+                        interaction.notification_filter.as_deref(),
+                    ),
+                );
             interaction.clipboard_scroll.target = interaction
                 .clipboard_scroll
                 .target
@@ -4567,15 +5383,41 @@ pub(crate) fn run(
             if content_for(s.state, p.island_style) == NotchState::HoverPeek
                 && interaction.otp_active
             {
-                if let Some(hud) = s.hud.as_ref().filter(|h| h.kind == HudKind::Otp) {
+                if let Some(hud) = s
+                    .hud
+                    .as_ref()
+                    .filter(|h| matches!(h.kind, HudKind::Otp | HudKind::Notice))
+                {
                     let has_url = hud.verify_url.is_some();
                     let has_code = !hud.detail.trim().is_empty();
-                    let min_w = if has_url && has_code { 408.0 } else { 352.0 };
+                    let min_w = if hud.kind == HudKind::Notice {
+                        428.0
+                    } else if has_url && has_code {
+                        408.0
+                    } else {
+                        352.0
+                    };
                     animator.width.target = animator
                         .width
                         .target
                         .max(min_w)
                         .min(placement.max_notch_width);
+                    if hud.kind == HudKind::Notice && !hud.detail.trim().is_empty() {
+                        animator.height.target = animator.height.target.max(56.0);
+                    }
+                }
+            } else if content_for(s.state, p.island_style) == NotchState::HoverPeek
+                && !interaction.edit.active
+            {
+                if let Some(cc) = renderer::active_browser_cc(&s, now_ms) {
+                    animator.width.target = animator
+                        .width
+                        .target
+                        .max(436.0)
+                        .min(placement.max_notch_width);
+                    if !cc.secondary.trim().is_empty() {
+                        animator.height.target = animator.height.target.max(54.0);
+                    }
                 }
             }
             if interaction.edit.active
@@ -4649,6 +5491,7 @@ pub(crate) fn run(
                 || interaction.slots.iter().any(SlotMotion::moving)
                 || [
                     &interaction.audio_scroll,
+                    &interaction.notifications_scroll,
                     &interaction.clipboard_scroll,
                     &interaction.plugin_list_scroll,
                     &interaction.plugin_detail_scroll,
@@ -4744,13 +5587,22 @@ pub(crate) fn run(
             )
         };
 
-        let blur_region = (can_capture
+        let liquid = theme == ThemeMode::LiquidGlass;
+        if !liquid {
+            gpu_liquid_failed = false;
+        }
+        // Under LiquidGlass, always keep real-time adaptive foreground legibility active
+        // (unless the user explicitly locks Light tone) so bright backdrops never wash out text.
+        let adaptive_liquid = liquid && island_liquid_tone != xz_core::LiquidGlassTone::Light;
+        let needs_luminance = theme == ThemeMode::Auto || adaptive_liquid;
+        let gpu_supplies_luminance = liquid && !gpu_liquid_failed;
+        let cpu_backdrop_needed = can_capture
             && theme != ThemeMode::PureBlack
             && !hidden
             && !paused
-            && (state != NotchState::Dormant || visible_bar || animator.is_animating()))
-        .then(|| placement.screen_rect());
-        let liquid = theme == ThemeMode::LiquidGlass;
+            && (state != NotchState::Dormant || visible_bar || animator.is_animating())
+            && !gpu_supplies_luminance;
+        let blur_region = cpu_backdrop_needed.then(|| placement.screen_rect());
         backdrop.configure_liuli(
             blur_region,
             liuli_blur,
@@ -4759,25 +5611,40 @@ pub(crate) fn run(
             false,
         );
         if blur_region != last_region {
-            luminance.suspend();
+            if !gpu_supplies_luminance {
+                luminance.suspend();
+            }
             last_sample = None;
             last_region = blur_region;
             // The final dormant draw drops the capture before the worker is paused.
             dirty |= blur_region.is_some();
         }
-        let needs_luminance = theme == ThemeMode::Auto
-            || (theme == ThemeMode::LiquidGlass
-                && island_liquid_tone == xz_core::LiquidGlassTone::Auto);
         if !needs_luminance {
             luminance.suspend();
             last_sample = None;
-        } else if !surface_dragging {
-            let capture = backdrop.frame.lock().unwrap();
+        } else if !surface_dragging && !gpu_supplies_luminance {
+            let capture = backdrop.frame.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(sample) = capture.as_ref() {
                 if last_sample != Some(sample.seq) {
-                    let previous = luminance.theme();
-                    luminance.update(sample.luminance, now);
-                    dirty |= previous != luminance.theme();
+                    if adaptive_liquid {
+                        let measured = sample.luminance.clamp(0.0, 1.0);
+                        let next_luma = if !island_liquid_luma_ready {
+                            measured
+                        } else {
+                            island_liquid_luma + (measured - island_liquid_luma) * 0.38
+                        };
+                        let next_light =
+                            renderer::resolve_island_liquid_light(next_luma, island_liquid_light);
+                        dirty |= next_light != island_liquid_light
+                            || (next_luma - island_liquid_luma).abs() > 0.08;
+                        island_liquid_luma = next_luma;
+                        island_liquid_luma_ready = true;
+                        island_liquid_light = next_light;
+                    } else {
+                        let previous = luminance.theme();
+                        luminance.update(sample.luminance, now);
+                        dirty |= previous != luminance.theme();
+                    }
                     last_sample = Some(sample.seq);
                 }
             } else if last_sample.take().is_some() {
@@ -4786,9 +5653,10 @@ pub(crate) fn run(
         }
         let liquid_light = liquid
             && match island_liquid_tone {
-                xz_core::LiquidGlassTone::Auto => luminance.theme() == ThemeMode::Light,
-                xz_core::LiquidGlassTone::Dark => false,
                 xz_core::LiquidGlassTone::Light => true,
+                xz_core::LiquidGlassTone::Auto | xz_core::LiquidGlassTone::Dark => {
+                    island_liquid_light
+                }
             };
         let theme = if theme == ThemeMode::Auto {
             luminance.theme()
@@ -4856,6 +5724,39 @@ pub(crate) fn run(
             hardware_hidden = true;
             dirty = true;
         }
+        let (is_ai_tab, is_ai_generating) = runtime_lock(&runtime)
+            .map(|s| (s.active_tab == NotchTab::AiChat, s.ai_generating))
+            .unwrap_or((false, false));
+        let ime_should_focus = interaction.ai_input_focused
+            && state == NotchState::ExpandedPanel
+            && is_ai_tab
+            && !is_ai_generating
+            && !interaction.widgets_popover
+            && !hidden
+            && !paused;
+        if !ime_should_focus && interaction.ai_input_focused {
+            interaction.ai_input_focused = false;
+            interaction.ai_input.clear_ime_comp();
+        }
+        let refocus = std::mem::take(&mut interaction.ai_focus_requested);
+        host.set_keyboard_focus(ime_should_focus, refocus);
+        if ime_should_focus {
+            let sc = placement.scale();
+            ISLAND_IME_CARET_PX.with(|c| {
+                c.set((
+                    (interaction.ai_caret_dp.0 * sc).round() as i32,
+                    (interaction.ai_caret_dp.1 * sc).round() as i32,
+                ));
+            });
+            let blink_phase =
+                (interaction.ai_input.blink_since.elapsed().as_millis() / 530).is_multiple_of(2);
+            if blink_phase != last_ai_blink_phase {
+                last_ai_blink_phase = blink_phase;
+                dirty = true;
+            }
+        } else {
+            last_ai_blink_phase = false;
+        }
         let interval = match budget {
             FrameBudget::SleepUntilEvent => None,
             FrameBudget::Interval(interval) => Some(interval),
@@ -4867,8 +5768,9 @@ pub(crate) fn run(
             backdrop.configure_liuli(None, liuli_blur, liuli_sat, false, true);
             if let Some(g) = graphics.as_mut() {
                 g.release_backdrop();
-                g.release_gpu_backdrop();
+                g.trim_gpu_memory();
             }
+            island_liquid_luma_ready = false;
             environment::trim_working_set();
             trim_pending = false;
         }
@@ -4880,9 +5782,16 @@ pub(crate) fn run(
             last_draw = None;
         }
 
+        let render_paced = now >= next_frame
+            || last_draw.is_none_or(|last| {
+                now.saturating_duration_since(last)
+                    >= Duration::from_nanos(
+                        1_000_000_000 / u64::from(placement.refresh.clamp(60, 360)),
+                    )
+            });
         let render = !hidden
             && !paused
-            && (dirty
+            && ((dirty && render_paced)
                 || (!surface_dragging || animated) && interval.is_some() && now >= next_frame);
         if render {
             let dt = now.duration_since(last_step).as_secs_f32();
@@ -4940,7 +5849,13 @@ pub(crate) fn run(
             if content_state == NotchState::ExpandedPanel {
                 let s = runtime_lock(&runtime)?;
                 let slide = &mut interaction.tab_slide;
-                slide.target = s.active_tab as u8 as f32 * 100.;
+                let tab_idx = renderer::tab_index(
+                    s.active_tab,
+                    s.config.toolbox.enable_workbench_tab,
+                    s.config.ai.enabled,
+                )
+                .unwrap_or(0);
+                slide.target = tab_idx as f32 * 100.;
                 if !interaction
                     .tab_scrub
                     .as_ref()
@@ -4984,6 +5899,12 @@ pub(crate) fn run(
                 } else {
                     *channel = SpringChannel::new(channel.target);
                 }
+            }
+            if motion {
+                interaction.notifications_scroll.step_tuned(dt, 235., 0.78);
+            } else {
+                interaction.notifications_scroll =
+                    SpringChannel::new(interaction.notifications_scroll.target);
             }
             if motion {
                 interaction.plugin_detail_slide.step_tuned(dt, 360., 0.82);
@@ -5053,6 +5974,7 @@ pub(crate) fn run(
                 seek_preview: matches!(interaction.surface_drag, Some(SurfaceDrag::Seek(_)))
                     .then(|| (interaction.seek_preview.value / 100.).clamp(0., 1.)),
                 audio_scroll: interaction.audio_scroll.value,
+                notifications_scroll: interaction.notifications_scroll.value,
                 clipboard_scroll: interaction.clipboard_scroll.value,
                 plugin_list_scroll: interaction.plugin_list_scroll.value,
                 plugin_detail_scroll: interaction.plugin_detail_scroll.value,
@@ -5081,6 +6003,8 @@ pub(crate) fn run(
                 file_drag_hovering,
                 shelf_locked,
                 widgets_popover: interaction.widgets_popover,
+                widgets_popover_scroll: interaction.widgets_popover_scroll,
+                ai_scroll: interaction.ai_scroll,
                 volume_scrub: volume_scrub_frame,
                 otp_copied_flash: interaction.otp_copied_until_ms > now_ms,
                 now_ms,
@@ -5120,6 +6044,9 @@ pub(crate) fn run(
                     && content_state != NotchState::Dormant,
                 theme,
                 liquid_light,
+                liquid_luma: island_liquid_luma,
+                liquid_luma_ready: island_liquid_luma_ready,
+                adaptive_liquid,
                 specular_glint,
                 pointer: pointer.filter(|_| content_state != NotchState::Dormant),
                 tilt: shape.tilt,
@@ -5150,6 +6077,7 @@ pub(crate) fn run(
                 page: interaction.page,
             };
 
+            let use_cpu_backdrop = !liquid || gpu_liquid_failed;
             let draw = |g: &mut Graphics, previous_signature| {
                 let live_changed = !surface_dragging
                     && !dirty
@@ -5165,7 +6093,7 @@ pub(crate) fn run(
                         frame.window_screen_pos_px[1]
                             + (frame.bounds.bottom * frame.dpi_scale).ceil() as i32,
                     ]);
-                let (snapshot, artwork, signature, backdrop_sample) = {
+                let (snapshot, artwork, signature, backdrop_sample, ai_generating) = {
                     let s = runtime_lock(&runtime)?;
                     let show_art = (frame.state == NotchState::HoverPeek
                         && (frame.immersive_music
@@ -5177,14 +6105,18 @@ pub(crate) fn run(
                     let art_changed = !surface_dragging
                         && show_art
                         && g.artwork_changed(&s.media.thumbnail_bytes);
-                    let capture = backdrop.frame.lock().unwrap();
-                    let sample = capture.as_ref().filter(|f| {
-                        frame.state != NotchState::Dormant
-                            && (state != NotchState::Dormant
-                                || visible_bar
-                                || animator.is_animating())
-                            && Some(f.region()) == blur_region
-                    });
+                    let capture = backdrop.frame.lock().unwrap_or_else(|e| e.into_inner());
+                    let sample = if use_cpu_backdrop {
+                        capture.as_ref().filter(|f| {
+                            frame.state != NotchState::Dormant
+                                && (state != NotchState::Dormant
+                                    || visible_bar
+                                    || animator.is_animating())
+                                && Some(f.region()) == blur_region
+                        })
+                    } else {
+                        None
+                    };
                     let signature = (!animated
                         && pointer.is_none()
                         && interaction.tracker.is_none()
@@ -5193,7 +6125,19 @@ pub(crate) fn run(
                         && s.hud.is_none()
                         && glow_since.is_none()
                         && !s.config.performance.show_perf_overlay)
-                        .then(|| frame_signature(&s, &frame, sample, now_ms));
+                        .then(|| {
+                            let mut sig = frame_signature(&s, &frame, sample, now_ms);
+                            if interaction.ai_input_focused {
+                                let blink =
+                                    ((interaction.ai_input.blink_since.elapsed().as_millis() / 530)
+                                        % 2) as u64;
+                                sig ^= blink.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                    ^ (interaction.ai_input.text.len() as u64)
+                                    ^ ((interaction.ai_input.cursor as u64) << 16)
+                                    ^ ((interaction.ai_input.ime_comp.len() as u64) << 32);
+                            }
+                            sig
+                        });
                     if !dirty
                         && !art_changed
                         && !live_changed
@@ -5209,6 +6153,7 @@ pub(crate) fn run(
                         frame.immersive_music,
                     );
                     let artwork = art_changed.then(|| s.media.thumbnail_bytes.clone());
+                    let ai_generating = s.ai_generating;
                     drop(s);
                     let backdrop_sample = if let Some(sample) = sample {
                         g.update_backdrop(sample)?;
@@ -5224,7 +6169,7 @@ pub(crate) fn run(
                     } else {
                         None
                     };
-                    (snapshot, artwork, signature, backdrop_sample)
+                    (snapshot, artwork, signature, backdrop_sample, ai_generating)
                 };
                 if let Some(artwork) = artwork {
                     g.update_artwork(&artwork);
@@ -5232,21 +6177,36 @@ pub(crate) fn run(
                 let cards = plugins
                     .lock()
                     .map_err(|_| Error::new(E_FAIL, "XzIsland plugin lock was poisoned"))?;
-                renderer::draw(
+                let mut draw_out = DrawOutputs {
+                    ai_caret_dp: interaction.ai_caret_dp,
+                    gpu_liquid_drawn: false,
+                    gpu_liquid_luminance: None,
+                    gpu_liquid_light: None,
+                    ai_max_scroll: interaction.ai_max_scroll,
+                    widgets_popover_max_scroll: interaction.widgets_popover_max_scroll,
+                };
+                let page_count = renderer::pages_filtered(
+                    &snapshot,
+                    &cards,
+                    interaction.notification_filter.as_deref(),
+                );
+                let res = renderer::draw(
                     g,
                     &snapshot,
                     &cards,
                     &shape.geom,
                     Frame {
                         backdrop: backdrop_sample,
-                        page: frame.page.min(renderer::pages(&snapshot, &cards) - 1),
+                        page: frame.page.min(page_count - 1),
                         ..frame
                     },
                     interaction.notification_filter.as_deref(),
                     interaction.plugin_detail_id.as_deref(),
                     &interaction.open_widgets,
-                )
-                .map(|hits| Some((hits, signature)))
+                    Some((&interaction.ai_input, interaction.ai_input_focused)),
+                    &mut draw_out,
+                );
+                res.map(|hits| Some((hits, signature, draw_out, ai_generating)))
             };
             let frame_start = Instant::now();
             let g = graphics
@@ -5264,16 +6224,82 @@ pub(crate) fn run(
                 Err(error) if should_recreate(error.code()) => {
                     drop(graphics.take());
                     let config = runtime_lock(&runtime)?.config.clone();
-                    let mut fresh = create(placement, &config)?;
-                    let result = draw(&mut fresh, None)?;
-                    graphics = Some(fresh);
-                    active_gpu_pref = config.performance.gpu_preference;
-                    result
+                    let mut last_err = error;
+                    let mut recovered = None;
+                    for _ in 0..3u8 {
+                        std::thread::sleep(Duration::from_millis(150));
+                        match create(placement, &config) {
+                            Ok(mut fresh) => match draw(&mut fresh, None) {
+                                Ok(result) => {
+                                    gpu_liquid_failed = false;
+                                    graphics = Some(fresh);
+                                    active_gpu_pref = config.performance.gpu_preference;
+                                    recovered = Some(result);
+                                    break;
+                                }
+                                Err(e) => last_err = e,
+                            },
+                            Err(e) => last_err = e,
+                        }
+                    }
+                    match recovered {
+                        Some(result) => result,
+                        None => return Err(last_err),
+                    }
                 }
                 Err(error) => return Err(error),
             };
-            if let Some((hits, signature)) = presented {
+            if let Some((hits, signature, draw_out, ai_generating)) = presented {
+                if liquid && content_state != NotchState::Dormant {
+                    gpu_liquid_failed = !draw_out.gpu_liquid_drawn;
+                }
+                let mut theme_changed_redraw = false;
+                if liquid && draw_out.gpu_liquid_drawn && adaptive_liquid && !surface_dragging {
+                    if let Some(gpu_luma) = draw_out.gpu_liquid_luminance {
+                        let prev_light = island_liquid_light;
+                        let next_light = draw_out.gpu_liquid_light.unwrap_or_else(|| {
+                            renderer::resolve_island_liquid_light(gpu_luma, prev_light)
+                        });
+                        island_liquid_luma = gpu_luma;
+                        island_liquid_luma_ready = true;
+                        island_liquid_light = next_light;
+                        if next_light != prev_light {
+                            theme_changed_redraw = true;
+                        }
+                    }
+                }
+                let sc = placement.scale();
+                let hud_blocks_ai = interaction.otp_active;
+                let ai_rect_px = if ai_generating || interaction.widgets_popover || hud_blocks_ai {
+                    [0; 4]
+                } else {
+                    hits.iter()
+                        .find(|h| matches!(h.action, Action::AiCompose))
+                        .map(|h| {
+                            [
+                                (h.rect.left * sc).floor() as i32,
+                                (h.rect.top * sc).floor() as i32,
+                                (h.rect.right * sc).ceil() as i32,
+                                (h.rect.bottom * sc).ceil() as i32,
+                            ]
+                        })
+                        .unwrap_or([0; 4])
+                };
+                ISLAND_AI_INPUT_RECT_PX.with(|r| r.set(ai_rect_px));
                 interaction.hits = hits;
+                interaction.ai_caret_dp = draw_out.ai_caret_dp;
+                interaction.ai_max_scroll = draw_out.ai_max_scroll;
+                if ai_generating || interaction.prev_ai_generating {
+                    interaction.ai_scroll = draw_out.ai_max_scroll;
+                } else {
+                    interaction.ai_scroll =
+                        interaction.ai_scroll.clamp(0.0, draw_out.ai_max_scroll);
+                }
+                interaction.prev_ai_generating = ai_generating;
+                interaction.widgets_popover_max_scroll = draw_out.widgets_popover_max_scroll;
+                interaction.widgets_popover_scroll = interaction
+                    .widgets_popover_scroll
+                    .clamp(0.0, draw_out.widgets_popover_max_scroll);
                 last_signature = signature;
                 let next_shape = shape;
                 let changed_shape = HIT_SHAPE.with_borrow(|shape| {
@@ -5301,7 +6327,7 @@ pub(crate) fn run(
                     last_draw = Some(now);
                 }
                 last_glint = if liquid { glint_pointer } else { None };
-                dirty = false;
+                dirty = theme_changed_redraw;
             } else if last_draw.is_some_and(|last| now - last > Duration::from_millis(1200)) {
                 let mut s = runtime_lock(&runtime)?;
                 s.perf.current_fps = 0.;
@@ -5341,21 +6367,32 @@ pub(crate) fn run(
         }
         let open_poll =
             Duration::from_nanos(1_000_000_000 / u64::from(placement.refresh.clamp(60, 360)));
+        let live_backdrop_poll = open_poll.max(Duration::from_nanos(1_000_000_000 / 60));
         let backdrop_active = active_backdrop_until.is_some_and(|until| now < until);
-        let cadence = if backdrop_active && backdrop_live_eligible {
+        let popup_anim = popup.as_ref().is_some_and(Popup::is_animating);
+        let cadence = if popup_anim {
             open_poll
-        } else if interaction.tracker.is_none()
-            && !near_strip
-            && !file_drag_hovering
-            && (state == NotchState::Dormant || hidden || paused)
+        } else if backdrop_active && backdrop_live_eligible {
+            live_backdrop_poll
+        } else if (hidden || paused) && !file_drag_hovering && popup.is_none() {
+            Duration::MAX
+        } else if popup.is_some()
+            || (interaction.tracker.is_none()
+                && !near_strip
+                && !file_drag_hovering
+                && (state == NotchState::Dormant || sleeping))
         {
             DORMANT_POLL
         } else {
             open_poll.min(OPEN_POLL)
         };
         let elapsed = Instant::now();
-        let remaining = if backdrop_active && backdrop_live_eligible {
+        let remaining = if popup_anim {
             open_poll
+        } else if backdrop_active && backdrop_live_eligible {
+            next_frame
+                .saturating_duration_since(elapsed)
+                .min(live_backdrop_poll)
         } else if sleeping || surface_dragging && !animated && !dirty {
             cadence
         } else {
@@ -5364,7 +6401,8 @@ pub(crate) fn run(
         let high_refresh =
             !sleeping && interval.is_some_and(|interval| interval < Duration::from_millis(20));
         let live_poll = backdrop_active && backdrop_live_eligible;
-        timer_resolution.set_active(high_refresh || live_poll);
+        // Skip global timeBeginPeriod(1) when the OS supports high-resolution waitable timers.
+        timer_resolution.set_active(!timer.is_high_res() && (high_refresh || live_poll));
         timer.wait(
             remaining,
             live_poll || high_refresh && next_frame.saturating_duration_since(elapsed) <= cadence,
@@ -5624,6 +6662,8 @@ mod tests {
             expires_at_ms: 121100,
             verify_url: None,
             total_duration_ms: 20_000,
+            notice_id: None,
+            app_name: String::new(),
         });
         ui.tick_toolbox(&mut s, now + Duration::from_millis(121100), 121100);
         assert!(s.hud.is_none());
@@ -5652,6 +6692,8 @@ mod tests {
             expires_at_ms: now_ms + 20_000,
             verify_url: Some("https://example.com/verify?t=abc".into()),
             total_duration_ms: 20_000,
+            notice_id: Some("n-otp-1".into()),
+            app_name: "SMS".into(),
         });
 
         let mut ui = Interaction::new();
@@ -5696,6 +6738,8 @@ mod tests {
             expires_at_ms: now_ms + 20_000,
             verify_url: None,
             total_duration_ms: 20_000,
+            notice_id: None,
+            app_name: "Mail".into(),
         });
 
         let mut ui = Interaction::new();
@@ -5823,7 +6867,10 @@ mod tests {
         let render =
             |s: &RuntimeSnapshot| snapshot_for_render(s, NotchState::ExpandedPanel, false, false);
         let home = render(&s);
-        assert!(home.shelf.is_empty() && home.notes.is_empty());
+        assert!(home.shelf.is_empty());
+        assert_eq!(home.notes, s.notes);
+        let dormant = snapshot_for_render(&s, NotchState::Dormant, false, false);
+        assert!(dormant.shelf.is_empty() && dormant.notes.is_empty());
         s.active_tab = NotchTab::Workbench;
         let workbench = render(&s);
         assert_eq!(workbench.shelf, s.shelf);
@@ -6024,7 +7071,8 @@ mod tests {
             ui.lyrics_blend.target = if lyrics { 100. } else { 0. };
             ui.tab_slide = SpringChannel::new(0.);
             ui.hits.clear();
-            let tab_list = renderer::visible_tabs(s.config.toolbox.enable_workbench_tab);
+            let tab_list =
+                renderer::visible_tabs(s.config.toolbox.enable_workbench_tab, s.config.ai.enabled);
             let tabs = renderer::tab_rects(560., 0., lyrics, tab_list.len());
             renderer::push_tab_strip(&mut ui.hits, tab_list, &tabs);
             let x = |i: usize| center(tabs[i]).0.round() as i32;
@@ -6051,7 +7099,8 @@ mod tests {
         }
 
         ui.hits.clear();
-        let tab_list = renderer::visible_tabs(s.config.toolbox.enable_workbench_tab);
+        let tab_list =
+            renderer::visible_tabs(s.config.toolbox.enable_workbench_tab, s.config.ai.enabled);
         let tabs = renderer::tab_rects(560., 3., false, tab_list.len());
         renderer::push_tab_strip(&mut ui.hits, tab_list, &tabs);
         let x = center(tabs[2]).0.round() as i32;
@@ -6059,6 +7108,14 @@ mod tests {
         assert_eq!(s.active_tab, NotchTab::Clipboard);
         ui.event(Event::Release(x, 25, now), placement, &mut s, &[]);
         assert_eq!(s.active_tab, NotchTab::System);
+
+        // Selecting AiChat (slot 5) vs Workbench (slot 6) must strictly match visible_tabs index
+        ui.select_tab(&mut s, NotchTab::AiChat);
+        assert_eq!(s.active_tab, NotchTab::AiChat);
+        assert_eq!(ui.tab_slide.target, 500.);
+        ui.select_tab(&mut s, NotchTab::Workbench);
+        assert_eq!(s.active_tab, NotchTab::Workbench);
+        assert_eq!(ui.tab_slide.target, 600.);
     }
 
     #[test]
@@ -6951,6 +8008,7 @@ mod tests {
         }];
         let _ = interaction.event(Event::Click(40, 80), pos, &mut s, &[]);
         assert_eq!(interaction.notification_filter.as_deref(), Some("QQ"));
+
         interaction.hits = vec![Hit {
             rect: Rect::xywh(18., 52., 180., 66.),
             action: Action::FilterNotificationApp("QQ".into()),
@@ -6974,6 +8032,34 @@ mod tests {
         let effect = interaction.event(Event::Click(220, 18), pos, &mut s, &[]);
         assert!(matches!(effect, Effect::OpenUrl(ref u) if u == "https://example.com/verify"));
         assert_eq!(s.state, NotchState::HoverPeek);
+
+        // Smooth elastic wheel scrolling on Notifications tab: populates continuous pixel target,
+        // applies elastic rubber-band kick at top/bottom bounds, and never collapses the island.
+        s.state = NotchState::ExpandedPanel;
+        s.active_tab = NotchTab::Notifications;
+        interaction.notification_filter = None;
+        s.notifications = (0..10)
+            .map(|i| xz_core::NotificationEntry {
+                id: format!("n{i}"),
+                app_name: "微信".into(),
+                title: format!("消息 {i}"),
+                body: format!("正文 {i}"),
+                timestamp_ms: 1000 + i as u64,
+                read: false,
+            })
+            .collect();
+        let max_s = renderer::max_notifications_scroll(&s, None);
+        assert!(max_s > 80.0);
+        let _ = interaction.event(Event::Wheel(120, 280, 180), pos, &mut s, &[]);
+        assert_eq!(interaction.notifications_scroll.target, 0.0);
+        assert!(interaction.notifications_scroll.velocity < -50.0);
+        assert_eq!(s.state, NotchState::ExpandedPanel);
+        let _ = interaction.event(Event::Wheel(-120, 280, 180), pos, &mut s, &[]);
+        assert!((interaction.notifications_scroll.target - 44.0).abs() < 1e-3);
+        assert!(renderer::rubber_band_scroll(-50.0, max_s) < 0.0);
+        assert!(renderer::rubber_band_scroll(-50.0, max_s) > -22.0);
+        assert!(renderer::rubber_band_scroll(max_s + 50.0, max_s) > max_s);
+        assert!(renderer::rubber_band_scroll(max_s + 50.0, max_s) < max_s + 22.0);
     }
 
     #[test]
@@ -7036,5 +8122,47 @@ mod tests {
         assert!(should_lift_passthrough_for_file_drag(
             true, false, false, false, false, false, true, 18.0, 960.0, 960.0, 110.0,
         ));
+    }
+
+    #[test]
+    fn shelf_drag_out_survives_sub_threshold_moves_and_fires_at_six_dp() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.state = NotchState::ExpandedPanel;
+        s.active_tab = NotchTab::Workbench;
+        s.workbench_view = WorkbenchView::FileShelf;
+        s.shelf.push(ShelfItem {
+            path: "C:\\temp\\demo.txt".into(),
+            name: "demo.txt".into(),
+            is_dir: false,
+            size_bytes: 128,
+        });
+        let pos = panel_placement();
+        let mut interaction = Interaction::new();
+        interaction.hits = vec![Hit {
+            rect: Rect::xywh(20.0, 80.0, 220.0, 44.0),
+            action: Action::ShelfOpen(0),
+        }];
+        let t0 = Instant::now();
+        let _ = interaction.event(Event::Down(100, 100, t0), pos, &mut s, &[]);
+        // Tiny 2px jitter must NOT discard SurfaceDrag::ShelfDragOut
+        let eff1 = interaction.event(
+            Event::Move(102, 101, t0 + Duration::from_millis(16)),
+            pos,
+            &mut s,
+            &[],
+        );
+        assert!(matches!(eff1, Effect::None));
+        assert!(matches!(
+            interaction.surface_drag,
+            Some(SurfaceDrag::ShelfDragOut { index: 0, .. })
+        ));
+        // Crossing >= 6dp threshold fires Effect::DragOutShelf
+        let eff2 = interaction.event(
+            Event::Move(112, 104, t0 + Duration::from_millis(32)),
+            pos,
+            &mut s,
+            &[],
+        );
+        assert!(matches!(eff2, Effect::DragOutShelf(0, ref p) if p == "C:\\temp\\demo.txt"));
     }
 }

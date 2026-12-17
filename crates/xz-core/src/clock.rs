@@ -90,6 +90,10 @@ impl CivilDateTime {
     pub fn format_tz_tag(&self) -> String {
         offset_tag(self.offset_minutes)
     }
+
+    pub fn offset_minutes(&self) -> i16 {
+        self.offset_minutes
+    }
 }
 
 fn offset_tag(offset: i16) -> String {

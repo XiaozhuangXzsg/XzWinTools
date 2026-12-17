@@ -99,22 +99,21 @@ fn attach_cli_console() {
 fn attach_cli_console() {}
 
 fn open_widget(plugin_id: Option<&str>) -> Result<(), String> {
-    let id = plugin_id
+    let raw_id = plugin_id
         .filter(|id| !id.is_empty() && !id.starts_with("--"))
         .ok_or("请指定插件或内置悬浮窗 ID。用法：xz-island --widget <ID>")?;
+    let id = if raw_id == "com.xzisland.mac_dock" {
+        "builtin.mac_dock"
+    } else {
+        raw_id
+    };
     let mutex = widget_mutex_name(id);
     if id.starts_with("builtin.") {
-        let title = xz_render::builtin_window_title(id)
-            .ok_or_else(|| format!("未知内置悬浮窗「{id}」。"))?;
-        let Some(_guard) = acquire_single_instance(&mutex) else {
-            for _ in 0..20 {
-                if focus_window_by_title(&title) {
-                    return Ok(());
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            return Err(format!("暂时无法前置悬浮窗「{id}」。"));
-        };
+        // Route all built-in desktop widgets through the unified `--widgets-host` process
+        // so multiple widgets share a single D3D11/D2D/DWrite device & singleton workers.
+        if xz_render::dispatch_builtin_widget_command("OPEN", id) {
+            return Ok(());
+        }
         return xz_render::run_builtin_widget(id);
     }
     let guard = acquire_single_instance(&mutex);
@@ -177,6 +176,8 @@ fn run_uninstall(shutdown_only: bool) -> i32 {
     }
     let cleanup = || -> Result<(), String> {
         close_xzisland_instances()?;
+        xz_bridges::toast_suppressor::restore_managed_banners();
+        xz_bridges::dnd::restore_dnd_if_managed();
         if shutdown_only {
             return Ok(());
         }
@@ -225,8 +226,32 @@ fn run_uninstall(_: bool) -> i32 {
     1
 }
 
+#[cfg(windows)]
+fn enable_process_dpi_awareness() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+    }
+    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+    // Enforce Per-Monitor DPI V2 process-wide before creating any HWND, COM, or backdrop
+    // thread so every desktop widget samples physical desktop pixels at 1:1 alignment.
+    let _ = unsafe { SetProcessDpiAwarenessContext(-4isize) };
+}
+
+#[cfg(not(windows))]
+fn enable_process_dpi_awareness() {}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--detached-open") {
+        let target = args.get(pos + 1).map(String::as_str).unwrap_or("");
+        let extra_args = args.get(pos + 2).map(String::as_str).unwrap_or("");
+        if xz_bridges::shell_launch::run_detached_open_helper(target, extra_args).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    enable_process_dpi_awareness();
     let shutdown_only = args.iter().any(|arg| arg == "--shutdown-for-uninstall");
     let uninstall_alias = std::env::current_exe().is_ok_and(|exe| {
         exe.file_name()
@@ -287,6 +312,26 @@ fn main() {
         return;
     }
 
+    if let Some(pos) = args.iter().position(|arg| arg == "--widgets-host") {
+        let initial: Vec<String> = args[pos + 1..]
+            .iter()
+            .take_while(|a| !a.starts_with("--"))
+            .cloned()
+            .collect();
+        let Some(_host_guard) = acquire_single_instance(xz_render::WIDGET_HOST_MUTEX) else {
+            for id in &initial {
+                let _ = xz_render::forward_command_to_existing_host("OPEN", id, 600);
+            }
+            return;
+        };
+        if let Err(error) = xz_render::run_widgets_host(initial) {
+            attach_cli_console();
+            eprintln!("无法启动统一悬浮窗宿主进程。{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     if let Some(pos) = args.iter().position(|arg| arg == "--widget") {
         if let Err(error) = open_widget(args.get(pos + 1).map(String::as_str)) {
             attach_cli_console();
@@ -323,6 +368,10 @@ fn main() {
     }
 
     let cfg = load_config();
+    if !cfg.notifications.suppress_system_toasts {
+        xz_bridges::toast_suppressor::restore_managed_banners();
+        xz_bridges::dnd::restore_dnd_if_managed();
+    }
     let auto_desktop_lyrics = cfg.personalization.enable_desktop_lyrics;
     let plugins: SharedPlugins = Arc::new(Mutex::new(load_external_plugins(&cfg.plugins)));
     let mut initial_snapshot = RuntimeSnapshot::with_config(cfg);
@@ -335,6 +384,10 @@ fn main() {
     xz_bridges::system::start_system_worker(runtime.clone());
     xz_bridges::clipboard::start_clipboard_worker(runtime.clone());
     xz_bridges::notifications::start_notification_hub(
+        runtime.clone(),
+        Arc::new(xz_bridges::notifications::wake_notification_render),
+    );
+    xz_bridges::browser_cc::start_browser_cc_worker(
         runtime.clone(),
         Arc::new(xz_bridges::notifications::wake_notification_render),
     );
@@ -360,17 +413,37 @@ fn main() {
             });
     }
     if let Ok(exe) = std::env::current_exe() {
+        let mut host_ids: Vec<String> = Vec::new();
         for widget in xz_core::load_widget_configs() {
             if widget.auto_start && !widget.plugin_id.is_empty() {
-                let _ = std::process::Command::new(&exe)
-                    .args(["--widget", widget.plugin_id.as_str()])
-                    .spawn();
+                if widget.plugin_id.starts_with("builtin.")
+                    || widget.plugin_id == "com.xzisland.mac_dock"
+                {
+                    let mapped = if widget.plugin_id == "com.xzisland.mac_dock" {
+                        xz_render::MAC_DOCK_WIDGET_ID.to_owned()
+                    } else {
+                        widget.plugin_id.clone()
+                    };
+                    if !host_ids.contains(&mapped) {
+                        host_ids.push(mapped);
+                    }
+                } else {
+                    let _ = std::process::Command::new(&exe)
+                        .args(["--widget", widget.plugin_id.as_str()])
+                        .spawn();
+                }
             }
         }
-        if auto_desktop_lyrics {
-            let _ = std::process::Command::new(&exe)
-                .args(["--widget", "builtin.desktop_lyrics"])
-                .spawn();
+        if auto_desktop_lyrics && !host_ids.iter().any(|id| id == "builtin.desktop_lyrics") {
+            host_ids.push("builtin.desktop_lyrics".to_owned());
+        }
+        if !host_ids.is_empty() {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--widgets-host");
+            for id in &host_ids {
+                cmd.arg(id);
+            }
+            let _ = cmd.spawn();
         }
     }
 
@@ -379,6 +452,10 @@ fn main() {
         let running = running.clone();
         Arc::new(move || {
             running.store(false, Ordering::SeqCst);
+            xz_bridges::toast_suppressor::stop_toast_interception();
+            xz_bridges::toast_suppressor::restore_managed_banners();
+            xz_bridges::dnd::restore_dnd_if_managed();
+            let _ = xz_render::dispatch_builtin_widget_command("SHUTDOWN", "");
             xz_bridges::environment::close_window_by_title(SETTINGS_TITLE);
             close_windows_with_title_prefix(WIDGET_TITLE_PREFIX);
             let _ = RenderWakeup::Shutdown.post();
@@ -424,6 +501,10 @@ fn main() {
     if let Err(err) = xz_render::run_notch_loop(runtime, plugins, callbacks) {
         eprintln!("XzIsland notch loop error: {err}");
     }
+    xz_bridges::toast_suppressor::stop_toast_interception();
+    xz_bridges::toast_suppressor::restore_managed_banners();
+    xz_bridges::dnd::restore_dnd_if_managed();
+    let _ = xz_render::dispatch_builtin_widget_command("SHUTDOWN", "");
     xz_bridges::environment::close_window_by_title(SETTINGS_TITLE);
     close_windows_with_title_prefix(WIDGET_TITLE_PREFIX);
     running.store(false, Ordering::SeqCst);

@@ -11,14 +11,65 @@ use std::{
     ffi::c_void,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::{Mutex, OnceLock},
+    time::UNIX_EPOCH,
 };
+
+#[cfg(windows)]
+#[derive(Clone, Eq, PartialEq)]
+struct SecretFileStamp {
+    path: PathBuf,
+    exists: bool,
+    len: u64,
+    mtime_ns: u128,
+}
+
+#[cfg(windows)]
+fn secret_file_stamp(path: &Path) -> SecretFileStamp {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            SecretFileStamp {
+                path: path.to_path_buf(),
+                exists: true,
+                len: meta.len(),
+                mtime_ns,
+            }
+        }
+        Err(_) => SecretFileStamp {
+            path: path.to_path_buf(),
+            exists: false,
+            len: 0,
+            mtime_ns: 0,
+        },
+    }
+}
+
+#[cfg(windows)]
+fn gemini_key_presence_cache() -> &'static Mutex<Option<(SecretFileStamp, bool)>> {
+    static CACHE: OnceLock<Mutex<Option<(SecretFileStamp, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(windows)]
+fn invalidate_gemini_key_presence_cache() {
+    if let Ok(mut slot) = gemini_key_presence_cache().lock() {
+        *slot = None;
+    }
+}
 
 #[cfg(windows)]
 const LAN_TOKEN: &str = "lan_sms_token";
 #[cfg(windows)]
 const IMAP_PASSWORD: &str = "imap_password";
+#[cfg(windows)]
+const GEMINI_API_KEY: &str = "gemini_api_key";
 #[cfg(windows)]
 const MAX_STORE_BYTES: usize = 65_536;
 #[cfg(not(windows))]
@@ -67,6 +118,66 @@ pub fn load_imap_password() -> Option<String> {
     }
     #[cfg(not(windows))]
     None
+}
+
+pub fn save_gemini_api_key(key: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        save_gemini_key_at(&xz_core::secrets_path(), key)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        Err(UNAVAILABLE.into())
+    }
+}
+
+pub fn load_gemini_api_key() -> Option<String> {
+    #[cfg(windows)]
+    {
+        load_gemini_key_at(&xz_core::secrets_path())
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+pub fn has_gemini_api_key() -> bool {
+    #[cfg(windows)]
+    {
+        let path = xz_core::secrets_path();
+        let stamp = secret_file_stamp(&path);
+        if let Ok(slot) = gemini_key_presence_cache().lock() {
+            if let Some((cached_stamp, present)) = slot.as_ref() {
+                if *cached_stamp == stamp {
+                    return *present;
+                }
+            }
+        }
+        let present = load_gemini_key_at(&path).is_some();
+        if let Ok(mut slot) = gemini_key_presence_cache().lock() {
+            *slot = Some((stamp, present));
+        }
+        present
+    }
+    #[cfg(not(windows))]
+    {
+        load_gemini_api_key().is_some()
+    }
+}
+
+#[cfg(windows)]
+fn save_gemini_key_at(path: &Path, key: &str) -> Result<(), String> {
+    let res = update_secret(path, GEMINI_API_KEY, key.trim());
+    invalidate_gemini_key_presence_cache();
+    res
+}
+
+#[cfg(windows)]
+fn load_gemini_key_at(path: &Path) -> Option<String> {
+    let secrets = read_secrets(path).ok()?;
+    decrypt(secrets.get(GEMINI_API_KEY)?)
+        .ok()
+        .filter(|key| !key.trim().is_empty())
 }
 
 fn is_real_lan_ipv4(ip: Ipv4Addr) -> bool {
@@ -416,8 +527,14 @@ fn write_secrets(path: &Path, secrets: &BTreeMap<String, String>) -> Result<(), 
 
 #[cfg(windows)]
 fn random_token() -> Result<String, String> {
-    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
     let mut bytes = [0; 24];
+    fill_random(&mut bytes)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+#[cfg(windows)]
+pub(crate) fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
     let status = unsafe {
         BCryptGenRandom(
             null_mut(),
@@ -429,7 +546,7 @@ fn random_token() -> Result<String, String> {
     if status < 0 {
         return Err(format!("Windows random generator failed (0x{status:08x})"));
     }
-    Ok(URL_SAFE_NO_PAD.encode(bytes))
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -604,6 +721,16 @@ mod tests {
         let token = load_token_at(&path, false).unwrap();
         assert_eq!(load_token_at(&path, false).unwrap(), token);
         update_secret(&path, IMAP_PASSWORD, "example-app-password").unwrap();
+        save_gemini_key_at(&path, "  sample-test-key  ").unwrap();
+        assert_eq!(
+            load_gemini_key_at(&path).as_deref(),
+            Some("sample-test-key")
+        );
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("sample-test-key"));
+        save_gemini_key_at(&path, " \t ").unwrap();
+        assert!(load_gemini_key_at(&path).is_none());
         assert!(!std::fs::read_to_string(&path)
             .unwrap()
             .contains("example-app-password"));

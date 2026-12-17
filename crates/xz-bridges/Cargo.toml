@@ -15,4 +15,5 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Imaging",
     "Win32_Security",
     "Win32_System_IO",
+    "Win32_UI_Accessibility",
 ] }

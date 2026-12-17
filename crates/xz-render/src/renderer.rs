@@ -19,12 +19,139 @@ use xz_bridges::{
     MediaCommand,
 };
 use xz_core::{
-    current_clock_datetime, load_widget_config, AudioDeviceKind, CivilDateTime, HomeModuleItem,
-    HomeModuleKind, HudKind, LyricsStatus, MediaVisualEffect, ModuleSizeTier, NotchGeometry,
-    NotchState, NotchTab, NotificationEntry, PeekModuleKind, PeekZone, PluginCardSnapshot,
-    QuickTileKind, RuntimeSnapshot, TextRole, ThemeMode, UiNode, WidgetTheme, WorkbenchView,
-    TIMEZONE_PRESETS,
+    current_clock_datetime, load_widget_config, widgets_path, AudioDeviceKind, CivilDateTime,
+    HomeModuleItem, HomeModuleKind, HudKind, LyricsStatus, MediaVisualEffect, ModuleSizeTier,
+    NotchGeometry, NotchState, NotchTab, NotificationEntry, PeekModuleKind, PeekZone,
+    PluginCardSnapshot, QuickTileKind, RuntimeSnapshot, TextRole, ThemeMode, UiNode,
+    WidgetInstanceConfig, WidgetTheme, WorkbenchView, TIMEZONE_PRESETS,
 };
+
+fn cached_widget_config(id: &str) -> WidgetInstanceConfig {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+        time::UNIX_EPOCH,
+    };
+    type CacheMap = HashMap<String, (u64, u128, WidgetInstanceConfig)>;
+    static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
+    let (len, mtime_ns) = match std::fs::metadata(widgets_path()) {
+        Ok(meta) => (
+            meta.len(),
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos()),
+        ),
+        Err(_) => (0, 0),
+    };
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = map.lock() {
+        if let Some((c_len, c_mtime, cfg)) = guard.get(id) {
+            if *c_len == len && *c_mtime == mtime_ns {
+                return cfg.clone();
+            }
+        }
+    }
+    let cfg = load_widget_config(id);
+    if let Ok(mut guard) = map.lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(id.to_owned(), (len, mtime_ns, cfg.clone()));
+    }
+    cfg
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DrawOutputs {
+    pub ai_caret_dp: (f32, f32),
+    pub gpu_liquid_drawn: bool,
+    pub gpu_liquid_luminance: Option<f32>,
+    pub gpu_liquid_light: Option<bool>,
+    pub ai_max_scroll: f32,
+    pub widgets_popover_max_scroll: f32,
+}
+
+/// Real-time hysteresis polarity resolver for the Liquid Glass Dynamic Island.
+/// Switches to dark ink immediately when underlying effective luminance exceeds `0.56`,
+/// and back to ice-white ink below `0.45` (prevents flicker across bright edges).
+pub(crate) fn resolve_island_liquid_light(luma: f32, prev_light: bool) -> bool {
+    let luma = luma.clamp(0.0, 1.0);
+    if prev_light {
+        luma >= 0.45
+    } else {
+        luma > 0.56
+    }
+}
+
+fn peek_canvas_height(geom_height: f32, edit_expanded: bool, tall_content: bool) -> f32 {
+    if edit_expanded || tall_content {
+        geom_height.max(42.)
+    } else {
+        42.
+    }
+}
+
+pub(crate) fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Returns the currently active video caption snapshot when island subtitle display is enabled
+/// and the caption is fresh (within 8.5s to absorb background-tab timer throttling).
+pub(crate) fn active_browser_cc(
+    s: &RuntimeSnapshot,
+    now_ms: u64,
+) -> Option<&xz_core::BrowserCcSnapshot> {
+    if !s.config.browser_cc.enabled || !s.config.browser_cc.show_on_island {
+        return None;
+    }
+    let cc = &s.browser_cc;
+    if !cc.active || cc.text.trim().is_empty() {
+        return None;
+    }
+    if cc.updated_ms != 0 && now_ms.saturating_sub(cc.updated_ms) > 8_500 {
+        return None;
+    }
+    Some(cc)
+}
+
+fn browser_cc_badge(source: &str) -> (&'static str, u32) {
+    let lower = source.trim().to_ascii_lowercase();
+    if lower.contains("youtube") {
+        ("YT", 0xEF4444)
+    } else if lower.contains("bilibili") || lower.contains("哔哩") {
+        ("BILI", 0x00AEEC)
+    } else if lower.contains("live") {
+        ("LIVE", 0x3B82F6)
+    } else {
+        ("CC", 0x38BDF8)
+    }
+}
+
+fn browser_cc_channel_label(channel: &str, lang: xz_core::UiLang) -> &'static str {
+    match channel {
+        "extension" => xz_core::tr(lang, "伴侣扩展", "Extension"),
+        "extension_timeline" => xz_core::tr(lang, "后台时间轴", "Timeline"),
+        "uia" => xz_core::tr(lang, "原生 UIA", "Native UIA"),
+        "live_captions" => xz_core::tr(lang, "系统实时字幕", "Live Captions"),
+        _ => "CC",
+    }
+}
+
+fn notice_two_line_rects(area: Rect, text_left: f32, text_w: f32) -> (Rect, Rect) {
+    let cy = (area.top + area.bottom) * 0.5;
+    let title_h = 16.0;
+    let gap = 2.0;
+    let detail_h = 18.0;
+    let total_h = title_h + gap + detail_h;
+    let top_y = (cy - total_h * 0.5).max(area.top + 1.0);
+    (
+        Rect::xywh(text_left, top_y, text_w, title_h),
+        Rect::xywh(text_left, top_y + title_h + gap, text_w, detail_h),
+    )
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Slot {
@@ -75,6 +202,9 @@ pub(crate) enum Action {
     CloseAllWidgets,
     MarkAllRead,
     MarkNotificationRead(String),
+    OpenNotificationApp(String),
+    RemoveNotification(String),
+    OpenNotificationsTab,
     ClearNotifications,
     FilterNotificationApp(String),
     Media(MediaCommand),
@@ -123,6 +253,14 @@ pub(crate) enum Action {
     EditToggle24h,
     EditToggleSeconds,
     EditToggleTzTag,
+    AiCompose,
+    AiSend,
+    AiStop,
+    AiClear,
+    AiCycleModel,
+    AiOpenWidget,
+    AiCopy(String),
+    OpenLiveCaptionsView,
 }
 
 impl Action {
@@ -134,12 +272,19 @@ impl Action {
             Self::Tab(NotchTab::Clipboard) => Some("剪贴板"),
             Self::Tab(NotchTab::Plugins) => Some("扩展插件"),
             Self::Tab(NotchTab::Workbench) => Some("效率工作台"),
+            Self::Tab(NotchTab::AiChat) => Some("Gemini AI 对话"),
+            Self::AiOpenWidget => Some("打开独立 Gemini 悬浮窗"),
+            Self::AiCycleModel => Some("切换 Gemini 模型"),
+            Self::AiClear => Some("清空当前对话"),
             Self::Pin => Some("置顶固定"),
             Self::Settings => Some("打开设置"),
             Self::ToggleWidgetsPopover => Some("桌面悬浮窗"),
             Self::ToggleWidget(_) => Some("点击显示或隐藏悬浮窗"),
             Self::CloseAllWidgets => Some("一键隐藏全部悬浮窗"),
             Self::MarkAllRead => Some("全部标为已读"),
+            Self::OpenNotificationApp(_) => Some("点击打开对应软件"),
+            Self::RemoveNotification(_) => Some("移除此条通知"),
+            Self::OpenNotificationsTab => Some("查看通知中心"),
             Self::ClearNotifications => Some("清空全部通知"),
             Self::FilterNotificationApp(_) => Some("点击按此应用筛选"),
             Self::CopyOtp(_) => Some("点击复制验证码"),
@@ -147,6 +292,7 @@ impl Action {
             Self::DismissOtpHud => Some("忽略此提醒（保留在通知栏）"),
             Self::LyricOffsetStep(_) => Some("微调歌词时间偏移"),
             Self::ToggleDesktopLyrics => Some("独立桌面悬浮歌词条"),
+            Self::OpenLiveCaptionsView => Some("展开查看双语实时字幕与上下文"),
             Self::PluginOpenDetail(_) => Some("查看插件详情与设置"),
             Self::PluginBackToList => Some("返回插件列表"),
             Self::PluginLaunchWidget(_) => Some("打开独立悬浮窗"),
@@ -162,7 +308,24 @@ pub(crate) struct Hit {
     pub action: Action,
 }
 
-pub(crate) const TABS: [NotchTab; 6] = [
+pub(crate) const TABS_ALL: [NotchTab; 7] = [
+    NotchTab::Home,
+    NotchTab::Notifications,
+    NotchTab::System,
+    NotchTab::Clipboard,
+    NotchTab::Plugins,
+    NotchTab::AiChat,
+    NotchTab::Workbench,
+];
+const TABS_NO_WORKBENCH: [NotchTab; 6] = [
+    NotchTab::Home,
+    NotchTab::Notifications,
+    NotchTab::System,
+    NotchTab::Clipboard,
+    NotchTab::Plugins,
+    NotchTab::AiChat,
+];
+const TABS_NO_AI: [NotchTab; 6] = [
     NotchTab::Home,
     NotchTab::Notifications,
     NotchTab::System,
@@ -170,20 +333,43 @@ pub(crate) const TABS: [NotchTab; 6] = [
     NotchTab::Plugins,
     NotchTab::Workbench,
 ];
+const TABS_BASE: [NotchTab; 5] = [
+    NotchTab::Home,
+    NotchTab::Notifications,
+    NotchTab::System,
+    NotchTab::Clipboard,
+    NotchTab::Plugins,
+];
 pub(crate) const CLIPBOARD_ROW_HEIGHT: f32 = 48.;
 
-pub(crate) fn visible_tabs(enable_workbench: bool) -> &'static [NotchTab] {
-    if enable_workbench {
-        &TABS
+pub(crate) fn visible_tabs(enable_workbench: bool, enable_ai: bool) -> &'static [NotchTab] {
+    match (enable_workbench, enable_ai) {
+        (true, true) => &TABS_ALL,
+        (false, true) => &TABS_NO_WORKBENCH,
+        (true, false) => &TABS_NO_AI,
+        (false, false) => &TABS_BASE,
+    }
+}
+
+pub(crate) fn tab_index(tab: NotchTab, enable_workbench: bool, enable_ai: bool) -> Option<usize> {
+    visible_tabs(enable_workbench, enable_ai)
+        .iter()
+        .position(|&candidate| candidate == tab)
+}
+
+fn tab_metrics(count: usize) -> (f32, f32, f32) {
+    if count > 6 {
+        (28., 44., 4.)
+    } else if count > 5 {
+        (31., 47., 4.)
     } else {
-        &TABS[..5]
+        (36., 50., 4.)
     }
 }
 
 pub(crate) fn tab_rects(width: f32, slide: f32, lyrics_mode: bool, count: usize) -> Vec<Rect> {
     let count = count.max(1);
-    let base = if count > 5 { 31. } else { 36. };
-    let extra = if count > 5 { 45. } else { 48. };
+    let (base, extra, gap) = tab_metrics(count);
     let mut left = if lyrics_mode {
         width * 0.5 - (count as f32 * 24.) * 0.5
     } else {
@@ -198,10 +384,39 @@ pub(crate) fn tab_rects(width: f32, slide: f32, lyrics_mode: bool, count: usize)
                 base + extra * weight
             };
             let rect = Rect::xywh(left, 10., w, 30.);
-            left += w + if lyrics_mode { 0. } else { 4. };
+            left += w + if lyrics_mode { 0. } else { gap };
             rect
         })
         .collect()
+}
+
+pub(crate) fn tab_pill_rect(rects: &[Rect], slide: f32) -> Rect {
+    if rects.is_empty() {
+        return Rect::xywh(16., 10., 72., 30.);
+    }
+    let last = rects.len() - 1;
+    let clamped = slide.clamp(0., last as f32);
+    let lo = (clamped.floor() as usize).min(last);
+    let hi = (lo + 1).min(last);
+    let frac = clamped - lo as f32;
+    let a = rects[lo];
+    let b = rects[hi];
+    let left = a.left + (b.left - a.left) * frac;
+    let right = a.right + (b.right - a.right) * frac;
+    Rect {
+        left,
+        top: a.top,
+        right,
+        bottom: a.bottom,
+    }
+}
+
+fn estimate_tab_label_width(label: &str, font_scale: f32) -> f32 {
+    let base: f32 = label
+        .chars()
+        .map(|ch| if ch.is_ascii() { 7.0 } else { 11.5 })
+        .sum();
+    base * font_scale
 }
 
 pub(crate) fn push_tab_strip(hits: &mut Vec<Hit>, tabs: &[NotchTab], rects: &[Rect]) {
@@ -347,6 +562,9 @@ pub(crate) struct Frame {
     pub want_live_gpu: bool,
     pub theme: ThemeMode,
     pub liquid_light: bool,
+    pub liquid_luma: f32,
+    pub liquid_luma_ready: bool,
+    pub adaptive_liquid: bool,
     pub specular_glint: bool,
     pub pointer: Option<(f32, f32)>,
     pub tilt: f32,
@@ -372,6 +590,7 @@ pub(crate) struct Frame {
     pub peek_pinned: bool,
     pub seek_preview: Option<f32>,
     pub audio_scroll: f32,
+    pub notifications_scroll: f32,
     pub clipboard_scroll: f32,
     pub plugin_list_scroll: f32,
     pub plugin_detail_scroll: f32,
@@ -388,6 +607,8 @@ pub(crate) struct Frame {
     pub file_drag_hovering: bool,
     pub shelf_locked: bool,
     pub widgets_popover: bool,
+    pub widgets_popover_scroll: f32,
+    pub ai_scroll: f32,
     pub volume_scrub: Option<VolumeScrubFrame>,
     pub otp_copied_flash: bool,
     pub now_ms: u64,
@@ -521,6 +742,48 @@ impl Palette {
         (tint, ink)
     }
 
+    fn apply_adaptive_liquid_legibility(&mut self, luma: f32, rim_glow: f32) {
+        if !self.glass.is_liquid {
+            return;
+        }
+        let luma = luma.clamp(0.0, 1.0);
+        let rim = rim_glow.clamp(0.0, 1.5);
+        let lerp_rgb = |a: D2D1_COLOR_F, b: D2D1_COLOR_F, t: f32, alpha: f32| D2D1_COLOR_F {
+            r: a.r + (b.r - a.r) * t,
+            g: a.g + (b.g - a.g) * t,
+            b: a.b + (b.b - a.b) * t,
+            a: alpha,
+        };
+        if self.light {
+            // Bright / light underlying layer: rely on high-contrast deep slate ink + crisp
+            // white text halos while calibrating the white tint for LINEAR light space!
+            // Because HLSL blends `lerp(linear_body, linearize(#F5F8FC), tint.a)` BEFORE
+            // `encodeSrgb`, linear `0.005..0.011` maps to a whisper-clean ~6..8% sRGB crystal
+            // sheen — whereas `0.04..0.095` linear amplified pitch-black regions into 22..33%
+            // opaque milky gray fog.
+            let mid_boost = ((0.74 - luma) / 0.24).clamp(0.0, 1.0);
+            self.ink = color(0x0F172A, 0.96);
+            self.secondary = color(0x1E293B, 0.86);
+            self.well = color(0x0F172A, 0.085 + mid_boost * 0.03);
+            self.border = color(0x0F172A, 0.14 + mid_boost * 0.04);
+            let target_a = (0.005 + mid_boost * 0.006).clamp(0.005, 0.011);
+            self.glass.tint = lerp_rgb(self.glass.tint, color(0xF5F8FC, 1.0), 0.78, target_a);
+            self.glass.rim_top = color(0xFFFFFF, (0.62 * rim).clamp(0.28, 0.78));
+            self.glass.rim_bottom = color(0x1E293B, (0.22 * rim).clamp(0.10, 0.32));
+        } else {
+            // Dark or high-contrast mixed underlying layer: crisp ice-white ink with ultra-clean
+            // dark veil (linearize(#0D121C) ≈ 0.004 keeps black regions 100% pure crystal black
+            // while gently grounding bright local highlights).
+            let mid_boost = ((luma - 0.28) / 0.28).clamp(0.0, 1.0);
+            self.ink = color(0xF4F7FC, 0.96);
+            self.secondary = color(0xCBD5E1, 0.88);
+            self.well = color(0xFFFFFF, 0.095 + mid_boost * 0.03);
+            self.border = color(0xFFFFFF, 0.14);
+            let target_a = (0.045 + mid_boost * 0.065).clamp(0.045, 0.115);
+            self.glass.tint = lerp_rgb(self.glass.tint, color(0x0D121C, 1.0), 0.62, target_a);
+        }
+    }
+
     fn lyric_ink(&self, emphasis: f32) -> D2D1_COLOR_F {
         // Secondary text provides a contrast floor for dimmed lyrics.
         let mix = |quiet, strong| quiet + (strong - quiet) * emphasis;
@@ -543,81 +806,165 @@ pub(crate) fn draw(
     notification_filter: Option<&str>,
     plugin_detail_id: Option<&str>,
     open_widgets: &[String],
+    ai_input: Option<(&crate::ime_input::InlineTextBuffer, bool)>,
+    outputs: &mut DrawOutputs,
 ) -> Result<Vec<Hit>> {
-    let p = Palette::new(s, frame.theme, frame.liquid_light);
+    let mut p = Palette::new(s, frame.theme, frame.liquid_light);
+    if frame.adaptive_liquid {
+        p.apply_adaptive_liquid_legibility(
+            frame.liquid_luma,
+            s.config.personalization.liuli_rim_glow,
+        );
+    }
     let rect = frame.bounds;
     let (path, rim) = graphics.shell_paths(rect, geom, frame.tilt)?;
     let mask: ID2D1Geometry = path.cast()?;
+    let mut gpu_luma_grid: Option<[f32; 16]> = None;
+    let mut gpu_rgb_grid: Option<[[f32; 3]; 16]> = None;
+    let mut applied_tint_rgba = [0.0f32; 4];
     let gpu_drawn = if frame.theme == ThemeMode::LiquidGlass && frame.state != NotchState::Dormant {
         let sc = frame.dpi_scale.max(0.5);
         let flush = crate::geometry::flush_notch(rect, geom);
-        let blur_sigma = ((frame.blur_strength - 4.0) / 32.0 * 4.8 + 1.8).clamp(1.6, 7.2);
+        let engine = s.config.personalization.liquid_glass_engine;
+        let optics = crate::liquid_shader::resolve_liquid_optics(
+            engine,
+            frame.blur_strength,
+            s.config.personalization.glass_refraction,
+        );
         let ptr_px = frame
             .pointer
             .filter(|_| frame.specular_glint)
             .map(|(px, py)| [px * sc, py * sc])
             .unwrap_or([0.0, 0.0]);
-        let params = crate::liquid_shader::LiquidGlassParams {
-            bounds_px: [
-                rect.left * sc,
-                rect.top * sc,
-                rect.right * sc,
-                rect.bottom * sc,
-            ],
-            widget_screen_pos_px: frame.window_screen_pos_px,
-            dpi_scale: sc,
-            corner_radius_px: geom.bottom_radius * sc,
-            ear_radius_px: if flush { geom.ear_radius * sc } else { 0.0 },
-            shape_mode: u32::from(flush),
-            top_offset_px: 0.0,
-            blur_strength: blur_sigma,
-            saturation: frame.saturation.clamp(1.12, 2.05),
-            ior: 1.48,
-            dispersion: 0.14,
-            bezel_width_dp: 9.0,
-            tint_rgba: [
-                p.glass.tint.r,
-                p.glass.tint.g,
-                p.glass.tint.b,
-                (p.glass.tint.a * 0.42).clamp(0.06, 0.22),
-            ],
-            rim_top_rgba: [
-                p.glass.rim_top.r,
-                p.glass.rim_top.g,
-                p.glass.rim_top.b,
-                (p.glass.rim_top.a * 0.65).clamp(0.0, 0.46),
-            ],
-            rim_bottom_rgba: [
-                p.glass.rim_bottom.r,
-                p.glass.rim_bottom.g,
-                p.glass.rim_bottom.b,
-                (p.glass.rim_bottom.a * 0.60).clamp(0.0, 0.34),
-            ],
-            shadow_alpha: if p.light { 0.16 } else { 0.28 },
-            adaptive_light: 0.54,
-            pointer_px: ptr_px,
-            glint_strength: if frame.pointer.is_some() && frame.specular_glint {
-                0.22
+        let user_liquid_opacity = s.config.personalization.liquid_glass_opacity;
+        let build_params = |pal: &Palette| {
+            let base_tint_a =
+                crate::liquid_shader::liquid_glass_tint_alpha(user_liquid_opacity, pal.light);
+            let tint_a = if frame.adaptive_liquid {
+                if pal.light {
+                    base_tint_a.max(pal.glass.tint.a * 0.4).clamp(0.0, 0.68)
+                } else {
+                    base_tint_a
+                        .max(pal.glass.tint.a * (user_liquid_opacity / 0.12).clamp(0.0, 1.0))
+                        .clamp(0.0, 0.85)
+                }
             } else {
-                0.0
-            },
-            live_blend: 1.0,
-            ..crate::liquid_shader::LiquidGlassParams::default()
+                base_tint_a
+            };
+            crate::liquid_shader::LiquidGlassParams {
+                bounds_px: [
+                    rect.left * sc,
+                    rect.top * sc,
+                    rect.right * sc,
+                    rect.bottom * sc,
+                ],
+                widget_screen_pos_px: frame.window_screen_pos_px,
+                dpi_scale: sc,
+                corner_radius_px: geom.bottom_radius * sc,
+                ear_radius_px: if flush { geom.ear_radius * sc } else { 0.0 },
+                shape_mode: u32::from(flush),
+                top_offset_px: 0.0,
+                blur_strength: optics.blur_sigma,
+                saturation: frame.saturation.clamp(1.12, 2.05),
+                ior: optics.ior,
+                dispersion: optics.dispersion,
+                bezel_width_dp: optics.bezel_width_dp,
+                tint_rgba: [pal.glass.tint.r, pal.glass.tint.g, pal.glass.tint.b, tint_a],
+                rim_top_rgba: [
+                    pal.glass.rim_top.r,
+                    pal.glass.rim_top.g,
+                    pal.glass.rim_top.b,
+                    (pal.glass.rim_top.a * 0.72).clamp(0.0, 0.56),
+                ],
+                rim_bottom_rgba: [
+                    pal.glass.rim_bottom.r,
+                    pal.glass.rim_bottom.g,
+                    pal.glass.rim_bottom.b,
+                    (pal.glass.rim_bottom.a * 0.64).clamp(0.0, 0.36),
+                ],
+                shadow_alpha: if pal.light { 0.20 } else { 0.28 },
+                adaptive_light: 0.54,
+                pointer_px: ptr_px,
+                glint_strength: if frame.pointer.is_some() && frame.specular_glint {
+                    0.24
+                } else {
+                    0.0
+                },
+                live_blend: 1.0,
+                engine,
+                ..crate::liquid_shader::LiquidGlassParams::default()
+            }
         };
+        let ear_dp = if flush { geom.ear_radius.max(0.0) } else { 0.0 };
         let widget_rect = [
-            frame.window_screen_pos_px[0] + (rect.left * sc).floor() as i32,
+            frame.window_screen_pos_px[0] + ((rect.left - ear_dp).max(0.0) * sc).floor() as i32,
             frame.window_screen_pos_px[1] + (rect.top * sc).floor() as i32,
-            frame.window_screen_pos_px[0] + (rect.right * sc).ceil() as i32,
+            frame.window_screen_pos_px[0] + ((rect.right + ear_dp) * sc).ceil() as i32,
             frame.window_screen_pos_px[1] + (rect.bottom * sc).ceil() as i32,
         ];
-        graphics
-            .render_gpu_liquid_glass(widget_rect, frame.want_live_gpu, frame.frame_dt, params)
-            .is_some()
+        let initial_params = build_params(&p);
+        applied_tint_rgba = initial_params.tint_rgba;
+        let gpu_feedback = graphics.render_gpu_liquid_glass(
+            widget_rect,
+            frame.want_live_gpu,
+            frame.frame_dt,
+            initial_params,
+        );
+        if let Some(fb) = gpu_feedback {
+            gpu_luma_grid = Some(fb.luma_grid);
+            gpu_rgb_grid = Some(fb.rgb_grid);
+            let measured = fb.luminance.clamp(0.0, 1.0);
+            if frame.adaptive_liquid {
+                let next_luma = if !frame.liquid_luma_ready {
+                    measured
+                } else {
+                    frame.liquid_luma + (measured - frame.liquid_luma) * 0.38
+                };
+                let next_light = resolve_island_liquid_light(next_luma, frame.liquid_light);
+                let polarity_changed = next_light != p.light;
+                let luma_shifted = (next_luma - frame.liquid_luma).abs() > 0.08;
+                p = Palette::new(s, frame.theme, next_light);
+                p.apply_adaptive_liquid_legibility(
+                    next_luma,
+                    s.config.personalization.liuli_rim_glow,
+                );
+                if polarity_changed || luma_shifted {
+                    // Re-composite glass tint synchronously (blur cache hits, dt=0) for zero-lag transition.
+                    let updated_params = build_params(&p);
+                    applied_tint_rgba = updated_params.tint_rgba;
+                    if let Some(fb2) = graphics.render_gpu_liquid_glass(
+                        widget_rect,
+                        frame.want_live_gpu,
+                        0.0,
+                        updated_params,
+                    ) {
+                        gpu_luma_grid = Some(fb2.luma_grid);
+                        gpu_rgb_grid = Some(fb2.rgb_grid);
+                    }
+                }
+                outputs.gpu_liquid_luminance = Some(next_luma);
+                outputs.gpu_liquid_light = Some(next_light);
+            } else {
+                outputs.gpu_liquid_luminance = Some(measured);
+                outputs.gpu_liquid_light = Some(p.light);
+            }
+            true
+        } else {
+            false
+        }
     } else {
         false
     };
+    outputs.gpu_liquid_drawn = gpu_drawn;
     if gpu_drawn {
         graphics.begin_over_gpu();
+        if let Some(grid) = gpu_luma_grid {
+            let mut ctx = crate::dcomp::AdaptiveTextContext::new(rect, grid, p.light);
+            if let Some(rgb_grid) = gpu_rgb_grid {
+                ctx = ctx.with_rgb_and_tint(rgb_grid, applied_tint_rgba);
+            }
+            graphics.set_adaptive_text_context(Some(ctx));
+        }
     } else {
         graphics.glass_layered(
             (&path, &rim),
@@ -651,17 +998,22 @@ pub(crate) fn draw(
         }
     } else {
         let (canvas_w, canvas_h) = if frame.state == NotchState::HoverPeek {
+            let edit_expanded = frame.edit.active
+                && (frame.edit.add_drawer_open
+                    || frame.edit.settings_open
+                    || frame.edit.overlay_progress > 0.01);
+            let priority_hud_active = s.hud.as_ref().is_some_and(|hud| match hud.kind {
+                HudKind::Notice => true,
+                HudKind::Otp => s.config.toolbox.enable_otp_detect,
+                HudKind::Volume | HudKind::Brightness => false,
+            });
+            let cc_tall = !priority_hud_active
+                && !edit_expanded
+                && active_browser_cc(s, unix_now_ms())
+                    .is_some_and(|cc| !cc.secondary.trim().is_empty());
             (
                 geom.width,
-                if frame.edit.active
-                    && (frame.edit.add_drawer_open
-                        || frame.edit.settings_open
-                        || frame.edit.overlay_progress > 0.01)
-                {
-                    geom.height.max(42.)
-                } else {
-                    42.
-                },
+                peek_canvas_height(geom.height, edit_expanded, priority_hud_active || cc_tall),
             )
         } else {
             (s.config.personalization.island_width.max(520.), 276.)
@@ -693,9 +1045,12 @@ pub(crate) fn draw(
         let use_content_layer =
             (content_bounce - 1.0).abs() > 0.0015 && graphics.begin_content_layer()?;
         if !use_content_layer {
-            graphics.mask(&mask, content_opacity);
+            graphics.mask_bounded(&mask, rect, content_opacity);
         }
         graphics.transform(origin, scale);
+        let mut ai_caret_local: Option<(f32, f32)> = None;
+        let mut ai_max_scroll_out = outputs.ai_max_scroll;
+        let mut pop_max_scroll_out = outputs.widgets_popover_max_scroll;
         let mut canvas = Canvas {
             g: graphics,
             p,
@@ -740,6 +1095,10 @@ pub(crate) fn draw(
             notification_filter,
             plugin_detail_id,
             open_widgets,
+            ai_input,
+            ai_caret_out: &mut ai_caret_local,
+            ai_max_scroll_out: &mut ai_max_scroll_out,
+            widgets_popover_max_scroll_out: &mut pop_max_scroll_out,
         };
         if frame.file_drag_hovering {
             canvas.draw_file_drop_overlay(frame.state == NotchState::HoverPeek);
@@ -748,6 +1107,11 @@ pub(crate) fn draw(
         } else {
             canvas.panel(s, plugins, frame.page);
         }
+        if let Some((cx, cy)) = ai_caret_local {
+            outputs.ai_caret_dp = (origin.left + cx * scale, origin.top + cy * scale);
+        }
+        outputs.ai_max_scroll = ai_max_scroll_out;
+        outputs.widgets_popover_max_scroll = pop_max_scroll_out;
         graphics.transform(Rect::xywh(0., 0., 0., 0.), 1.);
         if use_content_layer {
             graphics.composite_content_layer(
@@ -769,6 +1133,7 @@ pub(crate) fn draw(
             );
         }
     }
+    graphics.set_adaptive_text_context(None);
     graphics.present()?;
     Ok(hits)
 }
@@ -809,13 +1174,65 @@ pub(crate) fn max_plugin_detail_scroll(card: &PluginCardSnapshot) -> f32 {
     (nodes_h + gap + settings_h - PLUGIN_DETAIL_VIEWPORT_H).max(0.)
 }
 
-pub(crate) fn pages(s: &RuntimeSnapshot, _cards: &[PluginCardSnapshot]) -> usize {
+pub(crate) fn pages(s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) -> usize {
+    pages_filtered(s, cards, None)
+}
+
+pub(crate) fn pages_filtered(
+    s: &RuntimeSnapshot,
+    _cards: &[PluginCardSnapshot],
+    _notification_filter: Option<&str>,
+) -> usize {
     match s.active_tab {
-        NotchTab::Notifications => s.notifications.len().div_ceil(4),
-        NotchTab::Plugins => 1,
+        NotchTab::Notifications | NotchTab::Plugins => 1,
         _ => 1,
     }
     .max(1)
+}
+
+const NOTIF_LIST_TOP: f32 = 152.0;
+const NOTIF_ROW_HEIGHT: f32 = 23.0;
+const NOTIF_ROW_GAP: f32 = 3.0;
+const NOTIF_ROW_STRIDE: f32 = NOTIF_ROW_HEIGHT + NOTIF_ROW_GAP;
+const NOTIF_VIEWPORT_H: f32 = 102.0;
+
+pub(crate) fn max_notifications_scroll(
+    s: &RuntimeSnapshot,
+    notification_filter: Option<&str>,
+) -> f32 {
+    let count = match notification_filter {
+        Some(app) => {
+            let filtered = s
+                .notifications
+                .iter()
+                .filter(|entry| entry.app_name == app)
+                .count();
+            if filtered == 0 {
+                s.notifications.len()
+            } else {
+                filtered
+            }
+        }
+        None => s.notifications.len(),
+    };
+    if count == 0 {
+        return 0.0;
+    }
+    let total_h = count as f32 * NOTIF_ROW_STRIDE - NOTIF_ROW_GAP;
+    (total_h - NOTIF_VIEWPORT_H).max(0.0)
+}
+
+pub(crate) fn rubber_band_scroll(raw: f32, max_scroll: f32) -> f32 {
+    const LIMIT: f32 = 22.0;
+    if raw < 0.0 {
+        let d = -raw;
+        -(LIMIT * d / (d + LIMIT))
+    } else if raw > max_scroll {
+        let d = raw - max_scroll;
+        max_scroll + (LIMIT * d / (d + LIMIT))
+    } else {
+        raw
+    }
 }
 
 struct Canvas<'a> {
@@ -829,15 +1246,77 @@ struct Canvas<'a> {
     notification_filter: Option<&'a str>,
     plugin_detail_id: Option<&'a str>,
     open_widgets: &'a [String],
+    ai_input: Option<(&'a crate::ime_input::InlineTextBuffer, bool)>,
+    ai_caret_out: &'a mut Option<(f32, f32)>,
+    ai_max_scroll_out: &'a mut f32,
+    widgets_popover_max_scroll_out: &'a mut f32,
 }
 
-const ISLAND_BUILTIN_WIDGETS: [(&str, &str, &str); 6] = [
+const ISLAND_BUILTIN_WIDGETS: [(&str, &str, &str); 24] = [
+    (
+        "builtin.widget_stack",
+        "堆叠悬浮窗",
+        "iOS 27 自适应组件卡片堆叠",
+    ),
+    (
+        "builtin.notifications",
+        "通知中心窗",
+        "iOS 液态玻璃通知卡片与快启",
+    ),
+    (
+        "builtin.gemini_chat",
+        "Gemini AI",
+        "原生流式 AI 对话悬浮卡片",
+    ),
+    (
+        "builtin.mac_dock",
+        "Mac 程序坞",
+        "MyDockFinder 级液态玻璃 Dock",
+    ),
+    ("builtin.weather", "天气预报", "精确位置、多城市与5日预报"),
+    ("builtin.sun_arc", "日出日落", "太阳弧线轨迹与日照时间"),
+    ("builtin.batteries", "设备电量", "本机与 2.4G/蓝牙外设电量"),
+    (
+        "builtin.clock_calendar",
+        "时钟日历",
+        "表盘、红球标记与滚轮切月",
+    ),
+    ("builtin.world_clock", "世界时钟", "多城市实时时间与时差"),
+    (
+        "builtin.compact_stats",
+        "紧凑系统胶囊",
+        "四色硬件占用率极简胶囊",
+    ),
+    (
+        "builtin.quick_controls",
+        "快捷控制",
+        "静音/置顶/主题圆形方砖",
+    ),
+    ("builtin.photos", "照片精选", "全出血液态玻璃桌面相框"),
+    ("builtin.focus_timer", "专注计时器", "番茄钟与倒计时焦点环"),
+    ("builtin.storage", "磁盘存储", "本地磁盘容量与快开"),
+    (
+        "builtin.countdown",
+        "倒数日日程",
+        "重要日程倒计时与日历联动",
+    ),
+    ("builtin.clipboard", "剪贴板胶囊", "历史与置顶剪贴板快取"),
+    ("builtin.sticky_note", "液态便签", "多色玻璃便签与随手记"),
+    (
+        "builtin.app_launcher",
+        "快捷启动台",
+        "常用系统工具与程序快启",
+    ),
     ("builtin.file_box", "文件收纳箱", "桌面文件暂存与快取"),
     ("builtin.file_box:work", "工作区收纳", "独立工作目录收纳箱"),
-    ("builtin.sys_monitor", "性能监控", "CPU/GPU/外设电量"),
-    ("builtin.notes_todo", "便签待办", "桌面速记与清单"),
-    ("builtin.mini_media", "音乐微件", "迷你媒体播放控条"),
-    ("builtin.desktop_lyrics", "桌面歌词", "实时浮窗双语歌词"),
+    ("builtin.sys_monitor", "性能监控", "CPU/GPU/外设波形监控"),
+    ("builtin.notes_todo", "提醒事项", "桌面极简清单与速记"),
+    ("builtin.mini_media", "音乐微件", "横向/方形媒体播放控条"),
+    (
+        "builtin.desktop_lyrics",
+        "桌面歌词",
+        "全语言实时浮窗双语歌词与 CC",
+    ),
 ];
 
 impl Canvas<'_> {
@@ -989,10 +1468,16 @@ impl Canvas<'_> {
 
     fn peek(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) {
         let pin_hit = Rect::xywh(self.width - 30., 6., 24., 30.);
-        // Only show the right-edge pin icon for an unpinned Notch island. Once pinned (or in
-        // always-visible Capsule mode), hide it completely so far-right modules are never occluded.
+        let has_transient_banner = s.hud.as_ref().is_some_and(|hud| match hud.kind {
+            HudKind::Otp => s.config.toolbox.enable_otp_detect,
+            HudKind::Notice => true,
+            HudKind::Volume | HudKind::Brightness => false,
+        }) || active_browser_cc(s, xz_core::unix_time_ms()).is_some();
+        // Only show the right-edge pin icon for an unpinned Notch island when no OTP/Notice/CC
+        // banner is occupying the bar (prevents the close button from jumping left on hover).
         let can_show_pin = s.config.personalization.island_style == xz_core::IslandStyle::Notch
-            && !self.frame.peek_pinned;
+            && !self.frame.peek_pinned
+            && !has_transient_banner;
         if can_show_pin {
             self.hits.push(Hit {
                 rect: pin_hit,
@@ -1035,6 +1520,7 @@ impl Canvas<'_> {
         if let Some(hud) = &s.hud {
             let allow = match hud.kind {
                 HudKind::Otp => s.config.toolbox.enable_otp_detect,
+                HudKind::Notice => true,
                 HudKind::Volume | HudKind::Brightness => s.config.toolbox.enable_transient_hud,
             };
             if allow {
@@ -1042,6 +1528,14 @@ impl Canvas<'_> {
                 match hud.kind {
                     HudKind::Otp => {
                         self.draw_otp_hud_bar(
+                            s,
+                            hud,
+                            Rect::xywh(12., 4., (right_limit - 12.).max(160.), self.height - 8.),
+                            false,
+                        );
+                    }
+                    HudKind::Notice => {
+                        self.draw_notice_hud_bar(
                             s,
                             hud,
                             Rect::xywh(12., 4., (right_limit - 12.).max(160.), self.height - 8.),
@@ -1070,6 +1564,73 @@ impl Canvas<'_> {
                         );
                     }
                 }
+                return;
+            }
+        }
+        if !self.frame.edit.active {
+            if let Some(cc) = active_browser_cc(s, unix_now_ms()) {
+                let right_limit = self.width - if show_pin { 36. } else { 14. };
+                let area = Rect::xywh(12., 4., (right_limit - 12.).max(160.), self.height - 8.);
+                let cy = (area.top + area.bottom) * 0.5;
+                let (tag, rgb) = browser_cc_badge(&cc.source);
+                let badge_w = if tag.len() >= 4 { 38.0 } else { 30.0 };
+                let badge_r = Rect::xywh(area.left + 2.0, cy - 9.5, badge_w, 19.0);
+                let accent = color(rgb, 1.0);
+                self.g.rounded(
+                    badge_r,
+                    6.5,
+                    D2D1_COLOR_F {
+                        a: if self.p.light { 0.16 } else { 0.24 },
+                        ..accent
+                    },
+                );
+                self.g
+                    .border(badge_r, 6.5, D2D1_COLOR_F { a: 0.48, ..accent }, false);
+                self.g.text(
+                    tag,
+                    badge_r,
+                    Font::MicroMono,
+                    if self.p.light {
+                        accent
+                    } else {
+                        color(0xF8FAFC, 0.96)
+                    },
+                    true,
+                );
+                let text_left = badge_r.right + 9.0;
+                let text_w = (area.right - text_left - 4.0).max(60.0);
+                let primary = one_line(cc.text.trim());
+                let secondary = one_line(cc.secondary.trim());
+                let show_dual = (area.bottom - area.top) >= 40.0 && !secondary.is_empty();
+                if show_dual {
+                    let (r1, r2) = notice_two_line_rects(area, text_left, text_w);
+                    self.g
+                        .text_crisp(&primary, r1, Font::Ui, self.p.ink, false, self.p.light);
+                    self.g.text_crisp(
+                        &secondary,
+                        r2,
+                        Font::Small,
+                        D2D1_COLOR_F {
+                            a: 0.82,
+                            ..self.p.secondary
+                        },
+                        false,
+                        self.p.light,
+                    );
+                } else {
+                    self.g.text_crisp(
+                        &primary,
+                        Rect::xywh(text_left, cy - 13.0, text_w, 26.0),
+                        Font::LyricPeek,
+                        self.p.ink,
+                        false,
+                        self.p.light,
+                    );
+                }
+                self.hits.push(Hit {
+                    rect: area,
+                    action: Action::OpenLiveCaptionsView,
+                });
                 return;
             }
         }
@@ -1573,7 +2134,7 @@ impl Canvas<'_> {
     }
 
     fn panel(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot], page: usize) {
-        let tabs = visible_tabs(s.config.toolbox.enable_workbench_tab);
+        let tabs = visible_tabs(s.config.toolbox.enable_workbench_tab, s.config.ai.enabled);
         let t = self.frame.tab_slide.clamp(0., (tabs.len() - 1) as f32);
         let lyrics_mode = self.frame.lyrics_mode && s.active_tab == NotchTab::Home;
         let rects = tab_rects(self.width, t, lyrics_mode, tabs.len());
@@ -1629,7 +2190,8 @@ impl Canvas<'_> {
                 self.g.rounded(highlight, 8., frosted);
                 self.g.border(outset(highlight, -0.7), 7.5, rim, false);
             }
-            self.g.symbol(icon, x, y, 1., self.p.ink);
+            self.g
+                .symbol_crisp(icon, x, y, 1., self.p.ink, self.p.light);
             if i == 0 && !self.open_widgets.is_empty() {
                 self.g.fill_circle(x + 9.5, y - 8.0, 2.6, self.p.accent);
             }
@@ -1658,6 +2220,7 @@ impl Canvas<'_> {
                 NotchTab::System => c.system(s),
                 NotchTab::Clipboard => c.clipboard(s),
                 NotchTab::Plugins => c.plugins(cards),
+                NotchTab::AiChat => c.ai_chat(s),
                 NotchTab::Workbench => c.workbench(s, cards),
             }
         });
@@ -1668,25 +2231,168 @@ impl Canvas<'_> {
         self.footer(s, cards, page);
         if let Some(hud) = &s.hud {
             if hud.kind == HudKind::Otp && s.config.toolbox.enable_otp_detect {
-                let banner = Rect::xywh(14., self.height - 44., self.width - 28., 36.);
+                let banner = Rect::xywh(14., self.height - 46., self.width - 28., 38.);
                 self.draw_otp_hud_bar(s, hud, banner, true);
+            } else if hud.kind == HudKind::Notice && s.active_tab != NotchTab::Notifications {
+                let banner = Rect::xywh(14., self.height - 46., self.width - 28., 38.);
+                self.draw_notice_hud_bar(s, hud, banner, true);
             }
         }
         if self.frame.widgets_popover {
-            self.draw_widgets_popover(cards);
+            self.draw_widgets_popover(s, cards);
         }
         if let Some(scrub) = self.frame.volume_scrub.filter(|v| v.open > 0.02) {
             self.draw_volume_scrub_popover(scrub);
         }
         if let Some((tip, rect)) = self.frame.hovered_tip {
             let w = tip.chars().count() as f32 * 14. + 16.;
-            let x = (center(rect).0 - w * 0.5).clamp(8., self.width - w - 8.);
-            let r = Rect::xywh(x, rect.bottom + 4., w, 24.);
+            let x = (center(rect).0 - w * 0.5).clamp(8., (self.width - w - 8.).max(8.));
+            let y = if rect.bottom + 28. > self.height - 4. {
+                (rect.top - 28.).max(6.)
+            } else {
+                rect.bottom + 4.
+            };
+            let r = Rect::xywh(x, y, w, 24.);
             self.g.rounded(outset(r, 2.), 10., color(0x101218, 0.28));
             self.g.rounded(r, 8., color(0x232631, 0.98));
             self.g.border(r, 8., color(0xFFFFFF, 0.18), false);
             self.g.text(tip, r, Font::Ui, color(0xF4F6FA, 1.), true);
         }
+    }
+
+    fn draw_notice_hud_bar(
+        &mut self,
+        s: &RuntimeSnapshot,
+        hud: &xz_core::TransientHud,
+        area: Rect,
+        with_card: bool,
+    ) {
+        let lang = xz_core::UiLang::from_code(&s.config.general.language);
+        let app_low = hud.app_name.to_ascii_lowercase();
+        let badge_rgb = if app_low.contains("wechat") || app_low.contains("微信") {
+            0x22C55E
+        } else if app_low.contains("qq") {
+            0x38BDF8
+        } else if app_low.contains("phone") {
+            0x3B82F6
+        } else if app_low.contains("mail") {
+            0x60A5FA
+        } else {
+            0xA78BFA
+        };
+        let accent = color(badge_rgb, 1.0);
+        if with_card {
+            let bg = if self.p.light {
+                color(0xF8FAFC, 0.94)
+            } else {
+                color(0x141720, 0.94)
+            };
+            self.g.rounded(area, 11., bg);
+            self.g
+                .border(area, 11., D2D1_COLOR_F { a: 0.28, ..accent }, false);
+        }
+        let cy = (area.top + area.bottom) * 0.5;
+        let close_w = 22.0;
+        let close_rect = Rect::xywh(area.right - close_w - 6.0, cy - 11.0, close_w, 22.0);
+        let close_hov = self
+            .frame
+            .pointer
+            .is_some_and(|(px, py)| close_rect.contains(px, py));
+        self.g.rounded(
+            close_rect,
+            11.0,
+            D2D1_COLOR_F {
+                a: if close_hov { 0.18 } else { 0.08 },
+                ..self.p.ink
+            },
+        );
+        let (ccx, ccy) = center(close_rect);
+        let x_col = if close_hov {
+            self.p.ink
+        } else {
+            self.p.secondary
+        };
+        self.g
+            .line((ccx - 3.5, ccy - 3.5), (ccx + 3.5, ccy + 3.5), 1.4, x_col);
+        self.g
+            .line((ccx + 3.5, ccy - 3.5), (ccx - 3.5, ccy + 3.5), 1.4, x_col);
+        self.hits.push(Hit {
+            rect: close_rect,
+            action: Action::DismissOtpHud,
+        });
+
+        let left_x = area.left + if with_card { 10.0 } else { 4.0 };
+        let icon_s = if area.bottom - area.top >= 42.0 {
+            28.0
+        } else {
+            22.0
+        };
+        let icon_r = Rect::xywh(left_x, cy - icon_s * 0.5, icon_s, icon_s);
+        self.g
+            .draw_notif_brand_icon(&hud.app_name, &hud.label, false, icon_r);
+
+        let text_left = icon_r.right + 9.0;
+        let text_w = (close_rect.left - text_left - 8.0).max(72.0);
+        let app_tag = if hud.app_name.trim().is_empty() {
+            xz_core::tr(lang, "新通知", "Notice")
+        } else {
+            hud.app_name.trim()
+        };
+        let title_str =
+            if hud.label.trim().is_empty() || hud.label.trim().eq_ignore_ascii_case(app_tag) {
+                app_tag.to_owned()
+            } else {
+                format!("{app_tag} · {}", hud.label.trim())
+            };
+        let detail_str = one_line(hud.detail.trim());
+        let tall = (area.bottom - area.top) >= 40.0 && !detail_str.is_empty();
+        if tall {
+            let (title_rect, detail_rect) = notice_two_line_rects(area, text_left, text_w);
+            self.g.text_crisp(
+                &one_line(&title_str),
+                title_rect,
+                Font::Small,
+                self.p.ink,
+                false,
+                self.p.light,
+            );
+            self.g.text_crisp(
+                &detail_str,
+                detail_rect,
+                Font::Ui,
+                D2D1_COLOR_F {
+                    a: 0.90,
+                    ..self.p.ink
+                },
+                false,
+                self.p.light,
+            );
+        } else {
+            let summary = if !detail_str.is_empty() && detail_str != title_str {
+                format!("{title_str}：{detail_str}")
+            } else {
+                title_str
+            };
+            let single_h = (area.bottom - area.top - 4.0).clamp(18.0, 24.0);
+            self.g.text_crisp(
+                &one_line(&summary),
+                Rect::xywh(text_left, cy - single_h * 0.5, text_w, single_h),
+                Font::Ui,
+                self.p.ink,
+                false,
+                self.p.light,
+            );
+        }
+        // Clicking the notice banner jumps straight into the Island's Notifications tab.
+        self.hits.push(Hit {
+            rect: Rect::xywh(
+                area.left,
+                area.top,
+                (close_rect.left - area.left - 4.0).max(40.0),
+                area.bottom - area.top,
+            ),
+            action: Action::OpenNotificationsTab,
+        });
     }
 
     fn draw_otp_hud_bar(
@@ -1971,41 +2677,48 @@ impl Canvas<'_> {
         frosted: D2D1_COLOR_F,
         rim: D2D1_COLOR_F,
     ) {
-        let count = tabs.len();
-        let step = if count > 5 { 35. } else { 40. };
-        let pill_w = if count > 5 { 76. } else { 84. };
-        let pill = Rect::xywh(16. + slide * step, 10., pill_w, 30.);
+        // Compute pill strictly from the exact laid-out `rects` so the highlight capsule
+        // aligns pixel-for-pixel with every tab label regardless of visible tab count (5/6/7).
+        let pill = tab_pill_rect(rects, slide);
         if self.p.glass.is_liquid {
             self.well(pill, 11.);
         } else {
             self.g.rounded(pill, 11., frosted);
             self.g.border(outset(pill, -0.7), 10.3, rim, false);
         }
+        let lang = xz_core::UiLang::from_code(&s.config.general.language);
         for (i, (&tab, &rect)) in tabs.iter().zip(rects.iter()).enumerate() {
             let (icon, label) = match tab {
-                NotchTab::Home => (Icon::Home, "主页"),
-                NotchTab::Notifications => (Icon::Notifications, "消息"),
-                NotchTab::System => (Icon::System, "系统"),
-                NotchTab::Clipboard => (Icon::Clipboard, "剪贴板"),
-                NotchTab::Plugins => (Icon::Plugins, "插件"),
-                NotchTab::Workbench => (Icon::Workbench, "工作台"),
+                NotchTab::Home => (Icon::Home, xz_core::tr(lang, "主页", "Home")),
+                NotchTab::Notifications => {
+                    (Icon::Notifications, xz_core::tr(lang, "消息", "Notices"))
+                }
+                NotchTab::System => (Icon::System, xz_core::tr(lang, "系统", "System")),
+                NotchTab::Clipboard => (Icon::Clipboard, xz_core::tr(lang, "剪贴板", "Clip")),
+                NotchTab::Plugins => (Icon::Plugins, xz_core::tr(lang, "插件", "Plugins")),
+                NotchTab::AiChat => (Icon::Spark, "AI"),
+                NotchTab::Workbench => (Icon::Workbench, xz_core::tr(lang, "工作台", "Desk")),
             };
             let weight = (1. - (i as f32 - slide).abs()).max(0.);
-            let label_width =
-                label.chars().count() as f32 * 11.5 * s.config.personalization.font_scale;
+            let label_width = estimate_tab_label_width(label, s.config.personalization.font_scale);
             let (middle, y) = center(rect);
-            let x = middle - weight * (label_width + 6.) * 0.5;
-            self.g.symbol(icon, x, y, 1., self.p.ink);
-            let label_left = x + 14.;
-            if rect.right - label_left >= label_width {
+            // Center the combined [icon (14dp) + gap (4dp) + label] cleanly inside `rect`.
+            let content_w = 18. + label_width;
+            let x = middle - weight * (content_w * 0.5 - 7.);
+            self.g
+                .symbol_crisp(icon, x, y, 1., self.p.ink, self.p.light);
+            let label_left = x + 12.;
+            let avail_w = (rect.right - label_left - 4.).max(0.);
+            if weight > 0.52 && avail_w >= 14. {
                 let mut ink = self.p.ink;
-                ink.a *= ((weight - 0.5) * 2.).clamp(0., 1.);
-                self.g.text(
+                ink.a *= ((weight - 0.52) / 0.48).clamp(0., 1.);
+                self.g.text_crisp(
                     label,
-                    Rect::xywh(label_left, 10., label_width + 1., 30.),
+                    Rect::xywh(label_left, 10., avail_w.min(label_width + 4.), 30.),
                     Font::Small,
                     ink,
                     false,
+                    self.p.light,
                 );
             }
             if tab == NotchTab::Notifications && self.frame.unread > 0 {
@@ -2025,9 +2738,10 @@ impl Canvas<'_> {
             Font::BoldMono,
             false,
         );
+        let date_max_w = (rects.first().map_or(self.width * 0.5, |r| r.left) - 96.).max(44.);
         self.secondary(
             &format!("{}月{}日 周{weekday}", now.month, now.day),
-            Rect::xywh(88., 10., self.width / 2. - 153., 30.),
+            Rect::xywh(88., 10., date_max_w, 30.),
             Font::Small,
         );
         for &rect in rects {
@@ -2042,7 +2756,8 @@ impl Canvas<'_> {
             );
         }
         let (x, y) = center(rects[0]);
-        let x = x + 24. * self.frame.tab_slide.clamp(0., 4.);
+        let max_idx = rects.len().saturating_sub(1) as f32;
+        let x = x + 24. * self.frame.tab_slide.clamp(0., max_idx);
         self.g
             .rounded(Rect::xywh(x - 9., y - 2., 18., 4.), 2., self.p.ink);
 
@@ -2058,9 +2773,10 @@ impl Canvas<'_> {
         } else {
             (Icon::Microphone, self.p.secondary)
         };
+        // Position status glyphs left of the top-right Widgets/Pin/Settings buttons (`self.width - 123.`).
         self.g
-            .symbol(Icon::Waveform, self.width - 124., 25., 0.9, audio);
-        self.g.symbol(mic, self.width - 99., 25., 0.9, ink);
+            .symbol(Icon::Waveform, self.width - 158., 25., 0.9, audio);
+        self.g.symbol(mic, self.width - 136., 25., 0.9, ink);
     }
 
     fn home_surface(&self) -> Rect {
@@ -2179,10 +2895,11 @@ impl Canvas<'_> {
         );
         let count = s.media_sessions.len();
         if count > 1 && tier != ResolvedTier::Narrow {
+            let shown = count.min(5);
             let dot_w = 10.;
-            let total = count as f32 * dot_w;
+            let total = shown as f32 * dot_w;
             let start_x = (r.left + r.right - total) * 0.5;
-            for idx in 0..count.min(5) {
+            for idx in 0..shown {
                 let active = idx == s.active_media_session;
                 let dot_x = start_x + idx as f32 * dot_w;
                 let dot_rect = Rect::xywh(dot_x, 114., 8., 8.);
@@ -2234,7 +2951,13 @@ impl Canvas<'_> {
         } else {
             clean_title.as_str()
         };
-        let artist = if clean_artist.is_empty() {
+        let live_cc = active_browser_cc(s, unix_now_ms());
+        let cc_artist_preview;
+        let artist = if let Some(cc) = live_cc.filter(|_| clean_artist.is_empty()) {
+            let (tag, _) = browser_cc_badge(&cc.source);
+            cc_artist_preview = format!("[{tag}] {}", one_line(cc.text.trim()));
+            cc_artist_preview.as_str()
+        } else if clean_artist.is_empty() {
             "本地或在线媒体"
         } else {
             clean_artist.as_str()
@@ -2294,13 +3017,19 @@ impl Canvas<'_> {
             stamp(d)
         };
         self.g
-            .text_right(&end, times, Font::MicroMono, self.p.secondary);
+            .text_right_crisp(&end, times, Font::MicroMono, self.p.secondary, self.p.light);
         for (i, rect) in controls.transport.into_iter().enumerate() {
             let (cx, cy) = center(rect);
             let scale = self.frame.press[i];
             self.control_surface(rect, scale, self.p.ink, false);
-            self.g
-                .playback_icon(i, s.media.is_playing, cx, cy, scale * 0.94, self.p.ink);
+            self.g.playback_icon_crisp(
+                i,
+                s.media.is_playing,
+                (cx, cy),
+                scale * 0.94,
+                self.p.ink,
+                self.p.light,
+            );
         }
         if let (Some(lyrics), Some(sleep_btn), Some(audio_btn)) = (
             controls.lyrics,
@@ -2309,12 +3038,13 @@ impl Canvas<'_> {
         ) {
             self.control_surface(lyrics, 1., self.p.ink, true);
             let (lx, ly) = center(lyrics);
-            self.g.symbol(Icon::Lyrics, lx, ly, 0.90, self.p.ink);
+            self.g
+                .symbol_crisp(Icon::Lyrics, lx, ly, 0.90, self.p.ink, self.p.light);
 
             let (sx, sy) = center(sleep_btn);
             let timer_active = s.sleep_timer_remaining_sec.is_some();
             self.control_surface(sleep_btn, 1., self.p.ink, timer_active);
-            self.g.symbol(
+            self.g.symbol_crisp(
                 Icon::SleepTimer,
                 sx,
                 sy,
@@ -2324,6 +3054,7 @@ impl Canvas<'_> {
                 } else {
                     self.p.secondary
                 },
+                self.p.light,
             );
             if let Some(sec) = s.sleep_timer_remaining_sec {
                 let badge = if sec >= 60 {
@@ -2342,7 +3073,7 @@ impl Canvas<'_> {
 
             let (ax, ay) = center(audio_btn);
             self.control_surface(audio_btn, 1., self.p.ink, self.frame.audio_pane);
-            self.g.symbol(
+            self.g.symbol_crisp(
                 Icon::Headphones,
                 ax,
                 ay,
@@ -2352,6 +3083,7 @@ impl Canvas<'_> {
                 } else {
                     self.p.secondary
                 },
+                self.p.light,
             );
         }
         if let Some(mute) = controls.mute {
@@ -2367,7 +3099,8 @@ impl Canvas<'_> {
             if s.toggles.muted {
                 self.g.tile_icon(QuickTileKind::Mute, mx, my, 0.88, alert);
             } else {
-                self.g.symbol(Icon::Volume, mx, my, 0.88, self.p.ink);
+                self.g
+                    .symbol_crisp(Icon::Volume, mx, my, 0.88, self.p.ink, self.p.light);
             }
         }
         controls.push_hits(self.hits, d > 0.);
@@ -2686,7 +3419,139 @@ impl Canvas<'_> {
                 h,
             )
         };
-        if status == LyricsStatus::Synced && !lines.is_empty() {
+        let lang = xz_core::UiLang::from_code(&s.config.general.language);
+        if let Some(cc) = active_browser_cc(s, unix_now_ms()) {
+            let (tag, rgb) = browser_cc_badge(&cc.source);
+            let accent = color(rgb, 1.0);
+            let ch_label = browser_cc_channel_label(&cc.channel, lang);
+            let header_y = lyric_region.top + 4.0;
+            let badge_w = if tag.len() >= 4 { 38.0 } else { 30.0 };
+            let badge_r = Rect::xywh(lyric_region.left + 2.0, header_y, badge_w, 18.0);
+            self.g.rounded(
+                badge_r,
+                6.0,
+                D2D1_COLOR_F {
+                    a: if self.p.light { 0.16 } else { 0.24 },
+                    ..accent
+                },
+            );
+            self.g.text(
+                tag,
+                badge_r,
+                Font::MicroMono,
+                if self.p.light {
+                    accent
+                } else {
+                    color(0xF8FAFC, 0.96)
+                },
+                true,
+            );
+            let source_title = if cc.source.trim().is_empty() {
+                ch_label.to_owned()
+            } else {
+                format!("{} · {ch_label}", cc.source.trim())
+            };
+            self.secondary(
+                &source_title,
+                Rect::xywh(
+                    badge_r.right + 8.0,
+                    header_y,
+                    (lyric_region.right - badge_r.right - 10.0).max(40.0),
+                    18.0,
+                ),
+                Font::Small,
+            );
+
+            let content_top = header_y + 24.0;
+            let content_area = Rect {
+                top: content_top,
+                ..lyric_region
+            };
+            let content_w = (content_area.right - content_area.left).max(60.0);
+            let has_secondary = !cc.secondary.trim().is_empty();
+            let primary_max_chars = ((content_w - 8.0) / 14.0).floor().clamp(10.0, 48.0) as usize;
+            let primary_lines = wrap_ai_lines(cc.text.trim(), primary_max_chars, 2);
+            let primary_shown: Vec<&str> = primary_lines.iter().map(String::as_str).collect();
+            let secondary_max_chars = ((content_w - 8.0) / 11.5).floor().clamp(12.0, 56.0) as usize;
+            let secondary_lines = if has_secondary {
+                wrap_ai_lines(cc.secondary.trim(), secondary_max_chars, 2)
+            } else {
+                Vec::new()
+            };
+            let secondary_shown: Vec<&str> = secondary_lines.iter().map(String::as_str).collect();
+            let current_block_h = (primary_shown.len().max(1) as f32 * 24.0)
+                + if secondary_shown.is_empty() {
+                    0.0
+                } else {
+                    4.0 + secondary_shown.len() as f32 * 18.0
+                };
+            let current_y = (content_area.bottom - current_block_h - 6.0)
+                .max(content_area.top + 4.0)
+                .min((content_area.top + content_area.bottom - current_block_h) * 0.5 + 16.0);
+
+            self.g
+                .with_vertical_fade_clip(content_area, 12.0, 10.0, || {
+                    // Recent history lines stacked smoothly above the current active subtitle.
+                    let hist_space = (current_y - content_area.top - 8.0).max(0.0);
+                    let max_hist = ((hist_space / 20.0).floor() as usize).min(4);
+                    if max_hist > 0 && !cc.history.is_empty() {
+                        let start = cc.history.len().saturating_sub(max_hist);
+                        let shown_hist = &cc.history[start..];
+                        let total_hist_h = shown_hist.len() as f32 * 20.0;
+                        let mut hy = current_y - total_hist_h - 6.0;
+                        for (idx, item) in shown_hist.iter().enumerate() {
+                            let recency = (idx + 1) as f32 / shown_hist.len().max(1) as f32;
+                            let alpha = (0.24 + 0.34 * recency).clamp(0.22, 0.62);
+                            self.g.text_crisp(
+                                &one_line(&item.text),
+                                Rect::xywh(content_area.left + 2.0, hy, content_w - 4.0, 18.0),
+                                Font::Small,
+                                D2D1_COLOR_F {
+                                    a: alpha,
+                                    ..self.p.secondary
+                                },
+                                true,
+                                self.p.light,
+                            );
+                            hy += 20.0;
+                        }
+                    }
+
+                    // Active primary subtitle lines.
+                    let mut py = current_y;
+                    for line in &primary_shown {
+                        self.g.text_crisp(
+                            line,
+                            Rect::xywh(content_area.left, py, content_w, 24.0),
+                            Font::LyricHero,
+                            D2D1_COLOR_F {
+                                a: 1.0,
+                                ..self.p.ink
+                            },
+                            true,
+                            self.p.light,
+                        );
+                        py += 24.0;
+                    }
+                    if !secondary_shown.is_empty() {
+                        py += 4.0;
+                        for line in &secondary_shown {
+                            self.g.text_crisp(
+                                line,
+                                Rect::xywh(content_area.left, py, content_w, 18.0),
+                                Font::Ui,
+                                D2D1_COLOR_F {
+                                    a: 0.84,
+                                    ..self.p.secondary
+                                },
+                                true,
+                                self.p.light,
+                            );
+                            py += 18.0;
+                        }
+                    }
+                });
+        } else if status == LyricsStatus::Synced && !lines.is_empty() {
             let pos = lyric_position_ms(s);
             let active = active_lyric_index(lines, pos);
             let active_slice_idx = active.unwrap_or(0) as f32;
@@ -2695,77 +3560,115 @@ impl Canvas<'_> {
                 .lyric_index
                 .map_or(0., |full_idx| self.frame.lyric_scroll - full_idx as f32);
             let smooth_pos = active_slice_idx + smooth_offset;
-            let row = 36.;
-            self.g.with_clip(lyric_region, || {
-                for (i, line) in lines.iter().enumerate() {
-                    let delta = i as f32 - smooth_pos;
-                    let abs_d = delta.abs();
-                    if abs_d > 3.2 {
-                        continue;
-                    }
-                    let y = cy - row * 0.5 + delta * row;
-                    let current = Some(i) == active;
-                    let fade = (1. - (abs_d / 3.2)).clamp(0.22, 1.0).powf(1.35);
-                    let ink = if current {
-                        D2D1_COLOR_F {
-                            a: 1.0,
-                            ..self.p.ink
+            let show_trans = s.config.personalization.show_lyric_translation
+                && lines.iter().any(|l| l.translation.is_some());
+            let row = if show_trans { 44. } else { 36. };
+            self.g
+                .with_vertical_fade_clip(lyric_region, 16.0, 18.0, || {
+                    for (i, line) in lines.iter().enumerate() {
+                        let delta = i as f32 - smooth_pos;
+                        let abs_d = delta.abs();
+                        if abs_d > 3.2 {
+                            continue;
                         }
-                    } else {
-                        let emphasis = if abs_d < 1.25 { 0.42 } else { 0.16 };
-                        let base = self.p.lyric_ink(emphasis);
-                        D2D1_COLOR_F {
-                            a: (base.a * fade).clamp(0.22, 0.72),
-                            ..base
+                        let y = cy - row * 0.5 + delta * row;
+                        let current = Some(i) == active;
+                        let fade = (1. - (abs_d / 3.2)).clamp(0.22, 1.0).powf(1.35);
+                        let ink = if current {
+                            D2D1_COLOR_F {
+                                a: 1.0,
+                                ..self.p.ink
+                            }
+                        } else {
+                            let emphasis = if abs_d < 1.25 { 0.42 } else { 0.16 };
+                            let base = self.p.lyric_ink(emphasis);
+                            D2D1_COLOR_F {
+                                a: (base.a * fade).clamp(0.22, 0.72),
+                                ..base
+                            }
+                        };
+                        let row_rect = r(y, row);
+                        let font = if current {
+                            Font::LyricHero
+                        } else if abs_d < 1.35 {
+                            Font::Ui
+                        } else {
+                            Font::Small
+                        };
+                        let scale = if abs_d < 0.75 {
+                            1.0 + 0.095 * (1. - abs_d / 0.75) * (0.78 + 0.22 * self.frame.lyric_pop)
+                        } else {
+                            (0.95 - (abs_d - 0.75) * 0.045).clamp(0.84, 0.95)
+                        };
+                        if let Some(trans) = line.translation.as_deref().filter(|_| show_trans) {
+                            let main_rect = r(y + 1., 24.);
+                            let sub_rect = r(y + 24., 18.);
+                            self.g.text_scaled_crisp(
+                                &line.text,
+                                main_rect,
+                                font,
+                                ink,
+                                true,
+                                scale,
+                                self.p.light,
+                            );
+                            self.g.text_scaled_crisp(
+                                trans,
+                                sub_rect,
+                                Font::Small,
+                                D2D1_COLOR_F {
+                                    a: (ink.a * 0.72).clamp(0.18, 0.82),
+                                    ..self.p.secondary
+                                },
+                                true,
+                                if current { 1.0 } else { 0.92 },
+                                self.p.light,
+                            );
+                        } else {
+                            self.g.text_scaled_crisp(
+                                &line.text,
+                                row_rect,
+                                font,
+                                ink,
+                                true,
+                                scale,
+                                self.p.light,
+                            );
                         }
-                    };
-                    let row_rect = r(y, row);
-                    // Pure typography emphasis: active line leads via larger weight/size & full ink,
-                    // seamlessly integrated into the Liuli glass shell with zero color-block pill.
-                    let font = if current {
-                        Font::LyricHero
-                    } else if abs_d < 1.35 {
-                        Font::Ui
-                    } else {
-                        Font::Small
-                    };
-                    let scale = if abs_d < 0.75 {
-                        1.0 + 0.095 * (1. - abs_d / 0.75) * (0.78 + 0.22 * self.frame.lyric_pop)
-                    } else {
-                        (0.95 - (abs_d - 0.75) * 0.045).clamp(0.84, 0.95)
-                    };
-                    self.g.text_scaled_crisp(
-                        &line.text,
-                        row_rect,
-                        font,
-                        ink,
-                        true,
-                        scale,
-                        self.p.light,
-                    );
-                    if row_rect.bottom > lyric_region.top && row_rect.top < lyric_region.bottom {
-                        self.hits.push(Hit {
-                            rect: row_rect,
-                            action: Action::SeekTo(line.time_ms as f64 / 1000.),
-                        });
+                        let clipped = Rect {
+                            left: row_rect.left.max(lyric_region.left),
+                            top: row_rect.top.max(lyric_region.top),
+                            right: row_rect.right.min(lyric_region.right),
+                            bottom: row_rect.bottom.min(lyric_region.bottom),
+                        };
+                        if clipped.bottom > clipped.top && clipped.right > clipped.left {
+                            self.hits.push(Hit {
+                                rect: clipped,
+                                action: Action::SeekTo(line.time_ms as f64 / 1000.),
+                            });
+                        }
                     }
-                }
-            });
+                });
         } else {
             let label = match status {
-                LyricsStatus::Instrumental => "纯音乐，请欣赏",
-                LyricsStatus::Loading => "正在匹配同步歌词...",
-                _ => "暂无同步歌词",
+                LyricsStatus::Instrumental => xz_core::tr(lang, "纯音乐，请欣赏", "Instrumental"),
+                LyricsStatus::Loading => {
+                    xz_core::tr(lang, "正在匹配同步歌词...", "Matching synced lyrics...")
+                }
+                _ => xz_core::tr(lang, "暂无同步歌词", "No synced lyrics"),
             };
             let mut metadata = Vec::new();
             if is_music && !clean_artist.is_empty() {
-                metadata.push(("歌手", clean_artist.as_str()));
+                metadata.push((xz_core::tr(lang, "歌手", "Artist"), clean_artist.as_str()));
             }
             if !s.media.album.trim().is_empty() {
-                metadata.push(("专辑", s.media.album.trim()));
+                metadata.push((xz_core::tr(lang, "专辑", "Album"), s.media.album.trim()));
             }
             if !s.media.source_app.trim().is_empty() {
-                metadata.push(("来源", s.media.source_app.trim()));
+                metadata.push((
+                    xz_core::tr(lang, "来源", "Source"),
+                    s.media.source_app.trim(),
+                ));
             }
             let top = cy - (32. + metadata.len() as f32 * 23.) / 2.;
             self.text(label, r(top, 32.), Font::Title, true);
@@ -2972,13 +3875,15 @@ impl Canvas<'_> {
         let w = r.right - r.left;
         let weekday =
             ["日", "一", "二", "三", "四", "五", "六"][usize::from(now.weekday_sun0).min(6)];
-        let stats = &s.system;
+        let weekday_en =
+            ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][usize::from(now.weekday_sun0).min(6)];
+
         if tier == ResolvedTier::Wide && w >= 225. {
-            let left_w = (w * 0.52).max(120.);
+            let left_w = (w * 0.62).max(142.);
             if clock_cfg.show_tz_tag {
                 self.g.text(
                     &format!("{} · {}", now.tz_short, now.format_tz_tag()),
-                    Rect::xywh(r.left + 10., 66., left_w - 16., 18.),
+                    Rect::xywh(r.left + 12., 70., left_w - 16., 18.),
                     Font::MicroMono,
                     self.p.accent,
                     false,
@@ -2986,34 +3891,65 @@ impl Canvas<'_> {
             }
             self.text(
                 &now.format_time(clock_cfg, clock_cfg.show_seconds),
-                Rect::xywh(r.left + 8., 84., left_w - 12., 58.),
+                Rect::xywh(r.left + 10., 90., left_w - 12., 62.),
                 Font::Clock,
                 false,
             );
+            self.secondary(
+                &format!("{}年{}月{}日", now.year, now.month, now.day),
+                Rect::xywh(r.left + 12., 156., left_w - 16., 20.),
+                Font::Small,
+            );
+
+            // 右侧纯粹日期与星期排版（不包含任何系统性能指标）
+            let div_x = r.left + left_w + 4.;
+            self.g.rounded(
+                Rect::xywh(div_x, 78., 1., 94.),
+                0.5,
+                D2D1_COLOR_F {
+                    a: if self.p.light { 0.14 } else { 0.12 },
+                    ..self.p.ink
+                },
+            );
+            let right_x = div_x + 14.;
+            let right_w = (r.right - right_x - 10.).max(64.);
             self.g.text(
-                &format!("{}月{}日 · 周{weekday}", now.month, now.day),
-                Rect::xywh(r.left + 10., 148., left_w - 16., 20.),
+                weekday_en,
+                Rect::xywh(right_x, 76., right_w, 16.),
+                Font::MicroMono,
+                self.p.accent,
+                false,
+            );
+            self.g.text(
+                &format!("{:02}", now.day),
+                Rect::xywh(right_x, 94., right_w, 46.),
+                Font::Clock,
+                self.p.ink,
+                false,
+            );
+            self.g.text(
+                &format!("{}月 · 周{weekday}", now.month),
+                Rect::xywh(right_x, 148., right_w, 20.),
                 Font::Small,
                 self.p.secondary,
                 false,
             );
-            let ring_area = Rect::xywh(r.left + left_w, 72., (w - left_w - 8.).max(72.), 112.);
-            self.hardware(s, ring_area, false);
             return;
         }
+
         if clock_cfg.show_tz_tag && tier != ResolvedTier::Narrow {
             self.g.text(
                 &format!("{} · {}", now.tz_short, now.format_tz_tag()),
-                Rect::xywh(r.left + 6., 62., w - 12., 16.),
+                Rect::xywh(r.left + 6., 72., w - 12., 16.),
                 Font::MicroMono,
-                self.p.secondary,
+                self.p.accent,
                 true,
             );
         }
         let show_sec = clock_cfg.show_seconds && w >= 158. && clock_cfg.use_24h;
         self.text(
             &now.format_time(clock_cfg, show_sec),
-            Rect::xywh(r.left, 78., w, 62.),
+            Rect::xywh(r.left, 94., w, 62.),
             if show_sec && w < 190. {
                 Font::BoldMono
             } else {
@@ -3023,28 +3959,8 @@ impl Canvas<'_> {
         );
         self.g.text(
             &format!("{}月{}日 · 周{weekday}", now.month, now.day),
-            Rect::xywh(r.left, 144., w, 22.),
+            Rect::xywh(r.left, 160., w, 22.),
             Font::Small,
-            self.p.secondary,
-            true,
-        );
-        let summary = if tier == ResolvedTier::Narrow {
-            format!("CPU {:.0}%", stats.cpu_percent)
-        } else if let Some(bat) = stats.battery_percent {
-            format!(
-                "CPU {:.0}%  ·  RAM {:.0}%  ·  {bat}%",
-                stats.cpu_percent, stats.memory_percent
-            )
-        } else {
-            format!(
-                "CPU {:.0}%  ·  RAM {:.0}%",
-                stats.cpu_percent, stats.memory_percent
-            )
-        };
-        self.g.text(
-            &summary,
-            Rect::xywh(r.left + 6., 196., w - 12., 20.),
-            Font::MicroMono,
             self.p.secondary,
             true,
         );
@@ -3109,17 +4025,21 @@ impl Canvas<'_> {
 
     fn home_notes(&mut self, s: &RuntimeSnapshot, r: Rect, tier: ResolvedTier) {
         let w = (r.right - r.left - 20.).max(60.);
-        self.g.text(
+        self.secondary(
             "快捷速记",
             Rect::xywh(r.left + 10., r.top + 10., w - 26., 20.),
             Font::Small,
-            self.p.secondary,
-            false,
         );
         let add = Rect::xywh(r.right - 34., r.top + 8., 24., 24.);
         self.control_surface(add, 1., self.p.ink, true);
-        self.g
-            .symbol(Icon::Plus, center(add).0, center(add).1, 0.72, self.p.ink);
+        self.g.symbol_crisp(
+            Icon::Plus,
+            center(add).0,
+            center(add).1,
+            0.72,
+            self.p.ink,
+            self.p.light,
+        );
         self.hits.push(Hit {
             rect: add,
             action: Action::NoteAddQuick,
@@ -3129,7 +4049,7 @@ impl Canvas<'_> {
             let y = r.top + 38. + i as f32 * 30.;
             let row = Rect::xywh(r.left + 10., y, w, 25.);
             self.well(row, 7.);
-            self.g.text(
+            self.g.text_crisp(
                 &note.text,
                 Rect::xywh(row.left + 8., y, (w - 16.).max(20.), 25.),
                 Font::Small,
@@ -3139,6 +4059,7 @@ impl Canvas<'_> {
                     self.p.ink
                 },
                 false,
+                self.p.light,
             );
             self.hits.push(Hit {
                 rect: row,
@@ -4031,108 +4952,185 @@ impl Canvas<'_> {
             action: Action::ClearNotifications,
         });
 
+        let _ = page;
         let app_width = (self.width * 0.22).clamp(68., 140.);
-        let total_pages = recent.len().div_ceil(4).max(1);
-        let safe_page = page.min(total_pages - 1);
-        for (i, entry) in recent.iter().skip(safe_page * 4).take(4).enumerate() {
-            let y = 153. + i as f32 * 23.;
-            let row_rect = Rect::xywh(18., y, self.width - 36., 22.);
-            let (badge, _, _) = notification_style(&entry.app_name);
-            let details = s.notification_item(&entry.id);
-            let otp = details.as_ref().and_then(|d| d.otp_code.clone());
-            let verify_url = details.as_ref().and_then(|d| d.verify_url.clone());
-            self.well(row_rect, 8.);
-            self.g.rounded(
-                Rect::xywh(26., y + 8., 6., 6.),
-                3.,
-                color(badge, if entry.read { 0.32 } else { 1. }),
-            );
-            self.text(
-                &entry.app_name,
-                Rect::xywh(39., y, app_width - 8., 22.),
-                Font::Ui,
-                false,
-            );
-            let mut right_edge = self.width - 74.;
-            if let Some(url) = verify_url {
-                let link_rect = Rect::xywh(right_edge - 52., y + 2., 48., 18.);
-                self.with_bounce(link_rect, || {
-                    self.g.rounded(
-                        link_rect,
-                        6.,
-                        D2D1_COLOR_F {
-                            a: 0.22,
-                            ..self.semantic(Semantic::Home).0
-                        },
-                    );
-                    self.g
-                        .text("链接", link_rect, Font::Small, self.p.ink, true);
-                });
-                self.hits.push(Hit {
-                    rect: link_rect,
-                    action: Action::OpenVerifyUrl(url),
-                });
-                right_edge -= 56.;
-            }
-            if let Some(code) = otp {
-                let otp_w = (code.len() as f32 * 8.2 + 16.).clamp(58., 96.);
-                let otp_rect = Rect::xywh(right_edge - otp_w, y + 2., otp_w, 18.);
-                self.with_bounce(otp_rect, || {
-                    self.g.rounded(
-                        otp_rect,
-                        6.,
-                        D2D1_COLOR_F {
-                            a: 0.22,
-                            ..self.semantic(Semantic::Battery).0
-                        },
-                    );
-                    self.g.text(
-                        &code,
-                        otp_rect,
-                        Font::MicroMono,
-                        self.semantic(Semantic::Battery).1,
-                        true,
-                    );
-                });
-                self.hits.push(Hit {
-                    rect: otp_rect,
-                    action: Action::CopyOtp(code),
-                });
-                right_edge -= otp_w + 4.;
-            }
-            let summary = if entry.title.trim().is_empty() {
-                &entry.body
-            } else {
-                &entry.title
+        let viewport = Rect::xywh(
+            18.,
+            NOTIF_LIST_TOP,
+            self.width - 36.,
+            (self.height - 22. - NOTIF_LIST_TOP).max(76.),
+        );
+        let max_scroll = max_notifications_scroll(s, self.notification_filter);
+        let scroll = rubber_band_scroll(self.frame.notifications_scroll, max_scroll);
+        let bar_gap = if max_scroll > 0.5 { 8. } else { 0. };
+        let row_w = (viewport.right - viewport.left - bar_gap).max(120.);
+        let fade_top = (scroll.max(0.) * 0.75).clamp(0., 16.);
+        let fade_bottom = ((max_scroll - scroll).max(0.) * 0.75).clamp(0., 16.);
+        let clip_hit = |r: Rect| -> Option<Rect> {
+            let clipped = Rect {
+                top: r.top.max(viewport.top),
+                bottom: r.bottom.min(viewport.bottom),
+                ..r
             };
-            self.g.text(
-                &one_line(summary),
-                Rect::xywh(
-                    39. + app_width,
-                    y,
-                    (right_edge - 39. - app_width).max(32.),
-                    22.,
-                ),
-                Font::Ui,
-                if entry.read {
-                    self.p.secondary
-                } else {
-                    self.p.ink
-                },
-                false,
-            );
-            self.g.text_right(
-                &notification_time(entry.timestamp_ms),
-                Rect::xywh(self.width - 72., y, 46., 22.),
-                Font::Small,
-                self.p.secondary,
-            );
-            // Push row-level mark-read AFTER sub-buttons (link/otp) so sub-buttons get first refusal.
-            self.hits.push(Hit {
-                rect: row_rect,
-                action: Action::MarkNotificationRead(entry.id.clone()),
+            (clipped.bottom > clipped.top + 1.0 && clipped.right > clipped.left + 1.0)
+                .then_some(clipped)
+        };
+        self.g
+            .with_vertical_fade_clip(viewport, fade_top, fade_bottom, || {
+                for (i, entry) in recent.iter().enumerate() {
+                    let y = viewport.top + i as f32 * NOTIF_ROW_STRIDE - scroll;
+                    if y + NOTIF_ROW_HEIGHT < viewport.top - 4. || y > viewport.bottom + 4. {
+                        continue;
+                    }
+                    let row_rect = Rect::xywh(viewport.left, y, row_w, NOTIF_ROW_HEIGHT);
+                    let Some(row_hit) = clip_hit(row_rect) else {
+                        continue;
+                    };
+                    let hovered = self
+                        .frame
+                        .pointer
+                        .is_some_and(|(px, py)| row_hit.contains(px, py));
+                    let fill = if hovered {
+                        D2D1_COLOR_F {
+                            a: (self.p.well.a + 0.05).min(0.24),
+                            ..self.p.well
+                        }
+                    } else {
+                        self.p.well
+                    };
+                    let (badge, _, _) = notification_style(&entry.app_name);
+                    let details = s.notification_item(&entry.id);
+                    let otp = details.as_ref().and_then(|d| d.otp_code.clone());
+                    let verify_url = details.as_ref().and_then(|d| d.verify_url.clone());
+                    self.well_fill(row_rect, 8., fill);
+                    self.g.rounded(
+                        Rect::xywh(row_rect.left + 8., y + 8.5, 6., 6.),
+                        3.,
+                        color(badge, if entry.read { 0.32 } else { 1. }),
+                    );
+                    self.text(
+                        &entry.app_name,
+                        Rect::xywh(row_rect.left + 21., y, app_width - 8., NOTIF_ROW_HEIGHT),
+                        Font::Ui,
+                        false,
+                    );
+                    let mut right_edge = row_rect.right - 72.;
+                    if let Some(url) = verify_url {
+                        let link_rect = Rect::xywh(right_edge - 52., y + 2.5, 48., 18.);
+                        self.with_bounce(link_rect, || {
+                            self.g.rounded(
+                                link_rect,
+                                6.,
+                                D2D1_COLOR_F {
+                                    a: 0.22,
+                                    ..self.semantic(Semantic::Home).0
+                                },
+                            );
+                            self.g
+                                .text("链接", link_rect, Font::Small, self.p.ink, true);
+                        });
+                        if let Some(hit) = clip_hit(link_rect) {
+                            self.hits.push(Hit {
+                                rect: hit,
+                                action: Action::OpenVerifyUrl(url),
+                            });
+                        }
+                        right_edge -= 56.;
+                    }
+                    if let Some(code) = otp {
+                        let otp_w = (code.len() as f32 * 8.2 + 16.).clamp(58., 96.);
+                        let otp_rect = Rect::xywh(right_edge - otp_w, y + 2.5, otp_w, 18.);
+                        self.with_bounce(otp_rect, || {
+                            self.g.rounded(
+                                otp_rect,
+                                6.,
+                                D2D1_COLOR_F {
+                                    a: 0.22,
+                                    ..self.semantic(Semantic::Battery).0
+                                },
+                            );
+                            self.g.text(
+                                &code,
+                                otp_rect,
+                                Font::MicroMono,
+                                self.semantic(Semantic::Battery).1,
+                                true,
+                            );
+                        });
+                        if let Some(hit) = clip_hit(otp_rect) {
+                            self.hits.push(Hit {
+                                rect: hit,
+                                action: Action::CopyOtp(code),
+                            });
+                        }
+                        right_edge -= otp_w + 4.;
+                    }
+                    let summary = if entry.title.trim().is_empty() {
+                        entry.body.clone()
+                    } else if !entry.body.trim().is_empty()
+                        && entry.body.trim() != entry.title.trim()
+                    {
+                        format!("{} · {}", entry.title.trim(), entry.body.trim())
+                    } else {
+                        entry.title.clone()
+                    };
+                    let del_rect = Rect::xywh(row_rect.right - 18., y + 3.5, 16., 16.);
+                    self.g
+                        .text("×", del_rect, Font::Small, self.p.secondary, true);
+                    if let Some(hit) = clip_hit(del_rect) {
+                        self.hits.push(Hit {
+                            rect: hit,
+                            action: Action::RemoveNotification(entry.id.clone()),
+                        });
+                    }
+                    self.g.text(
+                        &one_line(&summary),
+                        Rect::xywh(
+                            row_rect.left + 21. + app_width,
+                            y,
+                            (right_edge - (row_rect.left + 21. + app_width) - 10.).max(32.),
+                            NOTIF_ROW_HEIGHT,
+                        ),
+                        Font::Ui,
+                        if entry.read {
+                            self.p.secondary
+                        } else {
+                            self.p.ink
+                        },
+                        false,
+                    );
+                    self.g.text_right(
+                        &notification_time(entry.timestamp_ms),
+                        Rect::xywh(row_rect.right - 68., y, 46., NOTIF_ROW_HEIGHT),
+                        Font::Small,
+                        self.p.secondary,
+                    );
+                    // Push row-level app launch AFTER sub-buttons (link/otp/remove) so sub-buttons get first refusal.
+                    self.hits.push(Hit {
+                        rect: row_hit,
+                        action: Action::OpenNotificationApp(entry.id.clone()),
+                    });
+                }
+                if max_scroll > 0.5 {
+                    let track_h = (viewport.bottom - viewport.top - 6.).max(16.);
+                    let total_h =
+                        (recent.len() as f32 * NOTIF_ROW_STRIDE - NOTIF_ROW_GAP).max(track_h);
+                    let overscroll = (-scroll).max(scroll - max_scroll).max(0.);
+                    let base_thumb =
+                        ((viewport.bottom - viewport.top) / total_h * track_h).clamp(18., track_h);
+                    let thumb_h = (base_thumb - overscroll * 0.45).clamp(12., base_thumb);
+                    let ratio = (scroll / max_scroll).clamp(0., 1.);
+                    let thumb_y = viewport.top + 3. + (track_h - thumb_h) * ratio;
+                    self.g.rounded(
+                        Rect::xywh(viewport.right - 3.5, thumb_y, 3.0, thumb_h),
+                        1.5,
+                        D2D1_COLOR_F {
+                            a: 0.30,
+                            ..self.p.ink
+                        },
+                    );
+                }
             });
-        }
     }
 
     /// Option B (Minimal Telemetry Waveform) — Zero-box, monochrome-restrained
@@ -4243,13 +5241,18 @@ impl Canvas<'_> {
                 },
                 false,
             );
-            if s.system.gpu_vram_used_gb > 0.05 && gpu_x + 128.0 <= lx1 {
+            let vram_right = if s.system.battery_percent.is_some() {
+                lx1 - 72.0
+            } else {
+                lx1
+            };
+            if s.system.gpu_vram_used_gb > 0.05 && gpu_x + 128.0 <= vram_right {
                 self.g.text(
                     &format!("{:.1} GB", s.system.gpu_vram_used_gb),
                     Rect::xywh(
                         gpu_x + 77.0,
                         hdr_y + 1.0,
-                        (lx1 - gpu_x - 77.0).max(40.0),
+                        (vram_right - gpu_x - 77.0).max(40.0),
                         18.0,
                     ),
                     Font::MicroMono,
@@ -4660,10 +5663,12 @@ impl Canvas<'_> {
 
     fn collect_widget_entries(
         &self,
+        ai_enabled: bool,
         cards: &[PluginCardSnapshot],
     ) -> Vec<(String, String, String)> {
         let mut entries: Vec<(String, String, String)> = ISLAND_BUILTIN_WIDGETS
             .into_iter()
+            .filter(|(id, _, _)| ai_enabled || *id != "builtin.gemini_chat")
             .map(|(id, name, desc)| (id.to_string(), name.to_string(), desc.to_string()))
             .collect();
         for card in cards {
@@ -4682,19 +5687,20 @@ impl Canvas<'_> {
         self.open_widgets.iter().any(|w| w == id)
     }
 
-    fn draw_widgets_popover(&mut self, cards: &[PluginCardSnapshot]) {
-        let entries = self.collect_widget_entries(cards);
-        let visible_count = entries.len().min(8);
-        let rows = visible_count.div_ceil(2).max(1);
-        let pop_w = 342.0_f32.min(self.width - 28.0);
-        let row_h = 34.0;
+    fn draw_widgets_popover(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) {
+        let entries = self.collect_widget_entries(s.config.ai.enabled, cards);
+        let total_rows = entries.len().div_ceil(2).max(1);
+        let pop_w = 354.0_f32.min(self.width - 24.0);
+        let row_h = 33.0;
         let row_gap = 6.0;
-        let pop_h = 44.0 + rows as f32 * row_h + (rows.saturating_sub(1)) as f32 * row_gap + 12.0;
+        let max_pop_h = (self.height - 54.0).clamp(140.0, 232.0);
+        let content_total_h =
+            total_rows as f32 * row_h + (total_rows.saturating_sub(1)) as f32 * row_gap;
+        let pop_h = (46.0 + content_total_h + 10.0).min(max_pop_h);
         let pop_x = (self.width - pop_w - 14.0).max(14.0);
         let pop_y = 44.0;
         let rect = Rect::xywh(pop_x, pop_y, pop_w, pop_h);
 
-        // 柔和悬浮背板，确保在任意 Tab 上打开都清晰锐利
         let bg = if self.p.light {
             color(0xF6F8FC, 0.96)
         } else {
@@ -4715,13 +5721,13 @@ impl Canvas<'_> {
 
         let open_cnt = self.open_widgets.len();
         let title = if open_cnt > 0 {
-            format!("桌面悬浮窗 · 已开启 {open_cnt}")
+            format!("桌面悬浮窗 ({}) · 已开启 {open_cnt}", entries.len())
         } else {
-            "桌面悬浮窗 · 一键开关".to_string()
+            format!("桌面悬浮窗 ({}) · 滚轮浏览", entries.len())
         };
         self.text(
             &title,
-            Rect::xywh(pop_x + 12.0, pop_y + 10.0, pop_w - 92.0, 22.0),
+            Rect::xywh(pop_x + 12.0, pop_y + 10.0, pop_w - 94.0, 22.0),
             Font::Small,
             false,
         );
@@ -4746,79 +5752,412 @@ impl Canvas<'_> {
             });
         }
 
+        let viewport = Rect::xywh(
+            pop_x + 10.0,
+            pop_y + 38.0,
+            pop_w - 20.0,
+            (pop_h - 46.0).max(40.0),
+        );
+        let max_scroll = (content_total_h - (viewport.bottom - viewport.top)).max(0.0);
+        *self.widgets_popover_max_scroll_out = max_scroll;
+        let scroll_y = self.frame.widgets_popover_scroll.clamp(0.0, max_scroll);
+        let fade_top = if scroll_y > 2.0 { 14.0 } else { 0.0 };
+        let fade_bot = if max_scroll - scroll_y > 2.0 {
+            16.0
+        } else {
+            0.0
+        };
+
         let col_gap = 8.0;
-        let cell_w = (pop_w - 24.0 - col_gap) * 0.5;
-        for (idx, (id, name, _)) in entries.into_iter().take(visible_count).enumerate() {
-            let col = idx % 2;
-            let row = idx / 2;
-            let cx = pop_x + 12.0 + col as f32 * (cell_w + col_gap);
-            let cy = pop_y + 40.0 + row as f32 * (row_h + row_gap);
-            let cell = Rect::xywh(cx, cy, cell_w, row_h);
-            let is_open = self.is_widget_open(&id);
-            let hovered = self
-                .frame
-                .pointer
-                .is_some_and(|(px, py)| cell.contains(px, py));
-            let cell_bg = if is_open {
-                D2D1_COLOR_F {
-                    a: if self.p.light { 0.16 } else { 0.24 },
-                    ..self.p.accent
+        let cell_w = ((viewport.right - viewport.left) - col_gap) * 0.5;
+        let pointer = self.frame.pointer;
+        let p_light = self.p.light;
+        let p_accent = self.p.accent;
+        let p_secondary = self.p.secondary;
+        let mut cell_hits = Vec::new();
+        self.g
+            .with_vertical_fade_clip(viewport, fade_top, fade_bot, || {
+                for (idx, (id, name, _)) in entries.into_iter().enumerate() {
+                    let col = idx % 2;
+                    let row = idx / 2;
+                    let cx = viewport.left + col as f32 * (cell_w + col_gap);
+                    let cy = viewport.top + row as f32 * (row_h + row_gap) - scroll_y;
+                    let cell = Rect::xywh(cx, cy, cell_w, row_h);
+                    if cell.bottom < viewport.top - 2.0 || cell.top > viewport.bottom + 2.0 {
+                        continue;
+                    }
+                    let is_open = self.is_widget_open(&id);
+                    let hovered = pointer
+                        .is_some_and(|(px, py)| viewport.contains(px, py) && cell.contains(px, py));
+                    let cell_bg = if is_open {
+                        D2D1_COLOR_F {
+                            a: if p_light { 0.16 } else { 0.24 },
+                            ..p_accent
+                        }
+                    } else if hovered {
+                        if p_light {
+                            color(0x0F172A, 0.08)
+                        } else {
+                            color(0xFFFFFF, 0.11)
+                        }
+                    } else if p_light {
+                        color(0x0F172A, 0.04)
+                    } else {
+                        color(0xFFFFFF, 0.06)
+                    };
+                    self.g.rounded(cell, 9.0, cell_bg);
+                    if is_open {
+                        self.g.border(
+                            cell,
+                            9.0,
+                            D2D1_COLOR_F {
+                                a: 0.55,
+                                ..p_accent
+                            },
+                            false,
+                        );
+                    }
+                    let dot_c = if is_open {
+                        color(0x22C55E, 1.0)
+                    } else {
+                        D2D1_COLOR_F {
+                            a: 0.40,
+                            ..p_secondary
+                        }
+                    };
+                    self.g.fill_circle(cx + 12.0, cy + row_h * 0.5, 3.2, dot_c);
+                    self.text(
+                        &name,
+                        Rect::xywh(cx + 21.0, cy, cell_w - 50.0, row_h),
+                        Font::Small,
+                        false,
+                    );
+                    let badge = Rect::xywh(cx + cell_w - 28.0, cy + 8.0, 22.0, 18.0);
+                    self.g.text(
+                        if is_open { "开" } else { "关" },
+                        badge,
+                        Font::MicroMono,
+                        if is_open { p_accent } else { p_secondary },
+                        true,
+                    );
+                    let clipped = Rect {
+                        left: cell.left.max(viewport.left),
+                        top: cell.top.max(viewport.top),
+                        right: cell.right.min(viewport.right),
+                        bottom: cell.bottom.min(viewport.bottom),
+                    };
+                    if clipped.right > clipped.left && clipped.bottom > clipped.top {
+                        cell_hits.push(Hit {
+                            rect: clipped,
+                            action: Action::ToggleWidget(id),
+                        });
+                    }
                 }
-            } else if hovered {
-                if self.p.light {
-                    color(0x0F172A, 0.08)
-                } else {
-                    color(0xFFFFFF, 0.11)
-                }
-            } else if self.p.light {
-                color(0x0F172A, 0.04)
-            } else {
-                color(0xFFFFFF, 0.06)
-            };
-            self.g.rounded(cell, 9.0, cell_bg);
-            if is_open {
-                self.g.border(
-                    cell,
-                    9.0,
-                    D2D1_COLOR_F {
-                        a: 0.55,
-                        ..self.p.accent
-                    },
-                    false,
-                );
-            }
-            let dot_c = if is_open {
-                color(0x22C55E, 1.0)
-            } else {
-                D2D1_COLOR_F {
-                    a: 0.40,
-                    ..self.p.secondary
-                }
-            };
-            self.g.fill_circle(cx + 12.0, cy + row_h * 0.5, 3.2, dot_c);
+            });
+        self.hits.extend(cell_hits);
+    }
+
+    fn ai_chat(&mut self, s: &RuntimeSnapshot) {
+        let lang = xz_core::UiLang::from_code(&s.config.general.language);
+        let pad = 16.0;
+        let top_y = 50.0;
+        let has_key = xz_bridges::secrets::has_gemini_api_key();
+
+        // Top toolbar: Gemini title + model switcher pill + clear + detach floating widget
+        self.g
+            .fill_circle(pad + 6.0, top_y + 11.0, 4.2, self.p.accent);
+        self.text(
+            "Gemini AI",
+            Rect::xywh(pad + 16.0, top_y + 1.0, 82.0, 20.0),
+            Font::Ui,
+            false,
+        );
+        let model_short = s
+            .config
+            .ai
+            .model
+            .trim_start_matches("gemini-")
+            .chars()
+            .take(15)
+            .collect::<String>();
+        let model_w = (model_short.chars().count() as f32 * 7.4 + 18.0).clamp(62.0, 128.0);
+        let model_r = Rect::xywh(pad + 100.0, top_y + 1.0, model_w, 20.0);
+        self.g.rounded(
+            model_r,
+            10.0,
+            D2D1_COLOR_F {
+                a: 0.16,
+                ..self.p.accent
+            },
+        );
+        self.g.text_crisp(
+            &model_short,
+            model_r,
+            Font::MicroMono,
+            self.p.accent,
+            true,
+            self.p.light,
+        );
+        self.hits.push(Hit {
+            rect: model_r,
+            action: Action::AiCycleModel,
+        });
+
+        let float_r = Rect::xywh(self.width - pad - 64.0, top_y + 1.0, 64.0, 20.0);
+        self.well(float_r, 10.0);
+        self.g.text_crisp(
+            xz_core::tr(lang, "悬浮窗", "Float"),
+            float_r,
+            Font::MicroMono,
+            self.p.ink,
+            true,
+            self.p.light,
+        );
+        self.hits.push(Hit {
+            rect: float_r,
+            action: Action::AiOpenWidget,
+        });
+
+        let clr_r = Rect::xywh(float_r.left - 48.0, top_y + 1.0, 42.0, 20.0);
+        self.well(clr_r, 10.0);
+        self.g.text_crisp(
+            xz_core::tr(lang, "清空", "Clear"),
+            clr_r,
+            Font::MicroMono,
+            self.p.secondary,
+            true,
+            self.p.light,
+        );
+        self.hits.push(Hit {
+            rect: clr_r,
+            action: Action::AiClear,
+        });
+
+        // Bottom prompt composer bar
+        let input_h = 32.0;
+        let input_r = Rect::xywh(pad, self.height - 62.0, self.width - pad * 2.0, input_h);
+        let viewport = Rect::xywh(
+            pad,
+            top_y + 26.0,
+            self.width - pad * 2.0,
+            (input_r.top - (top_y + 32.0)).max(56.0),
+        );
+
+        if !has_key && s.ai_messages.is_empty() {
             self.text(
-                &name,
-                Rect::xywh(cx + 21.0, cy, cell_w - 50.0, row_h),
+                xz_core::tr(
+                    lang,
+                    "尚未配置 Gemini API Key — 请前往「设置 → 灵动岛与交互 → Gemini AI」填写",
+                    "Gemini API Key not set — configure it in Settings -> Island -> Gemini AI",
+                ),
+                Rect::xywh(
+                    viewport.left,
+                    viewport.top + (viewport.bottom - viewport.top) * 0.36,
+                    viewport.right - viewport.left,
+                    32.0,
+                ),
                 Font::Small,
-                false,
-            );
-            let badge = Rect::xywh(cx + cell_w - 28.0, cy + 8.0, 22.0, 18.0);
-            self.g.text(
-                if is_open { "开" } else { "关" },
-                badge,
-                Font::MicroMono,
-                if is_open {
-                    self.p.accent
-                } else {
-                    self.p.secondary
-                },
                 true,
             );
-            self.hits.push(Hit {
-                rect: cell,
-                action: Action::ToggleWidget(id),
-            });
+        } else if s.ai_messages.is_empty() {
+            self.text(
+                xz_core::tr(
+                    lang,
+                    "点击下方输入框开始与 Gemini 对话（支持自定义反代与多轮上下文）",
+                    "Click below to chat with Gemini (supports streaming & custom proxy URL)",
+                ),
+                Rect::xywh(
+                    viewport.left,
+                    viewport.top + (viewport.bottom - viewport.top) * 0.36,
+                    viewport.right - viewport.left,
+                    28.0,
+                ),
+                Font::Small,
+                true,
+            );
+        } else {
+            let vw = viewport.right - viewport.left;
+            let mut rows = Vec::with_capacity(s.ai_messages.len());
+            let mut total_h = 0.0_f32;
+            for msg in &s.ai_messages {
+                let is_user = msg.role == "user";
+                let bw = (vw * if is_user { 0.78 } else { 0.92 }).max(140.0);
+                let chars_per_line = ((bw - 24.0) / 11.5).max(14.0) as usize;
+                let txt = if msg.content.is_empty() && msg.streaming {
+                    "思考中…"
+                } else {
+                    msg.content.as_str()
+                };
+                let lines = wrap_ai_lines(txt, chars_per_line, 64);
+                let bh = 18.0 + lines.len() as f32 * 17.0;
+                total_h += bh + 7.0;
+                rows.push((msg, bw, bh, lines));
+            }
+            let view_h = viewport.bottom - viewport.top;
+            let max_scroll = (total_h - view_h).max(0.0);
+            *self.ai_max_scroll_out = max_scroll;
+            let scroll_y = if s.ai_generating {
+                max_scroll
+            } else {
+                self.frame.ai_scroll.clamp(0.0, max_scroll)
+            };
+            let fade_top = if scroll_y > 2.0 { 14.0 } else { 0.0 };
+            let fade_bot = if max_scroll - scroll_y > 2.0 {
+                16.0
+            } else {
+                0.0
+            };
+            let mut cur_y = viewport.top - scroll_y;
+            let mut bubble_hits = Vec::new();
+            self.g
+                .with_vertical_fade_clip(viewport, fade_top, fade_bot, || {
+                    for (msg, bw, bh, lines) in rows {
+                        let is_user = msg.role == "user";
+                        let bx = if is_user {
+                            viewport.right - bw
+                        } else {
+                            viewport.left
+                        };
+                        let bubble = Rect::xywh(bx, cur_y, bw, bh);
+                        cur_y += bh + 7.0;
+                        if bubble.bottom < viewport.top - 2.0 || bubble.top > viewport.bottom + 2.0
+                        {
+                            continue;
+                        }
+                        let bg = if is_user {
+                            D2D1_COLOR_F {
+                                a: if self.p.light { 0.24 } else { 0.32 },
+                                ..self.p.accent
+                            }
+                        } else if self.p.light {
+                            color(0xFFFFFF, 0.72)
+                        } else {
+                            color(0x161B26, 0.72)
+                        };
+                        self.g.rounded(bubble, 11.0, bg);
+                        let mut ly = bubble.top + 8.0;
+                        for line in &lines {
+                            self.g.text_crisp(
+                                line,
+                                Rect::xywh(bubble.left + 10.0, ly, bw - 20.0, 17.0),
+                                Font::Small,
+                                self.p.ink,
+                                false,
+                                self.p.light,
+                            );
+                            ly += 17.0;
+                        }
+                        if !msg.content.is_empty() {
+                            let clipped = Rect {
+                                left: bubble.left.max(viewport.left),
+                                top: bubble.top.max(viewport.top),
+                                right: bubble.right.min(viewport.right),
+                                bottom: bubble.bottom.min(viewport.bottom),
+                            };
+                            if clipped.right > clipped.left && clipped.bottom > clipped.top {
+                                bubble_hits.push(Hit {
+                                    rect: clipped,
+                                    action: Action::AiCopy(msg.content.clone()),
+                                });
+                            }
+                        }
+                    }
+                });
+            self.hits.extend(bubble_hits);
         }
+
+        // Native inline composer bar (zero popup dialog) + Send/Stop capsule button
+        let send_w = 58.0;
+        let send_r = Rect::xywh(
+            input_r.right - send_w,
+            input_r.top,
+            send_w,
+            input_r.bottom - input_r.top,
+        );
+        let field_r = Rect::xywh(
+            input_r.left,
+            input_r.top,
+            (send_r.left - input_r.left - 8.0).max(80.0),
+            input_r.bottom - input_r.top,
+        );
+        let empty_buf = crate::ime_input::InlineTextBuffer::default();
+        let (buf, focused) = self.ai_input.unwrap_or((&empty_buf, false));
+        let placeholder = if s.ai_generating {
+            xz_core::tr(lang, "Gemini 正在流式回复中…", "Gemini is streaming...")
+        } else if focused {
+            xz_core::tr(
+                lang,
+                "输入问题后按 Enter 发送 · Esc 退出输入…",
+                "Type message & press Enter · Esc to exit...",
+            )
+        } else {
+            xz_core::tr(
+                lang,
+                "点击此处直接输入并向 Gemini 提问…",
+                "Click here to type & ask Gemini...",
+            )
+        };
+        let caret = crate::ime_input::draw_inline_input_box(
+            self.g,
+            field_r,
+            11.0,
+            buf,
+            placeholder,
+            focused && !s.ai_generating,
+            self.p.light,
+            self.p.accent,
+            self.p.ink,
+            self.p.secondary,
+            Font::Small,
+        );
+        *self.ai_caret_out = Some(caret);
+        self.hits.push(Hit {
+            rect: field_r,
+            action: Action::AiCompose,
+        });
+
+        let send_hov = self
+            .frame
+            .pointer
+            .is_some_and(|(px, py)| send_r.contains(px, py));
+        let send_bg = if s.ai_generating {
+            color(0xEF4444, if send_hov { 0.88 } else { 0.78 })
+        } else if !buf.text.trim().is_empty() {
+            D2D1_COLOR_F {
+                a: if send_hov { 1.0 } else { 0.90 },
+                ..self.p.accent
+            }
+        } else if self.p.light {
+            color(0x0F172A, if send_hov { 0.14 } else { 0.08 })
+        } else {
+            color(0xFFFFFF, if send_hov { 0.18 } else { 0.11 })
+        };
+        self.g.rounded(send_r, 11.0, send_bg);
+        let send_ink = if s.ai_generating || !buf.text.trim().is_empty() {
+            color(0xFFFFFF, 0.98)
+        } else {
+            self.p.secondary
+        };
+        self.g.text_crisp(
+            if s.ai_generating {
+                xz_core::tr(lang, "停止", "Stop")
+            } else {
+                xz_core::tr(lang, "发送", "Send")
+            },
+            send_r,
+            Font::Small,
+            send_ink,
+            true,
+            self.p.light,
+        );
+        self.hits.push(Hit {
+            rect: send_r,
+            action: if s.ai_generating {
+                Action::AiStop
+            } else {
+                Action::AiSend
+            },
+        });
     }
 
     fn workbench(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) {
@@ -4899,12 +6238,12 @@ impl Canvas<'_> {
         match active_view {
             WorkbenchView::FileShelf | WorkbenchView::Pomodoro => self.workbench_shelf(s),
             WorkbenchView::Scratchpad => self.workbench_scratchpad(s),
-            WorkbenchView::Widgets => self.workbench_widgets(cards),
+            WorkbenchView::Widgets => self.workbench_widgets(s, cards),
         }
     }
 
-    fn workbench_widgets(&mut self, cards: &[PluginCardSnapshot]) {
-        let entries = self.collect_widget_entries(cards);
+    fn workbench_widgets(&mut self, s: &RuntimeSnapshot, cards: &[PluginCardSnapshot]) {
+        let entries = self.collect_widget_entries(s.config.ai.enabled, cards);
         let pad_x = 18.0;
         let top_y = 90.0;
         let gap_x = 10.0;
@@ -5324,29 +6663,41 @@ impl Canvas<'_> {
                         self.legacy_rect(31. + slide_dx, y + 28., text_w, 18.),
                         Font::Small,
                     );
-                    // Register row click first; nested launch button sits on top via reverse hit check
-                    let open_hit = if has_widget {
+                    let launch_rect = if has_widget {
+                        Some(self.legacy_rect(18. + slide_dx + row_w - 102., y + 13., 70., 26.))
+                    } else {
+                        None
+                    };
+                    let open_hit = if let Some(lr) = launch_rect {
                         Rect {
-                            right: (rect.right - 96.).max(rect.left + 40.),
+                            right: (lr.left - 4.).max(hit.left + 40.),
                             ..hit
                         }
                     } else {
                         hit
                     };
-                    self.hits.push(Hit {
-                        rect: open_hit,
-                        action: Action::PluginOpenDetail(card.manifest.id.clone()),
-                    });
-                    if has_widget {
-                        let launch_rect =
-                            self.legacy_rect(18. + slide_dx + row_w - 102., y + 13., 70., 26.);
-                        if launch_rect.bottom > viewport.top && launch_rect.top < viewport.bottom {
+                    if open_hit.bottom > open_hit.top && open_hit.right > open_hit.left {
+                        self.hits.push(Hit {
+                            rect: open_hit,
+                            action: Action::PluginOpenDetail(card.manifest.id.clone()),
+                        });
+                    }
+                    if let Some(launch_rect) = launch_rect {
+                        let clipped = Rect {
+                            top: launch_rect.top.max(viewport.top),
+                            bottom: launch_rect.bottom.min(viewport.bottom),
+                            ..launch_rect
+                        };
+                        if clipped.bottom > clipped.top {
                             self.button(
                                 "悬浮窗",
                                 launch_rect,
                                 false,
                                 Action::PluginLaunchWidget(card.manifest.id.clone()),
                             );
+                            if let Some(last) = self.hits.last_mut() {
+                                last.rect = clipped;
+                            }
                         }
                     }
                     self.g.text(
@@ -5496,7 +6847,7 @@ impl Canvas<'_> {
                 }
 
                 // Section 2: Extension plugin settings card
-                let cfg = load_widget_config(&id);
+                let cfg = cached_widget_config(&id);
                 let settings_h = if has_widget { 152. } else { 118. };
                 let drawer = self.legacy_rect(18. + dx, cursor_y, body_w, settings_h);
                 if drawer.bottom > viewport.top && drawer.top < viewport.bottom {
@@ -5554,13 +6905,21 @@ impl Canvas<'_> {
                     {
                         let active = (cfg.opacity - val).abs() < 0.05;
                         let btn = self.legacy_rect(158. + dx + i as f32 * 96., r2_y, 88., 26.);
-                        if btn.bottom > viewport.top && btn.top < viewport.bottom {
+                        let clipped = Rect {
+                            top: btn.top.max(viewport.top),
+                            bottom: btn.bottom.min(viewport.bottom),
+                            ..btn
+                        };
+                        if clipped.bottom > clipped.top {
                             self.button(
                                 label,
                                 btn,
                                 active,
                                 Action::PluginSetOpacity(id.clone(), val),
                             );
+                            if let Some(last) = self.hits.last_mut() {
+                                last.rect = clipped;
+                            }
                         }
                     }
                     // Row 3: Widget runtime toggles (auto-start, reset size, layer info)
@@ -5569,7 +6928,9 @@ impl Canvas<'_> {
                         let b1 = self.legacy_rect(30. + dx, r3_y, 118., 28.);
                         let b2 = self.legacy_rect(156. + dx, r3_y, 124., 28.);
                         let b3 = self.legacy_rect(288. + dx, r3_y, 118., 28.);
-                        if b1.bottom > viewport.top && b1.top < viewport.bottom {
+                        let clip_top = b1.top.max(viewport.top);
+                        let clip_bot = b1.bottom.min(viewport.bottom);
+                        if clip_bot > clip_top {
                             self.button(
                                 if cfg.auto_start {
                                     "开机自启 · 开"
@@ -5580,18 +6941,30 @@ impl Canvas<'_> {
                                 cfg.auto_start,
                                 Action::PluginToggleAutoStart(id.clone()),
                             );
+                            if let Some(last) = self.hits.last_mut() {
+                                last.rect.top = clip_top;
+                                last.rect.bottom = clip_bot;
+                            }
                             self.button(
                                 "恢复默认尺寸",
                                 b2,
                                 false,
                                 Action::PluginResetSize(id.clone()),
                             );
+                            if let Some(last) = self.hits.last_mut() {
+                                last.rect.top = clip_top;
+                                last.rect.bottom = clip_bot;
+                            }
                             self.button(
                                 "弹出悬浮窗",
                                 b3,
                                 false,
                                 Action::PluginLaunchWidget(id.clone()),
                             );
+                            if let Some(last) = self.hits.last_mut() {
+                                last.rect.top = clip_top;
+                                last.rect.bottom = clip_bot;
+                            }
                         }
                         self.secondary(
                             "层级：桌面底层",
@@ -5644,7 +7017,7 @@ impl Canvas<'_> {
             rect: outset(r, 7.),
             action: Action::Collapse,
         });
-        let page_count = pages(s, cards);
+        let page_count = pages_filtered(s, cards, self.notification_filter);
         if page_count > 1 {
             if page > 0 {
                 self.button(
@@ -5775,7 +7148,7 @@ fn peek_kind_label(kind: PeekModuleKind) -> &'static str {
 fn home_kind_label(kind: HomeModuleKind) -> &'static str {
     match kind {
         HomeModuleKind::Media => "声枢媒体",
-        HomeModuleKind::ClockTelemetry => "时钟遥测",
+        HomeModuleKind::ClockTelemetry => "时钟",
         HomeModuleKind::QuickTiles => "快捷控制",
         HomeModuleKind::SystemRings => "硬件仪表",
         HomeModuleKind::Pomodoro => "番茄专注",
@@ -5933,9 +7306,73 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn wrap_ai_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let trimmed = raw.trim_end();
+        if trimmed.is_empty() {
+            if !out.is_empty() && out.len() < max_lines {
+                out.push(String::new());
+            }
+            continue;
+        }
+        let mut cur = String::new();
+        let mut count = 0usize;
+        for ch in trimmed.chars() {
+            let w = if ch.is_ascii() { 1 } else { 2 };
+            if count + w > max_chars.max(10) * 2 && !cur.is_empty() {
+                out.push(cur);
+                cur = String::new();
+                count = 0;
+                if out.len() >= max_lines {
+                    break;
+                }
+            }
+            cur.push(ch);
+            count += w;
+        }
+        if !cur.is_empty() && out.len() < max_lines {
+            out.push(cur);
+        }
+        if out.len() >= max_lines {
+            break;
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_pill_aligns_exactly_with_every_tab_rect_for_all_toggle_combinations() {
+        for (wb, ai) in [(true, true), (true, false), (false, true), (false, false)] {
+            let tabs = visible_tabs(wb, ai);
+            assert_eq!(tabs.contains(&NotchTab::Workbench), wb);
+            assert_eq!(tabs.contains(&NotchTab::AiChat), ai);
+            for (idx, &tab) in tabs.iter().enumerate() {
+                assert_eq!(tab_index(tab, wb, ai), Some(idx));
+                let rects = tab_rects(560., idx as f32, false, tabs.len());
+                let pill = tab_pill_rect(&rects, idx as f32);
+                assert!(
+                    (pill.left - rects[idx].left).abs() < 0.01,
+                    "left mismatch at idx={idx} (wb={wb}, ai={ai}): pill={} rect={}",
+                    pill.left,
+                    rects[idx].left
+                );
+                assert!(
+                    (pill.right - rects[idx].right).abs() < 0.01,
+                    "right mismatch at idx={idx} (wb={wb}, ai={ai}): pill={} rect={}",
+                    pill.right,
+                    rects[idx].right
+                );
+            }
+        }
+    }
 
     #[test]
     fn notification_groups_keep_recent_order_and_count_matching_apps() {
@@ -6101,5 +7538,82 @@ mod tests {
         assert!(!should_show(xz_core::IslandStyle::Notch, true));
         assert!(!should_show(xz_core::IslandStyle::Capsule, false));
         assert!(!should_show(xz_core::IslandStyle::Capsule, true));
+    }
+
+    #[test]
+    fn notice_hud_two_line_layout_is_vertically_centered_without_bottom_overflow() {
+        let island_h = 56.0_f32;
+        let canvas_h = peek_canvas_height(island_h, false, true);
+        assert_eq!(canvas_h, island_h);
+        // Zero downward center_y shift when canvas_h tracks expanded notice height.
+        assert_eq!((island_h - canvas_h).max(0.0) * 0.5, 0.0);
+
+        let area = Rect::xywh(12.0, 4.0, 390.0, island_h - 8.0);
+        let (title_r, detail_r) = notice_two_line_rects(area, 52.0, 310.0);
+        let top_margin = title_r.top;
+        let bottom_margin = island_h - detail_r.bottom;
+        assert!(
+            (top_margin - bottom_margin).abs() < 0.5,
+            "top_margin={top_margin}, bottom_margin={bottom_margin}"
+        );
+        assert!(top_margin >= 8.0 && bottom_margin >= 8.0);
+        assert!(detail_r.bottom <= area.bottom);
+    }
+
+    #[test]
+    fn active_browser_cc_respects_config_freshness_and_maps_badges() {
+        let mut s = RuntimeSnapshot::with_config(xz_core::AppConfig::default());
+        s.browser_cc = xz_core::BrowserCcSnapshot {
+            active: true,
+            source: "YouTube".into(),
+            channel: "extension".into(),
+            text: "Hello world".into(),
+            secondary: "你好世界".into(),
+            updated_ms: 10_000,
+            history: Vec::new(),
+        };
+        assert!(active_browser_cc(&s, 12_000).is_some());
+        assert!(active_browser_cc(&s, 17_000).is_some());
+        assert!(active_browser_cc(&s, 19_000).is_none());
+        assert_eq!(
+            browser_cc_channel_label("extension_timeline", xz_core::UiLang::from_code("zh")),
+            "后台时间轴"
+        );
+        s.config.browser_cc.show_on_island = false;
+        assert!(active_browser_cc(&s, 12_000).is_none());
+        assert_eq!(browser_cc_badge("YouTube"), ("YT", 0xEF4444));
+        assert_eq!(browser_cc_badge("Bilibili"), ("BILI", 0x00AEEC));
+        assert_eq!(browser_cc_badge("Live Captions"), ("LIVE", 0x3B82F6));
+    }
+
+    #[test]
+    fn island_liquid_adaptive_polarity_switches_immediately_with_hysteresis_and_high_contrast() {
+        // Immediate flip to dark ink over bright backdrops (no 3s delay), hysteresis holds across mid-tones.
+        assert!(!resolve_island_liquid_light(0.25, false));
+        assert!(!resolve_island_liquid_light(0.54, false));
+        assert!(resolve_island_liquid_light(0.58, false));
+        assert!(resolve_island_liquid_light(0.49, true));
+        assert!(!resolve_island_liquid_light(0.43, true));
+
+        let mut cfg = xz_core::AppConfig::default();
+        cfg.personalization.theme_mode = ThemeMode::LiquidGlass;
+        let s = RuntimeSnapshot::with_config(cfg);
+
+        // Bright anime/webpage backdrop -> deep slate ink (#0F172A) + linear-calibrated crystal
+        // veil (<= 0.012 linear so dark details never wash out into 33% sRGB milky gray fog).
+        let mut light_pal = Palette::new(&s, ThemeMode::LiquidGlass, true);
+        light_pal.apply_adaptive_liquid_legibility(0.84, 1.0);
+        assert!(light_pal.light);
+        assert!(light_pal.ink.r < 0.15 && light_pal.ink.g < 0.15 && light_pal.ink.b < 0.25);
+        assert!(light_pal.glass.tint.r > 0.70);
+        assert!(light_pal.glass.tint.a >= 0.004 && light_pal.glass.tint.a <= 0.012);
+
+        // Dark or mixed backdrop -> crisp ice-white ink (#F4F7FC) + subtle dark glass veil.
+        let mut dark_pal = Palette::new(&s, ThemeMode::LiquidGlass, false);
+        dark_pal.apply_adaptive_liquid_legibility(0.18, 1.0);
+        assert!(!dark_pal.light);
+        assert!(dark_pal.ink.r > 0.90 && dark_pal.ink.g > 0.90 && dark_pal.ink.b > 0.90);
+        assert!(dark_pal.glass.tint.r < 0.25);
+        assert!(dark_pal.glass.tint.a >= 0.045 && dark_pal.glass.tint.a <= 0.12);
     }
 }

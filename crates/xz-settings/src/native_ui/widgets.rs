@@ -36,6 +36,20 @@ impl SettingsTab {
         }
     }
 
+    pub fn title_for(self, lang: xz_core::UiLang) -> &'static str {
+        if !lang.is_en() {
+            return self.title();
+        }
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Island => "Island & Motion",
+            Self::Widgets => "Desktop Widgets",
+            Self::Notifications => "Notices & Relay",
+            Self::Plugins => "Plugins",
+            Self::System => "System & About",
+        }
+    }
+
     pub const fn index(self) -> usize {
         match self {
             Self::Appearance => 0,
@@ -88,6 +102,7 @@ pub enum Action {
     TogglePeekActivity,
     ToggleSmartLyrics,
     ToggleOnlineLyrics,
+    ToggleLyricTranslation,
     ToggleSimplifiedLyrics,
     ToggleDesktopLyrics,
     ToggleDesktopLyricsLocked,
@@ -117,6 +132,10 @@ pub enum Action {
     WidgetToggleGridSnap(String),
     WidgetResetLayout(String),
     WidgetPickFolder(String),
+    WidgetEditCity(String),
+    WidgetToggleCompactStyle(String),
+    SetWidgetFilter(usize),
+    ToggleWidgetExpand(String),
     // 通知与接力
     ToggleNotifyWpnDb,
     ToggleNotifyUiaChat,
@@ -124,6 +143,27 @@ pub enum Action {
     ToggleNotifyWechat,
     ToggleNotifyEmailToast,
     ToggleNotifyPhoneLink,
+    ToggleSuppressSystemToasts,
+    ToggleInterceptToastWindows,
+    ToggleSuppressChatPopups,
+    ToggleNotifySound,
+    ToggleNotifySoundDiff,
+    PreviewNotifySound,
+    ToggleDesktopLyricsTransparent,
+    ToggleDesktopLyricsKaraoke,
+    ToggleBrowserCc,
+    ToggleBrowserCcShowOnIsland,
+    ToggleBrowserCcAutoPop,
+    ToggleBrowserCcUiaFallback,
+    ToggleBrowserCcLiveCaptionsFallback,
+    ToggleBrowserCcHidePageCaptions,
+    StartBrowserCcPairing,
+    OpenBrowserCcFolder,
+    CopyBrowserCcToken,
+    ToggleGeminiEnabled,
+    TestGeminiConnection,
+    ToggleShelfAutoRemove,
+    StepHealthCheckSecs(i16),
     ToggleNotifyAutoCopyOtp,
     ToggleLanSms,
     ToggleLanSmsUdpDiscovery,
@@ -153,6 +193,7 @@ pub enum Action {
     PromptMarketplaceSearch,
     InstallMarketplacePlugin(String),
     // 系统与关于
+    ToggleUiLanguage,
     ToggleAutostart,
     ToggleAppRegistration,
     ToggleIslandVisible,
@@ -178,6 +219,11 @@ pub enum InlineEditField {
     ImapPort,
     ImapUser,
     ImapPass,
+    SoundCustomWav,
+    GeminiApiKey,
+    GeminiBaseUrl,
+    GeminiModel,
+    GeminiSystemPrompt,
 }
 
 #[derive(Clone, Debug)]
@@ -196,21 +242,29 @@ pub const INLINE_EDITOR_HEIGHT: f32 = 82.0;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum DropdownId {
     MaterialClarity,
+    LiquidGlassEngine,
     FontPreset,
     FontScale,
     IslandSizePreset,
     GuardSensitivity,
     MediaVisualEffect,
     ClockTimezone,
+    GeminiModelPreset,
     ImapPreset,
+    PhoneMessageMode,
+    NotifySoundPreset,
+    UiLanguage,
     MonitorStrategy,
     FpsMode,
     GpuPreference,
+    WeatherProvider,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum SliderId {
     IslandWidth,
+    LiquidGlassClarity,
+    LiquidGlassOpacity,
     SettingsGlassOpacity,
     GlassRefraction,
     LiuliBlurStrength,
@@ -229,6 +283,7 @@ pub enum SliderId {
     MediaBeatIntensity,
     HoverTriggerWidth,
     MaxTriggerSpeed,
+    NotifySoundVolume,
 }
 
 #[derive(Clone, Debug)]

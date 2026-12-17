@@ -40,7 +40,19 @@ fn timestamp_ms(tag: &str) -> Option<u64> {
         .checked_add(seconds * 1000 + fraction_ms)
 }
 
-pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
+const TRANSLATION_CACHE_MARKER: &str = "\n---XZISLAND-TLYRIC---\n";
+
+fn has_japanese_kana(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c as u32, 0x3040..=0x309F | 0x30A0..=0x30FF | 0x31F0..=0x31FF))
+}
+
+fn has_cjk_ideograph(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF))
+}
+
+fn parse_lrc_raw(raw: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
     let mut offset = 0_i64;
     for row in raw.trim_start_matches('\u{feff}').lines() {
@@ -64,6 +76,7 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             lines.extend(times.into_iter().map(|time_ms| LyricLine {
                 time_ms,
                 text: text.to_owned(),
+                translation: None,
             }));
         }
     }
@@ -77,6 +90,34 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     }
     lines.sort_by_key(|line| line.time_ms);
     lines
+}
+
+fn merge_translations(lines: &mut [LyricLine], tlyric: &str) {
+    let trans = parse_lrc_raw(tlyric);
+    if trans.is_empty() || lines.is_empty() {
+        return;
+    }
+    for line in lines.iter_mut() {
+        if let Some(best) = trans
+            .iter()
+            .filter(|t| t.time_ms.abs_diff(line.time_ms) <= 320)
+            .min_by_key(|t| t.time_ms.abs_diff(line.time_ms))
+        {
+            if !best.text.is_empty() && best.text != line.text {
+                line.translation = Some(best.text.clone());
+            }
+        }
+    }
+}
+
+pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
+    if let Some((orig, trans)) = raw.split_once(TRANSLATION_CACHE_MARKER) {
+        let mut lines = parse_lrc_raw(orig);
+        merge_translations(&mut lines, trans);
+        lines
+    } else {
+        parse_lrc_raw(raw)
+    }
 }
 
 /// Normalizes Traditional Chinese characters in Mandarin and Cantonese lyrics.
@@ -225,11 +266,23 @@ impl Track {
 
     fn display_lyrics(&self, mut lines: Vec<LyricLine>) -> Vec<LyricLine> {
         // Shift lyric timing without changing the media position or the cached LRC.
+        // Protect Japanese kanji when the song contains hiragana/katakana.
+        let song_is_japanese = lines.iter().any(|l| has_japanese_kana(&l.text));
         let shift = -i64::from(self.offset_ms);
         for line in &mut lines {
             line.time_ms = line.time_ms.saturating_add_signed(shift);
             if self.simplified {
-                line.text = to_simplified_chinese(&line.text);
+                if !song_is_japanese
+                    && !has_japanese_kana(&line.text)
+                    && has_cjk_ideograph(&line.text)
+                {
+                    line.text = to_simplified_chinese(&line.text);
+                }
+                if let Some(t) = &mut line.translation {
+                    if !has_japanese_kana(t) && has_cjk_ideograph(t) {
+                        *t = to_simplified_chinese(t);
+                    }
+                }
             }
         }
         lines
@@ -273,8 +326,23 @@ fn decode_response(body: &[u8]) -> LyricResponse {
 }
 
 fn synced_lyrics(lrc: &str) -> Option<LyricResponse> {
-    let lines = parse_lrc(lrc);
-    (!lines.is_empty()).then(|| (LyricsStatus::Synced, lines, Some(lrc.to_owned())))
+    synced_lyrics_with_translation(lrc, None)
+}
+
+fn synced_lyrics_with_translation(lrc: &str, tlyric: Option<&str>) -> Option<LyricResponse> {
+    let mut lines = parse_lrc_raw(lrc);
+    if lines.is_empty() {
+        return None;
+    }
+    let clean_tlyric = tlyric.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(t) = clean_tlyric {
+        merge_translations(&mut lines, t);
+    }
+    let cache = match clean_tlyric {
+        Some(t) => format!("{lrc}{TRANSLATION_CACHE_MARKER}{t}"),
+        None => lrc.to_owned(),
+    };
+    Some((LyricsStatus::Synced, lines, Some(cache)))
 }
 
 fn request_json(
@@ -286,11 +354,71 @@ fn request_json(
     serde_json::from_slice(&get(host, path, headers)?).ok()
 }
 
+fn strip_title_noise(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth_paren = 0u32;
+    let mut depth_bracket = 0u32;
+    for c in text.chars() {
+        match c {
+            '(' | '（' => depth_paren += 1,
+            ')' | '）' => depth_paren = depth_paren.saturating_sub(1),
+            '[' | '【' => depth_bracket += 1,
+            ']' | '】' => depth_bracket = depth_bracket.saturating_sub(1),
+            _ if depth_paren == 0 && depth_bracket == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let trimmed = out.trim();
+    for sep in [" - ", " — ", " / "] {
+        if let Some((head, tail)) = trimmed.split_once(sep) {
+            let tail_low = tail.to_ascii_lowercase();
+            if tail_low.contains("single")
+                || tail_low.contains("remaster")
+                || tail_low.contains("live")
+                || tail_low.contains("ver")
+                || tail_low.contains("tv")
+                || tail_low.contains("feat")
+                || tail_low.contains("topic")
+                || tail_low.contains("official")
+            {
+                return head.trim().to_owned();
+            }
+        }
+    }
+    if trimmed.is_empty() {
+        text.trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn normalize_search_name(text: &str) -> String {
-    to_simplified_chinese(text)
+    let source = if has_japanese_kana(text) {
+        text.to_owned()
+    } else {
+        to_simplified_chinese(text)
+    };
+    source
         .chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn artist_tokens(raw: &str) -> Vec<String> {
+    let cleaned = raw
+        .trim()
+        .strip_suffix(" - Topic")
+        .or_else(|| raw.trim().strip_suffix(" - topic"))
+        .unwrap_or(raw.trim());
+    std::iter::once(cleaned)
+        .chain(cleaned.split([',', '，', '、', '/', '&', ';', '×']))
+        .map(normalize_search_name)
+        .filter(|name| !name.is_empty())
         .collect()
 }
 
@@ -300,24 +428,58 @@ fn match_song<'a>(
     title_field: &str,
     artists_field: &str,
 ) -> Option<&'a Value> {
-    let title = normalize_search_name(&track.title);
-    let artists = std::iter::once(track.artist.as_str())
-        .chain(track.artist.split([',', '，', '、', '/', '&']))
-        .map(normalize_search_name)
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>();
-    songs.as_array()?.iter().find(|song| {
-        song[title_field]
-            .as_str()
-            .is_some_and(|name| normalize_search_name(name) == title)
-            && (artists.is_empty()
-                || song[artists_field].as_array().is_some_and(|singers| {
-                    singers
+    let title_full = normalize_search_name(&track.title);
+    let title_clean = normalize_search_name(&strip_title_noise(&track.title));
+    if title_full.is_empty() && title_clean.is_empty() {
+        return None;
+    }
+    let artists = artist_tokens(&track.artist);
+    songs
+        .as_array()?
+        .iter()
+        .filter_map(|song| {
+            let raw_name = song[title_field].as_str()?;
+            let cand_full = normalize_search_name(raw_name);
+            let cand_clean = normalize_search_name(&strip_title_noise(raw_name));
+            let title_score = if cand_full == title_full {
+                100
+            } else if !title_clean.is_empty() && cand_clean == title_clean {
+                92
+            } else if !title_clean.is_empty()
+                && (cand_full.contains(&title_clean) || title_full.contains(&cand_clean))
+            {
+                75
+            } else {
+                return None;
+            };
+            let artist_score = if artists.is_empty() {
+                30
+            } else {
+                let singer_names: Vec<String> = song[artists_field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| s["name"].as_str())
+                    .map(normalize_search_name)
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                if singer_names.iter().any(|s| artists.contains(s)) {
+                    50
+                } else if singer_names.iter().any(|s| {
+                    artists
                         .iter()
-                        .filter_map(|singer| singer["name"].as_str())
-                        .any(|name| artists.contains(&normalize_search_name(name)))
-                }))
-    })
+                        .any(|a| (a.len() >= 2 && s.contains(a)) || (s.len() >= 2 && a.contains(s)))
+                }) {
+                    35
+                } else {
+                    // Reject covers with mismatched artist names.
+                    return None;
+                }
+            };
+            Some((title_score + artist_score, song))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, song)| song)
 }
 
 fn fetch_netease(
@@ -329,13 +491,16 @@ fn fetch_netease(
     let results = request_json(
         get,
         host,
-        &format!("/api/search/get/web?s={query}&type=1&limit=8"),
+        &format!("/api/search/get/web?s={query}&type=1&limit=10"),
         "",
     )?;
     let song = match_song(&results["result"]["songs"], track, "name", "artists")?;
     let id = song["id"].as_u64()?;
-    let lyric = request_json(get, host, &format!("/api/song/lyric?id={id}&lv=1"), "")?;
-    synced_lyrics(lyric["lrc"]["lyric"].as_str()?)
+    let lyric = request_json(get, host, &format!("/api/song/lyric?id={id}&lv=1&tv=1"), "")?;
+    synced_lyrics_with_translation(
+        lyric["lrc"]["lyric"].as_str()?,
+        lyric["tlyric"]["lyric"].as_str(),
+    )
 }
 
 fn fetch_qq_music(
@@ -348,7 +513,7 @@ fn fetch_qq_music(
     let results = request_json(
         get,
         host,
-        &format!("/soso/fcgi-bin/search_cp?format=json&w={query}&n=8&p=1&new_json=1&ct=24"),
+        &format!("/soso/fcgi-bin/search_cp?format=json&w={query}&n=10&p=1&new_json=1&ct=24"),
         headers,
     )?;
     let song = match_song(
@@ -368,18 +533,88 @@ fn fetch_qq_music(
         headers,
     )?;
     let lrc = String::from_utf8(STANDARD.decode(item["lyric"].as_str()?).ok()?).ok()?;
-    synced_lyrics(&lrc)
+    let trans = item["trans"]
+        .as_str()
+        .and_then(|raw| STANDARD.decode(raw).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    synced_lyrics_with_translation(&lrc, trans.as_deref())
+}
+
+fn fetch_lrclib(
+    track: &Track,
+    get: &mut impl FnMut(&str, &str, &str) -> Option<Vec<u8>>,
+) -> Option<LyricResponse> {
+    // 1. Exact lookup first (fast when album matches).
+    if let Some(body) = get("lrclib.net", &track.request_path(), "") {
+        let resp = decode_response(&body);
+        if resp.0 != LyricsStatus::Unavailable {
+            return Some(resp);
+        }
+    }
+    // 2. Multilingual fuzzy search fallback via `/api/search` (fixes EN/JP/KR tracks when album differs or has suffixes).
+    let clean_title = strip_title_noise(&track.title);
+    let clean_artist = track
+        .artist
+        .trim()
+        .strip_suffix(" - Topic")
+        .unwrap_or(track.artist.trim());
+    let search_q = format!("{clean_title} {clean_artist}");
+    let path = format!("/api/search?q={}", url_encode(search_q.trim()));
+    let body = get("lrclib.net", &path, "")?;
+    let records = serde_json::from_slice::<Value>(&body).ok()?;
+    let title_norm = normalize_search_name(&clean_title);
+    let artists = artist_tokens(clean_artist);
+    let best = records
+        .as_array()?
+        .iter()
+        .filter_map(|rec| {
+            let synced = rec["syncedLyrics"].as_str()?;
+            if synced.trim().is_empty() {
+                return None;
+            }
+            let name = normalize_search_name(rec["trackName"].as_str().unwrap_or_default());
+            let artist = normalize_search_name(rec["artistName"].as_str().unwrap_or_default());
+            let mut score = 0i32;
+            if name == title_norm {
+                score += 100;
+            } else if !title_norm.is_empty()
+                && (name.contains(&title_norm) || title_norm.contains(&name))
+            {
+                score += 75;
+            } else {
+                return None;
+            }
+            if !artists.is_empty() {
+                if artists.iter().any(|a| a == &artist) {
+                    score += 50;
+                } else if artists.iter().any(|a| {
+                    (a.len() >= 2 && artist.contains(a))
+                        || (artist.len() >= 2 && a.contains(&artist))
+                }) {
+                    score += 30;
+                }
+            }
+            Some((score, synced))
+        })
+        .max_by_key(|(s, _)| *s)?;
+    synced_lyrics(best.1)
 }
 
 fn fetch_online(
     track: &Track,
     mut get: impl FnMut(&str, &str, &str) -> Option<Vec<u8>>,
 ) -> LyricResponse {
-    let title_and_artist = format!("{} {}", track.title, track.artist);
-    let query = url_encode(to_simplified_chinese(title_and_artist.trim()).as_str());
+    let clean_title = strip_title_noise(&track.title);
+    let raw_query = format!("{clean_title} {}", track.artist.trim());
+    let query_text = if has_japanese_kana(&raw_query) {
+        raw_query.trim().to_owned()
+    } else {
+        to_simplified_chinese(raw_query.trim())
+    };
+    let query = url_encode(&query_text);
     let (status, lines, lrc) = fetch_netease(track, &query, &mut get)
         .or_else(|| fetch_qq_music(track, &query, &mut get))
-        .or_else(|| get("lrclib.net", &track.request_path(), "").map(|body| decode_response(&body)))
+        .or_else(|| fetch_lrclib(track, &mut get))
         .unwrap_or((LyricsStatus::Unavailable, Vec::new(), None));
     (status, track.display_lyrics(lines), lrc)
 }
@@ -858,7 +1093,7 @@ mod tests {
             if path.starts_with("/api/search/get/web?") {
                 Some(r#"{"result":{"songs":[{"id":10,"name":"晴天","artists":[{"name":"翻唱者"}]},{"id":11,"name":"晴天","artists":[{"name":"周杰伦"}]}]}}"#.as_bytes().to_vec())
             } else {
-                assert_eq!(path, "/api/song/lyric?id=11&lv=1");
+                assert_eq!(path, "/api/song/lyric?id=11&lv=1&tv=1");
                 Some(r#"{"lrc":{"lyric":"[00:01.00]記得你"}}"#.as_bytes().to_vec())
             }
         });
@@ -1007,5 +1242,71 @@ mod tests {
         assert_eq!(status, LyricsStatus::Synced);
         assert_eq!(lines[0].time_ms, 1010);
         assert_eq!(cache.as_deref(), Some("[00:01.01]A"));
+    }
+
+    #[test]
+    fn multilingual_japanese_and_english_lyrics_match_fuzzy_and_preserve_kanji() {
+        // Japanese song with TV-size suffix and Chinese translation rail:
+        // Japanese kanji like 夢 / 桜 / 聴く must NOT be mangled by Traditional->Simplified Chinese.
+        let jp_track = Track {
+            title: "アイドル (TV Size)".into(),
+            artist: "YOASOBI - Topic".into(),
+            album: "".into(),
+            online: true,
+            simplified: true,
+            offset_ms: 0,
+        };
+        let (status, lines, cache) = fetch_online(&jp_track, |host, path, _| {
+            if host == "music.163.com" && path.starts_with("/api/search/get/web?") {
+                Some(
+                    r#"{"result":{"songs":[{"id":99,"name":"アイドル","artists":[{"name":"YOASOBI"}]}]}}"#
+                        .as_bytes()
+                        .to_vec(),
+                )
+            } else if host == "music.163.com" && path.starts_with("/api/song/lyric?id=99") {
+                Some(
+                    r#"{"lrc":{"lyric":"[00:01.00]無敵の笑顔で荒らすメディア"},"tlyric":{"lyric":"[00:01.00]以無敵的笑容席捲媒體"}}"#
+                        .as_bytes()
+                        .to_vec(),
+                )
+            } else {
+                None
+            }
+        });
+        assert_eq!(status, LyricsStatus::Synced);
+        assert_eq!(lines[0].text, "無敵の笑顔で荒らすメディア");
+        assert_eq!(
+            lines[0].translation.as_deref(),
+            Some("以无敌的笑容席卷媒体")
+        );
+        // Cache roundtrip preserves bilingual translation rail
+        let reparsed = parse_lrc(cache.as_deref().unwrap());
+        assert_eq!(
+            reparsed[0].translation.as_deref(),
+            Some("以無敵的笑容席捲媒體")
+        );
+
+        // English track where NetEase/QQ/LRCLIB-get miss and LRCLIB /api/search succeeds
+        let en_track = Track {
+            title: "Blinding Lights (Official Audio)".into(),
+            artist: "The Weeknd".into(),
+            album: "Unknown Single".into(),
+            online: true,
+            simplified: true,
+            offset_ms: 0,
+        };
+        let (status, lines, _) = fetch_online(&en_track, |host, path, _| {
+            if host == "lrclib.net" && path.starts_with("/api/search?") {
+                Some(
+                    r#"[{"trackName":"Blinding Lights","artistName":"The Weeknd","syncedLyrics":"[00:05.00]I've been tryna call"}]"#
+                        .as_bytes()
+                        .to_vec(),
+                )
+            } else {
+                None
+            }
+        });
+        assert_eq!(status, LyricsStatus::Synced);
+        assert_eq!(lines[0].text, "I've been tryna call");
     }
 }

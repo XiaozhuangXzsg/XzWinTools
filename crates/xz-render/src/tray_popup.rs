@@ -45,6 +45,7 @@ pub(crate) enum Command {
     Style(IslandStyle),
     Theme(ThemeMode),
     Fps(FpsMode),
+    UnlockLyrics,
     Visibility,
     ReloadPlugins,
     Settings,
@@ -90,6 +91,17 @@ fn fps_rect(i: usize) -> Rect {
 
 fn row_rect(i: usize) -> Rect {
     Rect::xywh(17., 201. + 33. * i as f32, 218., 32.)
+}
+
+fn unlock_lyrics_rect() -> Rect {
+    Rect::xywh(154., 17., 82., 24.)
+}
+
+fn command_at_with_lock((x, y): (f32, f32), lyrics_locked: bool) -> Option<Command> {
+    if lyrics_locked && unlock_lyrics_rect().contains(x, y) {
+        return Some(Command::UnlockLyrics);
+    }
+    command_at((x, y))
 }
 
 fn command_at((x, y): (f32, f32)) -> Option<Command> {
@@ -185,12 +197,11 @@ fn fit(work: RECT, cursor: POINT, width: i32, height: i32, gap: i32) -> (i32, i3
     } else {
         cursor.y.saturating_add(gap)
     };
+    let max_x = (work.right - width).max(work.left);
+    let max_y = (work.bottom - height).max(work.top);
     (
-        cursor
-            .x
-            .saturating_sub(width / 2)
-            .clamp(work.left, work.right - width),
-        y.clamp(work.top, work.bottom - height),
+        cursor.x.saturating_sub(width / 2).clamp(work.left, max_x),
+        y.clamp(work.top, max_y),
     )
 }
 
@@ -215,6 +226,8 @@ pub(crate) struct Popup {
     theme: ThemeMode,
     fps: FpsMode,
     visible: bool,
+    lyrics_locked: bool,
+    lang: xz_core::UiLang,
     open_spring: SpringChannel,
     last_step: Instant,
     opened_at: Instant,
@@ -334,6 +347,8 @@ impl Popup {
                 theme: config.personalization.theme_mode,
                 fps: config.performance.fps_mode,
                 visible: config.general.island_visible,
+                lyrics_locked: config.personalization.desktop_lyrics_locked,
+                lang: xz_core::UiLang::from_code(&config.general.language),
                 open_spring,
                 last_step: Instant::now(),
                 opened_at: Instant::now(),
@@ -356,7 +371,10 @@ impl Popup {
 
     pub(crate) fn update(&mut self) -> Result<(bool, Option<Command>)> {
         let input = INPUT.with(Cell::take);
-        let at = |(x, y): (i32, i32)| command_at((x as f32 / self.scale, y as f32 / self.scale));
+        let locked = self.lyrics_locked;
+        let at = |(x, y): (i32, i32)| {
+            command_at_with_lock((x as f32 / self.scale, y as f32 / self.scale), locked)
+        };
         let command = input.click.and_then(at);
         if input.close || command.is_some() {
             return Ok((true, command));
@@ -411,7 +429,8 @@ impl Popup {
         let anim_scale = (0.92 + 0.08 * open_t).clamp(0.90, 1.02);
         let anim_dy = (1.0 - open_t) * 10.0;
         let anim_alpha = open_t.clamp(0.0, 1.0);
-        let animated = self.open_spring.is_moving() && anim_alpha < 0.995;
+        let animated = self.open_spring.is_moving()
+            && (anim_alpha < 0.995 || (anim_scale - 1.0).abs() > 0.002 || anim_dy.abs() > 0.1);
         let ink = color(0xF4F6FA, 1.);
         let secondary = color(0xA1A9B8, 1.);
         let accent = color(0x8CBAFF, 1.);
@@ -440,12 +459,36 @@ impl Popup {
             ink,
             false,
         );
-        let badge = Rect::xywh(187., 18., 46., 22.);
-        g.rounded(badge, 11., track);
-        g.text("v2.7", badge, Font::MicroMono, secondary, true);
+        if self.lyrics_locked {
+            let badge = unlock_lyrics_rect();
+            let hov = self.hovered == Some(Command::UnlockLyrics);
+            g.rounded(badge, 12., color(0x3B82F6, if hov { 0.44 } else { 0.30 }));
+            g.border(badge, 12., color(0x93C5FD, 0.55), false);
+            g.text(
+                xz_core::tr(self.lang, "解锁歌词", "Unlock"),
+                badge,
+                Font::Small,
+                color(0xFFFFFF, 1.0),
+                true,
+            );
+        } else {
+            let badge = Rect::xywh(184., 18., 50., 22.);
+            g.rounded(badge, 11., track);
+            g.text(
+                concat!("v", env!("CARGO_PKG_VERSION")),
+                badge,
+                Font::MicroMono,
+                secondary,
+                true,
+            );
+        }
 
         g.rounded(Rect::xywh(17., 53., 218., 38.), 19., track);
-        for (i, &(style, label)) in FORMS.iter().enumerate() {
+        for (i, &(style, label_zh)) in FORMS.iter().enumerate() {
+            let label = match style {
+                IslandStyle::Notch => xz_core::tr(self.lang, label_zh, "Top Notch"),
+                IslandStyle::Capsule => xz_core::tr(self.lang, label_zh, "Floating Pill"),
+            };
             let rect = form_rect(i);
             let active = style == self.style;
             if active || self.hovered == Some(Command::Style(style)) {
@@ -495,7 +538,12 @@ impl Popup {
         }
 
         g.rounded(Rect::xywh(17., 159., 218., 35.), 17., track);
-        for (i, &(fps, label)) in FPS.iter().enumerate() {
+        for (i, &(fps, label_zh)) in FPS.iter().enumerate() {
+            let label = if fps == FpsMode::Auto {
+                xz_core::tr(self.lang, label_zh, "Auto")
+            } else {
+                label_zh
+            };
             let rect = fps_rect(i);
             let active = self.fps == fps;
             if active || self.hovered == Some(Command::Fps(fps)) {
@@ -515,7 +563,14 @@ impl Popup {
             );
         }
 
-        for (i, &(command, label, icon)) in ROWS.iter().enumerate() {
+        for (i, &(command, label_zh, icon)) in ROWS.iter().enumerate() {
+            let label = match command {
+                Command::Visibility => xz_core::tr(self.lang, label_zh, "Show / Hide Island"),
+                Command::ReloadPlugins => xz_core::tr(self.lang, label_zh, "Reload Plugins"),
+                Command::Settings => xz_core::tr(self.lang, label_zh, "Open Settings"),
+                Command::Exit => xz_core::tr(self.lang, label_zh, "Quit XzIsland"),
+                _ => label_zh,
+            };
             let rect = row_rect(i);
             if self.hovered == Some(command) {
                 g.rounded(rect, 8., highlight);
@@ -585,5 +640,16 @@ mod tests {
         );
         assert_eq!(command_at((40., 315.)), Some(Command::Exit));
         assert_eq!(command_at((120., 146.)), None);
+    }
+
+    #[test]
+    fn fit_never_panics_when_work_area_is_smaller_than_popup() {
+        let tiny = RECT {
+            left: 100,
+            top: 50,
+            right: 200,
+            bottom: 120,
+        };
+        assert_eq!(fit(tiny, POINT { x: 150, y: 80 }, 400, 500, 8), (100, 50));
     }
 }

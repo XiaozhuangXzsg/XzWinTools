@@ -1,8 +1,99 @@
 use crate::SharedRuntime;
+#[cfg(any(windows, test))]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(windows)]
+static CLIPBOARD_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(windows, test))]
+fn claim_worker(started: &AtomicBool) -> bool {
+    started
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+static CLIPBOARD_REV: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+pub fn clipboard_changed_window_message() -> u32 {
+    use std::sync::OnceLock;
+    use windows::{core::w, Win32::UI::WindowsAndMessaging::RegisterWindowMessageW};
+
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("XzIsland.ClipboardChanged")) })
+}
+
+#[cfg(not(windows))]
+pub fn clipboard_changed_window_message() -> u32 {
+    0
+}
+
+pub fn broadcast_clipboard_changed() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{PostMessageW, HWND_BROADCAST},
+        };
+        let msg = clipboard_changed_window_message();
+        if msg != 0 {
+            let _ = unsafe { PostMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}
+
+fn mutate_shared_clipboard(
+    mutator: impl FnOnce(&mut xz_core::SharedClipboardStore),
+) -> xz_core::SharedClipboardStore {
+    let lock_path = xz_core::app_data_dir().join("clipboard_shared.toml");
+    let _lock = xz_core::lock_store_file(&lock_path).ok();
+    let mut store = xz_core::load_shared_clipboard();
+    mutator(&mut store);
+    let next_rev = store
+        .revision
+        .max(CLIPBOARD_REV.load(Ordering::Relaxed))
+        .saturating_add(1)
+        .max(1);
+    CLIPBOARD_REV.store(next_rev, Ordering::Relaxed);
+    store.revision = next_rev;
+    let _ = xz_core::save_shared_clipboard(&store);
+    store
+}
+
+pub fn sync_clipboard_entries_to_shared(entries: &[xz_core::ClipboardEntry]) {
+    let _ = mutate_shared_clipboard(|store| {
+        store.entries = entries.to_vec();
+    });
+    broadcast_clipboard_changed();
+}
+
+pub fn toggle_pin_shared_clipboard(id: &str) -> xz_core::SharedClipboardStore {
+    let store = mutate_shared_clipboard(|store| {
+        if let Some(pos) = store.pinned.iter().position(|e| e.id == id) {
+            store.pinned.remove(pos);
+        } else if let Some(entry) = store.entries.iter().find(|e| e.id == id).cloned() {
+            store.pinned.insert(0, entry);
+            store.pinned.truncate(xz_core::PINNED_CLIPBOARD_LIMIT);
+        }
+    });
+    broadcast_clipboard_changed();
+    store
+}
+
+pub fn clear_shared_clipboard_entries() -> xz_core::SharedClipboardStore {
+    let store = mutate_shared_clipboard(|store| {
+        store.entries.clear();
+    });
+    broadcast_clipboard_changed();
+    store
+}
 
 pub fn start_clipboard_worker(runtime: SharedRuntime) {
     #[cfg(windows)]
-    native::start(runtime);
+    if claim_worker(&CLIPBOARD_WORKER_STARTED) {
+        native::start(runtime);
+    }
     #[cfg(not(windows))]
     drop(runtime);
 }
@@ -70,8 +161,7 @@ mod native {
                 Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE},
             },
             UI::WindowsAndMessaging::{
-                CreateWindowExW, DestroyWindow, GetWindowTextW, HWND_MESSAGE, WINDOW_EX_STYLE,
-                WS_POPUP,
+                CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WS_POPUP,
             },
         },
     };
@@ -94,7 +184,15 @@ mod native {
 
     pub(super) fn start(runtime: SharedRuntime) {
         let runtime = Arc::downgrade(&runtime);
+        struct WorkerGuard;
+        impl Drop for WorkerGuard {
+            fn drop(&mut self) {
+                CLIPBOARD_WORKER_STARTED.store(false, Ordering::Release);
+            }
+        }
+        let guard = WorkerGuard;
         thread::spawn(move || {
+            let _guard = guard;
             let mut previous = 0;
             loop {
                 let Some(runtime) = runtime.upgrade() else {
@@ -107,9 +205,19 @@ mod native {
                         previous = sequence;
                         if let Some((text, source)) = item {
                             let now = xz_core::unix_time_ms();
+                            let disk_store = xz_core::load_shared_clipboard();
+                            let last_seen_rev = CLIPBOARD_REV.load(Ordering::Relaxed);
+                            let externally_cleared = disk_store.revision > last_seen_rev
+                                && disk_store.entries.is_empty();
+                            if disk_store.revision > last_seen_rev {
+                                CLIPBOARD_REV.fetch_max(disk_store.revision, Ordering::Relaxed);
+                            }
                             let Ok(mut snapshot) = runtime.lock() else {
                                 return;
                             };
+                            if externally_cleared {
+                                snapshot.clipboard.clear();
+                            }
                             if changed
                                 && snapshot.config.toolbox.enable_otp_detect
                                 && snapshot
@@ -118,18 +226,26 @@ mod native {
                                     .is_none_or(|entry| entry.text != text)
                             {
                                 if let Some(code) = xz_core::detect_otp_code(&text) {
+                                    let lang = xz_core::UiLang::from_code(
+                                        &snapshot.config.general.language,
+                                    );
                                     snapshot.hud = Some(xz_core::TransientHud {
                                         kind: xz_core::HudKind::Otp,
                                         value: 1.0,
-                                        label: "验证码".into(),
+                                        label: xz_core::tr(lang, "验证码", "Code").into(),
                                         detail: code,
                                         expires_at_ms: now + 5000,
                                         total_duration_ms: 5000,
                                         verify_url: None,
+                                        notice_id: None,
+                                        app_name: "Clipboard".into(),
                                     });
                                 }
                             }
                             record(&mut snapshot.clipboard, text, source, sequence, now);
+                            let cloned = snapshot.clipboard.clone();
+                            drop(snapshot);
+                            sync_clipboard_entries_to_shared(&cloned);
                         }
                     }
                 }
@@ -140,39 +256,69 @@ mod native {
     }
 
     fn read() -> Result<(u32, Option<(String, String)>)> {
-        let _clipboard = Clipboard::open(HWND::default())?;
-        unsafe {
-            let read_text = || -> Result<Option<(String, String)>> {
-                if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
-                    return Ok(None);
-                }
-                let handle = HGLOBAL(GetClipboardData(CF_UNICODETEXT)?.0);
-                let units = GlobalSize(handle) / size_of::<u16>();
-                if !(1..=MAX_UNITS).contains(&units) {
-                    return Ok(None);
-                }
-                let buffer = GlobalLock(handle).cast::<u16>();
-                if buffer.is_null() {
-                    return Err(Error::from_win32());
-                }
-                let units = std::slice::from_raw_parts(buffer, units);
-                let text = units
-                    .iter()
-                    .position(|&unit| unit == 0)
-                    .map(|end| String::from_utf16_lossy(&units[..end]));
-                let _ = GlobalUnlock(handle);
-                let mut title = [0; 160];
-                let len = GetClipboardOwner().map_or(0, |owner| GetWindowTextW(owner, &mut title));
-                let source = if len > 0 {
-                    String::from_utf16_lossy(&title[..len as usize])
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETTEXT,
+        };
+
+        let (seq, text, owner) = {
+            let _clipboard = Clipboard::open(HWND::default())?;
+            unsafe {
+                let text = if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+                    None
                 } else {
-                    "Windows Clipboard".into()
+                    let handle = HGLOBAL(GetClipboardData(CF_UNICODETEXT)?.0);
+                    let units = GlobalSize(handle) / size_of::<u16>();
+                    if !(1..=MAX_UNITS).contains(&units) {
+                        None
+                    } else {
+                        let buffer = GlobalLock(handle).cast::<u16>();
+                        if buffer.is_null() {
+                            return Err(Error::from_win32());
+                        }
+                        let slice = std::slice::from_raw_parts(buffer, units);
+                        let extracted = slice
+                            .iter()
+                            .position(|&unit| unit == 0)
+                            .map(|end| String::from_utf16_lossy(&slice[..end]));
+                        let _ = GlobalUnlock(handle);
+                        extracted
+                    }
                 };
-                Ok(text.map(|text| (text, source)))
+                let owner = GetClipboardOwner().ok();
+                (GetClipboardSequenceNumber(), text, owner)
+            }
+        };
+        // Query owner window title ONLY after releasing the global OpenClipboard lock, with a
+        // bounded timeout so a hung source app can never freeze system-wide copy/paste.
+        let item = text.map(|text| {
+            let mut title = [0u16; 160];
+            let mut copied = 0usize;
+            if let Some(owner) = owner {
+                let ok = unsafe {
+                    SendMessageTimeoutW(
+                        owner,
+                        WM_GETTEXT,
+                        WPARAM(title.len()),
+                        LPARAM(title.as_mut_ptr() as isize),
+                        SMTO_ABORTIFHUNG,
+                        100,
+                        Some(&mut copied),
+                    )
+                };
+                if ok.0 == 0 {
+                    copied = 0;
+                }
+            }
+            let len = copied.min(title.len());
+            let source = if len > 0 {
+                String::from_utf16_lossy(&title[..len])
+            } else {
+                "Windows Clipboard".into()
             };
-            let item = read_text()?;
-            Ok((GetClipboardSequenceNumber(), item))
-        }
+            (text, source)
+        });
+        Ok((seq, item))
     }
 
     pub(super) fn write(text: &str) -> std::result::Result<(), String> {
@@ -226,6 +372,15 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_worker_can_claim_startup() {
+        let started = AtomicBool::new(false);
+        assert!(claim_worker(&started));
+        assert!(!claim_worker(&started));
+        started.store(false, Ordering::Release);
+        assert!(claim_worker(&started));
+    }
 
     #[test]
     fn bounds_history_and_promotes_existing_entries() {

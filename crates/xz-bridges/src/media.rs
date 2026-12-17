@@ -62,6 +62,7 @@ mod native {
     };
     use windows::{
         core::{IInspectable, IInspectable_Vtbl, IUnknown, Interface, Result, Type, HRESULT},
+        Foundation::{AsyncStatus, IAsyncOperation},
         Media::Control::{
             GlobalSystemMediaTransportControlsSession as Session,
             GlobalSystemMediaTransportControlsSessionManager as Manager,
@@ -70,6 +71,27 @@ mod native {
         },
         Storage::Streams::DataReader,
     };
+
+    fn await_op_timeout<T: windows::core::RuntimeType>(
+        op: IAsyncOperation<T>,
+        timeout: Duration,
+    ) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match op.Status().ok()? {
+                AsyncStatus::Completed => return op.GetResults().ok(),
+                AsyncStatus::Canceled | AsyncStatus::Error => return None,
+                AsyncStatus::Started => {
+                    if Instant::now() >= deadline {
+                        let _ = op.Cancel();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                _ => return None,
+            }
+        }
+    }
     use xz_core::{MediaPositionSample, MediaSessionSummary, MediaSnapshot};
 
     const TICKS: f64 = 10_000_000.0;
@@ -169,6 +191,8 @@ mod native {
         let mut manager = None;
         let mut previous = (MediaSnapshot::default(), MediaPositionSample::default());
         let mut previous_id = String::new();
+        let mut thumb_retries: u8 = 0;
+        let mut enum_failures: u32 = 0;
         let mut sessions: Vec<TrackedSession> = Vec::new();
         let mut next_id = 1;
         let mut active_index = 0;
@@ -210,10 +234,24 @@ mod native {
                 None => {}
             }
             if manager.is_none() {
-                manager = Manager::RequestAsync().and_then(|op| op.get()).ok();
+                manager = Manager::RequestAsync()
+                    .ok()
+                    .and_then(|op| await_op_timeout(op, Duration::from_millis(1200)));
             }
-            if let Some(Ok(current)) = manager.as_ref().map(enumerate) {
-                update_sessions(&mut sessions, current, &mut next_id);
+            if let Some(res) = manager.as_ref().map(enumerate) {
+                match res {
+                    Ok(current) => {
+                        enum_failures = 0;
+                        update_sessions(&mut sessions, current, &mut next_id);
+                    }
+                    Err(_) => {
+                        enum_failures = enum_failures.saturating_add(1);
+                        if enum_failures >= 3 {
+                            manager = None;
+                            enum_failures = 0;
+                        }
+                    }
+                }
             }
 
             for row in &mut sessions {
@@ -245,8 +283,8 @@ mod native {
                     }
                     let properties = session
                         .TryGetMediaPropertiesAsync()
-                        .and_then(|op| op.get())
-                        .ok();
+                        .ok()
+                        .and_then(|op| await_op_timeout(op, Duration::from_millis(600)));
                     if let Some(properties) = &properties {
                         row.summary.title =
                             properties.Title().unwrap_or_default().to_string_lossy();
@@ -285,10 +323,21 @@ mod native {
                 .or(previous_index)
                 .unwrap_or(0);
             let active = sessions.get(active_index);
-            let (next, position_sample) = active.map_or_else(Default::default, |row| {
-                let previous = (row.summary.id == previous_id).then_some(&previous);
-                read_session(row, properties[active_index].as_ref(), previous)
-            });
+            let (next, position_sample) = match active {
+                Some(row) => {
+                    let previous = (row.summary.id == previous_id).then_some(&previous);
+                    read_session(
+                        row,
+                        properties[active_index].as_ref(),
+                        previous,
+                        &mut thumb_retries,
+                    )
+                }
+                None => {
+                    thumb_retries = 0;
+                    Default::default()
+                }
+            };
             let now = Instant::now();
             let remaining = active
                 .and_then(|row| row.deadline)
@@ -454,10 +503,66 @@ mod native {
         }
     }
 
+    fn read_artwork(
+        same_track: Option<&MediaSnapshot>,
+        retries: &mut u8,
+        read: impl FnOnce() -> Vec<u8>,
+    ) -> (Vec<u8>, u64) {
+        if let Some(old) = same_track.filter(|old| !old.thumbnail_bytes.is_empty()) {
+            *retries = 0;
+            let hash = if old.artwork_hash == 0 {
+                xz_core::fnv1a_64(&old.thumbnail_bytes)
+            } else {
+                old.artwork_hash
+            };
+            return (old.thumbnail_bytes.clone(), hash);
+        }
+        if same_track.is_none() {
+            *retries = 0;
+        } else if *retries >= 12 {
+            return (Vec::new(), 0);
+        } else {
+            *retries += 1;
+        }
+        let bytes = read();
+        if bytes.is_empty() {
+            (bytes, 0)
+        } else {
+            *retries = 0;
+            let hash = xz_core::fnv1a_64(&bytes);
+            (bytes, hash)
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn artwork_resets_for_new_sessions_and_recovers_on_the_twelfth_retry() {
+        let mut retries = 12;
+        assert_eq!(read_artwork(None, &mut retries, Vec::new), (vec![], 0));
+        assert_eq!(retries, 0);
+        let old = MediaSnapshot::default();
+        retries = 11;
+        let bytes = vec![1, 2, 3];
+        let hash = xz_core::fnv1a_64(&bytes);
+        assert_eq!(
+            read_artwork(Some(&old), &mut retries, || bytes.clone()),
+            (bytes.clone(), hash)
+        );
+        let old = MediaSnapshot {
+            thumbnail_bytes: bytes.clone(),
+            ..old
+        };
+        assert_eq!(
+            read_artwork(Some(&old), &mut retries, || panic!()),
+            (bytes, hash)
+        );
+    }
+
     fn read_session(
         row: &TrackedSession,
         properties: Option<&Properties>,
         previous: Option<&(MediaSnapshot, MediaPositionSample)>,
+        thumb_retries: &mut u8,
     ) -> (MediaSnapshot, MediaPositionSample) {
         let session = &row.session;
         let mut snapshot = MediaSnapshot {
@@ -479,10 +584,10 @@ mod native {
                 && old.album == snapshot.album
                 && old.source_app == snapshot.source_app
         });
-        snapshot.thumbnail_bytes = same_track.map_or_else(
-            || properties.and_then(read_thumbnail).unwrap_or_default(),
-            |(old, _)| old.thumbnail_bytes.clone(),
-        );
+        (snapshot.thumbnail_bytes, snapshot.artwork_hash) =
+            read_artwork(same_track.map(|(old, _)| old), thumb_retries, || {
+                properties.and_then(read_thumbnail).unwrap_or_default()
+            });
         let position_sample = match read_timeline(session, snapshot.is_playing) {
             Ok((position, duration, sample)) => {
                 snapshot.position_sec = position;
@@ -544,24 +649,51 @@ mod native {
     }
 
     fn read_thumbnail(properties: &Properties) -> Option<Vec<u8>> {
-        let stream = properties
-            .Thumbnail()
-            .ok()?
-            .OpenReadAsync()
-            .ok()?
-            .get()
-            .ok()?;
-        let length = u32::try_from(stream.Size().ok()?).ok()?;
-        if !(1..=1_048_576).contains(&length) {
+        const MAX_ARTWORK_BYTES: usize = 8 * 1024 * 1024;
+        const CHUNK_SIZE: u32 = 64 * 1024;
+
+        let stream = await_op_timeout(
+            properties.Thumbnail().ok()?.OpenReadAsync().ok()?,
+            Duration::from_millis(800),
+        )?;
+        let declared_size = stream.Size().ok().unwrap_or(0) as usize;
+        if declared_size > MAX_ARTWORK_BYTES {
             return None;
         }
-        let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).ok()?).ok()?;
-        if reader.LoadAsync(length).ok()?.get().ok()? != length {
-            return None;
+        let input = stream.GetInputStreamAt(0).ok()?;
+        let reader = DataReader::CreateDataReader(&input).ok()?;
+        let _ =
+            reader.SetInputStreamOptions(windows::Storage::Streams::InputStreamOptions::Partial);
+        let mut bytes = Vec::with_capacity(declared_size.min(512 * 1024));
+        loop {
+            let remaining = if declared_size > 0 {
+                declared_size.saturating_sub(bytes.len())
+            } else {
+                MAX_ARTWORK_BYTES.saturating_sub(bytes.len())
+            };
+            if remaining == 0 {
+                break;
+            }
+            let want = (remaining as u32).min(CHUNK_SIZE);
+            let loaded = await_op_timeout(
+                reader
+                    .LoadAsync(want)
+                    .ok()?
+                    .cast::<IAsyncOperation<u32>>()
+                    .ok()?,
+                Duration::from_millis(800),
+            )? as usize;
+            if loaded == 0 {
+                break;
+            }
+            let start = bytes.len();
+            if start.saturating_add(loaded) > MAX_ARTWORK_BYTES {
+                return None;
+            }
+            bytes.resize(start + loaded, 0);
+            reader.ReadBytes(&mut bytes[start..]).ok()?;
         }
-        let mut bytes = vec![0; length as usize];
-        reader.ReadBytes(&mut bytes).ok()?;
-        Some(bytes)
+        (!bytes.is_empty()).then_some(bytes)
     }
 }
 

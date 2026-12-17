@@ -32,10 +32,20 @@ pub(crate) enum Icon {
     Folder,
     Plus,
     Widgets,
+    Spark,
+    Lock,
+    Moon,
+    Sun,
+    Reset,
+    AudioRoute,
+    SwapSource,
+    MusicNote,
+    CollapsePill,
+    VolumeMuted,
 }
 
 pub(super) struct PanelIcons {
-    symbols: [ID2D1PathGeometry; 29],
+    symbols: [ID2D1PathGeometry; 39],
     expand: ID2D1PathGeometry,
     pointer: ID2D1PathGeometry,
     mute: ID2D1PathGeometry,
@@ -384,6 +394,105 @@ impl PanelIcons {
                     rounded(sink, -6.2, 1.3, 4.9, 4.9, 1.3);
                     rounded(sink, 1.3, 1.3, 4.9, 4.9, 1.3);
                 })?,
+                // Spark: Gemini four-point star.
+                path(&|sink| unsafe {
+                    sink.BeginFigure(point(0., -7.2), D2D1_FIGURE_BEGIN_FILLED);
+                    curve(sink, (0.9, -2.0), (2.0, -0.9), (7.2, 0.));
+                    curve(sink, (2.0, 0.9), (0.9, 2.0), (0., 7.2));
+                    curve(sink, (-0.9, 2.0), (-2.0, 0.9), (-7.2, 0.));
+                    curve(sink, (-2.0, -0.9), (-0.9, -2.0), (0., -7.2));
+                    finish(sink, true);
+                })?,
+                // Lock: Apple SF-style padlock body + shackle arc.
+                path(&|sink| unsafe {
+                    rounded(sink, -5.8, -1.0, 11.6, 8.2, 2.2);
+                    sink.BeginFigure(point(-3.4, -1.0), D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddLine(point(-3.4, -4.0));
+                    curve(sink, (-3.4, -8.0), (3.4, -8.0), (3.4, -4.0));
+                    sink.AddLine(point(3.4, -1.0));
+                    finish(sink, false);
+                })?,
+                // Moon: refined crescent for DND / Sleep Timer.
+                path(&|sink| unsafe {
+                    sink.BeginFigure(point(1.2, -7.2), D2D1_FIGURE_BEGIN_HOLLOW);
+                    curve(sink, (-7.6, -6.4), (-7.6, 7.2), (1.4, 7.2));
+                    curve(sink, (4.4, 7.2), (6.5, 5.4), (7.2, 3.0));
+                    curve(sink, (0.4, 5.2), (-3.8, -1.6), (1.2, -7.2));
+                    finish(sink, true);
+                })?,
+                // Sun: center disc + 8 crisp radial rays for display brightness.
+                path(&|sink| {
+                    rounded(sink, -3.2, -3.2, 6.4, 6.4, 3.2);
+                    for &(x1, y1, x2, y2) in &[
+                        (0.0, -7.8, 0.0, -5.6),
+                        (0.0, 5.6, 0.0, 7.8),
+                        (-7.8, 0.0, -5.6, 0.0),
+                        (5.6, 0.0, 7.8, 0.0),
+                        (-5.5, -5.5, -4.0, -4.0),
+                        (4.0, 4.0, 5.5, 5.5),
+                        (-5.5, 5.5, -4.0, 4.0),
+                        (4.0, -4.0, 5.5, -5.5),
+                    ] {
+                        line(sink, &[(x1, y1), (x2, y2)], false);
+                    }
+                })?,
+                // Reset: counter-clockwise arc + arrowhead for timer reset.
+                path(&|sink| unsafe {
+                    sink.BeginFigure(point(-5.4, -3.6), D2D1_FIGURE_BEGIN_HOLLOW);
+                    curve(sink, (-2.6, -8.2), (6.4, -7.4), (6.8, 0.0));
+                    curve(sink, (7.0, 6.8), (-1.4, 8.8), (-5.4, 4.2));
+                    finish(sink, false);
+                    line(sink, &[(-6.6, -7.2), (-5.4, -3.4), (-1.8, -4.2)], false);
+                })?,
+                // AudioRoute: AirPlay-style concentric broadcast arcs + upward triangle base.
+                path(&|sink| unsafe {
+                    sink.BeginFigure(point(-6.8, 1.8), D2D1_FIGURE_BEGIN_HOLLOW);
+                    curve(sink, (-8.8, -6.2), (8.8, -6.2), (6.8, 1.8));
+                    finish(sink, false);
+                    sink.BeginFigure(point(-4.0, 1.4), D2D1_FIGURE_BEGIN_HOLLOW);
+                    curve(sink, (-5.2, -2.6), (5.2, -2.6), (4.0, 1.4));
+                    finish(sink, false);
+                    line(sink, &[(-4.2, 6.8), (0.0, 1.8), (4.2, 6.8)], true);
+                })?,
+                // SwapSource: sleek bidirectional horizontal arrows for switching audio sessions.
+                outline(&[
+                    &[(-7.0, -3.2), (6.8, -3.2)],
+                    &[(3.6, -6.2), (6.8, -3.2), (3.6, -0.2)],
+                    &[(7.0, 3.2), (-6.8, 3.2)],
+                    &[(-3.6, 0.2), (-6.8, 3.2), (-3.6, 6.2)],
+                ])?,
+                // MusicNote: clean beamed eighth-notes for empty media stage.
+                path(&|sink| {
+                    line(
+                        sink,
+                        &[(-3.2, 4.4), (-3.2, -5.4), (6.2, -7.2), (6.2, 2.8)],
+                        false,
+                    );
+                    rounded(sink, -6.6, 2.8, 3.8, 3.2, 1.5);
+                    rounded(sink, 2.8, 1.2, 3.8, 3.2, 1.5);
+                })?,
+                // CollapsePill: refined horizontal bar with upward tuck chevron for widget fold.
+                outline(&[
+                    &[(-5.6, 2.2), (5.6, 2.2)],
+                    &[(-3.4, -1.6), (0.0, -4.8), (3.4, -1.6)],
+                ])?,
+                // VolumeMuted: speaker cone + clean diagonal cross slash.
+                path(&|sink| {
+                    line(
+                        sink,
+                        &[
+                            (-8., -3.),
+                            (-5., -3.),
+                            (0., -7.),
+                            (0., 7.),
+                            (-5., 3.),
+                            (-8., 3.),
+                        ],
+                        true,
+                    );
+                    line(sink, &[(3.2, -2.6), (8.2, 2.4)], false);
+                    line(sink, &[(8.2, -2.6), (3.2, 2.4)], false);
+                })?,
             ],
             // Minimalist perception dome arc + center pupil dot (matches Image 3 hover icon).
             expand: path(&|sink| unsafe {
@@ -467,7 +576,54 @@ impl Graphics {
         self.draw_icon(path, (x, y), scale, ink, false);
     }
 
-    pub(crate) fn symbol(&self, icon: Icon, x: f32, y: f32, scale: f32, ink: D2D1_COLOR_F) {
+    pub(crate) fn playback_icon_crisp(
+        &self,
+        index: usize,
+        playing: bool,
+        (x, y): (f32, f32),
+        scale: f32,
+        ink: D2D1_COLOR_F,
+        light_bg: bool,
+    ) {
+        let icon_rect = Rect {
+            left: x - 10. * scale,
+            top: y - 10. * scale,
+            right: x + 10. * scale,
+            bottom: y + 10. * scale,
+        };
+        if let Some(decision) = self.adaptive_decision_for_rect(icon_rect, ink) {
+            let halo_rgb = if decision.halo_dark {
+                0x050810
+            } else {
+                0xFFFFFF
+            };
+            let shadow = color(
+                halo_rgb,
+                (decision.fill.a * decision.halo_strength * 1.05).clamp(0., 0.72),
+            );
+            if decision.radial_halo {
+                let diag = color(
+                    halo_rgb,
+                    (decision.fill.a * decision.halo_strength * 0.42).clamp(0., 0.44),
+                );
+                for (dx, dy) in [(-0.8, -0.7), (0.8, -0.7), (-0.8, 0.8), (0.8, 0.8)] {
+                    self.playback_icon(index, playing, x + dx, y + dy, scale, diag);
+                }
+            }
+            self.playback_icon(index, playing, x, y + 0.85, scale, shadow);
+            self.playback_icon(index, playing, x, y, scale, decision.fill);
+            return;
+        }
+        let shadow = if light_bg {
+            color(0xFFFFFF, (ink.a * 0.46).clamp(0., 0.56))
+        } else {
+            color(0x000000, (ink.a * 0.46).clamp(0., 0.58))
+        };
+        self.playback_icon(index, playing, x, y + 0.85, scale, shadow);
+        self.playback_icon(index, playing, x, y, scale, ink);
+    }
+
+    fn symbol_raw(&self, icon: Icon, x: f32, y: f32, scale: f32, ink: D2D1_COLOR_F) {
         self.draw_icon(
             &self.icons.symbols[icon as usize],
             (x, y),
@@ -475,6 +631,86 @@ impl Graphics {
             ink,
             matches!(icon, Icon::BatteryBolt),
         );
+    }
+
+    pub(crate) fn symbol(&self, icon: Icon, x: f32, y: f32, scale: f32, ink: D2D1_COLOR_F) {
+        let icon_rect = Rect {
+            left: x - 10. * scale,
+            top: y - 10. * scale,
+            right: x + 10. * scale,
+            bottom: y + 10. * scale,
+        };
+        if let Some(decision) = self.adaptive_decision_for_rect(icon_rect, ink) {
+            let halo_rgb = if decision.halo_dark {
+                0x050810
+            } else {
+                0xFFFFFF
+            };
+            if decision.radial_halo {
+                let diag = color(
+                    halo_rgb,
+                    (decision.fill.a * decision.halo_strength * 0.38).clamp(0., 0.40),
+                );
+                for (dx, dy) in [(-0.75, -0.65), (0.75, -0.65), (-0.75, 0.75), (0.75, 0.75)] {
+                    self.symbol_raw(icon, x + dx, y + dy, scale, diag);
+                }
+            }
+            let shadow = color(
+                halo_rgb,
+                (decision.fill.a * decision.halo_strength * 0.88).clamp(0., 0.62),
+            );
+            self.symbol_raw(icon, x, y + 0.75, scale, shadow);
+            self.symbol_raw(icon, x, y, scale, decision.fill);
+            return;
+        }
+        self.symbol_raw(icon, x, y, scale, ink);
+    }
+
+    pub(crate) fn symbol_crisp(
+        &self,
+        icon: Icon,
+        x: f32,
+        y: f32,
+        scale: f32,
+        ink: D2D1_COLOR_F,
+        light_bg: bool,
+    ) {
+        let icon_rect = Rect {
+            left: x - 10. * scale,
+            top: y - 10. * scale,
+            right: x + 10. * scale,
+            bottom: y + 10. * scale,
+        };
+        if let Some(decision) = self.adaptive_decision_for_rect(icon_rect, ink) {
+            let halo_rgb = if decision.halo_dark {
+                0x050810
+            } else {
+                0xFFFFFF
+            };
+            if decision.radial_halo {
+                let diag = color(
+                    halo_rgb,
+                    (decision.fill.a * decision.halo_strength * 0.42).clamp(0., 0.44),
+                );
+                for (dx, dy) in [(-0.8, -0.7), (0.8, -0.7), (-0.8, 0.8), (0.8, 0.8)] {
+                    self.symbol_raw(icon, x + dx, y + dy, scale, diag);
+                }
+            }
+            let shadow = color(
+                halo_rgb,
+                (decision.fill.a * decision.halo_strength * 1.05).clamp(0., 0.72),
+            );
+            self.symbol_raw(icon, x, y + 0.85, scale, shadow);
+            self.symbol_raw(icon, x, y, scale, decision.fill);
+            return;
+        }
+        let shadow = if light_bg {
+            color(0xFFFFFF, (ink.a * 0.46).clamp(0., 0.56))
+        } else {
+            color(0x000000, (ink.a * 0.46).clamp(0., 0.58))
+        };
+        self.symbol_raw(icon, x, y + 0.85, scale, shadow);
+        self.symbol_raw(icon, x, y, scale, ink);
     }
 
     pub(crate) fn slot_transform(
@@ -531,5 +767,23 @@ impl Graphics {
             }
             self.ctx.SetTransform(&prev);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    };
+
+    #[test]
+    fn panel_icons_initializes_all_39_vector_geometries() {
+        let factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                .expect("D2D1 factory should initialize");
+        let icons = PanelIcons::new(&factory).expect("all 39 vector icons should build cleanly");
+        assert_eq!(icons.symbols.len(), 39);
+        assert_eq!(Icon::VolumeMuted as usize, 38);
     }
 }

@@ -17,6 +17,42 @@ pub const GITHUB_MARKETPLACE_RAW_BASE: &str =
 pub const GITHUB_MARKETPLACE_CDN_BASE: &str =
     "https://cdn.jsdelivr.net/gh/XiaozhuangXzsg/XzWinTools@main/marketplace/";
 
+pub const HOVER_HEIGHT_RANGE: (f32, f32) = (32.0, 56.0);
+pub const EXPANDED_HEIGHT_RANGE: (f32, f32) = (240.0, 460.0);
+pub const COLLAPSE_DELAY_MS_RANGE: (u32, u32) = (120, 2000);
+pub const MAX_TRIGGER_SPEED_RANGE: (f32, f32) = (100.0, 2000.0);
+pub const MEDIA_BEAT_INTENSITY_RANGE: (f32, f32) = (0.0, 3.0);
+pub const LIQUID_GLASS_OPACITY_RANGE: (f32, f32) = (0.0, 0.85);
+pub const GLASS_REFRACTION_RANGE: (f32, f32) = (0.0, 1.0);
+
+/// Single Source of Truth for all built-in desktop floating widgets (24 total).
+pub const BUILTIN_WIDGET_IDS: &[&str] = &[
+    "builtin.widget_stack",
+    "builtin.notifications",
+    "builtin.gemini_chat",
+    "builtin.mac_dock",
+    "builtin.weather",
+    "builtin.sun_arc",
+    "builtin.batteries",
+    "builtin.clock_calendar",
+    "builtin.world_clock",
+    "builtin.compact_stats",
+    "builtin.quick_controls",
+    "builtin.photos",
+    "builtin.focus_timer",
+    "builtin.storage",
+    "builtin.countdown",
+    "builtin.clipboard",
+    "builtin.sticky_note",
+    "builtin.app_launcher",
+    "builtin.file_box",
+    "builtin.file_box:work",
+    "builtin.sys_monitor",
+    "builtin.notes_todo",
+    "builtin.mini_media",
+    "builtin.desktop_lyrics",
+];
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeMode {
@@ -599,10 +635,22 @@ pub struct PersonalizationConfig {
     pub enable_liquid_motion: bool,
     #[serde(default = "default_true")]
     pub enable_online_lyrics: bool,
+    #[serde(default = "default_true")]
+    pub show_lyric_translation: bool,
     pub lyric_offset_ms: i32,
     pub force_simplified_chinese_lyrics: bool,
     pub enable_desktop_lyrics: bool,
     pub desktop_lyrics_locked: bool,
+    #[serde(default = "default_true")]
+    pub desktop_lyrics_transparent: bool,
+    #[serde(default = "default_true")]
+    pub desktop_lyrics_karaoke: bool,
+    #[serde(default = "default_true")]
+    pub desktop_lyrics_dual_line: bool,
+    #[serde(default = "default_desktop_lyrics_font_size")]
+    pub desktop_lyrics_font_size: f32,
+    #[serde(default)]
+    pub desktop_lyrics_color_preset: u8,
     #[serde(default)]
     pub peek_pinned: bool,
     #[serde(default = "default_true")]
@@ -620,8 +668,16 @@ pub struct PersonalizationConfig {
     pub hover_delay_ms: u32,
     pub collapse_delay_ms: u32,
     pub glass_opacity: f32,
+    #[serde(default = "default_liquid_glass_opacity")]
+    pub liquid_glass_opacity: f32,
     #[serde(default = "default_glass_refraction")]
     pub glass_refraction: f32,
+    #[serde(default)]
+    pub liquid_glass_engine: LiquidGlassEngine,
+    #[serde(default)]
+    pub liquid_engine_v656_migrated: bool,
+    #[serde(default)]
+    pub liquid_engine_v6514_migrated: bool,
     #[serde(default = "default_true")]
     pub glass_specular_glint: bool,
     pub liuli_dynamic_color: bool,
@@ -649,6 +705,79 @@ pub struct PersonalizationConfig {
     pub peek_bar: PeekBarConfig,
     #[serde(default)]
     pub clock: ClockModuleConfig,
+    /// macOS 27 continuous Liquid Glass slider (0.0 = Ultra Clear, 0.5 = Balanced, 1.0 = Frosted).
+    #[serde(default = "default_liquid_glass_clarity")]
+    pub liquid_glass_clarity: f32,
+    /// Global default weather forecast platform for Weather / SunArc widgets.
+    #[serde(default)]
+    pub weather_provider: WeatherProvider,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WeatherProvider {
+    /// Automatically prefers China CMA inside China and Open-Meteo globally, with automatic failover.
+    #[default]
+    Auto,
+    /// China Meteorological Administration GRAPES high-resolution model (via Open-Meteo CMA).
+    CmaChina,
+    /// Open-Meteo Global Ensemble (ECMWF / GFS / ICON).
+    OpenMeteo,
+    /// Norwegian Meteorological Institute (MET Norway / Yr.no).
+    MetNorway,
+    /// Wttr.in (WorldWeatherOnline).
+    WttrIn,
+}
+
+impl WeatherProvider {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::CmaChina,
+        Self::OpenMeteo,
+        Self::MetNorway,
+        Self::WttrIn,
+    ];
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::CmaChina => "cma",
+            Self::OpenMeteo => "open-meteo",
+            Self::MetNorway => "met-no",
+            Self::WttrIn => "wttr",
+        }
+    }
+
+    pub fn label(self, lang: crate::UiLang) -> &'static str {
+        match self {
+            Self::Auto => crate::tr(lang, "自动择优（国内优先 CMA）", "Auto (CMA in CN)"),
+            Self::CmaChina => crate::tr(lang, "中国气象局 CMA", "CMA China"),
+            Self::OpenMeteo => crate::tr(lang, "Open-Meteo 国际综合", "Open-Meteo Global"),
+            Self::MetNorway => crate::tr(lang, "挪威气象局 MET Norway", "MET Norway (Yr.no)"),
+            Self::WttrIn => crate::tr(lang, "Wttr.in 全球源", "Wttr.in"),
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动择优",
+            Self::CmaChina => "中国气象局 CMA",
+            Self::OpenMeteo => "Open-Meteo",
+            Self::MetNorway => "MET Norway",
+            Self::WttrIn => "Wttr.in",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LiquidGlassEngine {
+    #[default]
+    Crystal,
+    Liquid,
+    Glisse,
+    Lens,
+    Classic,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -675,6 +804,10 @@ fn default_media_beat_intensity() -> f32 {
     1.0
 }
 
+fn default_liquid_glass_opacity() -> f32 {
+    0.12
+}
+
 fn default_glass_refraction() -> f32 {
     0.75
 }
@@ -698,6 +831,12 @@ fn default_blur_downscale() -> u32 {
 fn default_liquid_motion() -> bool {
     true
 }
+fn default_liquid_glass_clarity() -> f32 {
+    0.5
+}
+fn default_desktop_lyrics_font_size() -> f32 {
+    26.0
+}
 
 const DEFAULT_LIULI_BLUR_STRENGTH: f32 = 18.0;
 const DEFAULT_LIULI_SATURATION: f32 = 1.60;
@@ -718,10 +857,16 @@ impl Default for PersonalizationConfig {
             blur_downscale: default_blur_downscale(),
             enable_liquid_motion: default_liquid_motion(),
             enable_online_lyrics: default_true(),
+            show_lyric_translation: default_true(),
             lyric_offset_ms: 0,
             force_simplified_chinese_lyrics: true,
             enable_desktop_lyrics: false,
             desktop_lyrics_locked: false,
+            desktop_lyrics_transparent: true,
+            desktop_lyrics_karaoke: true,
+            desktop_lyrics_dual_line: true,
+            desktop_lyrics_font_size: default_desktop_lyrics_font_size(),
+            desktop_lyrics_color_preset: 0,
             peek_pinned: false,
             smart_immersive_lyrics: true,
             wheel_resize_island: true,
@@ -736,7 +881,11 @@ impl Default for PersonalizationConfig {
             hover_delay_ms: 120,
             collapse_delay_ms: 380,
             glass_opacity: 0.78,
+            liquid_glass_opacity: default_liquid_glass_opacity(),
             glass_refraction: default_glass_refraction(),
+            liquid_glass_engine: LiquidGlassEngine::default(),
+            liquid_engine_v656_migrated: true,
+            liquid_engine_v6514_migrated: true,
             glass_specular_glint: default_true(),
             liuli_dynamic_color: true,
             liuli_blur_strength: DEFAULT_LIULI_BLUR_STRENGTH,
@@ -755,6 +904,8 @@ impl Default for PersonalizationConfig {
             home_layout: HomeLayoutConfig::default(),
             peek_bar: PeekBarConfig::default(),
             clock: ClockModuleConfig::default(),
+            liquid_glass_clarity: default_liquid_glass_clarity(),
+            weather_provider: WeatherProvider::default(),
         }
     }
 }
@@ -817,6 +968,14 @@ impl PersonalizationConfig {
         }
     }
 
+    pub fn apply_liquid_glass_clarity(&mut self, value: f32) {
+        let v = value.clamp(0.0, 1.0);
+        self.liquid_glass_clarity = v;
+        self.liuli_glass_opacity = 0.28 + v * 0.44;
+        self.liuli_blur_strength = 10.0 + v * 18.0;
+        self.settings_glass_opacity = 0.48 + v * 0.36;
+    }
+
     pub fn material_clarity_preset(&self) -> MaterialClarityPreset {
         let score = self.settings_glass_opacity * 0.5 + self.liuli_glass_opacity * 0.5;
         if score <= 0.52 {
@@ -837,6 +996,7 @@ impl PersonalizationConfig {
                 self.liuli_saturation = 1.45;
                 self.liuli_rim_glow = 0.90;
                 self.glass_opacity = 0.64;
+                self.liquid_glass_opacity = 0.06;
                 self.glass_refraction = 0.85;
             }
             MaterialClarityPreset::Balanced => {
@@ -846,6 +1006,7 @@ impl PersonalizationConfig {
                 self.liuli_saturation = DEFAULT_LIULI_SATURATION;
                 self.liuli_rim_glow = DEFAULT_LIULI_RIM_GLOW;
                 self.glass_opacity = 0.78;
+                self.liquid_glass_opacity = default_liquid_glass_opacity();
                 self.glass_refraction = default_glass_refraction();
             }
             MaterialClarityPreset::Rich => {
@@ -855,6 +1016,7 @@ impl PersonalizationConfig {
                 self.liuli_saturation = 1.80;
                 self.liuli_rim_glow = 1.15;
                 self.glass_opacity = 0.90;
+                self.liquid_glass_opacity = 0.32;
                 self.glass_refraction = 0.65;
             }
         }
@@ -1031,7 +1193,7 @@ fn default_max_trigger_speed_px_s() -> f32 {
 }
 
 fn clamp_or_default(value: f32, min: f32, max: f32, default: f32) -> f32 {
-    if value.is_nan() {
+    if !value.is_finite() {
         default
     } else {
         value.clamp(min, max)
@@ -1099,6 +1261,80 @@ pub fn clamp_widget_size(width: f32, height: f32) -> (f32, f32) {
     )
 }
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct SavedWeatherCity {
+    pub name: String,
+    pub display_name: String,
+    pub admin1: String,
+    pub country: String,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PhoneMessageMode {
+    /// Enable both self-built Android Companion and Windows Phone Link simultaneously,
+    /// deduplicating within 30s and preferring whichever arrives faster with automatic failover.
+    #[default]
+    DualAuto,
+    /// Only use the self-built Android Companion (LAN / Bluetooth / HTTPS Relay).
+    CompanionOnly,
+    /// Only use Windows Phone Link notifications.
+    PhoneLinkOnly,
+}
+
+impl PhoneMessageMode {
+    pub const ALL: [Self; 3] = [Self::DualAuto, Self::CompanionOnly, Self::PhoneLinkOnly];
+
+    pub fn label(self, lang: crate::UiLang) -> &'static str {
+        match self {
+            Self::DualAuto => crate::tr(lang, "双通道自动择优", "Dual Auto (Fastest)"),
+            Self::CompanionOnly => crate::tr(lang, "仅自制手机软件", "Companion App Only"),
+            Self::PhoneLinkOnly => crate::tr(lang, "仅 Phone Link", "Phone Link Only"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotificationSoundPreset {
+    #[default]
+    AppleTritone,
+    LiquidDroplet,
+    SoftTap,
+    CustomWav,
+    Silent,
+}
+
+impl NotificationSoundPreset {
+    pub const ALL: [Self; 5] = [
+        Self::AppleTritone,
+        Self::LiquidDroplet,
+        Self::SoftTap,
+        Self::CustomWav,
+        Self::Silent,
+    ];
+
+    pub fn label(self, lang: crate::UiLang) -> &'static str {
+        match self {
+            Self::AppleTritone => crate::tr(lang, "清脆三音（果味）", "Crisp Tri-Tone"),
+            Self::LiquidDroplet => crate::tr(lang, "液态水滴", "Liquid Droplet"),
+            Self::SoftTap => crate::tr(lang, "极简轻敲", "Minimal Tap"),
+            Self::CustomWav => crate::tr(lang, "自定义 WAV", "Custom WAV"),
+            Self::Silent => crate::tr(lang, "静音", "Silent"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct LauncherShortcut {
+    pub name: String,
+    pub target: String,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct WidgetInstanceConfig {
@@ -1122,6 +1358,53 @@ pub struct WidgetInstanceConfig {
     pub file_view_mode: FileViewMode,
     pub file_sort_mode: FileSortMode,
     pub auto_dock_edge: bool,
+    /// Optional manual city override for Weather / Sunrise-Sunset widgets.
+    #[serde(default)]
+    pub city: Option<String>,
+    /// Optional compact/alternate layout style (e.g. square Weather Details / square MiniMedia).
+    #[serde(default)]
+    pub compact_style: bool,
+    /// Weather widget morphology mode: 0 = Auto/Legacy (follows `compact_style`), 1 = Large 4x4 (5-Day),
+    /// 2 = Medium 4x2 (Hourly Strip), 3 = Square 2x2 (Details Card).
+    #[serde(default)]
+    pub weather_layout_mode: u8,
+    /// Optional per-widget weather forecast platform override (None = follow global `PersonalizationConfig`).
+    #[serde(default)]
+    pub weather_provider: Option<WeatherProvider>,
+    /// Custom city list for World Clock widget (names matching TIMEZONE_PRESETS).
+    #[serde(default)]
+    pub world_cities: Vec<String>,
+    /// Saved searched cities for Weather / SunArc widgets.
+    #[serde(default)]
+    pub saved_cities: Vec<SavedWeatherCity>,
+    /// Active city index into `saved_cities` (0 = auto / first saved city).
+    #[serde(default)]
+    pub active_city_index: usize,
+    /// User-marked red-ball calendar dates in `"YYYY-MM-DD"` format.
+    #[serde(default)]
+    pub marked_dates: Vec<String>,
+    /// Ordered child widget IDs inside `builtin.widget_stack`.
+    #[serde(default)]
+    pub stack_items: Vec<String>,
+    /// Active page index inside `builtin.widget_stack`.
+    #[serde(default)]
+    pub stack_active_index: usize,
+    /// Media widget morphology tier: 0 = Auto, 1 = Square 2x2, 2 = Wide 4x2, 3 = Large 4x4.
+    #[serde(default)]
+    pub media_layout_tier: u8,
+    /// Sticky note tint color preset (0..=4).
+    #[serde(default)]
+    pub note_color_index: u8,
+    /// Default focus timer minutes for `builtin.focus_timer`.
+    #[serde(default = "default_focus_minutes")]
+    pub focus_minutes: u16,
+    /// Custom app/URL shortcuts for `builtin.app_launcher`.
+    #[serde(default)]
+    pub launcher_items: Vec<LauncherShortcut>,
+}
+
+fn default_focus_minutes() -> u16 {
+    25
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -1157,7 +1440,7 @@ impl Default for WidgetInstanceConfig {
             x: None,
             y: None,
             collapsed: false,
-            always_on_top: true,
+            always_on_top: false,
             theme: WidgetTheme::default(),
             opacity: 0.84,
             width: None,
@@ -1171,6 +1454,20 @@ impl Default for WidgetInstanceConfig {
             file_view_mode: FileViewMode::default(),
             file_sort_mode: FileSortMode::default(),
             auto_dock_edge: false,
+            city: None,
+            compact_style: false,
+            weather_layout_mode: 0,
+            weather_provider: None,
+            world_cities: Vec::new(),
+            saved_cities: Vec::new(),
+            active_city_index: 0,
+            marked_dates: Vec::new(),
+            stack_items: Vec::new(),
+            stack_active_index: 0,
+            media_layout_tier: 0,
+            note_color_index: 0,
+            focus_minutes: default_focus_minutes(),
+            launcher_items: Vec::new(),
         }
     }
 }
@@ -1184,6 +1481,40 @@ impl WidgetInstanceConfig {
         self.height = self
             .height
             .map(|h| clamp_widget_size(DEFAULT_IDLE_CLEANER.0, h).1);
+        if let Some(c) = &mut self.city {
+            let trimmed = c.trim().chars().take(48).collect::<String>();
+            if trimmed.is_empty() {
+                self.city = None;
+            } else {
+                *c = trimmed;
+            }
+        }
+        self.world_cities.truncate(6);
+        self.saved_cities.truncate(12);
+        if self.saved_cities.is_empty() {
+            self.active_city_index = 0;
+        } else {
+            self.active_city_index = self.active_city_index.min(self.saved_cities.len());
+        }
+        self.marked_dates
+            .retain(|d| d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-');
+        self.marked_dates.sort();
+        self.marked_dates.dedup();
+        self.marked_dates.truncate(366);
+        self.stack_items
+            .retain(|id| !id.trim().is_empty() && id != "builtin.widget_stack");
+        self.stack_items.truncate(10);
+        if self.stack_items.is_empty() {
+            self.stack_active_index = 0;
+        } else {
+            self.stack_active_index %= self.stack_items.len();
+        }
+        self.media_layout_tier = self.media_layout_tier.min(3);
+        self.note_color_index = self.note_color_index.min(4);
+        self.focus_minutes = self.focus_minutes.clamp(1, 180);
+        self.launcher_items
+            .retain(|item| !item.target.trim().is_empty());
+        self.launcher_items.truncate(16);
     }
 }
 
@@ -1199,6 +1530,68 @@ pub struct AppConfig {
     pub toolbox: ToolboxConfig,
     #[serde(default)]
     pub notifications: NotificationHubConfig,
+    #[serde(default)]
+    pub ai: GeminiConfig,
+    #[serde(default)]
+    pub browser_cc: BrowserCcConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct GeminiConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    pub system_prompt: String,
+    pub max_history_turns: u8,
+    pub temperature: f32,
+}
+
+impl Default for GeminiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            base_url: "https://generativelanguage.googleapis.com".to_owned(),
+            model: "gemini-2.5-flash".to_owned(),
+            system_prompt:
+                "你是嵌入在 XzIsland Windows 灵动岛中的极简中文 AI 助手，回答清晰、准确、直击重点。"
+                    .to_owned(),
+            max_history_turns: 12,
+            temperature: 0.7,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct BrowserCcConfig {
+    pub enabled: bool,
+    pub prefer_extension: bool,
+    pub hide_page_captions: bool,
+    pub bridge_port: u16,
+    /// Show live video captions directly on the Dynamic Island (capsule/peek & expanded lyrics view).
+    pub show_on_island: bool,
+    /// Automatically expand an unpinned dormant micro-notch into a caption strip when captions arrive.
+    pub auto_pop_dormant_notch: bool,
+    /// Allow native UI Automation fallback on visible browser windows when the companion extension is not active.
+    pub enable_uia_fallback: bool,
+    /// Allow Windows 11 system Live Captions (`LiveCaptions.exe`) fallback for videos without CC tracks.
+    pub enable_live_captions_fallback: bool,
+}
+
+impl Default for BrowserCcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            prefer_extension: true,
+            hide_page_captions: false,
+            bridge_port: 37925,
+            show_on_island: true,
+            auto_pop_dormant_notch: false,
+            enable_uia_fallback: true,
+            enable_live_captions_fallback: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1210,6 +1603,10 @@ pub struct NotificationHubConfig {
     pub enable_wechat: bool,
     pub enable_email_toast: bool,
     pub enable_phone_link: bool,
+    #[serde(default)]
+    pub phone_message_mode: PhoneMessageMode,
+    #[serde(default = "default_health_check_secs")]
+    pub health_check_interval_secs: u16,
     pub auto_copy_otp: bool,
     pub lan_sms_enabled: bool,
     pub lan_sms_port: u16,
@@ -1223,6 +1620,34 @@ pub struct NotificationHubConfig {
     pub imap_port: u16,
     pub imap_user: String,
     pub imap_poll_secs: u16,
+    /// Take over Windows native notifications via Focus Assist / DND while running (restored on exit).
+    #[serde(default)]
+    pub suppress_system_toasts: bool,
+    /// Hide captured QQ / WeChat native popup windows after forwarding to Dynamic Island.
+    #[serde(default)]
+    pub suppress_chat_popups: bool,
+    /// Hide Windows bottom-right native Toast banner windows (<5ms WinEventHook) while preserving wpndatabase.db.
+    #[serde(default = "default_true")]
+    pub intercept_toast_windows: bool,
+    /// Enable Dynamic Island notification sound effect.
+    #[serde(default = "default_true")]
+    pub sound_enabled: bool,
+    #[serde(default)]
+    pub sound_preset: NotificationSoundPreset,
+    #[serde(default = "default_true")]
+    pub sound_differentiate_kinds: bool,
+    #[serde(default = "default_sound_volume_percent")]
+    pub sound_volume_percent: u8,
+    #[serde(default)]
+    pub sound_custom_wav_path: String,
+}
+
+fn default_health_check_secs() -> u16 {
+    20
+}
+
+fn default_sound_volume_percent() -> u8 {
+    72
 }
 
 impl Default for NotificationHubConfig {
@@ -1234,6 +1659,8 @@ impl Default for NotificationHubConfig {
             enable_wechat: true,
             enable_email_toast: true,
             enable_phone_link: true,
+            phone_message_mode: PhoneMessageMode::DualAuto,
+            health_check_interval_secs: default_health_check_secs(),
             auto_copy_otp: false,
             lan_sms_enabled: false,
             lan_sms_port: 37921,
@@ -1247,6 +1674,14 @@ impl Default for NotificationHubConfig {
             imap_port: 993,
             imap_user: String::new(),
             imap_poll_secs: 20,
+            suppress_system_toasts: true,
+            suppress_chat_popups: true,
+            intercept_toast_windows: true,
+            sound_enabled: true,
+            sound_preset: NotificationSoundPreset::AppleTritone,
+            sound_differentiate_kinds: true,
+            sound_volume_percent: default_sound_volume_percent(),
+            sound_custom_wav_path: String::new(),
         }
     }
 }
@@ -1263,6 +1698,9 @@ pub struct ToolboxConfig {
     pub enable_privacy_dots: bool,
     pub enable_otp_detect: bool,
     pub enable_bluetooth_battery: bool,
+    /// Automatically remove an item from the Dynamic Island File Shelf after a successful drag-out.
+    #[serde(default)]
+    pub auto_remove_shelf_after_drag: bool,
 }
 
 impl Default for ToolboxConfig {
@@ -1277,6 +1715,7 @@ impl Default for ToolboxConfig {
             enable_privacy_dots: true,
             enable_otp_detect: true,
             enable_bluetooth_battery: true,
+            auto_remove_shelf_after_drag: false,
         }
     }
 }
@@ -1301,15 +1740,49 @@ impl AppConfig {
         self.notifications.relay_sms_url = self.notifications.relay_sms_url.trim().to_owned();
         self.notifications.relay_sms_poll_secs =
             self.notifications.relay_sms_poll_secs.clamp(3, 120);
+        self.notifications.health_check_interval_secs =
+            self.notifications.health_check_interval_secs.clamp(10, 120);
         self.notifications.imap_poll_secs = self.notifications.imap_poll_secs.clamp(10, 300);
+        self.notifications.sound_volume_percent = self.notifications.sound_volume_percent.min(100);
+        self.notifications.sound_custom_wav_path = self
+            .notifications
+            .sound_custom_wav_path
+            .trim()
+            .chars()
+            .take(512)
+            .collect();
+        self.ai.base_url = self.ai.base_url.trim().trim_end_matches('/').to_owned();
+        if self.ai.base_url.is_empty() {
+            self.ai.base_url = GeminiConfig::default().base_url;
+        }
+        self.ai.model = self.ai.model.trim().chars().take(128).collect();
+        if self.ai.model.is_empty() {
+            self.ai.model = GeminiConfig::default().model;
+        }
+        self.ai.system_prompt = self.ai.system_prompt.trim().chars().take(1024).collect();
+        self.ai.max_history_turns = self.ai.max_history_turns.clamp(2, 40);
+        self.ai.temperature = if self.ai.temperature.is_finite() {
+            self.ai.temperature.clamp(0.0, 2.0)
+        } else {
+            0.7
+        };
+        self.browser_cc.bridge_port = self.browser_cc.bridge_port.max(1024);
+        p.desktop_lyrics_font_size = clamp_or_default(
+            p.desktop_lyrics_font_size,
+            18.0,
+            44.0,
+            default_desktop_lyrics_font_size(),
+        );
+        p.desktop_lyrics_color_preset = p.desktop_lyrics_color_preset.min(4);
         p.custom_font_family = p.custom_font_family.trim().chars().take(64).collect();
         self.toolbox.enable_pomodoro = false;
         self.toolbox.pomodoro_default_minutes = self.toolbox.pomodoro_default_minutes.clamp(1, 180);
-        p.media_beat_intensity = if p.media_beat_intensity.is_finite() {
-            p.media_beat_intensity.clamp(0.0, 3.0)
-        } else {
-            default_media_beat_intensity()
-        };
+        p.media_beat_intensity = clamp_or_default(
+            p.media_beat_intensity,
+            MEDIA_BEAT_INTENSITY_RANGE.0,
+            MEDIA_BEAT_INTENSITY_RANGE.1,
+            default_media_beat_intensity(),
+        );
         p.font_scale = clamp_or_default(p.font_scale, 0.90, 1.25, default_font_scale());
         let display = &mut self.display;
         display.hover_trigger_width_ratio = clamp_or_default(
@@ -1321,28 +1794,62 @@ impl AppConfig {
         display.browser_dwell_ms = display.browser_dwell_ms.clamp(150, 1000);
         display.max_trigger_speed_px_s = clamp_or_default(
             display.max_trigger_speed_px_s,
-            100.0,
-            2000.0,
+            MAX_TRIGGER_SPEED_RANGE.0,
+            MAX_TRIGGER_SPEED_RANGE.1,
             default_max_trigger_speed_px_s(),
         );
-        if p.island_width.is_nan() {
-            p.island_width = default_island_width();
-        }
-        p.island_width = p.island_width.clamp(360.0, 960.0);
+        p.island_width = clamp_or_default(p.island_width, 360.0, 960.0, default_island_width());
         p.dormant_width = p.island_width;
         p.hover_width = p.island_width;
         p.expanded_width = p.island_width;
         p.blur_downscale = p.blur_downscale.clamp(6, 20);
-        p.dormant_height = p.dormant_height.clamp(4.0, 14.0);
-        p.hover_height = p.hover_height.clamp(32.0, 56.0);
-        p.expanded_height = p.expanded_height.clamp(240.0, 460.0);
-        p.ear_radius = p.ear_radius.clamp(6.0, 28.0);
-        p.bottom_radius = p.bottom_radius.clamp(12.0, 32.0);
+        p.dormant_height = clamp_or_default(p.dormant_height, 4.0, 14.0, 8.0);
+        p.hover_height = clamp_or_default(
+            p.hover_height,
+            HOVER_HEIGHT_RANGE.0,
+            HOVER_HEIGHT_RANGE.1,
+            38.0,
+        );
+        p.expanded_height = clamp_or_default(
+            p.expanded_height,
+            EXPANDED_HEIGHT_RANGE.0,
+            EXPANDED_HEIGHT_RANGE.1,
+            290.0,
+        );
+        p.ear_radius = clamp_or_default(p.ear_radius, 6.0, 28.0, 14.0);
+        p.bottom_radius = clamp_or_default(p.bottom_radius, 12.0, 32.0, 24.0);
         p.hover_delay_ms = p.hover_delay_ms.min(500);
-        p.collapse_delay_ms = p.collapse_delay_ms.clamp(120, 2000);
-        p.glass_opacity = p.glass_opacity.clamp(0.35, 0.98);
-        p.glass_refraction =
-            clamp_or_default(p.glass_refraction, 0.0, 1.0, default_glass_refraction());
+        p.collapse_delay_ms = p
+            .collapse_delay_ms
+            .clamp(COLLAPSE_DELAY_MS_RANGE.0, COLLAPSE_DELAY_MS_RANGE.1);
+        p.glass_opacity = clamp_or_default(p.glass_opacity, 0.35, 0.98, 0.72);
+        p.liquid_glass_opacity = clamp_or_default(
+            p.liquid_glass_opacity,
+            LIQUID_GLASS_OPACITY_RANGE.0,
+            LIQUID_GLASS_OPACITY_RANGE.1,
+            default_liquid_glass_opacity(),
+        );
+        p.glass_refraction = clamp_or_default(
+            p.glass_refraction,
+            GLASS_REFRACTION_RANGE.0,
+            GLASS_REFRACTION_RANGE.1,
+            default_glass_refraction(),
+        );
+        if !p.liquid_engine_v656_migrated {
+            if p.liquid_glass_engine == LiquidGlassEngine::Glisse {
+                p.liquid_glass_engine = LiquidGlassEngine::Liquid;
+            }
+            p.liquid_engine_v656_migrated = true;
+        }
+        if !p.liquid_engine_v6514_migrated {
+            if matches!(
+                p.liquid_glass_engine,
+                LiquidGlassEngine::Liquid | LiquidGlassEngine::Glisse
+            ) {
+                p.liquid_glass_engine = LiquidGlassEngine::Crystal;
+            }
+            p.liquid_engine_v6514_migrated = true;
+        }
         p.liuli_blur_strength = clamp_or_default(
             p.liuli_blur_strength,
             4.0,
@@ -1690,6 +2197,7 @@ fn migrate_sources<'a>(
             "notes.toml",
             "widgets.toml",
             "todos.toml",
+            "notifications.toml",
             "secrets.toml",
             "secrets.dpapi",
             "plugin_settings.toml",
@@ -1838,6 +2346,81 @@ pub fn todos_path() -> PathBuf {
     app_data_dir().join("todos.toml")
 }
 
+pub fn mac_dock_path() -> PathBuf {
+    app_data_dir().join("mac_dock.toml")
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default)]
+pub struct DockPinnedApp {
+    pub name: String,
+    pub path: String,
+    pub args: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct MacDockConfig {
+    pub pinned_apps: Vec<DockPinnedApp>,
+    pub icon_size: f32,
+    pub magnification: f32,
+    pub auto_hide: bool,
+    pub hide_in_fullscreen: bool,
+    pub hide_windows_taskbar: bool,
+    pub show_running_apps: bool,
+    pub show_recycle_bin: bool,
+    pub bottom_margin_dp: f32,
+}
+
+impl Default for MacDockConfig {
+    fn default() -> Self {
+        Self {
+            pinned_apps: Vec::new(),
+            icon_size: 48.0,
+            magnification: 1.56,
+            auto_hide: false,
+            hide_in_fullscreen: true,
+            hide_windows_taskbar: false,
+            show_running_apps: true,
+            show_recycle_bin: true,
+            bottom_margin_dp: 8.0,
+        }
+    }
+}
+
+impl MacDockConfig {
+    pub fn sanitize(&mut self) {
+        self.icon_size = clamp_or_default(self.icon_size, 32.0, 68.0, 48.0);
+        self.magnification = clamp_or_default(self.magnification, 1.0, 2.0, 1.56);
+        self.bottom_margin_dp = clamp_or_default(self.bottom_margin_dp, 2.0, 36.0, 8.0);
+        self.pinned_apps.retain(|a| !a.path.trim().is_empty());
+        for app in &mut self.pinned_apps {
+            app.name = app.name.trim().chars().take(48).collect();
+            app.path = app.path.trim().to_owned();
+            app.args = app.args.trim().to_owned();
+            if app.name.is_empty() {
+                app.name = std::path::Path::new(&app.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("App")
+                    .to_owned();
+            }
+        }
+    }
+}
+
+pub fn load_mac_dock_config() -> MacDockConfig {
+    let mut cfg: MacDockConfig = load_store(mac_dock_path());
+    cfg.sanitize();
+    cfg
+}
+
+pub fn save_mac_dock_config(cfg: &MacDockConfig) -> Result<(), String> {
+    let mut clean = cfg.clone();
+    clean.sanitize();
+    save_store(mac_dock_path(), &clean)
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TodoItem {
     pub id: String,
@@ -1863,19 +2446,57 @@ pub fn save_todos(todos: &[TodoItem]) -> Result<(), String> {
     save_store(todos_path(), &Store { todos })
 }
 
+const CURRENT_WIDGET_LAYER_SCHEMA: u8 = 1;
+
+fn is_desktop_lyrics_widget_id(plugin_id: &str) -> bool {
+    plugin_id == "builtin.desktop_lyrics" || plugin_id.starts_with("builtin.desktop_lyrics:")
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct WidgetStore {
+    layer_schema_version: u8,
     widgets: Vec<WidgetInstanceConfig>,
 }
 
-pub fn load_widget_configs() -> Vec<WidgetInstanceConfig> {
-    migrate_legacy_appdata_if_needed();
-    let mut store: WidgetStore = load_store(widgets_path());
+fn migrate_widget_store_layer_defaults(store: &mut WidgetStore) -> bool {
+    if store.layer_schema_version >= CURRENT_WIDGET_LAYER_SCHEMA {
+        return false;
+    }
+    for widget in &mut store.widgets {
+        if !is_desktop_lyrics_widget_id(&widget.plugin_id) {
+            widget.always_on_top = false;
+        }
+    }
+    store.layer_schema_version = CURRENT_WIDGET_LAYER_SCHEMA;
+    true
+}
+
+fn load_widget_configs_at(path: PathBuf) -> Vec<WidgetInstanceConfig> {
+    let mut store: WidgetStore = load_store(path.clone());
+    if !store.widgets.is_empty() && store.layer_schema_version < CURRENT_WIDGET_LAYER_SCHEMA {
+        if let Ok(_lock) = lock_widget_store(&path) {
+            let mut locked: WidgetStore = load_store(path.clone());
+            if migrate_widget_store_layer_defaults(&mut locked) {
+                for widget in &mut locked.widgets {
+                    widget.sanitize();
+                }
+                let _ = save_store(path, &locked);
+            }
+            store = locked;
+        } else {
+            migrate_widget_store_layer_defaults(&mut store);
+        }
+    }
     for widget in &mut store.widgets {
         widget.sanitize();
     }
     store.widgets
+}
+
+pub fn load_widget_configs() -> Vec<WidgetInstanceConfig> {
+    migrate_legacy_appdata_if_needed();
+    load_widget_configs_at(widgets_path())
 }
 
 pub fn load_widget_config(plugin_id: &str) -> WidgetInstanceConfig {
@@ -1892,6 +2513,7 @@ pub fn load_widget_config(plugin_id: &str) -> WidgetInstanceConfig {
         .and_then(|index| widgets.into_iter().nth(index))
         .unwrap_or_else(|| WidgetInstanceConfig {
             plugin_id: plugin_id.to_owned(),
+            always_on_top: is_desktop_lyrics_widget_id(plugin_id),
             ..WidgetInstanceConfig::default()
         })
 }
@@ -1926,28 +2548,45 @@ fn validate_widget(cfg: &WidgetInstanceConfig) -> Result<(), String> {
     Ok(())
 }
 
-fn lock_widget_store(path: &Path) -> Result<fs::File, String> {
-    if let Some(parent) = path.parent() {
+/// Acquires a cross-process advisory exclusive lock on `<path>.lock` so concurrent
+/// readers/writers across main island, widgets host, and settings never clobber atomic stores.
+pub fn lock_store_file(path: &Path) -> Result<fs::File, String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    // Keep a separate lock file so atomic replacement does not change the locked file.
+    let lock_path = path.with_extension("lock");
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path.with_extension("lock"))
+        .open(&lock_path)
         .map_err(|error| error.to_string())?;
     lock.lock().map_err(|error| error.to_string())?;
     Ok(lock)
 }
 
+/// Atomically writes `bytes` to `path` via a unique temp file + `sync_all` + retryable rename.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    StagedStore::write(path, bytes)?
+        .replace(path)
+        .map_err(|error| error.to_string())
+}
+
+fn lock_widget_store(path: &Path) -> Result<fs::File, String> {
+    lock_store_file(path)
+}
+
 fn update_widget_store(path: PathBuf, cfg: &WidgetInstanceConfig) -> Result<(), String> {
     let mut store: WidgetStore = match fs::read_to_string(&path) {
         Ok(raw) => toml::from_str(&raw).map_err(|error| error.to_string())?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => WidgetStore::default(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => WidgetStore {
+            layer_schema_version: CURRENT_WIDGET_LAYER_SCHEMA,
+            widgets: Vec::new(),
+        },
         Err(error) => return Err(error.to_string()),
     };
+    migrate_widget_store_layer_defaults(&mut store);
     let mut cfg = cfg.clone();
     cfg.sanitize();
     if let Some(existing) = store
@@ -2007,16 +2646,24 @@ pub fn save_notes(notes: &[crate::QuickNote]) -> Result<(), String> {
     )
 }
 
-fn load_store<T: serde::de::DeserializeOwned + Default>(path: PathBuf) -> T {
+pub(crate) fn load_store_at<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
     fs::read_to_string(path)
         .ok()
         .and_then(|raw| toml::from_str(&raw).ok())
         .unwrap_or_default()
 }
 
-fn save_store(path: PathBuf, value: &impl Serialize) -> Result<(), String> {
+pub(crate) fn save_store_at(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let text = toml::to_string_pretty(value).map_err(|error| error.to_string())?;
-    save_store_text(&path, &text)
+    save_store_text(path, &text)
+}
+
+fn load_store<T: serde::de::DeserializeOwned + Default>(path: PathBuf) -> T {
+    load_store_at(&path)
+}
+
+fn save_store(path: PathBuf, value: &impl Serialize) -> Result<(), String> {
+    save_store_at(&path, value)
 }
 
 fn save_store_text(path: &Path, text: &str) -> Result<(), String> {
@@ -2048,7 +2695,22 @@ impl StagedStore {
     }
 
     fn replace(&self, path: &Path) -> io::Result<()> {
-        fs::rename(&self.0, path)
+        let mut last_err = None;
+        for attempt in 0..5u32 {
+            match fs::rename(&self.0, path) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let retryable = error.kind() == io::ErrorKind::PermissionDenied
+                        || matches!(error.raw_os_error(), Some(5 | 32 | 33));
+                    if !retryable || attempt == 4 {
+                        return Err(error);
+                    }
+                    last_err = Some(error);
+                    std::thread::sleep(std::time::Duration::from_millis(5u64 << attempt));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("rename retry exhausted")))
     }
 }
 
@@ -2293,27 +2955,65 @@ fn import_profile_at(src: &Path, data: &Path) -> Result<usize, String> {
     Ok(bundle.count())
 }
 
-pub fn load_config() -> AppConfig {
-    migrate_legacy_appdata_if_needed();
-    let path = config_path();
-    let Ok(raw) = fs::read_to_string(&path) else {
+pub fn load_config_at(path: &Path) -> AppConfig {
+    let Ok(raw) = fs::read_to_string(path) else {
         return AppConfig::default();
     };
-    let mut cfg: AppConfig = toml::from_str(&raw).unwrap_or_default();
+    let mut cfg: AppConfig = match toml::from_str(&raw) {
+        Ok(cfg) => cfg,
+        Err(_) => {
+            if !raw.trim().is_empty() {
+                let mut bak = path.as_os_str().to_os_string();
+                bak.push(".corrupt.bak");
+                let _ = fs::write(PathBuf::from(bak), &raw);
+            }
+            AppConfig::default()
+        }
+    };
     cfg.sanitize();
     cfg
 }
 
-pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
+pub fn load_config() -> AppConfig {
+    migrate_legacy_appdata_if_needed();
+    let path = config_path();
+    load_config_at(&path)
+}
+
+pub fn save_config_at(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     let mut clean = cfg.clone();
     clean.sanitize();
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
-    }
     let text =
         toml::to_string_pretty(&clean).map_err(|e| format!("Failed to serialize config: {e}"))?;
-    fs::write(&path, text).map_err(|e| format!("Failed to write config: {e}"))
+    let _lock = lock_store_file(path)?;
+    atomic_write_bytes(path, text.as_bytes()).map_err(|e| format!("Failed to write config: {e}"))
+}
+
+pub fn save_config(cfg: &AppConfig) -> Result<(), String> {
+    migrate_legacy_appdata_if_needed();
+    save_config_at(&config_path(), cfg)
+}
+
+/// Atomically loads, mutates, sanitizes, and persists `config.toml` under a cross-process lock,
+/// preventing lost updates between the main island, desktop widgets, and settings window.
+pub fn update_config_at(
+    path: &Path,
+    mutate: impl FnOnce(&mut AppConfig),
+) -> Result<AppConfig, String> {
+    let _lock = lock_store_file(path)?;
+    let mut cfg = load_config_at(path);
+    mutate(&mut cfg);
+    cfg.sanitize();
+    let text =
+        toml::to_string_pretty(&cfg).map_err(|e| format!("Failed to serialize config: {e}"))?;
+    atomic_write_bytes(path, text.as_bytes())
+        .map_err(|e| format!("Failed to write config: {e}"))?;
+    Ok(cfg)
+}
+
+pub fn update_config(mutate: impl FnOnce(&mut AppConfig)) -> Result<AppConfig, String> {
+    migrate_legacy_appdata_if_needed();
+    update_config_at(&config_path(), mutate)
 }
 
 #[cfg(test)]
@@ -2326,7 +3026,7 @@ mod tests {
         assert_eq!(old.file_view_mode, FileViewMode::Grid);
         assert_eq!(old.file_sort_mode, FileSortMode::Name);
         assert!(!old.auto_dock_edge);
-        assert!(old.always_on_top);
+        assert!(!old.always_on_top);
 
         let updated: WidgetInstanceConfig = toml::from_str(
             "plugin_id = 'desk-box'\nfile_view_mode = 'list'\nfile_sort_mode = 'modified'\nauto_dock_edge = true",
@@ -2389,7 +3089,7 @@ mod tests {
             toml::from_str("plugin_id = 'com.example.card'").unwrap();
         assert_eq!(config.theme, WidgetTheme::LiquidGlassDark);
         assert_eq!(config.opacity, 0.84);
-        assert!(config.always_on_top);
+        assert!(!config.always_on_top);
         for (index, theme) in WidgetTheme::ALL.into_iter().enumerate() {
             assert_eq!(theme.next(), WidgetTheme::ALL[(index + 1) % 5]);
         }
@@ -3276,5 +3976,188 @@ width_weight = -2.0
         legacy.height = Some(12.);
         legacy.sanitize();
         assert_eq!((legacy.width, legacy.height), (Some(360.), Some(38.)));
+    }
+
+    #[test]
+    fn legacy_browser_cc_toml_deserializes_with_safe_v650_defaults() {
+        let cfg: AppConfig = toml::from_str(
+            r#"
+[browser_cc]
+enabled = true
+prefer_extension = true
+hide_page_captions = true
+bridge_port = 37925
+"#,
+        )
+        .unwrap();
+        assert!(cfg.browser_cc.enabled);
+        assert!(cfg.browser_cc.hide_page_captions);
+        assert!(cfg.browser_cc.show_on_island);
+        assert!(!cfg.browser_cc.auto_pop_dormant_notch);
+        assert!(cfg.browser_cc.enable_uia_fallback);
+        assert!(cfg.browser_cc.enable_live_captions_fallback);
+    }
+
+    #[test]
+    fn liquid_glass_engine_defaults_to_crystal_and_migrates_legacy_once() {
+        let fresh = AppConfig::default();
+        assert_eq!(
+            fresh.personalization.liquid_glass_engine,
+            LiquidGlassEngine::Crystal
+        );
+        assert!(fresh.personalization.liquid_engine_v656_migrated);
+        assert!(fresh.personalization.liquid_engine_v6514_migrated);
+
+        // Legacy config without migration marker upgrades Glisse/Liquid -> Crystal once.
+        let mut legacy: AppConfig = toml::from_str(
+            r#"
+[personalization]
+liquid_glass_engine = "glisse"
+"#,
+        )
+        .unwrap();
+        assert!(!legacy.personalization.liquid_engine_v656_migrated);
+        assert!(!legacy.personalization.liquid_engine_v6514_migrated);
+        legacy.sanitize();
+        assert_eq!(
+            legacy.personalization.liquid_glass_engine,
+            LiquidGlassEngine::Crystal
+        );
+        assert!(legacy.personalization.liquid_engine_v656_migrated);
+        assert!(legacy.personalization.liquid_engine_v6514_migrated);
+
+        // Once migrated, manually selecting Liquid or Glisse is strictly preserved across reloads.
+        legacy.personalization.liquid_glass_engine = LiquidGlassEngine::Glisse;
+        let saved = toml::to_string_pretty(&legacy).unwrap();
+        let mut reloaded: AppConfig = toml::from_str(&saved).unwrap();
+        reloaded.sanitize();
+        assert_eq!(
+            reloaded.personalization.liquid_glass_engine,
+            LiquidGlassEngine::Glisse
+        );
+    }
+
+    #[test]
+    fn sanitize_replaces_nan_values_with_finite_defaults() {
+        let mut cfg = AppConfig::default();
+        cfg.personalization.dormant_height = f32::NAN;
+        cfg.personalization.hover_height = f32::NAN;
+        cfg.personalization.expanded_height = f32::NAN;
+        cfg.personalization.ear_radius = f32::NAN;
+        cfg.personalization.bottom_radius = f32::NAN;
+        cfg.personalization.glass_opacity = f32::NAN;
+        cfg.sanitize();
+        assert!(cfg.personalization.dormant_height.is_finite());
+        assert!(cfg.personalization.hover_height.is_finite());
+        assert!(cfg.personalization.expanded_height.is_finite());
+        assert!(cfg.personalization.ear_radius.is_finite());
+        assert!(cfg.personalization.bottom_radius.is_finite());
+        assert!(cfg.personalization.glass_opacity.is_finite());
+
+        let mut dock = MacDockConfig {
+            icon_size: f32::NAN,
+            magnification: f32::NAN,
+            bottom_margin_dp: f32::NAN,
+            ..MacDockConfig::default()
+        };
+        dock.sanitize();
+        assert!(dock.icon_size.is_finite());
+        assert!(dock.magnification.is_finite());
+        assert!(dock.bottom_margin_dp.is_finite());
+    }
+
+    #[test]
+    fn concurrent_update_config_at_preserves_every_update_and_backs_up_corrupt_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "xz_cfg_lock_test_{}_{}",
+            std::process::id(),
+            temp_filename()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let mut handles = Vec::new();
+        for i in 0..8usize {
+            let p = path.clone();
+            handles.push(std::thread::spawn(move || {
+                update_config_at(&p, |cfg| {
+                    cfg.plugins
+                        .disabled_plugin_ids
+                        .push(format!("com.test.p{i}"));
+                })
+                .expect("locked update_config_at must succeed");
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_cfg = load_config_at(&path);
+        for i in 0..8usize {
+            assert!(
+                final_cfg
+                    .plugins
+                    .disabled_plugin_ids
+                    .contains(&format!("com.test.p{i}")),
+                "missing concurrent update p{i}"
+            );
+        }
+
+        // Corrupt file backup check
+        fs::write(&path, "not = [valid toml").unwrap();
+        let fallback = load_config_at(&path);
+        assert_eq!(
+            fallback.personalization.island_width,
+            default_island_width()
+        );
+        assert!(dir.join("config.toml.corrupt.bak").is_file());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_widget_store_migrates_desktop_widgets_to_bottom_layer_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "xz_widget_layer_mig_{}_{}",
+            std::process::id(),
+            temp_filename()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("widgets.toml");
+        fs::write(
+            &path,
+            concat!(
+                "[[widgets]]\nplugin_id = \"builtin.weather\"\nalways_on_top = true\n",
+                "[[widgets]]\nplugin_id = \"builtin.desktop_lyrics\"\nalways_on_top = true\n"
+            ),
+        )
+        .unwrap();
+
+        let migrated = load_widget_configs_at(path.clone());
+        let wx = migrated
+            .iter()
+            .find(|w| w.plugin_id == "builtin.weather")
+            .unwrap();
+        let lyrics = migrated
+            .iter()
+            .find(|w| w.plugin_id == "builtin.desktop_lyrics")
+            .unwrap();
+        assert!(
+            !wx.always_on_top,
+            "desktop widgets must default to desktop bottom layer"
+        );
+        assert!(lyrics.always_on_top, "desktop lyrics keeps always_on_top");
+
+        // After one-time migration, an explicit user opt-in to always_on_top must stick.
+        let mut pinned = wx.clone();
+        pinned.always_on_top = true;
+        save_widget_at(path.clone(), &pinned).unwrap();
+        let reloaded = load_widget_configs_at(path);
+        assert!(
+            reloaded
+                .iter()
+                .find(|w| w.plugin_id == "builtin.weather")
+                .unwrap()
+                .always_on_top
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

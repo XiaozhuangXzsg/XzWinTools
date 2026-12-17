@@ -16,6 +16,88 @@ pub fn unregister_windows_app() -> Result<(), String> {
     Err("Application registration requires Windows".into())
 }
 
+pub fn is_desktop_rect_occluded(widget_hwnd: isize, rect: [i32; 4]) -> bool {
+    is_desktop_rect_occluded_padded(widget_hwnd, rect, 0)
+}
+
+#[cfg(not(windows))]
+pub fn is_desktop_rect_occluded_padded(_: isize, _: [i32; 4], _: i32) -> bool {
+    false
+}
+
+#[cfg(any(windows, test))]
+fn padded_rect([l, t, r, b]: [i32; 4], pad_px: i32) -> [i32; 4] {
+    let pad = pad_px.max(0);
+    [
+        l.saturating_sub(pad),
+        t.saturating_sub(pad),
+        r.saturating_add(pad),
+        b.saturating_add(pad),
+    ]
+}
+
+#[cfg(any(windows, test))]
+fn union_rect(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn is_wallpaper_host_exe(exe_name: &str) -> bool {
+    [
+        "wallpaper32.exe",
+        "wallpaper64.exe",
+        "webwallpaper32.exe",
+        "wallpaper_engine.exe",
+        "lively.exe",
+        "livelywpf.exe",
+    ]
+    .iter()
+    .any(|name| exe_name.eq_ignore_ascii_case(name))
+}
+
+/// Window classes that never pollute DXGI desktop capture for desktop-locked widgets:
+/// shell desktop/taskbar hosts, dynamic wallpaper canvases, and sibling XzIsland desktop
+/// widgets/snap guides that carry `WDA_EXCLUDEFROMCAPTURE`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn is_non_occluding_window_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "WPEDesktopDX11Window"
+            | "XzIsland.Native.DesktopWidget"
+            | "XzIsland.FloatingWidget"
+            | "XzIsland.SnapGuideOverlay"
+    )
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn rects_overlap_inset(a: [i32; 4], b: [i32; 4], inset: i32) -> bool {
+    let [l, t, r, bottom] = b;
+    let inset = inset.max(0);
+    let inner = [
+        l.saturating_add(inset),
+        t.saturating_add(inset),
+        r.saturating_sub(inset),
+        bottom.saturating_sub(inset),
+    ];
+    let b = if inner[0] < inner[2] && inner[1] < inner[3] {
+        inner
+    } else {
+        b
+    };
+    a[0].max(b[0]) < a[2].min(b[2]) && a[1].max(b[1]) < a[3].min(b[3])
+}
+
 pub fn widget_mutex_name(widget_id: &str) -> String {
     let id = if widget_id.starts_with("builtin.") {
         widget_id
@@ -37,6 +119,11 @@ pub fn widget_mutex_name(widget_id: &str) -> String {
 #[cfg(not(windows))]
 pub fn is_widget_instance_active(_: &str) -> bool {
     false
+}
+
+#[cfg(not(windows))]
+pub fn list_open_widget_window_ids() -> std::collections::HashSet<String> {
+    std::collections::HashSet::new()
 }
 
 #[cfg(not(windows))]
@@ -610,7 +697,11 @@ mod native {
         if handle.is_invalid() {
             return None;
         }
-        (!already_exists).then_some(SingleInstanceGuard { handle })
+        if already_exists {
+            let _ = unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(SingleInstanceGuard { handle })
     }
 
     pub fn is_widget_instance_active(widget_id: &str) -> bool {
@@ -774,6 +865,43 @@ mod native {
     /// Checks for a visible top-level window whose title ends with the given suffix.
     pub fn is_window_open_by_suffix(suffix: &str) -> bool {
         visit_windows_by_suffix(suffix, false)
+    }
+
+    /// Performs a single `EnumWindows` pass to collect all visible widget IDs encoded as
+    /// trailing `[widget_id]` suffixes (plus `Mac 程序坞` -> `builtin.mac_dock`), avoiding
+    /// O(N) full-desktop window enumerations per probe cycle.
+    pub fn list_open_widget_window_ids() -> std::collections::HashSet<String> {
+        unsafe extern "system" fn collect(hwnd: HWND, context: LPARAM) -> BOOL {
+            if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+                return true.into();
+            }
+            let length = unsafe { GetWindowTextLengthW(hwnd) } as usize;
+            if !(3..=256).contains(&length) {
+                return true.into();
+            }
+            let mut buf = vec![0u16; length + 2];
+            let copied = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+            if copied == 0 || copied >= buf.len() - 1 {
+                return true.into();
+            }
+            let title = String::from_utf16_lossy(&buf[..copied]);
+            let ids = unsafe { &mut *(context.0 as *mut std::collections::HashSet<String>) };
+            if let Some(start) = title.rfind('[') {
+                if title.ends_with(']') && start + 1 < title.len() - 1 {
+                    let id = &title[start + 1..title.len() - 1];
+                    if !id.is_empty() {
+                        ids.insert(id.to_owned());
+                    }
+                }
+            } else if title.ends_with("Mac 程序坞") {
+                ids.insert("builtin.mac_dock".to_owned());
+            }
+            true.into()
+        }
+
+        let mut ids = std::collections::HashSet::new();
+        let _ = unsafe { EnumWindows(Some(collect), LPARAM((&raw mut ids) as isize)) };
+        ids
     }
 
     /// Posts WM_CLOSE to all matching top-level windows and reports whether any post succeeded.
@@ -1029,6 +1157,79 @@ mod native {
         }
     }
 
+    pub fn is_desktop_rect_occluded_padded(
+        widget_hwnd: isize,
+        rect: [i32; 4],
+        pad_px: i32,
+    ) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GetTopWindow, GetWindow, GW_HWNDNEXT};
+        let rect = padded_rect(rect, pad_px);
+        let mut current = unsafe { GetTopWindow(None) };
+        // A concurrent Z-order change can revisit a handle.
+        let mut visited = std::collections::HashSet::new();
+        while let Ok(hwnd) = current {
+            if hwnd.0 as isize == widget_hwnd || !visited.insert(hwnd.0) {
+                break;
+            }
+            if window_occludes(hwnd, rect) {
+                return true;
+            }
+            current = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+        }
+        false
+    }
+
+    fn window_occludes(hwnd: HWND, rect: [i32; 4]) -> bool {
+        use crate::app_launcher::native::{window_class, window_exe};
+        use windows::Win32::{
+            Graphics::Dwm::DWMWA_CLOAKED,
+            UI::WindowsAndMessaging::{GetWindowLongW, IsIconic, GWL_EXSTYLE, WS_EX_TRANSPARENT},
+        };
+        let mut bounds = RECT::default();
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+                || GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0
+            {
+                return false;
+            }
+            let mut cloaked = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of::<u32>() as u32,
+            )
+            .is_ok()
+                && cloaked != 0
+            {
+                return false;
+            }
+            let class = window_class(hwnd);
+            if super::is_non_occluding_window_class(&class) {
+                return false;
+            }
+            let coords = |r: RECT| [r.left, r.top, r.right, r.bottom];
+            let frame = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&raw mut bounds).cast(),
+                size_of::<RECT>() as u32,
+            )
+            .ok()
+            .map(|()| coords(bounds));
+            let window = GetWindowRect(hwnd, &mut bounds)
+                .ok()
+                .map(|()| coords(bounds));
+            // DWM and USER32 may report different animation frames.
+            let Some(win_rect) = frame.into_iter().chain(window).reduce(union_rect) else {
+                return false;
+            };
+            rects_overlap_inset(rect, win_rect, 0)
+                && !window_exe(hwnd).is_some_and(|exe| is_wallpaper_host_exe(&exe))
+        }
+    }
+
     pub fn trim_working_set() {
         let _ = unsafe { K32EmptyWorkingSet(GetCurrentProcess()) };
     }
@@ -1181,6 +1382,51 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_hosts_match_only_known_executables() {
+        for exe in [
+            "Wallpaper32.EXE",
+            "wallpaper64.exe",
+            "WebWallpaper32.exe",
+            "wallpaper_engine.exe",
+            "Lively.exe",
+            "LivelyWPF.exe",
+        ] {
+            assert!(is_wallpaper_host_exe(exe));
+        }
+        assert!(!is_wallpaper_host_exe("wallpaper64.exe.bak"));
+        assert!(!is_wallpaper_host_exe("explorer.exe"));
+    }
+
+    #[test]
+    fn padding_expands_all_edges_without_shrinking_or_overflow() {
+        let rect = [-20, 5, 80, 105];
+        assert_eq!(padded_rect(rect, -5), rect);
+        assert_eq!(padded_rect(rect, 4), [-24, 1, 84, 109]);
+        let full = [i32::MIN, i32::MIN, i32::MAX, i32::MAX];
+        assert_eq!(padded_rect(full, 1), full);
+    }
+
+    #[test]
+    fn union_counts_one_pixel_overlap_but_excludes_touching_edges() {
+        let window = union_rect([10, 12, 30, 40], [12, 8, 35, 36]);
+        assert_eq!(window, [10, 8, 35, 40]);
+        let widget = [0, 10, 9, 20];
+        assert!(!rects_overlap_inset(padded_rect(widget, 1), window, 0));
+        assert!(rects_overlap_inset(padded_rect(widget, 2), window, 0));
+        assert!(rects_overlap_inset([34, 10, 40, 20], window, 0));
+    }
+
+    #[test]
+    fn inset_requires_positive_overlap_and_preserves_tiny_windows() {
+        let b = [-10, -10, 10, 10];
+        assert!(!rects_overlap_inset([-12, 0, -8, 5], b, 2));
+        assert!(rects_overlap_inset([-12, 0, -7, 5], b, 2));
+        assert!(!rects_overlap_inset([0, 8, 3, 12], b, 2));
+        assert!(!rects_overlap_inset([0, 0, 0, 1], b, 2));
+        assert!(rects_overlap_inset(b, [1, 1, 3, 3], 2));
+    }
 
     #[test]
     fn widget_mutex_name_keeps_plugin_ids_and_sanitizes_builtin_ids() {
@@ -1442,6 +1688,34 @@ mod tests {
             "cent",
         ] {
             assert!(is_known_browser_exe(&format!("{extra}.exe")));
+        }
+    }
+
+    #[test]
+    fn sibling_widgets_and_snap_guides_do_not_trigger_desktop_occlusion() {
+        for cls in [
+            "Progman",
+            "WorkerW",
+            "WPEDesktopDX11Window",
+            "XzIsland.Native.DesktopWidget",
+            "XzIsland.FloatingWidget",
+            "XzIsland.SnapGuideOverlay",
+        ] {
+            assert!(
+                is_non_occluding_window_class(cls),
+                "expected {cls} to be exempt from desktop occlusion"
+            );
+        }
+        for app_cls in [
+            "Chrome_WidgetWin_1",
+            "Qt51514QWindowIcon",
+            "XzIsland.Native.Settings",
+            "ApplicationFrameWindow",
+        ] {
+            assert!(
+                !is_non_occluding_window_class(app_cls),
+                "expected {app_cls} to be treated as a real occluding upper window"
+            );
         }
     }
 }

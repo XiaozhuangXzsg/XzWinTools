@@ -329,6 +329,7 @@ mod native {
                     self.capture
                         .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
                     if frames == 0 {
+                        let _ = self.capture.ReleaseBuffer(0);
                         break;
                     }
                     received = true;

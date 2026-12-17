@@ -772,7 +772,7 @@ pub(crate) fn show_liuli_context_menu(
         }
 
         let backdrop_sample = {
-            let guard = backdrop.frame.lock().unwrap();
+            let guard = backdrop.frame.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(sample) = guard.as_ref().filter(|f| f.region() == region) {
                 if sample.seq != last_seq {
                     graphics.update_backdrop(sample)?;

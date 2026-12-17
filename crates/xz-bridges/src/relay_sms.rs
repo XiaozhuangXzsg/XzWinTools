@@ -43,7 +43,7 @@ fn request(base_url: &str, endpoint: &str, token: &str) -> Result<Vec<u8>, Strin
             .map_err(|err| format!("无法解析中继域名：{err}"))?
             .peekable();
         if addresses.peek().is_none()
-            || !addresses.all(|addr| xz_core::is_public_ip_address(addr.ip()))
+            || !addresses.all(|addr| crate::winhttp::is_allowed_resolved_ip(addr.ip()))
         {
             return Err("中继域名须解析为公网地址".into());
         }
