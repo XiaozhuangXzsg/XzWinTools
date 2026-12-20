@@ -83,9 +83,9 @@ impl DesktopWidgetState {
         match self.config.weather_layout_mode {
             1..=3 => self.config.weather_layout_mode,
             _ => {
-                if self.config.compact_style || w < 236.0 {
+                if self.config.compact_style || w < 210.0 {
                     3
-                } else if h < 216.0 {
+                } else if h < 190.0 {
                     2
                 } else {
                     1
@@ -96,18 +96,18 @@ impl DesktopWidgetState {
 
     pub(super) fn apply_weather_mode(&mut self, mode: u8) -> Result<()> {
         let mode = mode.clamp(1, 3);
-        self.config.weather_layout_mode = mode;
-        self.config.compact_style = mode == 3;
+        let span = match mode {
+            3 => WidgetGridSpan::new(2, 2),
+            2 => WidgetGridSpan::new(4, 2),
+            _ => WidgetGridSpan::new(4, 4),
+        };
         if self.kind == BuiltinWidgetKind::Weather {
-            self.set_collapsed(false);
-            self.size_dp = match mode {
-                3 => (184.0, 184.0),
-                2 => (332.0, 152.0),
-                _ => (332.0, 296.0),
-            };
-            self.sync_window_rect()?;
+            self.apply_grid_span(span)?;
+        } else {
+            self.config.weather_layout_mode = mode;
+            self.config.compact_style = mode == 3;
+            self.persist();
         }
-        self.persist();
         let label = match mode {
             3 => "方形天气详情卡 (2×2)",
             2 => "横向逐小时预报卡 (4×2)",
@@ -533,30 +533,41 @@ impl DesktopWidgetState {
 
         if mode == 3 || w < 228.0 {
             // Mode 3: Square Weather Details Card (2x2)
-            let city_rect = Rect::xywh(pad, pad - 2.0, w - pad * 2.0 - 44.0, 18.0);
+            let city_rect = Rect::xywh(pad, pad - 2.0, w - pad * 2.0 - 46.0, 18.0);
             self.graphics
                 .text_crisp(&loc_label, city_rect, Font::Small, p.ink, false, p.light);
-            if total_cities > 1 {
-                self.hits.push(HitZone {
-                    rect: city_rect,
-                    action: HitAction::WeatherCycleCity(1),
-                });
-            }
-            let add_r = Rect::xywh(w - pad - 42.0, pad - 2.0, 18.0, 18.0);
+            self.hits.push(HitZone {
+                rect: city_rect,
+                action: if total_cities > 1 {
+                    HitAction::WeatherCycleCity(1)
+                } else {
+                    HitAction::WeatherOpenCities
+                },
+            });
+            let list_r = Rect::xywh(w - pad - 44.0, pad - 2.0, 20.0, 18.0);
             if hover_t > 0.05 {
                 self.graphics.rounded(
-                    add_r,
+                    list_r,
                     9.0,
                     D2D1_COLOR_F {
                         a: 0.16 * hover_t,
                         ..p.ink
                     },
                 );
-                self.graphics
-                    .text_crisp("+", add_r, Font::Small, p.ink, true, p.light);
+                for dy in [-3.2_f32, 0.0, 3.2] {
+                    self.graphics.line(
+                        (list_r.left + 5.0, (list_r.top + list_r.bottom) * 0.5 + dy),
+                        (list_r.right - 5.0, (list_r.top + list_r.bottom) * 0.5 + dy),
+                        1.2,
+                        D2D1_COLOR_F {
+                            a: p.ink.a * hover_t,
+                            ..p.ink
+                        },
+                    );
+                }
                 self.hits.push(HitZone {
-                    rect: add_r,
-                    action: HitAction::WeatherSearchCity,
+                    rect: list_r,
+                    action: HitAction::WeatherOpenCities,
                 });
             }
             self.draw_weather_glyph(
@@ -634,12 +645,13 @@ impl DesktopWidgetState {
                     *val_col,
                 );
             }
+            self.draw_weather_city_dots(w, h, p, total_cities);
             self.draw_hover_corner_controls(w, p, hover_t);
             return;
         }
 
         // Mode 1 (Large 4x4) & Mode 2 (Medium 4x2 Horizontal Hourly Strip) share the sleek top header.
-        let header_loc_w = (w * 0.62).max(128.0);
+        let header_loc_w = (w * 0.54).max(112.0);
         let loc_rect = Rect::xywh(pad, pad - 2.0, header_loc_w, 18.0);
         let suffix = if total_cities > 1 {
             format!(" ({}/{total_cities})", self.config.active_city_index + 1)
@@ -659,10 +671,33 @@ impl DesktopWidgetState {
             action: if total_cities > 1 {
                 HitAction::WeatherCycleCity(1)
             } else {
-                HitAction::WeatherSearchCity
+                HitAction::WeatherOpenCities
             },
         });
-        let add_btn = Rect::xywh(loc_rect.right + 4.0, pad - 2.0, 20.0, 18.0);
+        // iOS-style city list manager button (3 crisp horizontal vector bars)
+        let list_btn = Rect::xywh(loc_rect.right + 4.0, pad - 2.0, 22.0, 18.0);
+        self.graphics.rounded(
+            list_btn,
+            9.0,
+            D2D1_COLOR_F {
+                a: if hover_t > 0.05 { 0.18 } else { 0.09 },
+                ..p.ink
+            },
+        );
+        let list_cy = (list_btn.top + list_btn.bottom) * 0.5;
+        for dy in [-3.2_f32, 0.0, 3.2] {
+            self.graphics.line(
+                (list_btn.left + 6.0, list_cy + dy),
+                (list_btn.right - 6.0, list_cy + dy),
+                1.2,
+                p.ink,
+            );
+        }
+        self.hits.push(HitZone {
+            rect: list_btn,
+            action: HitAction::WeatherOpenCities,
+        });
+        let add_btn = Rect::xywh(list_btn.right + 4.0, pad - 2.0, 20.0, 18.0);
         self.graphics.rounded(
             add_btn,
             9.0,
@@ -742,6 +777,7 @@ impl DesktopWidgetState {
         }
 
         if mode == 2 || h < 216.0 {
+            self.draw_weather_city_dots(w, h, p, total_cities);
             self.draw_hover_corner_controls(w, p, hover_t);
             return;
         }
@@ -769,10 +805,12 @@ impl DesktopWidgetState {
             .map(|d| d.max_c)
             .fold(f32::NEG_INFINITY, f32::max);
         let span = (global_max - global_min).max(1.0);
-        let day_count = wx.daily.len().clamp(1, 5);
-        let day_row_h = ((h - pad - day_div - 4.0) / day_count as f32).clamp(20.0, 30.0);
+        let avail_daily_h = (h - pad - day_div - 4.0).max(18.0);
+        let max_fit_days = ((avail_daily_h / 20.0).floor() as usize).clamp(1, 5);
+        let day_count = wx.daily.len().min(max_fit_days).max(1);
+        let day_row_h = (avail_daily_h / day_count as f32).clamp(18.0, 30.0);
 
-        for (i, d) in wx.daily.iter().take(5).enumerate() {
+        for (i, d) in wx.daily.iter().take(day_count).enumerate() {
             let y = day_div + 4.0 + i as f32 * day_row_h;
             let cy = y + day_row_h * 0.5;
             self.graphics.text_crisp(
@@ -822,7 +860,39 @@ impl DesktopWidgetState {
                 p.ink,
             );
         }
+        self.draw_weather_city_dots(w, h, p, total_cities);
         self.draw_hover_corner_controls(w, p, hover_t);
+    }
+
+    /// Subtle iOS Weather pagination dots at the bottom center when multiple cities are saved.
+    fn draw_weather_city_dots(&mut self, w: f32, h: f32, p: Palette, total_cities: usize) {
+        if total_cities <= 1 {
+            return;
+        }
+        let shown = total_cities.min(8);
+        let active = self.config.active_city_index.min(shown - 1);
+        let spacing = 9.0_f32;
+        let total_w = (shown.saturating_sub(1) as f32) * spacing + 10.0;
+        let start_x = (w - total_w) * 0.5 + 5.0;
+        let cy = h - 7.5;
+        for i in 0..shown {
+            let cx = start_x + i as f32 * spacing;
+            let is_cur = i == active;
+            let col = D2D1_COLOR_F {
+                a: if is_cur { 0.92 } else { 0.30 },
+                ..p.ink
+            };
+            if is_cur {
+                self.graphics
+                    .rounded(Rect::xywh(cx - 4.0, cy - 2.0, 8.0, 4.0), 2.0, col);
+            } else {
+                self.graphics.fill_circle(cx, cy, 2.0, col);
+            }
+        }
+        self.hits.push(HitZone {
+            rect: Rect::xywh((start_x - 10.0).max(8.0), h - 16.0, total_w + 20.0, 16.0),
+            action: HitAction::WeatherOpenCities,
+        });
     }
 
     /// macOS 26/27 Sunrise & Sunset Solar Arc Square Widget (matches Reference Image 1).
@@ -925,18 +995,12 @@ impl DesktopWidgetState {
     /// macOS 26/27 Batteries Widget (This PC + connected 2.4G/Bluetooth wireless peripherals).
     fn draw_batteries(&mut self, w: f32, h: f32, p: Palette, hover_t: f32) {
         let pad = 16.0;
-        let (pc_bat, pc_charging, peripherals) = self
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.lock().ok())
-            .map(|s| {
-                (
-                    s.system.battery_percent,
-                    s.system.battery_charging,
-                    s.peripheral_batteries.clone(),
-                )
-            })
-            .unwrap_or((None, false, Vec::new()));
+        let (pc_bat, pc_charging, peripherals) =
+            if let FrameRuntimeSnapshot::Batteries(snap) = std::mem::take(&mut self.frame_rt) {
+                (snap.pc_bat, snap.pc_charging, snap.peripherals)
+            } else {
+                (None, false, Vec::new())
+            };
 
         let row_h = 34.0;
         let mut y = pad;
@@ -1237,21 +1301,15 @@ impl DesktopWidgetState {
 
     /// Reference Image 1 top 4-metric ultra-compact Liquid Glass capsule bar.
     fn draw_compact_stats(&mut self, w: f32, h: f32, p: Palette) {
-        let (cpu, gpu, ram, disk) = self
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.lock().ok())
-            .map(|s| {
-                let d_bps = s.system.disk_read_bps + s.system.disk_write_bps;
-                let disk_pct = ((d_bps / (200.0 * 1024.0 * 1024.0)) * 100.0).clamp(2.0, 100.0);
-                (
-                    s.system.cpu_percent.clamp(0.0, 100.0),
-                    s.system.gpu_percent.unwrap_or(0.0).clamp(0.0, 100.0),
-                    s.system.memory_percent.clamp(0.0, 100.0),
-                    disk_pct,
-                )
-            })
-            .unwrap_or((18.0, 12.0, 42.0, 8.0));
+        let (cpu, gpu, ram, disk) = match &self.frame_rt {
+            FrameRuntimeSnapshot::CompactStats {
+                cpu,
+                gpu,
+                ram,
+                disk,
+            } => (*cpu, *gpu, *ram, *disk),
+            _ => (18.0, 12.0, 42.0, 8.0),
+        };
 
         let metrics = [
             ("CPU", cpu, color(0x3B82F6, 0.96)),
@@ -1259,9 +1317,9 @@ impl DesktopWidgetState {
             ("RAM", ram, color(0x818CF8, 0.96)),
             ("I/O", disk, color(0xF59E0B, 0.96)),
         ];
-        let pad_x = 16.0;
-        let gap = 12.0;
-        let slot_w = ((w - pad_x * 2.0 - gap * 3.0) / 4.0).max(46.0);
+        let pad_x = if w < 290.0 { 12.0 } else { 16.0 };
+        let gap = if w < 290.0 { 8.0 } else { 12.0 };
+        let slot_w = ((w - pad_x * 2.0 - gap * 3.0) / 4.0).max(28.0);
         let top_y = (h * 0.5 - 16.0).max(6.0);
 
         for (i, (tag, pct, col)) in metrics.iter().enumerate() {
@@ -1305,12 +1363,10 @@ impl DesktopWidgetState {
     fn draw_quick_controls(&mut self, w: f32, h: f32, p: Palette, hover_t: f32) {
         let lang = xz_core::UiLang::from_code(&self.app_cfg.general.language);
         let pad = 14.0;
-        let (muted, vol_pct) = self
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.lock().ok())
-            .map(|s| (s.system.muted, s.system.volume_percent))
-            .unwrap_or((false, 50));
+        let (muted, vol_pct) = match &self.frame_rt {
+            FrameRuntimeSnapshot::QuickControls { muted, vol_pct } => (*muted, *vol_pct),
+            _ => (false, 50),
+        };
         let dnd_active = self.app_cfg.notifications.suppress_system_toasts;
         let bright_sub = self
             .quick_brightness_pct

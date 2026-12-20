@@ -781,6 +781,10 @@ impl Palette {
             self.border = color(0xFFFFFF, 0.14);
             let target_a = (0.045 + mid_boost * 0.065).clamp(0.045, 0.115);
             self.glass.tint = lerp_rgb(self.glass.tint, color(0x0D121C, 1.0), 0.62, target_a);
+            // Soften rim highlights over dark/black underlying layers into a refined dark-glass sheen.
+            let dark_rim = (0.28 + ((luma - 0.08) / 0.38).clamp(0.0, 1.0) * 0.48) * rim;
+            self.glass.rim_top = color(0xDCE6F5, (0.34 * dark_rim).clamp(0.09, 0.40));
+            self.glass.rim_bottom = color(0x94A3B8, (0.16 * dark_rim).clamp(0.04, 0.20));
         }
     }
 
@@ -807,6 +811,7 @@ pub(crate) fn draw(
     plugin_detail_id: Option<&str>,
     open_widgets: &[String],
     ai_input: Option<(&crate::ime_input::InlineTextBuffer, bool)>,
+    lyric_fx: Option<&crate::lyrics_fx::LyricFxState>,
     outputs: &mut DrawOutputs,
 ) -> Result<Vec<Hit>> {
     let mut p = Palette::new(s, frame.theme, frame.liquid_light);
@@ -1096,6 +1101,7 @@ pub(crate) fn draw(
             plugin_detail_id,
             open_widgets,
             ai_input,
+            lyric_fx,
             ai_caret_out: &mut ai_caret_local,
             ai_max_scroll_out: &mut ai_max_scroll_out,
             widgets_popover_max_scroll_out: &mut pop_max_scroll_out,
@@ -1247,6 +1253,7 @@ struct Canvas<'a> {
     plugin_detail_id: Option<&'a str>,
     open_widgets: &'a [String],
     ai_input: Option<(&'a crate::ime_input::InlineTextBuffer, bool)>,
+    lyric_fx: Option<&'a crate::lyrics_fx::LyricFxState>,
     ai_caret_out: &'a mut Option<(f32, f32)>,
     ai_max_scroll_out: &'a mut f32,
     widgets_popover_max_scroll_out: &'a mut f32,
@@ -1635,6 +1642,25 @@ impl Canvas<'_> {
             }
         }
         if self.frame.immersive_music {
+            let p_cfg = &s.config.personalization;
+            if p_cfg.enable_fluid_ambient_glow {
+                let (c1, c2) = self.g.active_media_palette();
+                let phase = self.lyric_fx.map_or(self.frame.aurora_phase, |fx| fx.phase);
+                self.g.draw_fluid_ambient_glow(
+                    Rect::xywh(
+                        6.,
+                        2.,
+                        (self.width - 12.).max(40.),
+                        (self.height - 4.).max(24.),
+                    ),
+                    c1,
+                    c2,
+                    phase,
+                    s.audio_peak,
+                    p_cfg.media_beat_intensity,
+                    self.p.light,
+                );
+            }
             self.g
                 .album(Rect::xywh(18., 8., 26., 26.), 7., color(0xFFFFFF, 0.08));
             let controls_right = self.width - if show_pin { 32. } else { 18. };
@@ -1656,9 +1682,37 @@ impl Canvas<'_> {
                 });
             }
             let (_, lines) = current_lyrics(s);
-            let active = active_lyric_index(lines, lyric_position_ms(s));
+            let pos_ms = lyric_position_ms(s);
+            let active = active_lyric_index(lines, pos_ms);
             let (clean_title, _) =
                 xz_core::clean_media_metadata(&s.media.title, &s.media.artist, &s.media.source_app);
+            let text_left = 54.;
+            let text_w = (controls_left - text_left - 10.).max(40.);
+            let peek_rect = Rect::xywh(text_left, 5., text_w, 32.);
+            if let (Some(idx), Some(fx)) = (active, self.lyric_fx) {
+                let line = &lines[idx];
+                if !line.text.is_empty() {
+                    crate::lyrics_fx::render_active_lyric(
+                        self.g,
+                        peek_rect,
+                        Font::LyricPeek,
+                        1.0,
+                        true,
+                        self.p.light,
+                        D2D1_COLOR_F {
+                            a: 0.98,
+                            ..self.p.ink
+                        },
+                        line,
+                        pos_ms,
+                        fx,
+                        p_cfg.enable_lyric_transition,
+                        p_cfg.enable_fluid_ambient_glow,
+                        true,
+                    );
+                    return;
+                }
+            }
             let label = active
                 .map(|i| lines[i].text.as_str())
                 .filter(|t| !t.is_empty())
@@ -1668,8 +1722,6 @@ impl Canvas<'_> {
                     clean_title.as_str()
                 });
             let pop = self.frame.lyric_pop;
-            let text_left = 54.;
-            let text_w = (controls_left - text_left - 10.).max(40.);
             // Seamless pure-typography lyrics integrated into the glass cavity (no background pill).
             self.g.text_scaled_crisp(
                 label,
@@ -1723,23 +1775,11 @@ impl Canvas<'_> {
             self.slot(slot.rect, 10., Slot::Peek(slot.config_index), |c| {
                 c.peek_module(s, cards, slot.kind, slot.rect, slot.tier);
             });
-            if edit_peek {
-                self.draw_remove_badge(
-                    slot.rect,
-                    EditTarget::Peek(slot.config_index),
-                    s.config
-                        .personalization
-                        .peek_bar
-                        .items
-                        .iter()
-                        .filter(|item| item.enabled)
-                        .count()
-                        > 1,
-                );
-            }
         }
         if edit_peek {
-            // Re-sort by x for divider handles and right-edge resize grip.
+            // Re-sort by x for divider handles and right-edge resize grip first, then draw
+            // remove badges LAST so every remove "-" button sits strictly above dividers in
+            // visual z-order and reverse hit-test priority.
             let mut ordered = shifted;
             ordered.sort_by(|a, b| a.rect.left.total_cmp(&b.rect.left));
             for pair in ordered.windows(2) {
@@ -1753,6 +1793,18 @@ impl Canvas<'_> {
                     33.,
                     EditTarget::Peek(last.config_index),
                 );
+            }
+            let can_remove = s
+                .config
+                .personalization
+                .peek_bar
+                .items
+                .iter()
+                .filter(|item| item.enabled)
+                .count()
+                > 1;
+            for slot in &ordered {
+                self.draw_remove_badge(slot.rect, EditTarget::Peek(slot.config_index), can_remove);
             }
             self.draw_edit_toolbar(Rect::xywh(self.width - 92., 8., 80., 26.), EditLayer::Peek);
             if self.frame.edit.overlay_progress > 0.01
@@ -3281,7 +3333,20 @@ impl Canvas<'_> {
         let x = body.left + 16.;
         let cover = Rect::xywh(x, 66., 58., 58.);
         let p = &s.config.personalization;
-        let rgb = self.g.active_media_rgb();
+        let (c1, c2) = self.g.active_media_palette();
+        let rgb = c1;
+        if p.enable_fluid_ambient_glow {
+            let phase = self.lyric_fx.map_or(self.frame.aurora_phase, |fx| fx.phase);
+            self.g.draw_fluid_ambient_glow(
+                body,
+                c1,
+                c2,
+                phase,
+                s.audio_peak,
+                p.media_beat_intensity,
+                self.p.light,
+            );
+        }
         match p.media_visual_effect {
             MediaVisualEffect::AlbumContour => self.g.media_contour_glow(
                 body,
@@ -3603,15 +3668,45 @@ impl Canvas<'_> {
                         if let Some(trans) = line.translation.as_deref().filter(|_| show_trans) {
                             let main_rect = r(y + 1., 24.);
                             let sub_rect = r(y + 24., 18.);
-                            self.g.text_scaled_crisp(
-                                &line.text,
-                                main_rect,
-                                font,
-                                ink,
-                                true,
-                                scale,
-                                self.p.light,
-                            );
+                            if current {
+                                if let Some(fx) = self.lyric_fx {
+                                    crate::lyrics_fx::render_active_lyric(
+                                        self.g,
+                                        main_rect,
+                                        font,
+                                        scale,
+                                        true,
+                                        self.p.light,
+                                        ink,
+                                        line,
+                                        pos,
+                                        fx,
+                                        p.enable_lyric_transition,
+                                        p.enable_fluid_ambient_glow,
+                                        false,
+                                    );
+                                } else {
+                                    self.g.text_scaled_crisp(
+                                        &line.text,
+                                        main_rect,
+                                        font,
+                                        ink,
+                                        true,
+                                        scale,
+                                        self.p.light,
+                                    );
+                                }
+                            } else {
+                                self.g.text_scaled_crisp(
+                                    &line.text,
+                                    main_rect,
+                                    font,
+                                    ink,
+                                    true,
+                                    scale,
+                                    self.p.light,
+                                );
+                            }
                             self.g.text_scaled_crisp(
                                 trans,
                                 sub_rect,
@@ -3624,6 +3719,34 @@ impl Canvas<'_> {
                                 if current { 1.0 } else { 0.92 },
                                 self.p.light,
                             );
+                        } else if current {
+                            if let Some(fx) = self.lyric_fx {
+                                crate::lyrics_fx::render_active_lyric(
+                                    self.g,
+                                    row_rect,
+                                    font,
+                                    scale,
+                                    true,
+                                    self.p.light,
+                                    ink,
+                                    line,
+                                    pos,
+                                    fx,
+                                    p.enable_lyric_transition,
+                                    p.enable_fluid_ambient_glow,
+                                    false,
+                                );
+                            } else {
+                                self.g.text_scaled_crisp(
+                                    &line.text,
+                                    row_rect,
+                                    font,
+                                    ink,
+                                    true,
+                                    scale,
+                                    self.p.light,
+                                );
+                            }
                         } else {
                             self.g.text_scaled_crisp(
                                 &line.text,
@@ -4293,7 +4416,7 @@ impl Canvas<'_> {
             },
         );
         self.hits.push(Hit {
-            rect: outset(rect, 3.),
+            rect: outset(rect, 4.),
             action: Action::EditRemove(target),
         });
     }
@@ -5182,7 +5305,7 @@ impl Canvas<'_> {
             }
         };
 
-        let divider_x = (left + total_w * 0.575).round();
+        let divider_x = (left + total_w * 0.585).round();
         self.g.line(
             (divider_x, top + 2.0),
             (divider_x, bottom - 2.0),
@@ -5190,7 +5313,7 @@ impl Canvas<'_> {
             hairline,
         );
 
-        // ── Left 58%: Hero Waveform Zone ─────────────────────────────────────
+        // ── Left 58.5%: Hero Waveform Zone ───────────────────────────────────
         let lx0 = left;
         let lx1 = divider_x - 16.0;
         let lw = (lx1 - lx0).max(180.0);
@@ -5201,91 +5324,102 @@ impl Canvas<'_> {
         let cpu_stroke = load_accent(cpu, true);
         let gpu_stroke = load_accent(gpu, false);
 
-        // Top inline metric strip: "• CPU 24% 4.2 GHz   • GPU 18% 3.4 GB" (+ optional BAT)
-        let hdr_y = top;
-        let hdr_cy = hdr_y + 10.0;
-        self.g.fill_circle(lx0 + 3.5, hdr_cy, 2.6, cpu_stroke);
+        // Two-column stacked metric header so CPU %, GHz, GPU %, VRAM, and optional BAT
+        // never collide or truncate even at 100% / large font scale / narrow island widths.
+        let hdr = compute_sys_header_layout(lx0, lw, s.system.battery_percent.is_some());
+        let hdr_y = top - 2.0;
+        let hdr_cy = hdr_y + 11.0;
+        let sub_y = hdr_y + 21.0;
+        let metric_font = if hdr.use_compact_font {
+            Font::Mono
+        } else {
+            Font::BoldMono
+        };
+
+        // Column 1: CPU percentage + clock frequency
+        self.g.fill_circle(hdr.cpu_x + 3.5, hdr_cy, 2.6, cpu_stroke);
         self.g.text(
             &format!("CPU {:.0}%", cpu),
-            Rect::xywh(lx0 + 11.0, hdr_y, 68.0, 20.0),
-            Font::BoldMono,
+            Rect::xywh(hdr.cpu_x + 11.0, hdr_y, hdr.cpu_text_w, 22.0),
+            metric_font,
             if cpu >= 85.0 { cpu_stroke } else { ink_primary },
             false,
         );
         if s.system.cpu_freq_ghz > 0.05 {
             self.g.text(
                 &format!("{:.1} GHz", s.system.cpu_freq_ghz),
-                Rect::xywh(lx0 + 78.0, hdr_y + 1.0, 62.0, 18.0),
+                Rect::xywh(hdr.cpu_x + 11.0, sub_y, hdr.cpu_text_w, 16.0),
                 Font::MicroMono,
                 ink_muted,
                 false,
             );
         }
 
-        let gpu_x = lx0 + (lw * 0.44).max(138.0);
-        if gpu_x + 76.0 <= lx1 {
-            self.g.fill_circle(gpu_x + 3.5, hdr_cy, 2.6, gpu_stroke);
-            let gpu_label = if has_gpu {
-                format!("GPU {:.0}%", gpu)
+        // Column 2: GPU percentage + dedicated VRAM
+        self.g.fill_circle(hdr.gpu_x + 3.5, hdr_cy, 2.6, gpu_stroke);
+        let gpu_label = if has_gpu {
+            format!("GPU {:.0}%", gpu)
+        } else {
+            "GPU --".to_owned()
+        };
+        self.g.text(
+            &gpu_label,
+            Rect::xywh(hdr.gpu_x + 11.0, hdr_y, hdr.gpu_text_w, 22.0),
+            metric_font,
+            if has_gpu && gpu >= 85.0 {
+                gpu_stroke
             } else {
-                "GPU --".to_owned()
+                ink_primary
+            },
+            false,
+        );
+        if s.system.gpu_vram_used_gb > 0.05 {
+            let vram_txt = if s.system.gpu_vram_total_gb > 0.5 && hdr.gpu_text_w >= 112.0 {
+                format!(
+                    "{:.1} / {:.0} GB",
+                    s.system.gpu_vram_used_gb, s.system.gpu_vram_total_gb
+                )
+            } else {
+                format!("{:.1} GB", s.system.gpu_vram_used_gb)
             };
             self.g.text(
-                &gpu_label,
-                Rect::xywh(gpu_x + 11.0, hdr_y, 66.0, 20.0),
-                Font::BoldMono,
-                if has_gpu && gpu >= 85.0 {
-                    gpu_stroke
-                } else {
-                    ink_primary
-                },
+                &vram_txt,
+                Rect::xywh(hdr.gpu_x + 11.0, sub_y, hdr.gpu_text_w, 16.0),
+                Font::MicroMono,
+                ink_muted,
                 false,
             );
-            let vram_right = if s.system.battery_percent.is_some() {
-                lx1 - 72.0
-            } else {
-                lx1
-            };
-            if s.system.gpu_vram_used_gb > 0.05 && gpu_x + 128.0 <= vram_right {
-                self.g.text(
-                    &format!("{:.1} GB", s.system.gpu_vram_used_gb),
-                    Rect::xywh(
-                        gpu_x + 77.0,
-                        hdr_y + 1.0,
-                        (vram_right - gpu_x - 77.0).max(40.0),
-                        18.0,
-                    ),
-                    Font::MicroMono,
-                    ink_muted,
-                    false,
-                );
-            }
         }
-        if let Some(bat) = s.system.battery_percent {
+
+        // Optional Column 3: Laptop battery readout (right-aligned, never crowds GPU)
+        if let (Some(bat), Some((bat_x, bat_w))) = (s.system.battery_percent, hdr.bat_rect) {
             let bat_col = if bat <= 20 {
                 color(if light { 0xDC2626 } else { 0xF87171 }, 0.96)
             } else if s.system.battery_charging {
                 color(if light { 0x059669 } else { 0x34D399 }, 0.95)
             } else {
-                ink_muted
-            };
-            let bat_txt = if s.system.battery_charging {
-                format!("BAT {bat}%+")
-            } else {
-                format!("BAT {bat}%")
+                ink_secondary
             };
             self.g.text_right(
-                &bat_txt,
-                Rect::xywh(lx1 - 68.0, hdr_y + 1.0, 68.0, 18.0),
+                &format!("BAT {bat}%"),
+                Rect::xywh(bat_x, hdr_y + 2.0, bat_w, 18.0),
                 Font::MicroMono,
                 bat_col,
             );
+            if s.system.battery_charging {
+                self.g.text_right(
+                    "充电中",
+                    Rect::xywh(bat_x, sub_y, bat_w, 16.0),
+                    Font::Small,
+                    bat_col,
+                );
+            }
         }
 
         // Center calm dual-line anti-aliased Bezier waveform
         let ram_y = bottom - 21.0;
-        let wave_top = top + 34.0;
-        let wave_bottom = (ram_y - 16.0).max(wave_top + 48.0);
+        let wave_top = sub_y + 20.0;
+        let wave_bottom = (ram_y - 14.0).max(wave_top + 48.0);
         let wave_rect = Rect::xywh(lx0, wave_top, lw, wave_bottom - wave_top);
 
         let mid_y = (wave_rect.top + wave_rect.bottom) * 0.5;
@@ -5353,7 +5487,7 @@ impl Canvas<'_> {
         } else {
             format!("{:.0}% · {:.1} GB", ram_pct, s.system.memory_used_gb)
         };
-        let ram_val_w = 122.0_f32.min(lw * 0.44);
+        let ram_val_w = 136.0_f32.min(lw * 0.48);
         self.g.text(
             "内存 RAM",
             Rect::xywh(lx0, ram_y, ram_label_w, 19.0),
@@ -7615,5 +7749,71 @@ mod tests {
         assert!(dark_pal.ink.r > 0.90 && dark_pal.ink.g > 0.90 && dark_pal.ink.b > 0.90);
         assert!(dark_pal.glass.tint.r < 0.25);
         assert!(dark_pal.glass.tint.a >= 0.045 && dark_pal.glass.tint.a <= 0.12);
+    }
+
+    #[test]
+    fn system_monitor_header_columns_never_overlap_or_truncate_cpu_gpu_readouts() {
+        // Standard 580dp island without battery (desktop): left col lw ~ 300dp.
+        let desktop = compute_sys_header_layout(20.0, 300.0, false);
+        assert!(!desktop.use_compact_font);
+        assert!(desktop.cpu_text_w >= 120.0 && desktop.gpu_text_w >= 120.0);
+        assert!(desktop.cpu_x + 11.0 + desktop.cpu_text_w <= desktop.gpu_x);
+        assert!(desktop.gpu_x + 11.0 + desktop.gpu_text_w <= 320.5);
+        assert!(desktop.bat_rect.is_none());
+
+        // Standard 580dp island with battery (laptop): CPU, GPU, and BAT all fit cleanly.
+        let laptop = compute_sys_header_layout(20.0, 300.0, true);
+        let (bat_x, bat_w) = laptop.bat_rect.expect("battery slot expected");
+        assert!(laptop.cpu_text_w >= 96.0 && laptop.gpu_text_w >= 96.0);
+        assert!(laptop.cpu_x + 11.0 + laptop.cpu_text_w <= laptop.gpu_x);
+        assert!(laptop.gpu_x + 11.0 + laptop.gpu_text_w <= bat_x);
+        assert!(bat_x + bat_w <= 320.5);
+
+        // Compact narrow island (lw = 210dp) with battery -> smoothly switches to compact mono.
+        let narrow = compute_sys_header_layout(20.0, 210.0, true);
+        assert!(narrow.use_compact_font);
+        assert!(narrow.cpu_text_w >= 56.0 && narrow.gpu_text_w >= 56.0);
+        let (nbat_x, _) = narrow.bat_rect.unwrap();
+        assert!(narrow.gpu_x + 11.0 + narrow.gpu_text_w <= nbat_x);
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SysHeaderLayout {
+    cpu_x: f32,
+    cpu_text_w: f32,
+    gpu_x: f32,
+    gpu_text_w: f32,
+    bat_rect: Option<(f32, f32)>,
+    use_compact_font: bool,
+}
+
+fn compute_sys_header_layout(lx0: f32, lw: f32, has_battery: bool) -> SysHeaderLayout {
+    let lx1 = lx0 + lw;
+    let compact_width = lw < 250.0;
+    let col_gap = if compact_width { 6.0_f32 } else { 10.0_f32 };
+    let bat_rect = if has_battery {
+        let bat_w = if compact_width { 54.0_f32 } else { 60.0_f32 };
+        Some((lx1 - bat_w, bat_w))
+    } else {
+        None
+    };
+    let bat_gap = if compact_width { 6.0_f32 } else { 8.0_f32 };
+    let metrics_right = bat_rect.map_or(lx1, |(bx, _)| bx - bat_gap);
+    let usable_w = (metrics_right - lx0).max(120.0);
+    let col_w = ((usable_w - col_gap) * 0.5).max(56.0);
+    let cpu_x = lx0;
+    let gpu_x = lx0 + col_w + col_gap;
+    let cpu_text_w = (col_w - 11.0).max(44.0);
+    let gpu_text_w = (metrics_right - (gpu_x + 11.0)).max(44.0);
+    // BoldMono (16.5dp) needs ~84dp for "CPU 100%" (+ margin for user font_scale).
+    let use_compact_font = cpu_text_w.min(gpu_text_w) < 96.0;
+    SysHeaderLayout {
+        cpu_x,
+        cpu_text_w,
+        gpu_x,
+        gpu_text_w,
+        bat_rect,
+        use_compact_font,
     }
 }

@@ -456,10 +456,58 @@ fn phase_a_position_interpolates_and_clamps() {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct LyricWord {
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct LyricLine {
     pub time_ms: u64,
     pub text: String,
     pub translation: Option<String>,
+    pub words: Vec<LyricWord>,
+}
+
+impl LyricLine {
+    pub fn has_word_timings(&self) -> bool {
+        !self.words.is_empty()
+    }
+
+    /// Computes fractional character progress `[0.0, 1.0]` along `self.words` at `position_ms`,
+    /// returning `None` when this line has no word-level timestamps.
+    pub fn word_progress_ratio(&self, position_ms: u64) -> Option<f32> {
+        if self.words.is_empty() {
+            return None;
+        }
+        let total_units: usize = self
+            .words
+            .iter()
+            .map(|w| w.text.encode_utf16().count())
+            .sum();
+        if total_units == 0 {
+            return None;
+        }
+        let mut sung = 0.0_f32;
+        for w in &self.words {
+            let units = w.text.encode_utf16().count() as f32;
+            if position_ms < w.start_ms {
+                break;
+            }
+            let dur = w.duration_ms.max(1);
+            let end_ms = w.start_ms.saturating_add(dur);
+            if position_ms >= end_ms {
+                sung += units;
+            } else {
+                let frac =
+                    (position_ms.saturating_sub(w.start_ms) as f32 / dur as f32).clamp(0.0, 1.0);
+                sung += units * frac;
+                break;
+            }
+        }
+        Some((sung / total_units as f32).clamp(0.0, 1.0))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]

@@ -1,7 +1,7 @@
 use std::{
     fmt::Write as _,
-    fs::{self, File, OpenOptions},
-    io::{Read, Write as _},
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -10,7 +10,7 @@ use std::{
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::Value;
-use xz_core::{LyricLine, LyricsSnapshot, LyricsStatus, RuntimeSnapshot};
+use xz_core::{LyricLine, LyricWord, LyricsSnapshot, LyricsStatus, RuntimeSnapshot};
 
 use crate::SharedRuntime;
 
@@ -41,6 +41,204 @@ fn timestamp_ms(tag: &str) -> Option<u64> {
 }
 
 const TRANSLATION_CACHE_MARKER: &str = "\n---XZISLAND-TLYRIC---\n";
+const YRC_CACHE_MARKER: &str = "---XZISLAND-YRC---\n";
+
+fn parse_enhanced_lrc_words(text: &str, line_time_ms: u64) -> (String, Vec<LyricWord>) {
+    if !text.contains('<') || !text.contains('>') {
+        return (text.to_owned(), Vec::new());
+    }
+    let mut raw_tokens: Vec<(u64, String)> = Vec::new();
+    let mut rest = text;
+    let mut found_tag = false;
+    while let Some(lt) = rest.find('<') {
+        let prefix = &rest[..lt];
+        let after_lt = &rest[lt + 1..];
+        let Some(gt) = after_lt.find('>') else {
+            break;
+        };
+        let tag = &after_lt[..gt];
+        if let Some(ts) = timestamp_ms(tag) {
+            if !prefix.is_empty() {
+                if let Some(last) = raw_tokens.last_mut() {
+                    last.1.push_str(prefix);
+                } else {
+                    raw_tokens.push((line_time_ms, prefix.to_owned()));
+                }
+            }
+            found_tag = true;
+            raw_tokens.push((ts, String::new()));
+            rest = &after_lt[gt + 1..];
+        } else {
+            // Not a valid timestamp tag; keep literally and advance past '<'.
+            if let Some(last) = raw_tokens.last_mut() {
+                last.1.push_str(&rest[..lt + 1]);
+            }
+            rest = after_lt;
+        }
+    }
+    if !found_tag {
+        return (text.to_owned(), Vec::new());
+    }
+    if !rest.is_empty() {
+        if let Some(last) = raw_tokens.last_mut() {
+            last.1.push_str(rest);
+        } else {
+            raw_tokens.push((line_time_ms, rest.to_owned()));
+        }
+    }
+    raw_tokens.retain(|(_, w)| !w.is_empty());
+    if raw_tokens.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let mut words = Vec::with_capacity(raw_tokens.len());
+    let mut plain = String::new();
+    for i in 0..raw_tokens.len() {
+        let (start_ms, ref wtext) = raw_tokens[i];
+        let duration_ms = raw_tokens
+            .get(i + 1)
+            .map(|(next_start, _)| next_start.saturating_sub(start_ms).clamp(80, 4000))
+            .unwrap_or(420);
+        plain.push_str(wtext);
+        words.push(LyricWord {
+            start_ms,
+            duration_ms,
+            text: wtext.clone(),
+        });
+    }
+    let trimmed = plain.trim().to_owned();
+    if trimmed.is_empty() {
+        (String::new(), Vec::new())
+    } else {
+        (trimmed, words)
+    }
+}
+
+/// Parses NetEase native word-by-word YRC format:
+/// `[lineStartMs,lineDurMs](wordStartMs,wordDurMs,0)word...`
+pub fn parse_yrc(raw: &str) -> Vec<LyricLine> {
+    let mut lines = Vec::new();
+    for row in raw.trim_start_matches('\u{feff}').lines() {
+        let trimmed = row.trim();
+        if !trimmed.starts_with('[') {
+            continue;
+        }
+        let Some((header, body)) = trimmed.strip_prefix('[').and_then(|s| s.split_once(']')) else {
+            continue;
+        };
+        let Some((line_start_s, line_dur_s)) = header.split_once(',') else {
+            continue;
+        };
+        let Ok(line_start_ms) = line_start_s.trim().parse::<u64>() else {
+            continue;
+        };
+        let line_dur_ms = line_dur_s.trim().parse::<u64>().unwrap_or(0);
+        let mut words = Vec::new();
+        let mut rest = body;
+        while let Some(open) = rest.find('(') {
+            let after_open = &rest[open + 1..];
+            let Some(close) = after_open.find(')') else {
+                break;
+            };
+            let meta = &after_open[..close];
+            let mut parts = meta.split(',');
+            let start_ok = parts.next().and_then(|s| s.trim().parse::<u64>().ok());
+            let dur_ok = parts.next().and_then(|s| s.trim().parse::<u64>().ok());
+            let after_close = &after_open[close + 1..];
+            if let (Some(w_start), Some(w_dur)) = (start_ok, dur_ok) {
+                // Find the next valid `(digits,digits` token so parentheses inside lyrics are preserved.
+                let next_token = find_next_yrc_word_start(after_close);
+                let (word_slice, remaining) = match next_token {
+                    Some(idx) => (&after_close[..idx], &after_close[idx..]),
+                    None => (after_close, ""),
+                };
+                if !word_slice.is_empty() {
+                    words.push(LyricWord {
+                        start_ms: w_start,
+                        duration_ms: w_dur.max(60),
+                        text: word_slice.to_owned(),
+                    });
+                }
+                rest = remaining;
+            } else {
+                rest = after_close;
+            }
+        }
+        if words.is_empty() {
+            continue;
+        }
+        let text: String = words.iter().map(|w| w.text.as_str()).collect();
+        let trimmed_text = text.trim();
+        if trimmed_text.is_empty() {
+            continue;
+        }
+        // Trim leading/trailing whitespace-only words while preserving interior spaces.
+        while words.first().is_some_and(|w| w.text.trim().is_empty()) {
+            words.remove(0);
+        }
+        while words.last().is_some_and(|w| w.text.trim().is_empty()) {
+            words.pop();
+        }
+        if let Some(first) = words.first_mut() {
+            let lead = first.text.trim_start();
+            if lead.len() != first.text.len() {
+                first.text = lead.to_owned();
+            }
+        }
+        if let Some(last) = words.last_mut() {
+            let tail = last.text.trim_end();
+            if tail.len() != last.text.len() {
+                last.text = tail.to_owned();
+            }
+        }
+        if words.is_empty() {
+            continue;
+        }
+        // Guard against missing duration on final word when line duration is provided.
+        if line_dur_ms > 0 {
+            if let Some(last) = words.last_mut() {
+                if last.duration_ms == 0 {
+                    last.duration_ms = line_start_ms
+                        .saturating_add(line_dur_ms)
+                        .saturating_sub(last.start_ms)
+                        .max(120);
+                }
+            }
+        }
+        let reconstructed: String = words.iter().map(|w| w.text.as_str()).collect();
+        lines.push(LyricLine {
+            time_ms: line_start_ms,
+            text: reconstructed,
+            translation: None,
+            words,
+        });
+    }
+    lines.sort_by_key(|l| l.time_ms);
+    lines
+}
+
+fn find_next_yrc_word_start(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            if let Some(rel_close) = s[i + 1..].find(')') {
+                let inner = &s[i + 1..i + 1 + rel_close];
+                let mut parts = inner.split(',');
+                let p0 = parts
+                    .next()
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+                let p1 = parts
+                    .next()
+                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+                if p0 && p1 {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
 
 fn has_japanese_kana(text: &str) -> bool {
     text.chars()
@@ -73,11 +271,31 @@ fn parse_lrc_raw(raw: &str) -> Vec<LyricLine> {
             text = rest.trim_start();
         }
         if !text.is_empty() {
-            lines.extend(times.into_iter().map(|time_ms| LyricLine {
-                time_ms,
-                text: text.to_owned(),
-                translation: None,
-            }));
+            let first_time = times.first().copied().unwrap_or(0);
+            let (plain_text, base_words) = parse_enhanced_lrc_words(text, first_time);
+            if !plain_text.is_empty() {
+                lines.extend(times.into_iter().map(|time_ms| {
+                    let delta = time_ms as i64 - first_time as i64;
+                    let words = if base_words.is_empty() {
+                        Vec::new()
+                    } else {
+                        base_words
+                            .iter()
+                            .map(|w| LyricWord {
+                                start_ms: w.start_ms.saturating_add_signed(delta),
+                                duration_ms: w.duration_ms,
+                                text: w.text.clone(),
+                            })
+                            .collect()
+                    };
+                    LyricLine {
+                        time_ms,
+                        text: plain_text.clone(),
+                        translation: None,
+                        words,
+                    }
+                }));
+            }
         }
     }
     // LRC offsets adjust the clock used to select a lyric, so +ms displays it earlier.
@@ -87,6 +305,13 @@ fn parse_lrc_raw(raw: &str) -> Vec<LyricLine> {
         } else {
             line.time_ms.saturating_sub(offset as u64)
         };
+        for word in &mut line.words {
+            word.start_ms = if offset < 0 {
+                word.start_ms.saturating_add(offset.unsigned_abs())
+            } else {
+                word.start_ms.saturating_sub(offset as u64)
+            };
+        }
     }
     lines.sort_by_key(|line| line.time_ms);
     lines
@@ -111,12 +336,21 @@ fn merge_translations(lines: &mut [LyricLine], tlyric: &str) {
 }
 
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
-    if let Some((orig, trans)) = raw.split_once(TRANSLATION_CACHE_MARKER) {
+    let trimmed_bom = raw.trim_start_matches('\u{feff}');
+    if let Some(yrc_body) = trimmed_bom.strip_prefix(YRC_CACHE_MARKER) {
+        if let Some((yrc, trans)) = yrc_body.split_once(TRANSLATION_CACHE_MARKER) {
+            let mut lines = parse_yrc(yrc);
+            merge_translations(&mut lines, trans);
+            lines
+        } else {
+            parse_yrc(yrc_body)
+        }
+    } else if let Some((orig, trans)) = trimmed_bom.split_once(TRANSLATION_CACHE_MARKER) {
         let mut lines = parse_lrc_raw(orig);
         merge_translations(&mut lines, trans);
         lines
     } else {
-        parse_lrc_raw(raw)
+        parse_lrc_raw(trimmed_bom)
     }
 }
 
@@ -221,19 +455,7 @@ fn read_cache(path: &Path, track: &Track) -> Vec<LyricLine> {
 }
 
 fn save_cache(path: &Path, lrc: &str) {
-    let Some(dir) = path.parent() else { return };
-    if fs::create_dir_all(dir).is_err() {
-        return;
-    }
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&temp) else {
-        return;
-    };
-    let written = file.write_all(lrc.as_bytes());
-    drop(file);
-    if written.and_then(|()| fs::rename(&temp, path)).is_err() {
-        let _ = fs::remove_file(temp);
-    }
+    let _ = xz_core::atomic_write_bytes(path, lrc.as_bytes());
 }
 
 #[derive(PartialEq, Eq)]
@@ -271,12 +493,20 @@ impl Track {
         let shift = -i64::from(self.offset_ms);
         for line in &mut lines {
             line.time_ms = line.time_ms.saturating_add_signed(shift);
+            for word in &mut line.words {
+                word.start_ms = word.start_ms.saturating_add_signed(shift);
+            }
             if self.simplified {
                 if !song_is_japanese
                     && !has_japanese_kana(&line.text)
                     && has_cjk_ideograph(&line.text)
                 {
                     line.text = to_simplified_chinese(&line.text);
+                    for word in &mut line.words {
+                        if !has_japanese_kana(&word.text) && has_cjk_ideograph(&word.text) {
+                            word.text = to_simplified_chinese(&word.text);
+                        }
+                    }
                 }
                 if let Some(t) = &mut line.translation {
                     if !has_japanese_kana(t) && has_cjk_ideograph(t) {
@@ -482,6 +712,22 @@ fn match_song<'a>(
         .map(|(_, song)| song)
 }
 
+fn synced_yrc_with_translation(yrc: &str, tlyric: Option<&str>) -> Option<LyricResponse> {
+    let mut lines = parse_yrc(yrc);
+    if lines.is_empty() {
+        return None;
+    }
+    let clean_tlyric = tlyric.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(t) = clean_tlyric {
+        merge_translations(&mut lines, t);
+    }
+    let cache = match clean_tlyric {
+        Some(t) => format!("{YRC_CACHE_MARKER}{yrc}{TRANSLATION_CACHE_MARKER}{t}"),
+        None => format!("{YRC_CACHE_MARKER}{yrc}"),
+    };
+    Some((LyricsStatus::Synced, lines, Some(cache)))
+}
+
 fn fetch_netease(
     track: &Track,
     query: &str,
@@ -496,11 +742,22 @@ fn fetch_netease(
     )?;
     let song = match_song(&results["result"]["songs"], track, "name", "artists")?;
     let id = song["id"].as_u64()?;
-    let lyric = request_json(get, host, &format!("/api/song/lyric?id={id}&lv=1&tv=1"), "")?;
-    synced_lyrics_with_translation(
-        lyric["lrc"]["lyric"].as_str()?,
-        lyric["tlyric"]["lyric"].as_str(),
-    )
+    let lyric = request_json(
+        get,
+        host,
+        &format!("/api/song/lyric?id={id}&lv=1&tv=1&yv=1"),
+        "",
+    )?;
+    let tlyric = lyric["tlyric"]["lyric"].as_str();
+    if let Some(yrc) = lyric["yrc"]["lyric"]
+        .as_str()
+        .filter(|raw| !raw.trim().is_empty())
+    {
+        if let Some(resp) = synced_yrc_with_translation(yrc, tlyric) {
+            return Some(resp);
+        }
+    }
+    synced_lyrics_with_translation(lyric["lrc"]["lyric"].as_str()?, tlyric)
 }
 
 fn fetch_qq_music(
@@ -1093,7 +1350,7 @@ mod tests {
             if path.starts_with("/api/search/get/web?") {
                 Some(r#"{"result":{"songs":[{"id":10,"name":"晴天","artists":[{"name":"翻唱者"}]},{"id":11,"name":"晴天","artists":[{"name":"周杰伦"}]}]}}"#.as_bytes().to_vec())
             } else {
-                assert_eq!(path, "/api/song/lyric?id=11&lv=1&tv=1");
+                assert_eq!(path, "/api/song/lyric?id=11&lv=1&tv=1&yv=1");
                 Some(r#"{"lrc":{"lyric":"[00:01.00]記得你"}}"#.as_bytes().to_vec())
             }
         });
@@ -1308,5 +1565,63 @@ mod tests {
         });
         assert_eq!(status, LyricsStatus::Synced);
         assert_eq!(lines[0].text, "I've been tryna call");
+    }
+
+    #[test]
+    fn parses_netease_yrc_and_enhanced_lrc_word_timings_with_cache_and_offset_sync() {
+        // 1. NetEase YRC with metadata JSON line, bilingual translation, offset shift, and Traditional->Simplified sync.
+        let track = Track {
+            title: "七里香".into(),
+            artist: "周杰伦".into(),
+            album: "".into(),
+            online: true,
+            simplified: true,
+            offset_ms: 200,
+        };
+        let (status, lines, cache) = fetch_online(&track, |host, path, _| {
+            if host == "music.163.com" && path.starts_with("/api/search/get/web?") {
+                Some(
+                    r#"{"result":{"songs":[{"id":77,"name":"七里香","artists":[{"name":"周杰伦"}]}]}}"#
+                        .as_bytes()
+                        .to_vec(),
+                )
+            } else if host == "music.163.com" && path.starts_with("/api/song/lyric?id=77") {
+                Some(
+                    r#"{"yrc":{"lyric":"{\"t\":0,\"c\":[{\"tx\":\"词: 方文山\"}]}\n[1000,1500](1000,500,0)窗(1500,500,0)外(2000,500,0)麻雀"},"lrc":{"lyric":"[00:01.00]窗外麻雀"},"tlyric":{"lyric":"[00:01.00]Sparrows outside"}}"#
+                        .as_bytes()
+                        .to_vec(),
+                )
+            } else {
+                None
+            }
+        });
+        assert_eq!(status, LyricsStatus::Synced);
+        assert_eq!(lines.len(), 1);
+        // offset_ms = 200 shifts both line.time_ms and every word.start_ms earlier by 200ms.
+        assert_eq!(lines[0].time_ms, 800);
+        assert_eq!(lines[0].text, "窗外麻雀");
+        assert_eq!(lines[0].translation.as_deref(), Some("Sparrows outside"));
+        assert_eq!(lines[0].words.len(), 3);
+        assert_eq!(lines[0].words[0].start_ms, 800);
+        assert_eq!(lines[0].words[0].duration_ms, 500);
+        assert_eq!(lines[0].words[2].text, "麻雀");
+        assert!(lines[0].has_word_timings());
+        assert!((lines[0].word_progress_ratio(1300).unwrap() - 0.25).abs() < 0.05);
+
+        // Cache round-trip preserves YRC word timings and translation.
+        let reparsed = parse_lrc(cache.as_deref().unwrap());
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].words.len(), 3);
+        assert_eq!(reparsed[0].translation.as_deref(), Some("Sparrows outside"));
+
+        // 2. Enhanced LRC `<mm:ss.xx>` word timings.
+        let enh = parse_lrc("[00:10.00]<00:10.00>Hel<00:10.40>lo <00:10.90>World");
+        assert_eq!(enh.len(), 1);
+        assert_eq!(enh[0].text, "Hello World");
+        assert_eq!(enh[0].words.len(), 3);
+        assert_eq!(enh[0].words[0].start_ms, 10_000);
+        assert_eq!(enh[0].words[0].duration_ms, 400);
+        assert_eq!(enh[0].words[1].text, "lo ");
+        assert_eq!(enh[0].words[2].start_ms, 10_900);
     }
 }

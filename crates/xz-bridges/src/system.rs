@@ -493,6 +493,7 @@ fn optional_sample(pdh: &mut Option<Option<pdh::Query>>) -> SystemSnapshot {
 
 #[cfg(windows)]
 fn video_memory() -> (f32, f32) {
+    use std::cell::RefCell;
     use windows::{
         core::Interface,
         Win32::Graphics::Dxgi::{
@@ -500,8 +501,15 @@ fn video_memory() -> (f32, f32) {
             DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
         },
     };
-    unsafe {
-        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+    thread_local! {
+        static DXGI_FACTORY: RefCell<Option<IDXGIFactory1>> = const { RefCell::new(None) };
+    }
+    DXGI_FACTORY.with(|slot| unsafe {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_none_or(|f| !f.IsCurrent().as_bool()) {
+            *guard = CreateDXGIFactory1::<IDXGIFactory1>().ok();
+        }
+        let Some(factory) = guard.as_ref() else {
             return (0.0, 0.0);
         };
         let (mut used, mut total) = (0.0, 0.0);
@@ -529,7 +537,7 @@ fn video_memory() -> (f32, f32) {
             }
         }
         (used, total)
-    }
+    })
 }
 
 #[cfg(windows)]

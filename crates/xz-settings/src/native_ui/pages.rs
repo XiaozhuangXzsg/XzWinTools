@@ -1063,7 +1063,7 @@ fn draw_island_page(
     // 3. 媒体歌词与时钟工具箱
     draw_section_label(g, t, x, *y, w, "媒体歌词、时钟与工作台");
     *y += 26.0;
-    let card3_rows = 16;
+    let card3_rows = 19;
     draw_card_frame(g, t, Rect::xywh(x, *y, w, card3_rows as f32 * row_h));
     let mut cur = *y;
 
@@ -1085,6 +1085,33 @@ fn draw_island_page(
         DropdownId::MediaVisualEffect,
         ctx.is_drop_open(DropdownId::MediaVisualEffect),
         false,
+        true,
+        hits,
+    );
+    cur += row_h;
+
+    let lyric_tr_label = match p.lyric_transition_mode {
+        xz_core::LyricTransitionMode::Random => "随机（每首歌切换）",
+        xz_core::LyricTransitionMode::BlurFade => "模糊淡变（唱词进度）",
+        xz_core::LyricTransitionMode::Slide => "滑动（唱词进度）",
+        xz_core::LyricTransitionMode::Fade => "渐隐渐现（唱词进度）",
+        xz_core::LyricTransitionMode::Flip => "翻牌（按字词播放）",
+        xz_core::LyricTransitionMode::Typewriter => "打字机（按字词播放）",
+        xz_core::LyricTransitionMode::Particles => "粒子（按字词播放）",
+        xz_core::LyricTransitionMode::Ink => "墨水（按字词播放）",
+        xz_core::LyricTransitionMode::Snowflake => "雪花（按字词播放）",
+        xz_core::LyricTransitionMode::Sakura => "樱花瓣（按字词播放）",
+    };
+    draw_dropdown_row(
+        g,
+        t,
+        Rect::xywh(x, cur, w, row_h),
+        "灵动岛歌词转场动效",
+        Some("随机覆盖全部 9 种转场；有逐字时间轴时自动切换唱词进度或逐字播放"),
+        lyric_tr_label,
+        DropdownId::LyricTransitionMode,
+        ctx.is_drop_open(DropdownId::LyricTransitionMode),
+        !p.enable_lyric_transition,
         true,
         hits,
     );
@@ -1114,13 +1141,27 @@ fn draw_island_page(
     );
     cur += row_h;
 
-    for (idx, (key, title, sub, val, act)) in [
+    let media_toggles = [
         (
             "smart_immersive_lyrics",
             "智能沉浸式歌词胶囊",
             Some("播放音乐时悬停自动呈现左封面·中歌词·右三键"),
             p.smart_immersive_lyrics,
             Action::ToggleSmartLyrics,
+        ),
+        (
+            "enable_lyric_transition",
+            "灵动岛歌词转场动画",
+            Some("关闭后歌词直接切换，零粒子与转场开销"),
+            p.enable_lyric_transition,
+            Action::ToggleLyricTransition,
+        ),
+        (
+            "enable_fluid_ambient_glow",
+            "流体环境辉光（歌词动效联动取色）",
+            Some("开启时翻牌/打字机/墨水/粒子随封面辉光取色，关闭切为高对比灰阶"),
+            p.enable_fluid_ambient_glow,
+            Action::ToggleFluidAmbientGlow,
         ),
         (
             "online_lyrics",
@@ -1213,10 +1254,9 @@ fn draw_island_page(
             tb.enable_privacy_dots,
             Action::TogglePrivacyDots,
         ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    let last_media_toggle = media_toggles.len().saturating_sub(1);
+    for (idx, (key, title, sub, val, act)) in media_toggles.into_iter().enumerate() {
         draw_toggle_row(
             g,
             t,
@@ -1225,7 +1265,7 @@ fn draw_island_page(
             sub,
             ctx.tog(key, val),
             ctx.is_hov(&act),
-            idx < 13,
+            idx < last_media_toggle,
             act,
             hits,
         );

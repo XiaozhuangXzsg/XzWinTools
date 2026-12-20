@@ -67,6 +67,7 @@ enum Action {
     Pin,
     Fold,
     ResetSize,
+    OpenSettings,
     Close,
     Clean(Operation),
     Node(usize),
@@ -1202,7 +1203,7 @@ impl Widget {
                     position.y,
                     0,
                     0,
-                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_NOREDRAW,
                 )?;
             }
             self.position = position;
@@ -1336,18 +1337,32 @@ impl Widget {
                 self.save();
             }
             Action::ResetSize => {
-                (self.idle_width.target, self.idle_height.target) = DEFAULT_IDLE_CLEANER;
-                let (work, _) = work_area(self.idle_anchor);
-                self.idle_anchor = fit(
-                    self.idle_anchor,
-                    work,
-                    pixels(DEFAULT_IDLE_CLEANER, self.dpi),
-                    0,
-                );
-                self.remember_position();
-                (self.config.width, self.config.height) =
-                    (Some(DEFAULT_IDLE_CLEANER.0), Some(DEFAULT_IDLE_CLEANER.1));
+                if self.cleaner.is_some() {
+                    (self.idle_width.target, self.idle_height.target) = DEFAULT_IDLE_CLEANER;
+                    let (work, _) = work_area(self.idle_anchor);
+                    self.idle_anchor = fit(
+                        self.idle_anchor,
+                        work,
+                        pixels(DEFAULT_IDLE_CLEANER, self.dpi),
+                        0,
+                    );
+                    self.remember_position();
+                    (self.config.width, self.config.height) =
+                        (Some(DEFAULT_IDLE_CLEANER.0), Some(DEFAULT_IDLE_CLEANER.1));
+                } else {
+                    self.config.collapsed = false;
+                    self.morph.target = 1.;
+                    self.config.width = None;
+                    self.config.height = None;
+                }
                 self.save();
+            }
+            Action::OpenSettings => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let _ = std::process::Command::new(exe)
+                        .args(["--settings", "--tab", "widgets"])
+                        .spawn();
+                }
             }
             Action::Close => return Ok(false),
             Action::Clean(operation) => {
@@ -1412,6 +1427,10 @@ impl Widget {
                 MenuItem::action(30, "恢复默认大小", false),
                 Some(Action::ResetSize),
             );
+            push(
+                MenuItem::action(32, "悬浮窗设置…", false),
+                Some(Action::OpenSettings),
+            );
             push(MenuItem::danger(31, "关闭悬浮窗"), Some(Action::Close));
         } else {
             push(MenuItem::section("悬浮窗控制"), None);
@@ -1436,6 +1455,14 @@ impl Widget {
                 );
             }
             push(MenuItem::Separator, None);
+            push(
+                MenuItem::action(30, "恢复默认大小", false),
+                Some(Action::ResetSize),
+            );
+            push(
+                MenuItem::action(32, "悬浮窗设置…", false),
+                Some(Action::OpenSettings),
+            );
             push(MenuItem::danger(31, "关闭悬浮窗"), Some(Action::Close));
         }
 

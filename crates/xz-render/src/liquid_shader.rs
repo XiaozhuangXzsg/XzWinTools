@@ -271,8 +271,46 @@ struct BlurTarget {
     srv: ID3D11ShaderResourceView,
 }
 
+const BLUR_BUCKET_PX: u32 = 64;
+const BLUR_SHRINK_IDLE_FRAMES: u16 = 90;
+
+fn quantize_blur_capacity(active: [u32; 2]) -> [u32; 2] {
+    let q = |v: u32| {
+        v.max(1)
+            .div_ceil(BLUR_BUCKET_PX)
+            .saturating_mul(BLUR_BUCKET_PX)
+            .min(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+    };
+    [q(active[0]), q(active[1])]
+}
+
+fn next_blur_capacity(current: Option<([u32; 2], u16)>, active: [u32; 2]) -> ([u32; 2], u16, bool) {
+    let needed = quantize_blur_capacity(active);
+    let Some((cur_size, small_streak)) = current else {
+        return (needed, 0, true);
+    };
+    if active[0] > cur_size[0] || active[1] > cur_size[1] {
+        return (
+            [needed[0].max(cur_size[0]), needed[1].max(cur_size[1])],
+            0,
+            true,
+        );
+    }
+    let much_smaller = (cur_size[0] > 128 && active[0].saturating_mul(2) < cur_size[0])
+        || (cur_size[1] > 128 && active[1].saturating_mul(2) < cur_size[1]);
+    if much_smaller {
+        let next_streak = small_streak.saturating_add(1);
+        if next_streak >= BLUR_SHRINK_IDLE_FRAMES && needed != cur_size {
+            return (needed, 0, true);
+        }
+        return (cur_size, next_streak, false);
+    }
+    (cur_size, 0, false)
+}
+
 struct BlurTargets {
     size: [u32; 2],
+    small_streak: u16,
     horizontal: BlurTarget,
     vertical: BlurTarget,
     clean_vertical: BlurTarget,
@@ -513,14 +551,13 @@ impl LiquidGlassPipeline {
             return Err(E_INVALIDARG.into());
         }
         let active = [half_width as u32, half_height as u32];
-        let capacity = self.blur.as_ref().map_or(active, |blur| {
-            [active[0].max(blur.size[0]), active[1].max(blur.size[1])]
-        });
-        let blur_reallocated = self.blur.as_ref().is_none_or(|blur| capacity != blur.size);
+        let (capacity, next_streak, blur_reallocated) =
+            next_blur_capacity(self.blur.as_ref().map(|b| (b.size, b.small_streak)), active);
         let crop_bits = [crop_x.to_bits(), crop_y.to_bits()];
         if blur_reallocated {
             self.blur = Some(BlurTargets {
                 size: capacity,
+                small_streak: 0,
                 horizontal: BlurTarget::new(device, capacity)?,
                 vertical: BlurTarget::new(device, capacity)?,
                 clean_vertical: BlurTarget::new(device, capacity)?,
@@ -533,6 +570,8 @@ impl LiquidGlassPipeline {
                 clean_active: active,
             });
             self.blur_key = None;
+        } else if let Some(b) = self.blur.as_mut() {
+            b.small_streak = next_streak;
         }
         let blur = self.blur.as_mut().ok_or(E_FAIL)?;
         let use_frozen = params.freeze_blur
@@ -1285,7 +1324,8 @@ float4 CompositeGlisse(float4 position : SV_Position) : SV_Target {
         pointer = lighting.w * exp(-0.5 * dot(delta, delta)) * lipDecay * innerMask * 0.06;
     }
 
-    float rimMix = saturate(rimShine * max(rimTop.a, 0.45) + softLip + edgeLine * rimTop.a + pointer);
+    float darkRimScale = lerp(0.28, 1.0, smoothstep(0.06, 0.44, tone));
+    float rimMix = saturate((rimShine * saturate(max(rimTop.a, 0.16)) + softLip + edgeLine * rimTop.a + pointer) * darkRimScale);
     float3 rimColor = lerp(linearize(rimTop.rgb), body * 1.35 + 0.15, 0.22);
     body = lerp(body, rimColor, rimMix);
     // Backported bright-backdrop hairline definition so glass edges stay legible on pure white.
@@ -1362,9 +1402,10 @@ float4 CompositeLens(float4 position : SV_Position) : SV_Target {
     float edgeLight = (directional + opposite) * pow(edge, 4.0) * innerMask;
     float spec = edgeLight * 0.075 + outline * (0.022 + directional * 0.34 + opposite * 0.16) + fresnel * 0.045 * innerMask;
 
+    float darkRimScale = lerp(0.28, 1.0, smoothstep(0.06, 0.44, tone));
     float3 envSample = glassSample(p + n2 * 22.0 * dpi);
     body = lerp(body, envSample, fresnel * 0.12 * innerMask);
-    body += lerp(linearize(rimTop.rgb), envSample, 0.18) * spec * max(rimTop.a, 0.50);
+    body += lerp(linearize(rimTop.rgb), envSample, 0.18) * spec * saturate(max(rimTop.a, 0.18)) * darkRimScale;
 
     // Inner caustic + bottom edge thickness occlusion (pointer already steers directional rim light above;
     // avoid giant interior circular spotlight halo).
@@ -1468,17 +1509,20 @@ float4 CompositeLiquid(float4 position : SV_Position) : SV_Target {
     float arc = primaryArc + secondaryArc;
     float3 specColor = linearize(rimTop.rgb);
 
-    // Rim Layer 1: Screen-blended outer 1.55dp crisp specular lip.
+    float darkRimScale = lerp(0.28, 1.0, smoothstep(0.06, 0.44, tone));
+    float rimAlpha = saturate(max(rimTop.a, 0.18));
+
+    // Rim Layer 1: Screen-blended outer 1.55dp crisp specular lip (softened on dark backdrops).
     float lip1 = (1.0 - smoothstep(0.0, 1.55 * dpi, inward)) * innerMask;
     float rimScreenAmt = saturate(
-        lip1 * (0.14 + 0.42 * arc) * max(rimTop.a, 0.42) * lerp(1.0, 0.65, overLight)
+        lip1 * (0.14 + 0.42 * arc) * rimAlpha * darkRimScale * lerp(1.0, 0.65, overLight)
     );
     float3 screened = 1.0 - (1.0 - body) * (1.0 - specColor);
     body = lerp(body, screened, rimScreenAmt);
 
     // Rim Layer 2: Overlay-blended 3.2dp luminous thickness sheen.
     float lip2 = (1.0 - smoothstep(0.0, 3.2 * dpi, inward)) * innerMask;
-    float rimOverlayAmt = saturate(lip2 * (0.08 + 0.34 * arc) * max(rimTop.a, 0.38));
+    float rimOverlayAmt = saturate(lip2 * (0.08 + 0.34 * arc) * rimAlpha * darkRimScale);
     float3 overlayBase = lerp(
         2.0 * body * specColor,
         1.0 - 2.0 * (1.0 - body) * (1.0 - specColor),
@@ -1631,16 +1675,21 @@ float4 CompositeCrystal(float4 position : SV_Position) : SV_Target {
     float arc = saturate(primaryArc + secondaryArc + verticalShelf);
     float3 whiteSpec = linearize(float3(0.99, 0.995, 1.0));
 
-    // Rim Layer 1: Razor-thin 0.95dp polished crystal hairline specular (subtle optical Screen
-    // highlight rather than a thick opaque white border).
+    float darkRimScale = lerp(0.28, 1.0, smoothstep(0.06, 0.44, tone));
+    float rimAlpha = saturate(max(rimTop.a, 0.22));
+
+    // Rim Layer 1: Razor-thin 0.95dp polished crystal hairline specular — automatically softened
+    // into a subtle dark-glass contour over dark/black backdrops instead of a harsh bright ring.
     float lip1 = (1.0 - smoothstep(0.0, 0.95 * dpi, inward)) * innerMask;
-    float rimIntensity = saturate(lip1 * (0.20 + 0.34 * arc) * lerp(0.65, 1.0, opticalScale) * lerp(1.0, 0.50, overLight));
+    float rimIntensity = saturate(
+        lip1 * (0.18 + 0.32 * arc) * rimAlpha * darkRimScale * lerp(0.65, 1.0, opticalScale) * lerp(1.0, 0.55, overLight)
+    );
     float3 screenedRim = 1.0 - (1.0 - body) * (1.0 - whiteSpec);
-    body = lerp(body, lerp(screenedRim, whiteSpec, 0.12), rimIntensity);
+    body = lerp(body, lerp(screenedRim, whiteSpec, 0.04 * darkRimScale), rimIntensity);
 
     // Rim Layer 2: Whisper-thin 0.8..2.6dp inner refractive bevel sheen (no thick white fog band).
     float lip2 = smoothstep(0.5 * dpi, 1.0 * dpi, inward) * (1.0 - smoothstep(1.0 * dpi, 2.6 * dpi, inward)) * innerMask;
-    float innerGlow = saturate(lip2 * (0.03 + 0.08 * arc) * lerp(0.40, 1.0, opticalScale));
+    float innerGlow = saturate(lip2 * (0.025 + 0.075 * arc) * rimAlpha * darkRimScale * lerp(0.40, 1.0, opticalScale));
     body = lerp(body, 1.0 - (1.0 - body) * (1.0 - whiteSpec), innerGlow);
 
     // Subtle dark refractive hairline on pure-white surfaces so silhouette stays crisp.
@@ -2869,5 +2918,162 @@ mod tests {
         assert_eq!(liquid_glass_tint_alpha(0.0, true), 0.0);
         assert!(liquid_glass_tint_alpha(0.85, false) > liquid_glass_tint_alpha(0.12, false));
         assert!(liquid_glass_tint_alpha(0.85, true) > liquid_glass_tint_alpha(0.12, true));
+    }
+
+    #[test]
+    fn blur_capacity_quantizes_to_64px_and_shrinks_after_sustained_small_usage() {
+        let (cap0, streak0, realloc0) = next_blur_capacity(None, [130, 70]);
+        assert_eq!(cap0, [192, 128]);
+        assert_eq!(streak0, 0);
+        assert!(realloc0);
+
+        // Growing within the same 64px bucket never reallocates textures.
+        let (cap1, streak1, realloc1) = next_blur_capacity(Some((cap0, streak0)), [188, 124]);
+        assert_eq!(cap1, [192, 128]);
+        assert_eq!(streak1, 0);
+        assert!(!realloc1);
+
+        // Growing past bucket allocates the next 64px multiple.
+        let (cap2, streak2, realloc2) = next_blur_capacity(Some((cap1, streak1)), [410, 390]);
+        assert_eq!(cap2, [448, 448]);
+        assert!(realloc2);
+
+        // Sustained shrinkage reclaims VRAM after BLUR_SHRINK_IDLE_FRAMES.
+        let mut cur = (cap2, streak2);
+        let mut shrunk = false;
+        for _ in 0..BLUR_SHRINK_IDLE_FRAMES {
+            let (nc, ns, re) = next_blur_capacity(Some(cur), [140, 140]);
+            cur = (nc, ns);
+            if re {
+                shrunk = true;
+                assert_eq!(nc, [192, 192]);
+                break;
+            }
+        }
+        assert!(
+            shrunk,
+            "BlurTargets must shrink after sustained small usage"
+        );
+    }
+
+    #[test]
+    fn dark_backdrop_keeps_glass_rim_subtle_across_all_engines() -> Result<()> {
+        const SIDE: u32 = 96;
+        let mut device = None;
+        let mut ctx = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )?;
+        }
+        let device = device.ok_or(E_FAIL)?;
+        let ctx = ctx.ok_or(E_FAIL)?;
+        let mut pipeline = LiquidGlassPipeline::new(&device)?;
+        let target_desc = D3D11_TEXTURE2D_DESC {
+            Width: SIDE,
+            Height: SIDE,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let mut target = None;
+        unsafe { device.CreateTexture2D(&target_desc, None, Some(&mut target))? };
+        let target = target.ok_or(E_FAIL)?;
+        let mut rtv = None;
+        unsafe { device.CreateRenderTargetView(&target, None, Some(&mut rtv))? };
+        let rtv = rtv.ok_or(E_FAIL)?;
+
+        let mut staging_desc = target_desc;
+        staging_desc.Usage = D3D11_USAGE_STAGING;
+        staging_desc.BindFlags = 0;
+        staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        unsafe { device.CreateTexture2D(&staging_desc, None, Some(&mut staging))? };
+        let staging = staging.ok_or(E_FAIL)?;
+
+        let dark_pixels = vec![[12u8, 10, 8, 255]; (SIDE * SIDE) as usize];
+        let src_init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: dark_pixels.as_ptr().cast(),
+            SysMemPitch: SIDE * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut src_tex = None;
+        unsafe { device.CreateTexture2D(&target_desc, Some(&src_init), Some(&mut src_tex))? };
+        let src_tex = src_tex.ok_or(E_FAIL)?;
+        let mut src_srv = None;
+        unsafe { device.CreateShaderResourceView(&src_tex, None, Some(&mut src_srv))? };
+        let sample = BackdropSample {
+            live_srv: Some(src_srv.ok_or(E_FAIL)?),
+            wallpaper_srv: None,
+            live_blend: 1.0,
+            monitor_rect: [0, 0, SIDE as i32, SIDE as i32],
+            has_new_frame: true,
+            live_generation: 1,
+            luminance: 0.04,
+            luma_grid: [0.04; 16],
+            rgb_grid: [[0.04; 3]; 16],
+            live_rotation: DXGI_MODE_ROTATION_IDENTITY,
+        };
+        for engine in [
+            xz_core::LiquidGlassEngine::Crystal,
+            xz_core::LiquidGlassEngine::Liquid,
+            xz_core::LiquidGlassEngine::Glisse,
+            xz_core::LiquidGlassEngine::Lens,
+        ] {
+            let params = LiquidGlassParams {
+                surface_size_px: [SIDE, SIDE],
+                bounds_px: [8.0, 8.0, (SIDE - 8) as f32, (SIDE - 8) as f32],
+                widget_screen_pos_px: [0, 0],
+                dpi_scale: 1.0,
+                corner_radius_px: 18.0,
+                tint_rgba: [0.05, 0.07, 0.11, 0.08],
+                rim_top_rgba: [0.86, 0.90, 0.96, 0.20],
+                rim_bottom_rgba: [0.58, 0.64, 0.72, 0.10],
+                shadow_alpha: 0.0,
+                adaptive_light: 0.54,
+                engine,
+                ..Default::default()
+            };
+            pipeline.render(&device, &ctx, &rtv, &sample, &params)?;
+            unsafe {
+                ctx.CopyResource(&staging, &target);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let mut peak_luma = 0u16;
+                for y in 8..(SIDE - 8) as usize {
+                    let row = slice::from_raw_parts(
+                        mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
+                        SIDE as usize * 4,
+                    );
+                    for x in [8usize, 9, (SIDE - 10) as usize, (SIDE - 9) as usize] {
+                        let px = &row[x * 4..x * 4 + 4];
+                        let s = u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2]);
+                        peak_luma = peak_luma.max(s);
+                    }
+                }
+                ctx.Unmap(&staging, 0);
+                // On a pitch-dark backdrop, the rim must stay refined and understated (never a harsh white ring).
+                assert!(
+                    peak_luma <= 280,
+                    "engine {engine:?} dark-backdrop rim too bright: peak RGB sum = {peak_luma}"
+                );
+            }
+        }
+        Ok(())
     }
 }

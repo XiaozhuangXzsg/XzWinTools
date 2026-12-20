@@ -10,18 +10,18 @@ use windows::Win32::Foundation::RECT;
 
 /// Distance (in DIPs) at which a dragged widget magnetically engages sibling
 /// alignment lines or work-area centerlines.
-pub(crate) const SNAP_ENTER_DP: f32 = 15.0;
+pub(crate) const SNAP_ENTER_DP: f32 = 10.0;
 /// Slightly wider engage distance (in DIPs) for monitor work-area outer edges.
-pub(crate) const SNAP_EDGE_ENTER_DP: f32 = 16.0;
+pub(crate) const SNAP_EDGE_ENTER_DP: f32 = 12.0;
 /// Core magnetic hold radius (in DIPs): inside this deadzone the widget locks
 /// cleanly onto the exact alignment line so the magnetic "catch" is unmistakable.
-pub(crate) const SNAP_HOLD_DP: f32 = 10.0;
+pub(crate) const SNAP_HOLD_DP: f32 = 6.0;
 /// Breakaway distance (in DIPs) beyond which a locked invisible alignment line
 /// releases immediately so the user can place the widget freely.
-pub(crate) const SNAP_RELEASE_DP: f32 = 26.0;
+pub(crate) const SNAP_RELEASE_DP: f32 = 18.0;
 /// Viscous rubber-band compression factor in the pull-out zone (`HOLD..RELEASE`)
-/// before breakaway, creating a tactile elastic stretch.
-pub(crate) const SNAP_VISCOUS_FACTOR: f32 = 0.32;
+/// before breakaway, creating a tactile elastic stretch without sluggishness.
+pub(crate) const SNAP_VISCOUS_FACTOR: f32 = 0.42;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MagneticSnapOutcome {
@@ -424,32 +424,32 @@ mod tests {
         assert_eq!((free.x, free.y), (310, 420));
         assert!(!free.is_snapped_x() && !free.is_snapped_y());
 
-        // 2. Enter within 15dp of sibling left=200 & top=100 -> snaps dead-on inside 10dp core hold.
-        let engaged = state.update((208, 106), (240, 160), work, &[sibling], 96, false);
+        // 2. Enter within 10dp of sibling left=200 & top=100 -> snaps dead-on inside 6dp core hold.
+        let engaged = state.update((205, 104), (240, 160), work, &[sibling], 96, false);
         assert!(engaged.just_snapped_x && engaged.just_snapped_y);
         assert_eq!(engaged.anchor_x, Some(200));
         assert_eq!(engaged.anchor_y, Some(100));
         assert_eq!((engaged.x, engaged.y), (200, 100));
 
-        // 3. Pull past 10dp hold into 10..26dp viscous stretch zone -> stays locked with tactile tug.
-        let tugged = state.update((220, 118), (240, 160), work, &[sibling], 96, false);
+        // 3. Pull past 6dp hold into 6..18dp viscous stretch zone -> stays locked with tactile tug.
+        let tugged = state.update((216, 114), (240, 160), work, &[sibling], 96, false);
         assert!(tugged.is_snapped_x() && tugged.is_snapped_y());
         assert!(!tugged.just_snapped_x && !tugged.just_released_x);
         assert_eq!(tugged.anchor_x, Some(200));
-        // Excess = 20 - 10 = 10 -> 200 + round(10 * 0.32) = 203.
-        assert_eq!(tugged.x, 203);
+        // Excess = 16 - 6 = 10 -> 200 + round(10 * 0.42) = 204; Y excess = 14 - 6 = 8 -> 100 + round(3.36) = 103.
+        assert_eq!(tugged.x, 204);
         assert_eq!(tugged.y, 103);
 
-        // 4. Pull past 26dp to the left of sibling (200 - 170 = 30 > 26) -> X breaks away cleanly while Y stays locked!
-        let broke = state.update((170, 108), (240, 160), work, &[sibling], 96, false);
+        // 4. Pull past 18dp to the left of sibling (200 - 180 = 20 > 18) -> X breaks away cleanly while Y stays locked!
+        let broke = state.update((180, 105), (240, 160), work, &[sibling], 96, false);
         assert!(broke.just_released_x && !broke.is_snapped_x());
-        assert_eq!(broke.x, 170);
+        assert_eq!(broke.x, 180);
         assert!(broke.is_snapped_y() && broke.anchor_y == Some(100));
 
         // 5. Continuing past threshold in open space never snaps back on X.
-        let free_again = state.update((162, 108), (240, 160), work, &[sibling], 96, false);
+        let free_again = state.update((172, 105), (240, 160), work, &[sibling], 96, false);
         assert!(!free_again.is_snapped_x());
-        assert_eq!(free_again.x, 162);
+        assert_eq!(free_again.x, 172);
     }
 
     #[test]

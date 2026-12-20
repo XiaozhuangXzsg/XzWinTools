@@ -80,6 +80,24 @@ pub(crate) struct GlassStyle {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct TextWordMetric {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct LyricLineMetrics {
+    pub text_left: f32,
+    pub text_width: f32,
+    pub line_height: f32,
+    pub words: Vec<TextWordMetric>,
+}
+
+type FluidGlowCache = Option<(u32, u32, ID2D1RadialGradientBrush, ID2D1RadialGradientBrush)>;
+
+#[derive(Clone, Copy, Debug)]
 pub struct GpuLiquidFeedback {
     pub luminance: f32,
     pub live_blend: f32,
@@ -361,15 +379,23 @@ pub(crate) fn resolve_adaptive_ink(
         // Evaluate real WCAG 2.2 contrast against the tint-composited local backdrop so light
         // yellows, sky blues, pastels, and bright greens automatically switch to crisp deep ink.
         let is_secondary = alpha < 0.90 || (fill_luma > 0.22 && fill_luma < 0.84);
-        let dark_ink = if is_secondary {
-            color(0x1A2438, (alpha + 0.10).clamp(0.90, 0.96))
+        let preserve_low_alpha = alpha < 0.72;
+        let out_alpha = if preserve_low_alpha {
+            alpha
+        } else if is_secondary {
+            (alpha + 0.10).clamp(0.90, 0.96)
         } else {
-            color(0x090E1A, alpha.max(0.96))
+            alpha.max(0.96)
+        };
+        let dark_ink = if is_secondary {
+            color(0x1A2438, out_alpha)
+        } else {
+            color(0x090E1A, out_alpha)
         };
         let light_ink = if is_secondary {
-            color(0xEDF2FA, (alpha + 0.10).clamp(0.90, 0.96))
+            color(0xEDF2FA, out_alpha)
         } else {
-            color(0xFFFFFF, alpha.max(0.96))
+            color(0xFFFFFF, out_alpha)
         };
 
         let dark_rel = relative_luma_srgb([dark_ink.r, dark_ink.g, dark_ink.b]);
@@ -394,6 +420,11 @@ pub(crate) fn resolve_adaptive_ink(
         };
         let need_radial =
             worst_c < 5.2 || span >= 0.22 || (local.max_chroma >= 0.32 && mean_c < 7.5);
+        let halo_scale = if preserve_low_alpha {
+            (alpha / 0.72).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let halo_strength = if need_radial {
             ((6.2 - worst_c) / 4.2)
                 .max(if span >= 0.22 { 0.62 } else { 0.52 })
@@ -402,12 +433,12 @@ pub(crate) fn resolve_adaptive_ink(
             0.48
         } else {
             0.46
-        };
+        } * halo_scale;
         AdaptiveInkDecision {
             fill: chosen_fill,
             halo_dark: !choose_dark,
             halo_strength,
-            radial_halo: need_radial,
+            radial_halo: need_radial && halo_scale > 0.45,
         }
     } else {
         // Colored semantic/accent ink: detect both low WCAG luminance contrast AND same-hue
@@ -482,6 +513,12 @@ pub(crate) fn resolve_adaptive_ink(
             || final_dist < 0.68
             || span >= 0.24
             || local.max_chroma >= 0.36;
+        let preserve_low_alpha = alpha < 0.72;
+        let halo_scale = if preserve_low_alpha {
+            (alpha / 0.72).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let halo_strength = if need_radial {
             if final_c < 4.6 || final_dist < 0.68 {
                 0.92
@@ -490,17 +527,21 @@ pub(crate) fn resolve_adaptive_ink(
             }
         } else {
             0.44
-        };
+        } * halo_scale;
         AdaptiveInkDecision {
             fill: D2D1_COLOR_F {
                 r: final_rgb[0],
                 g: final_rgb[1],
                 b: final_rgb[2],
-                a: alpha.max(0.94),
+                a: if preserve_low_alpha {
+                    alpha
+                } else {
+                    alpha.max(0.94)
+                },
             },
             halo_dark,
             halo_strength,
-            radial_halo: need_radial,
+            radial_halo: need_radial && halo_scale > 0.45,
         }
     }
 }
@@ -528,6 +569,30 @@ pub struct SharedGpuCore {
     pub write: IDWriteFactory,
     pub gpu_lock: GpuLock,
     pub shared_capture: SharedDesktopCapture,
+}
+
+thread_local! {
+    static GPU_LOCK_HELD_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns `true` when the current thread currently holds any `GpuLock` / `GpuFrameGuard`.
+/// Used as a zero-cost debug invariant to forbid acquiring `RuntimeState` while holding `GpuLock`
+/// (preventing AB-BA deadlocks across concurrent widget threads).
+pub fn current_thread_holds_gpu_lock() -> bool {
+    GPU_LOCK_HELD_DEPTH.with(std::cell::Cell::get) > 0
+}
+
+#[inline]
+fn bump_tls_gpu_lock_depth(delta: isize) {
+    GPU_LOCK_HELD_DEPTH.with(|cell| {
+        let cur = cell.get();
+        let next = if delta >= 0 {
+            cur.saturating_add(delta as usize)
+        } else {
+            cur.saturating_sub((-delta) as usize)
+        };
+        cell.set(next);
+    });
 }
 
 /// Cross-thread mutex protecting shared D3D11 immediate-context and D2D flush operations.
@@ -593,6 +658,7 @@ impl GpuLock {
                 }
             }
         }
+        bump_tls_gpu_lock_depth(1);
         GpuFrameGuard { lock: self.clone() }
     }
 
@@ -620,12 +686,14 @@ impl GpuLock {
                 }
             }
         }
+        bump_tls_gpu_lock_depth(1);
         GpuLockGuard { lock: self }
     }
 }
 
 impl Drop for GpuLockGuard<'_> {
     fn drop(&mut self) {
+        bump_tls_gpu_lock_depth(-1);
         let (mutex, cv) = &*self.lock.inner;
         let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
         state.depth = state.depth.saturating_sub(1);
@@ -638,6 +706,7 @@ impl Drop for GpuLockGuard<'_> {
 
 impl Drop for GpuFrameGuard {
     fn drop(&mut self) {
+        bump_tls_gpu_lock_depth(-1);
         let (mutex, cv) = &*self.lock.inner;
         let mut state = mutex.lock().unwrap_or_else(|e| e.into_inner());
         state.frame_depth = state.frame_depth.saturating_sub(1);
@@ -746,8 +815,13 @@ pub struct Graphics {
     sheen: Option<(D2D1_COLOR_F, ID2D1LinearGradientBrush)>,
     glint: Option<(D2D1_COLOR_F, ID2D1RadialGradientBrush)>,
     album_accent: Option<u32>,
+    album_secondary_accent: Option<u32>,
     ambient: Option<ID2D1RadialGradientBrush>,
     media_contour: std::cell::RefCell<Option<(u32, ID2D1RadialGradientBrush)>>,
+    fluid_glow: std::cell::RefCell<FluidGlowCache>,
+    sakura_unit_petal: std::cell::RefCell<Option<ID2D1PathGeometry>>,
+    lyric_metrics_cache: std::cell::RefCell<Vec<(u64, LyricLineMetrics)>>,
+    text_layout_cache: std::cell::RefCell<Vec<(u64, IDWriteTextLayout)>>,
     formats: [IDWriteTextFormat; 9],
     write: IDWriteFactory,
     font_scale: f32,
@@ -773,7 +847,7 @@ pub struct Graphics {
     visual: IDCompositionVisual,
     effect_group: Option<IDCompositionEffectGroup>,
     matrix_transform: Option<IDCompositionMatrixTransform>,
-    last_visual_presence: (f32, f32, f32),
+    last_visual_presence: (f32, f32, f32, f32, f32),
     _target: Option<IDCompositionTarget>,
     _composition: IDCompositionDevice,
 }
@@ -789,6 +863,10 @@ impl Drop for Graphics {
         self.icon_cache.clear();
         self.artwork = None;
         self.backdrop = None;
+        *self.fluid_glow.borrow_mut() = None;
+        *self.sakura_unit_petal.borrow_mut() = None;
+        self.lyric_metrics_cache.borrow_mut().clear();
+        self.text_layout_cache.borrow_mut().clear();
         self._target = None;
     }
 }
@@ -1026,8 +1104,13 @@ impl Graphics {
                 sheen: None,
                 glint: None,
                 album_accent: None,
+                album_secondary_accent: None,
                 ambient: None,
                 media_contour: Default::default(),
+                fluid_glow: Default::default(),
+                sakura_unit_petal: std::cell::RefCell::new(None),
+                lyric_metrics_cache: std::cell::RefCell::new(Vec::with_capacity(8)),
+                text_layout_cache: std::cell::RefCell::new(Vec::with_capacity(8)),
                 formats,
                 write,
                 font_scale,
@@ -1038,7 +1121,7 @@ impl Graphics {
                 visual,
                 effect_group: None,
                 matrix_transform: None,
-                last_visual_presence: (1.0, 1.0, 0.0),
+                last_visual_presence: (1.0, 1.0, 0.0, 0.0, 0.0),
                 _target: Some(target),
                 _composition: composition,
                 wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok(),
@@ -1075,8 +1158,19 @@ impl Graphics {
         {
             return Ok(());
         }
-        let target_w = self.surface_size.width.max(width);
-        let target_h = self.surface_size.height.max(height);
+        // Quantize growth to 64px buckets so live drag-resize and fold/unfold springs never
+        // trigger SwapChain::ResizeBuffers + d3d_ctx.Flush() on every single frame.
+        let bucket = |v: u32| v.max(1).div_ceil(64).saturating_mul(64);
+        let target_w = if width > self.surface_size.width {
+            bucket(width)
+        } else {
+            self.surface_size.width.max(width)
+        };
+        let target_h = if height > self.surface_size.height {
+            bucket(height)
+        } else {
+            self.surface_size.height.max(height)
+        };
         self.resize(target_w, target_h, dpi)
     }
 
@@ -1200,6 +1294,8 @@ impl Graphics {
         if (opacity - self.last_visual_presence.0).abs() < 0.002
             && (scale - self.last_visual_presence.1).abs() < 0.001
             && (translate_y_px - self.last_visual_presence.2).abs() < 0.2
+            && (center_px.0 - self.last_visual_presence.3).abs() < 0.5
+            && (center_px.1 - self.last_visual_presence.4).abs() < 0.5
         {
             return;
         }
@@ -1235,7 +1331,7 @@ impl Graphics {
             }
             let _ = self._composition.Commit();
         }
-        self.last_visual_presence = (opacity, scale, translate_y_px);
+        self.last_visual_presence = (opacity, scale, translate_y_px, center_px.0, center_px.1);
     }
 
     pub fn set_adaptive_text_context(&self, ctx: Option<AdaptiveTextContext>) {
@@ -1420,6 +1516,8 @@ impl Graphics {
         self.bold_text = bold_text;
         self.font_preset = font_preset;
         self.custom_font_family = custom_font_family.to_owned();
+        self.lyric_metrics_cache.borrow_mut().clear();
+        self.text_layout_cache.borrow_mut().clear();
         Ok(())
     }
 
@@ -1774,7 +1872,16 @@ impl Graphics {
         self.gpu_backdrop.set_allow_wallpaper_fallback(allow);
     }
 
+    /// Enables low-latency drag fast-path on `gpu_backdrop` so moving a widget reuses the latest
+    /// cached GPU wallpaper texture without blocking on WGC frame waits.
+    pub fn set_gpu_backdrop_drag_fast_path(&mut self, active: bool) {
+        self.gpu_backdrop.set_drag_fast_path(active);
+    }
+
     pub fn set_backdrop_source_mode(&mut self, mode: crate::gpu_backdrop::BackdropSourceMode) {
+        if self.gpu_backdrop.source_mode() == mode {
+            return;
+        }
         let _gpu = self.gpu_lock.lock();
         self.gpu_backdrop.set_source_mode(mode);
     }
@@ -2678,6 +2785,36 @@ impl Graphics {
         prior
     }
 
+    pub fn push_anchor_transform_xy(
+        &self,
+        anchor: (f32, f32),
+        offset: (f32, f32),
+        scale_x: f32,
+        scale_y: f32,
+    ) -> Matrix3x2 {
+        let mut prior = Matrix3x2::default();
+        unsafe { self.ctx.GetTransform(&mut prior) };
+        if (scale_x - 1.0).abs() < 0.001
+            && (scale_y - 1.0).abs() < 0.001
+            && offset.0.abs() < 0.05
+            && offset.1.abs() < 0.05
+        {
+            return prior;
+        }
+        let local_tx = anchor.0 * (1.0 - scale_x) + offset.0;
+        let local_ty = anchor.1 * (1.0 - scale_y) + offset.1;
+        let combined = Matrix3x2 {
+            M11: prior.M11 * scale_x,
+            M12: prior.M12 * scale_x,
+            M21: prior.M21 * scale_y,
+            M22: prior.M22 * scale_y,
+            M31: prior.M31 + prior.M11 * local_tx + prior.M21 * local_ty,
+            M32: prior.M32 + prior.M12 * local_tx + prior.M22 * local_ty,
+        };
+        unsafe { self.ctx.SetTransform(&combined) };
+        prior
+    }
+
     pub fn restore_transform(&self, prior: &Matrix3x2) {
         unsafe { self.ctx.SetTransform(prior) };
     }
@@ -2768,13 +2905,20 @@ impl Graphics {
             self.rounded(rect, radius, tint);
         }
 
-        // Crisp 1px Liuli specular rim (brighter top half, softer bottom half).
-        self.border(rect, radius, rim_bottom, false);
+        // Crisp 1px Liuli specular rim inset by 0.5dp so the full stroke always stays strictly
+        // inside `[0..w, 0..h]` on zero-margin widget HWNDs (no clipped right/bottom edge).
+        let outer_stroke = Rect {
+            left: rect.left + 0.5,
+            top: rect.top + 0.5,
+            right: (rect.right - 0.5).max(rect.left + 1.0),
+            bottom: (rect.bottom - 0.5).max(rect.top + 1.0),
+        };
+        self.border(outer_stroke, (radius - 0.5).max(0.), rim_bottom, false);
         let inset = Rect {
             left: rect.left + 0.75,
             top: rect.top + 0.75,
-            right: rect.right - 0.75,
-            bottom: rect.bottom - 0.75,
+            right: (rect.right - 0.75).max(rect.left + 1.0),
+            bottom: (rect.bottom - 0.75).max(rect.top + 1.0),
         };
         unsafe {
             self.ctx.PushAxisAlignedClip(
@@ -3027,6 +3171,462 @@ impl Graphics {
         self.album_accent.unwrap_or(0x60A5FA)
     }
 
+    /// Returns `(primary_rgb, secondary_rgb)` extracted from the current album artwork
+    /// for Fluid Ambient Glow and dynamic lyric effects.
+    pub fn active_media_palette(&self) -> (u32, u32) {
+        let primary = self.album_accent.unwrap_or(0x60A5FA);
+        let secondary = self
+            .album_secondary_accent
+            .unwrap_or_else(|| derive_secondary_rgb(primary));
+        (primary, secondary)
+    }
+
+    /// Renders a soft, dual-orb flowing Fluid Ambient Glow inside `bounds` derived from
+    /// album artwork colors without washing out dark glass regions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_fluid_ambient_glow(
+        &self,
+        bounds: Rect,
+        primary_rgb: u32,
+        secondary_rgb: u32,
+        phase: f32,
+        peak: f32,
+        beat: f32,
+        light: bool,
+    ) {
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        if width <= 8.0 || height <= 8.0 {
+            return;
+        }
+        let mut cached = self.fluid_glow.borrow_mut();
+        if cached
+            .as_ref()
+            .is_none_or(|(p, s, _, _)| *p != primary_rgb || *s != secondary_rgb)
+        {
+            let make_brush = |rgb: u32| -> Option<ID2D1RadialGradientBrush> {
+                unsafe {
+                    let s = stops(&self.ctx, color(rgb, 1.0), color(rgb, 0.0)).ok()?;
+                    self.ctx
+                        .CreateRadialGradientBrush(
+                            &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                                radiusX: 160.0,
+                                radiusY: 110.0,
+                                ..Default::default()
+                            },
+                            None,
+                            &s,
+                        )
+                        .ok()
+                }
+            };
+            *cached = match (make_brush(primary_rgb), make_brush(secondary_rgb)) {
+                (Some(b1), Some(b2)) => Some((primary_rgb, secondary_rgb, b1, b2)),
+                _ => None,
+            };
+        }
+        if let Some((_, _, b1, b2)) = &*cached {
+            let energy = (peak.clamp(0.0, 1.0) * beat.clamp(0.0, 2.5)).clamp(0.0, 1.5);
+            let base_alpha = if light { 0.13 } else { 0.19 } + 0.09 * energy;
+            let op1 = base_alpha.clamp(0.08, if light { 0.24 } else { 0.32 });
+            let op2 = (base_alpha * 0.82).clamp(0.06, if light { 0.20 } else { 0.26 });
+
+            let t1 = phase * 0.55;
+            let t2 = phase * 0.43 + 1.9;
+            let cx1 = bounds.left + width * (0.34 + 0.18 * t1.sin());
+            let cy1 = bounds.top + height * (0.46 + 0.16 * (t1 * 0.77).cos());
+            let rx1 = (width * 0.48).max(48.0);
+            let ry1 = (height * 0.85).max(26.0);
+
+            let cx2 = bounds.left + width * (0.68 + 0.17 * t2.cos());
+            let cy2 = bounds.top + height * (0.54 + 0.16 * (t2 * 0.83).sin());
+            let rx2 = (width * 0.44).max(44.0);
+            let ry2 = (height * 0.80).max(24.0);
+
+            unsafe {
+                self.ctx
+                    .PushAxisAlignedClip(&d2rect(bounds), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                b1.SetCenter(point(cx1, cy1));
+                b1.SetRadiusX(rx1);
+                b1.SetRadiusY(ry1);
+                b1.SetOpacity(op1);
+                self.ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: point(cx1, cy1),
+                        radiusX: rx1,
+                        radiusY: ry1,
+                    },
+                    b1,
+                );
+                b2.SetCenter(point(cx2, cy2));
+                b2.SetRadiusX(rx2);
+                b2.SetRadiusY(ry2);
+                b2.SetOpacity(op2);
+                self.ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: point(cx2, cy2),
+                        radiusX: rx2,
+                        radiusY: ry2,
+                    },
+                    b2,
+                );
+                self.ctx.PopAxisAlignedClip();
+            }
+        }
+    }
+
+    /// Draws a 6-arm crystalline snowflake glyph centered at `(cx, cy)`.
+    pub fn draw_snowflake(
+        &self,
+        cx: f32,
+        cy: f32,
+        radius: f32,
+        angle_rad: f32,
+        fill: D2D1_COLOR_F,
+    ) {
+        if radius <= 0.8 || fill.a <= 0.01 {
+            return;
+        }
+        let stroke_w = (radius * 0.24).clamp(0.75, 1.5);
+        unsafe {
+            self.brush.SetColor(&fill);
+            for arm in 0..3 {
+                let a = angle_rad + arm as f32 * (std::f32::consts::PI / 3.0);
+                let (s, c) = a.sin_cos();
+                let dx = c * radius;
+                let dy = s * radius;
+                self.ctx.DrawLine(
+                    point(cx - dx, cy - dy),
+                    point(cx + dx, cy + dy),
+                    &self.brush,
+                    stroke_w,
+                    Some(&self.round_stroke),
+                );
+            }
+            // Soft crystalline core dot
+            self.ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: point(cx, cy),
+                    radiusX: stroke_w * 0.9,
+                    radiusY: stroke_w * 0.9,
+                },
+                &self.brush,
+            );
+        }
+    }
+
+    /// Draws a delicate notched sakura petal centered at `(cx, cy)` with rotation and 3D tumble scale.
+    /// Reuses a cached unit `ID2D1PathGeometry` via matrix transform (zero per-petal COM allocations).
+    pub fn draw_sakura_petal(
+        &self,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        angle_rad: f32,
+        flip_scale: f32,
+        fill: D2D1_COLOR_F,
+    ) {
+        if size <= 1.0 || fill.a <= 0.01 {
+            return;
+        }
+        let geom = {
+            let mut slot = self.sakura_unit_petal.borrow_mut();
+            if slot.is_none() {
+                if let Ok(path) = unsafe { self.factory.CreatePathGeometry() } {
+                    if let Ok(sink) = unsafe { path.Open() } {
+                        unsafe {
+                            sink.BeginFigure(point(-1.0, 0.0), D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: point(-0.35, -1.18),
+                                point2: point(0.58, -1.02),
+                                point3: point(1.0, -0.24),
+                            });
+                            sink.AddLine(point(0.72, 0.0));
+                            sink.AddLine(point(1.0, 0.24));
+                            sink.AddBezier(&D2D1_BEZIER_SEGMENT {
+                                point1: point(0.58, 1.02),
+                                point2: point(-0.35, 1.18),
+                                point3: point(-1.0, 0.0),
+                            });
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            let _ = sink.Close();
+                        }
+                        *slot = Some(path);
+                    }
+                }
+            }
+            slot.clone()
+        };
+        let Some(path) = geom else {
+            return;
+        };
+        let sx = size;
+        let sy = size * 0.64 * flip_scale.clamp(0.28, 1.0);
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        unsafe {
+            let mut prior = Matrix3x2::default();
+            self.ctx.GetTransform(&mut prior);
+            let l11 = sx * cos_a;
+            let l12 = sx * sin_a;
+            let l21 = -sy * sin_a;
+            let l22 = sy * cos_a;
+            let combined = Matrix3x2 {
+                M11: l11 * prior.M11 + l12 * prior.M21,
+                M12: l11 * prior.M12 + l12 * prior.M22,
+                M21: l21 * prior.M11 + l22 * prior.M21,
+                M22: l21 * prior.M12 + l22 * prior.M22,
+                M31: cx * prior.M11 + cy * prior.M21 + prior.M31,
+                M32: cx * prior.M12 + cy * prior.M22 + prior.M32,
+            };
+            self.ctx.SetTransform(&combined);
+            self.brush.SetColor(&fill);
+            self.ctx.FillGeometry(&path, &self.brush, None);
+            self.ctx.SetTransform(&prior);
+        }
+    }
+
+    /// Measures exact DirectWrite bounding metrics for `text` and each UTF-16 `(start, len)` span
+    /// inside `rect` (cached in an 8-slot LRU cache to eliminate per-frame layout churn).
+    pub fn measure_lyric_word_spans(
+        &self,
+        text: &str,
+        word_utf16_ranges: &[(u32, u32)],
+        rect: Rect,
+        font: Font,
+        center: bool,
+        scale: f32,
+    ) -> LyricLineMetrics {
+        let max_w = (rect.right - rect.left).max(1.0);
+        let max_h = (rect.bottom - rect.top).max(1.0);
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        let mix = |acc: &mut u64, v: u64| {
+            *acc ^= v;
+            *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        for b in text.as_bytes() {
+            mix(&mut h, u64::from(*b));
+        }
+        mix(&mut h, font as u64);
+        mix(&mut h, u64::from(center));
+        mix(&mut h, (rect.left * 4.0).round() as i32 as u64);
+        mix(&mut h, (rect.top * 4.0).round() as i32 as u64);
+        mix(&mut h, (max_w * 4.0).round() as i32 as u64);
+        mix(&mut h, (max_h * 4.0).round() as i32 as u64);
+        mix(&mut h, (scale * 100.0).round() as i32 as u64);
+        mix(&mut h, word_utf16_ranges.len() as u64);
+        for &(s, l) in word_utf16_ranges {
+            mix(&mut h, (u64::from(s) << 16) ^ u64::from(l));
+        }
+
+        {
+            let mut cache = self.lyric_metrics_cache.borrow_mut();
+            if let Some(pos) = cache.iter().position(|(k, _)| *k == h) {
+                let entry = cache.remove(pos);
+                let out = entry.1.clone();
+                cache.push(entry);
+                return out;
+            }
+        }
+
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let align = if center {
+            DWRITE_TEXT_ALIGNMENT_CENTER
+        } else {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        };
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        let scale_pt = |x: f32, y: f32| (cx + (x - cx) * scale, cy + (y - cy) * scale);
+
+        let eff_scale = scale.max(0.25);
+        let layout_w = if eff_scale > 1.01 {
+            (max_w / eff_scale).max(1.0)
+        } else {
+            max_w
+        };
+        let layout_left = if center {
+            cx - layout_w * 0.5
+        } else {
+            rect.left
+        };
+        let result = unsafe {
+            let format = &self.formats[font as usize];
+            let _ = format.SetTextAlignment(align);
+            if let Ok(layout) = self.write.CreateTextLayout(&utf16, format, layout_w, max_h) {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                let _ = layout.GetMetrics(&mut m);
+                let raw_left = layout_left + m.left;
+                let raw_w = m.widthIncludingTrailingWhitespace.max(m.width);
+                let raw_top = rect.top + m.top;
+                let (scaled_left, _) = scale_pt(raw_left, raw_top);
+                let scaled_w = raw_w * scale;
+                let scaled_h = m.height * scale;
+
+                let mut words = Vec::with_capacity(word_utf16_ranges.len());
+                let mut hit_buf = [DWRITE_HIT_TEST_METRICS::default(); 4];
+                let mut hit_vec: Vec<DWRITE_HIT_TEST_METRICS> = Vec::new();
+                for &(start, len) in word_utf16_ranges {
+                    if len == 0 {
+                        words.push(TextWordMetric {
+                            left: scaled_left,
+                            top: rect.top,
+                            width: 0.0,
+                            height: scaled_h,
+                        });
+                        continue;
+                    }
+                    let mut actual = 0u32;
+                    let res = layout.HitTestTextRange(
+                        start,
+                        len,
+                        0.0,
+                        0.0,
+                        Some(&mut hit_buf),
+                        &mut actual,
+                    );
+                    let hits_slice: &[DWRITE_HIT_TEST_METRICS] = if res.is_ok() && actual > 0 {
+                        &hit_buf[..(actual as usize).min(hit_buf.len())]
+                    } else if actual as usize > hit_buf.len() {
+                        hit_vec.resize(actual as usize, DWRITE_HIT_TEST_METRICS::default());
+                        let mut retry_actual = 0u32;
+                        if layout
+                            .HitTestTextRange(
+                                start,
+                                len,
+                                0.0,
+                                0.0,
+                                Some(&mut hit_vec),
+                                &mut retry_actual,
+                            )
+                            .is_ok()
+                            && retry_actual > 0
+                        {
+                            &hit_vec[..(retry_actual as usize).min(hit_vec.len())]
+                        } else {
+                            &[]
+                        }
+                    } else {
+                        &[]
+                    };
+                    if !hits_slice.is_empty() {
+                        let mut min_x = f32::INFINITY;
+                        let mut min_y = f32::INFINITY;
+                        let mut max_x = f32::NEG_INFINITY;
+                        let mut max_y = f32::NEG_INFINITY;
+                        for hm in hits_slice {
+                            min_x = min_x.min(layout_left + hm.left);
+                            min_y = min_y.min(rect.top + hm.top);
+                            max_x = max_x.max(layout_left + hm.left + hm.width);
+                            max_y = max_y.max(rect.top + hm.top + hm.height);
+                        }
+                        let (sx0, sy0) = scale_pt(min_x, min_y);
+                        let (sx1, sy1) = scale_pt(max_x, max_y);
+                        words.push(TextWordMetric {
+                            left: sx0,
+                            top: sy0,
+                            width: (sx1 - sx0).max(0.0),
+                            height: (sy1 - sy0).max(1.0),
+                        });
+                    } else {
+                        words.push(TextWordMetric {
+                            left: scaled_left,
+                            top: rect.top,
+                            width: 0.0,
+                            height: scaled_h,
+                        });
+                    }
+                }
+                LyricLineMetrics {
+                    text_left: scaled_left,
+                    text_width: scaled_w,
+                    line_height: scaled_h.max(12.0),
+                    words,
+                }
+            } else {
+                LyricLineMetrics {
+                    text_left: rect.left,
+                    text_width: max_w,
+                    line_height: max_h,
+                    words: Vec::new(),
+                }
+            }
+        };
+
+        let mut cache = self.lyric_metrics_cache.borrow_mut();
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((h, result.clone()));
+        result
+    }
+
+    /// Draws soft defocused text (used by BlurFade and Ink diffusion transitions) with minimal
+    /// multi-tap offsets reusing the existing crisp DirectWrite path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_soft_blur_text(
+        &self,
+        text: &str,
+        rect: Rect,
+        font: Font,
+        fill: D2D1_COLOR_F,
+        center: bool,
+        scale: f32,
+        blur_dp: f32,
+        light_bg: bool,
+    ) {
+        if fill.a <= 0.01 {
+            return;
+        }
+        if blur_dp <= 0.35 {
+            self.text_scaled_crisp(text, rect, font, fill, center, scale, light_bg);
+            return;
+        }
+        let spread = blur_dp.clamp(0.4, 5.5);
+        // Resolve adaptive RGB once, then draw blur taps via fast halo-free text_raw so
+        // glass adaptive halos never turn soft defocused taps into 90%+ opaque double vision.
+        let resolved_base = self
+            .adaptive_decision_for_rect(rect, fill)
+            .map_or(fill, |d| d.fill);
+        let ghost = D2D1_COLOR_F {
+            a: (fill.a * 0.24).clamp(0.0, 0.30),
+            ..resolved_base
+        };
+        let align = if center {
+            DWRITE_TEXT_ALIGNMENT_CENTER
+        } else {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        };
+        let prior_transform = if (scale - 1.0).abs() >= 0.005 {
+            let cx = (rect.left + rect.right) * 0.5;
+            let cy = (rect.top + rect.bottom) * 0.5;
+            Some(self.push_anchor_transform_xy((cx, cy), (0.0, 0.0), scale, scale))
+        } else {
+            None
+        };
+        for (dx, dy) in [
+            (-spread, 0.0),
+            (spread, 0.0),
+            (0.0, -spread * 0.72),
+            (0.0, spread * 0.72),
+        ] {
+            let shifted = Rect {
+                left: rect.left + dx,
+                top: rect.top + dy,
+                right: rect.right + dx,
+                bottom: rect.bottom + dy,
+            };
+            self.text_raw(text, shifted, font, ghost, align);
+        }
+        if let Some(prior) = prior_transform {
+            self.restore_transform(&prior);
+        }
+        let core = D2D1_COLOR_F {
+            a: (fill.a * (1.0 - (spread / 10.0)).clamp(0.35, 0.92)).clamp(0.0, 1.0),
+            ..fill
+        };
+        self.text_scaled_crisp(text, rect, font, core, center, scale, light_bg);
+    }
+
     pub fn line(&self, from: (f32, f32), to: (f32, f32), width: f32, fill: D2D1_COLOR_F) {
         unsafe {
             self.brush.SetColor(&fill);
@@ -3060,38 +3660,74 @@ impl Graphics {
             0xFFFFFF
         };
 
-        // Build a single IDWriteTextLayout once and reuse it across all halo + foreground passes
-        // (cuts DirectWrite layout/shaping overhead by 3x-6x on high-refresh glass surfaces).
-        let mut stack_units = [0u16; 512];
-        let mut heap_units: Vec<u16> = Vec::new();
-        let utf16_slice: &[u16] = {
-            let mut len = 0usize;
-            let mut overflowed = false;
-            for unit in text.encode_utf16() {
-                if len < stack_units.len() {
-                    stack_units[len] = unit;
-                    len += 1;
-                } else {
-                    overflowed = true;
-                    break;
-                }
+        // Reuse a cached IDWriteTextLayout (8-slot LRU) across all word-clip passes, karaoke
+        // outlines, and multi-pass glass halos — eliminating redundant DirectWrite shaping.
+        let layout_key = {
+            let mut h = 0xcbf2_9ce4_8422_2325_u64;
+            let mix = |acc: &mut u64, v: u64| {
+                *acc ^= v;
+                *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+            };
+            for b in text.as_bytes() {
+                mix(&mut h, u64::from(*b));
             }
-            if overflowed {
-                heap_units.extend(text.encode_utf16());
-                &heap_units
+            mix(&mut h, font as u64);
+            mix(&mut h, align.0 as u64);
+            mix(&mut h, (max_w * 4.0).round() as i32 as u64);
+            mix(&mut h, (max_h * 4.0).round() as i32 as u64);
+            h
+        };
+        let cached_layout: Option<IDWriteTextLayout> = {
+            let mut cache = self.text_layout_cache.borrow_mut();
+            if let Some(pos) = cache.iter().position(|(k, _)| *k == layout_key) {
+                let entry = cache.remove(pos);
+                let out = entry.1.clone();
+                cache.push(entry);
+                Some(out)
             } else {
-                &stack_units[..len]
+                None
             }
         };
         unsafe {
-            let format = &self.formats[font as usize];
-            let _ = format.SetTextAlignment(align);
-            let Ok(layout) = self
-                .write
-                .CreateTextLayout(utf16_slice, format, max_w, max_h)
-            else {
-                self.text_raw(text, rect, font, decision.fill, align);
-                return;
+            let layout = if let Some(hit) = cached_layout {
+                hit
+            } else {
+                let mut stack_units = [0u16; 512];
+                let mut heap_units: Vec<u16> = Vec::new();
+                let utf16_slice: &[u16] = {
+                    let mut len = 0usize;
+                    let mut overflowed = false;
+                    for unit in text.encode_utf16() {
+                        if len < stack_units.len() {
+                            stack_units[len] = unit;
+                            len += 1;
+                        } else {
+                            overflowed = true;
+                            break;
+                        }
+                    }
+                    if overflowed {
+                        heap_units.extend(text.encode_utf16());
+                        &heap_units
+                    } else {
+                        &stack_units[..len]
+                    }
+                };
+                let format = &self.formats[font as usize];
+                let _ = format.SetTextAlignment(align);
+                let Ok(built) = self
+                    .write
+                    .CreateTextLayout(utf16_slice, format, max_w, max_h)
+                else {
+                    self.text_raw(text, rect, font, decision.fill, align);
+                    return;
+                };
+                let mut cache = self.text_layout_cache.borrow_mut();
+                if cache.len() >= 8 {
+                    cache.remove(0);
+                }
+                cache.push((layout_key, built.clone()));
+                built
             };
             let mut mat = Matrix3x2::default();
             self.ctx.GetTransform(&mut mat);
@@ -3627,6 +4263,27 @@ impl Graphics {
         self.artwork_hash != hash || self.artwork_len != bytes.len()
     }
 
+    /// Lock-free check for whether `update_artwork_for_track` would actually decode/upload new
+    /// cover art. Callers can inspect this while briefly holding `RuntimeState` and only clone
+    /// `thumbnail_bytes` on change, then perform the GPU upload after releasing `RuntimeState`.
+    pub fn artwork_changed_for_track(
+        &self,
+        track_sig: &str,
+        artwork_hash: u64,
+        bytes: &[u8],
+    ) -> bool {
+        let computed = if artwork_hash != 0 {
+            artwork_hash
+        } else if bytes.is_empty() {
+            0
+        } else {
+            xz_core::fnv1a_64(bytes)
+        };
+        self.artwork_track_sig != track_sig
+            || self.artwork_hash != computed
+            || self.artwork_len != bytes.len()
+    }
+
     /// Strict track-aware artwork update: clears stale artwork immediately on track/session
     /// change even if the new track has empty bytes, preventing cover art mismatch.
     pub fn update_artwork_for_track(&mut self, track_sig: &str, artwork_hash: u64, bytes: &[u8]) {
@@ -3649,14 +4306,16 @@ impl Graphics {
         if bytes.is_empty() {
             self.artwork = None;
             self.album_accent = None;
+            self.album_secondary_accent = None;
             self.ambient = None;
             return;
         }
-        let (bitmap, accent) = self
+        let (bitmap, accent, secondary) = self
             .decode(bytes)
-            .map(|(b, a)| (Some(b), a))
+            .map(|(b, a, s)| (Some(b), a, s))
             .unwrap_or_default();
         self.artwork = bitmap;
+        self.album_secondary_accent = secondary;
         if self.album_accent != accent {
             self.album_accent = accent;
             self.ambient = accent.and_then(|rgb| {
@@ -3693,14 +4352,16 @@ impl Graphics {
         if bytes.is_empty() {
             self.artwork = None;
             self.album_accent = None;
+            self.album_secondary_accent = None;
             self.ambient = None;
             return;
         }
-        let (bitmap, accent) = self
+        let (bitmap, accent, secondary) = self
             .decode(bytes)
-            .map(|(b, a)| (Some(b), a))
+            .map(|(b, a, s)| (Some(b), a, s))
             .unwrap_or_default();
         self.artwork = bitmap;
+        self.album_secondary_accent = secondary;
         if self.album_accent != accent {
             self.album_accent = accent;
             self.ambient = accent.and_then(|rgb| {
@@ -3723,7 +4384,7 @@ impl Graphics {
         }
     }
 
-    fn decode(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap1, Option<u32>)> {
+    fn decode(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap1, Option<u32>, Option<u32>)> {
         let wic = self
             .wic
             .as_ref()
@@ -3754,15 +4415,15 @@ impl Graphics {
                 0.,
                 WICBitmapPaletteTypeCustom,
             )?;
-            let accent = (|| -> Result<Option<u32>> {
+            let (accent, secondary) = (|| -> Result<(Option<u32>, Option<u32>)> {
                 let scaler = wic.CreateBitmapScaler()?;
                 scaler.Initialize(&converter, 16, 16, WICBitmapInterpolationModeFant)?;
                 let mut bgra = [0u8; 1024];
                 scaler.CopyPixels(std::ptr::null(), 64, &mut bgra)?;
-                Ok(dominant(&bgra))
+                Ok(dominant_palette(&bgra))
             })()
             .ok()
-            .flatten();
+            .unwrap_or((None, None));
             let _gpu = self.gpu_lock.lock();
             let bitmap = if width.max(height) > 256 {
                 let clip = wic.CreateBitmapClipper()?;
@@ -3783,7 +4444,7 @@ impl Graphics {
             } else {
                 self.ctx.CreateBitmapFromWicBitmap(&converter, None)?
             };
-            Ok((bitmap, accent))
+            Ok((bitmap, accent, secondary))
         }
     }
 
@@ -4389,7 +5050,20 @@ pub(crate) fn linear(
     }
 }
 
-fn dominant(pixels: &[u8]) -> Option<u32> {
+fn derive_secondary_rgb(primary: u32) -> u32 {
+    let r = ((primary >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((primary >> 8) & 0xFF) as f32 / 255.0;
+    let b = (primary & 0xFF) as f32 / 255.0;
+    // Gentle analogous hue shift (+~48 deg via RGB channel rotation + subtle lift).
+    let nr = (r * 0.62 + b * 0.38 + 0.06).clamp(0.0, 1.0);
+    let ng = (g * 0.66 + r * 0.34 + 0.05).clamp(0.0, 1.0);
+    let nb = (b * 0.62 + g * 0.38 + 0.08).clamp(0.0, 1.0);
+    (((nr * 255.0).round() as u32) << 16)
+        | (((ng * 255.0).round() as u32) << 8)
+        | ((nb * 255.0).round() as u32)
+}
+
+fn dominant_palette(pixels: &[u8]) -> (Option<u32>, Option<u32>) {
     let mut bins = [[0u32; 4]; 512];
     for pixel in pixels.as_chunks::<4>().0.iter().filter(|p| p[3] >= 128) {
         let unpremultiply = |v: u8| (u32::from(v) * 255 / u32::from(pixel[3])).min(255);
@@ -4400,8 +5074,43 @@ fn dominant(pixels: &[u8]) -> Option<u32> {
         bin[2] += g;
         bin[3] += b;
     }
-    let [n, r, g, b] = bins.into_iter().max_by_key(|bin| bin[0])?;
-    (n != 0).then(|| ((r / n) << 16) | ((g / n) << 8) | (b / n))
+    let mut candidates: Vec<(u64, u32, [i32; 3])> = bins
+        .into_iter()
+        .filter(|bin| bin[0] > 0)
+        .map(|[n, r, g, b]| {
+            let rr = (r / n) as i32;
+            let gg = (g / n) as i32;
+            let bb = (b / n) as i32;
+            let chroma = rr.max(gg).max(bb) - rr.min(gg).min(bb);
+            let luma = (299 * rr + 587 * gg + 114 * bb) / 1000;
+            // Gently prefer vivid non-extreme buckets while respecting high pixel frequency.
+            let vivid_bonus = if (28..=232).contains(&luma) {
+                100 + (chroma as u64) * 2
+            } else {
+                55
+            };
+            let score = u64::from(n) * vivid_bonus;
+            let rgb = ((rr as u32) << 16) | ((gg as u32) << 8) | (bb as u32);
+            (score, rgb, [rr, gg, bb])
+        })
+        .collect();
+    if candidates.is_empty() {
+        return (None, None);
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let (_, primary, p_rgb) = candidates[0];
+    let secondary = candidates
+        .iter()
+        .skip(1)
+        .find(|(_, _, c_rgb)| {
+            let dr = c_rgb[0] - p_rgb[0];
+            let dg = c_rgb[1] - p_rgb[1];
+            let db = c_rgb[2] - p_rgb[2];
+            dr * dr + dg * dg + db * db >= 52 * 52
+        })
+        .map(|(_, rgb, _)| *rgb)
+        .or_else(|| Some(derive_secondary_rgb(primary)));
+    (Some(primary), secondary)
 }
 
 #[cfg(test)]
@@ -4967,4 +5676,179 @@ fn shared_gpu_core_multithreaded_concurrent_frames_do_not_corrupt_or_fail() -> R
         h.join().expect("MT graphics worker panicked")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn measure_lyric_word_spans_produces_monotonic_mixed_cjk_latin_metrics_and_caches() -> Result<()> {
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+    let instance = unsafe { GetModuleHandleW(None)? };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            w!("STATIC"),
+            w!("XzIslandLyricMetricsTest"),
+            WS_POPUP,
+            0,
+            0,
+            420,
+            80,
+            None,
+            None,
+            instance,
+            None,
+        )?
+    };
+    let g = Graphics::new(
+        hwnd,
+        420,
+        80,
+        96,
+        GpuPreference::Auto,
+        1.0,
+        false,
+        FontPreset::ModernMix,
+        "",
+    )?;
+    let line = "七里香 Orange 窗外";
+    let words = ["七", "里", "香", " ", "Orange", " ", "窗", "外"];
+    let mut ranges = Vec::new();
+    let mut u16_pos = 0u32;
+    for w in words {
+        let len = w.encode_utf16().count() as u32;
+        ranges.push((u16_pos, len));
+        u16_pos += len;
+    }
+    let rect = Rect::xywh(16.0, 12.0, 388.0, 44.0);
+    let m1 = g.measure_lyric_word_spans(line, &ranges, rect, Font::LyricHero, true, 1.0);
+    let m2 = g.measure_lyric_word_spans(line, &ranges, rect, Font::LyricHero, true, 1.0);
+    assert!(m1.text_width > 60.0 && m1.text_width <= 388.0);
+    assert_eq!(m1.words.len(), words.len());
+    assert_eq!(m2.words.len(), m1.words.len());
+    assert!((m1.text_width - m2.text_width).abs() < 0.01);
+    for pair in m1.words.windows(2) {
+        assert!(
+            pair[1].left + 0.25 >= pair[0].left,
+            "word left coordinates must be monotonic: {:?} vs {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert!(m1.words[0].width > 4.0);
+    assert!(m1.words[4].width > 18.0);
+    // Scaled measurement (> 1.0) must keep total width within container bounds without clipping.
+    let m_scaled = g.measure_lyric_word_spans(line, &ranges, rect, Font::LyricHero, true, 1.6);
+    assert!(m_scaled.text_width > m1.text_width * 1.15);
+    drop(g);
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+        CoUninitialize();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn resolve_adaptive_ink_preserves_low_alpha_and_scales_halo() {
+    let sample = LocalLuma {
+        min: 0.72,
+        max: 0.84,
+        mean_rel: 0.58,
+        min_rel: 0.48,
+        max_rel: 0.68,
+        mean_rgb: [0.80, 0.82, 0.86],
+        max_chroma: 0.06,
+    };
+    let ghost = resolve_adaptive_ink(color(0xFFFFFF, 0.18), sample, true);
+    assert!(
+        (ghost.fill.a - 0.18).abs() < 0.005,
+        "low alpha ghost must not be forced opaque, got {}",
+        ghost.fill.a
+    );
+    assert!(ghost.halo_strength < 0.25);
+
+    let accent_ghost = resolve_adaptive_ink(color(0x38BDF8, 0.24), sample, true);
+    assert!(
+        (accent_ghost.fill.a - 0.24).abs() < 0.005,
+        "low alpha accent must preserve alpha, got {}",
+        accent_ghost.fill.a
+    );
+
+    let solid = resolve_adaptive_ink(color(0xFFFFFF, 0.95), sample, true);
+    assert!(solid.fill.a >= 0.95);
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_lock_and_runtime_disjoint_snapshot_never_deadlocks_under_contention() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let gpu_lock = GpuLock::new();
+    let runtime = Arc::new(Mutex::new((0u64, vec![1u8; 64])));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut handles = Vec::new();
+
+    // Simulate 4 background workers continuously mutating `RuntimeState`.
+    for w in 0..4u64 {
+        let rt = runtime.clone();
+        let stop_flag = stop.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut tick = 0u64;
+            while !stop_flag.load(Ordering::Relaxed) && tick < 600 {
+                if let Ok(mut guard) = rt.lock() {
+                    guard.0 = guard.0.wrapping_add(1 + w);
+                    guard.1[0] = (tick & 0xFF) as u8;
+                }
+                tick += 1;
+                std::thread::yield_now();
+            }
+        }));
+    }
+
+    // Simulate 6 concurrent desktop widget UI threads using the disjoint pattern:
+    // (1) brief runtime snapshot -> release runtime -> (2) optional artwork GPU upload -> (3) lock_gpu_frame().
+    for _ in 0..6 {
+        let gl = gpu_lock.clone();
+        let rt = runtime.clone();
+        handles.push(std::thread::spawn(move || {
+            assert!(!current_thread_holds_gpu_lock());
+            for _ in 0..250 {
+                assert!(!current_thread_holds_gpu_lock());
+                let (seq, maybe_bytes) = {
+                    let guard = rt.lock().unwrap();
+                    (guard.0, guard.0.is_multiple_of(7).then(|| guard.1.clone()))
+                };
+                if let Some(_bytes) = maybe_bytes {
+                    let _upload = gl.lock();
+                    assert!(current_thread_holds_gpu_lock());
+                }
+                assert!(!current_thread_holds_gpu_lock());
+                {
+                    let _frame = gl.lock_frame();
+                    assert!(current_thread_holds_gpu_lock());
+                    let _nested = gl.lock();
+                    let _ = seq;
+                }
+                assert!(!current_thread_holds_gpu_lock());
+            }
+        }));
+    }
+
+    for h in handles.drain(4..) {
+        h.join()
+            .expect("widget thread must finish without deadlock");
+    }
+    stop.store(true, Ordering::Relaxed);
+    for h in handles {
+        h.join().expect("worker thread must finish cleanly");
+    }
+    assert!(!current_thread_holds_gpu_lock());
 }

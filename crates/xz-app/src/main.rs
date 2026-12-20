@@ -12,8 +12,8 @@ use xz_core::{load_config, RuntimeSnapshot, GITHUB_RELEASES_URL, GITHUB_REPO};
 use xz_plugins::{load_external_plugins, render_agent_prompt, scan_plugins_dir, AgentPromptKind};
 use xz_render::{NotchCallbacks, RenderWakeup, SharedPlugins, WIDGET_TITLE_PREFIX};
 use xz_settings::{
-    apply_tray_fps_mode, apply_tray_island_style, apply_tray_theme_mode, run_settings_window,
-    spawn_tray_thread, toggle_island_visibility_config, TrayCommand,
+    apply_tray_fps_mode, apply_tray_island_style, apply_tray_theme_mode, focus_settings_window_tab,
+    run_settings_window_tab, spawn_tray_thread, toggle_island_visibility_config, TrayCommand,
 };
 
 const SETTINGS_MUTEX: &str = "Local\\XzIsland.Settings.SingleInstance";
@@ -342,11 +342,18 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--settings") {
+        let requested_tab = args
+            .iter()
+            .position(|a| a == "--tab")
+            .and_then(|pos| args.get(pos + 1))
+            .map(String::as_str);
         let Some(_settings_guard) = acquire_single_instance(SETTINGS_MUTEX) else {
-            let _ = focus_window_by_title(SETTINGS_TITLE);
+            if !focus_settings_window_tab(requested_tab) {
+                let _ = focus_window_by_title(SETTINGS_TITLE);
+            }
             return;
         };
-        if let Err(err) = run_settings_window() {
+        if let Err(err) = run_settings_window_tab(requested_tab) {
             eprintln!("Failed to open XzIsland settings: {err}");
         }
         return;

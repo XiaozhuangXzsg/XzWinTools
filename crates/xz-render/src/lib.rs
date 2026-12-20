@@ -37,6 +37,8 @@ pub mod liuli;
 #[cfg(windows)]
 pub mod liuli_dialog;
 #[cfg(windows)]
+pub(crate) mod lyrics_fx;
+#[cfg(windows)]
 pub use liuli_dialog::{show_liuli_city_search_dialog, show_liuli_text_dialog, TextDialogSpec};
 #[cfg(windows)]
 pub mod mac_dock;

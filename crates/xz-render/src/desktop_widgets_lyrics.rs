@@ -15,6 +15,7 @@ const WM_LYRICS_MIDDLE_UNLOCK: u32 = WM_APP + 61;
 
 static LYRICS_LOCKED_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LYRICS_HOOK_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LYRICS_LAST_UNLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LYRICS_HOOK: Mutex<Option<(u32, std::thread::JoinHandle<()>)>> = Mutex::new(None);
 
 unsafe extern "system" fn lyrics_mbutton_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -30,7 +31,12 @@ unsafe extern "system" fn lyrics_mbutton_hook_proc(code: i32, wp: WPARAM, lp: LP
                 && info.pt.y >= wr.top
                 && info.pt.y <= wr.bottom
             {
-                let _ = PostMessageW(target, WM_LYRICS_MIDDLE_UNLOCK, WPARAM(0), LPARAM(0));
+                let now_ms = windows::Win32::System::SystemInformation::GetTickCount64();
+                let prev = LYRICS_LAST_UNLOCK_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) >= 220 {
+                    LYRICS_LAST_UNLOCK_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
+                    let _ = PostMessageW(target, WM_LYRICS_MIDDLE_UNLOCK, WPARAM(0), LPARAM(0));
+                }
                 // Swallow only this middle-click so underlying apps don't trigger auto-scroll.
                 return LRESULT(1);
             }
@@ -137,13 +143,16 @@ impl DesktopWidgetState {
             return;
         }
         let locked = self.app_cfg.personalization.desktop_lyrics_locked;
+        DW_CLICK_THROUGH.set(locked);
         if locked != self.lyrics_locked_applied {
             unsafe {
                 let mut ex = GetWindowLongW(self.hwnd, GWL_EXSTYLE) as u32;
                 if locked {
-                    ex |= WS_EX_TRANSPARENT.0;
+                    // Win32 requires WS_EX_LAYERED paired with WS_EX_TRANSPARENT on
+                    // DirectComposition windows so left/right clicks pass straight through.
+                    ex |= WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0;
                 } else {
-                    ex &= !WS_EX_TRANSPARENT.0;
+                    ex &= !(WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0);
                 }
                 SetWindowLongW(self.hwnd, GWL_EXSTYLE, ex as i32);
                 let _ = SetWindowPos(
@@ -296,12 +305,23 @@ impl DesktopWidgetState {
             && !self.browser_cc.text.trim().is_empty()
             && now_ms.saturating_sub(self.browser_cc.updated_ms) <= 8_500;
 
-        let (main_line, next_line, playing, line_progress, has_synced, cc_badge) = if cc_active {
+        let (
+            main_line,
+            next_line,
+            playing,
+            line_progress,
+            has_synced,
+            cc_badge,
+            active_lyric_line,
+            lyric_pos_ms,
+            audio_peak,
+        ) = if cc_active {
             let badge = if self.browser_cc.source.is_empty() {
                 "CC".to_owned()
             } else {
                 format!("CC · {}", self.browser_cc.source)
             };
+            self.lyric_fx_animating = false;
             (
                 self.browser_cc.text.clone(),
                 if dual_line {
@@ -313,66 +333,90 @@ impl DesktopWidgetState {
                 1.0_f32,
                 false,
                 Some(badge),
+                None,
+                0u64,
+                0.0_f32,
             )
         } else {
-            let (m, n, pl, pr, sy) = self
-                .runtime
-                .as_ref()
-                .and_then(|rt| rt.lock().ok())
-                .map(|s| {
-                    let (t, a) = xz_core::clean_media_metadata(
-                        &s.media.title,
-                        &s.media.artist,
-                        &s.media.source_app,
-                    );
-                    let key = track_key(&t, &a);
-                    if s.lyrics.status == LyricsStatus::Synced && s.lyrics.track_key == key {
-                        let ms = s.interpolated_position_ms(
-                            Instant::now(),
-                            s.config.personalization.lyric_offset_ms,
-                        );
-                        if let Some(idx) = active_lyric_index(&s.lyrics.lines, ms) {
-                            let cur = s.lyrics.lines[idx].text.clone();
-                            let sub = if dual_line {
-                                if show_trans {
-                                    s.lyrics.lines[idx].translation.clone()
-                                } else {
-                                    None
-                                }
-                                .or_else(|| s.lyrics.lines.get(idx + 1).map(|l| l.text.clone()))
-                                .unwrap_or_default()
-                            } else {
-                                String::new()
-                            };
-                            let prog = compute_karaoke_progress(&s.lyrics.lines, idx, ms);
-                            return (cur, sub, s.media.is_playing, prog, true);
-                        }
-                    }
-                    let fallback = if t.is_empty() {
-                        xz_core::tr(
-                            lang,
-                            "XzIsland 桌面歌词 · 等待播放音乐或 B站/YouTube CC 字幕",
-                            "XzIsland Lyrics · Waiting for Music or CC",
-                        )
-                        .to_owned()
-                    } else if a.is_empty() {
-                        t
-                    } else {
-                        format!("{t} - {a}")
-                    };
-                    (fallback, String::new(), s.media.is_playing, 1.0, false)
-                })
-                .unwrap_or_else(|| {
+            let now_fx = Instant::now();
+            let fx_dt = now_fx
+                .saturating_duration_since(self.last_lyric_fx_step)
+                .as_secs_f32()
+                .clamp(0.001, 0.08);
+            self.last_lyric_fx_step = now_fx;
+            let fx_enable = self.app_cfg.personalization.enable_lyric_transition;
+            let fx_mode = self.app_cfg.personalization.lyric_transition_mode;
+            let fx_glow = self.app_cfg.personalization.enable_fluid_ambient_glow;
+
+            let (m, n, pl, pr, sy, line_opt, pos_ms, peak, fx_step_payload) =
+                if let FrameRuntimeSnapshot::DesktopLyrics(snap) =
+                    std::mem::take(&mut self.frame_rt)
+                {
+                    (
+                        snap.main_line,
+                        snap.next_line,
+                        snap.playing,
+                        snap.line_progress,
+                        snap.has_synced,
+                        snap.active_lyric_line,
+                        snap.lyric_pos_ms,
+                        snap.audio_peak,
+                        snap.fx_step_payload,
+                    )
+                } else {
                     (
                         xz_core::tr(lang, "XzIsland 桌面歌词", "XzIsland Lyrics").to_owned(),
                         String::new(),
                         false,
                         1.0,
                         false,
+                        None,
+                        0u64,
+                        0.0,
+                        None,
                     )
-                });
-            (m, n, pl, pr, sy, None)
+                };
+            if let Some(payload) = fx_step_payload {
+                self.lyric_fx.step(
+                    fx_dt,
+                    &payload.track_key,
+                    &payload.lines,
+                    payload.active_idx,
+                    payload.pos_ms,
+                    payload.is_playing,
+                    fx_enable,
+                    fx_mode,
+                    fx_glow,
+                );
+                let has_words = payload
+                    .active_idx
+                    .and_then(|i| payload.lines.get(i))
+                    .is_some_and(xz_core::LyricLine::has_word_timings);
+                self.lyric_fx_animating = self
+                    .lyric_fx
+                    .is_animating(fx_enable, payload.is_playing, has_words, fx_glow);
+            } else {
+                self.lyric_fx.clear_effects();
+                self.lyric_fx_animating = false;
+            }
+            (m, n, pl, pr, sy, None, line_opt, pos_ms, peak)
         };
+
+        // Fluid Ambient Glow backdrop inside the glass pill when enabled (omitted in full-transparent mode).
+        let fx_enable = self.app_cfg.personalization.enable_lyric_transition;
+        let fx_glow = self.app_cfg.personalization.enable_fluid_ambient_glow;
+        if !transparent_bg && has_synced && fx_glow {
+            let (cp, cs) = self.graphics.active_media_palette();
+            self.graphics.draw_fluid_ambient_glow(
+                Rect::xywh(2.0, 2.0, w - 4.0, h - 4.0),
+                cp,
+                cs,
+                self.lyric_fx.phase,
+                audio_peak,
+                self.app_cfg.personalization.media_beat_intensity,
+                p.light,
+            );
+        }
 
         // Subtle translucent hover frame ONLY when unlocked + hovered in transparent mode so user can drag/resize cleanly
         let show_toolbar = !locked && hover_t > 0.05;
@@ -420,7 +464,43 @@ impl DesktopWidgetState {
         };
         let active_col = color(active_rgb, 1.0);
 
-        if karaoke && has_synced {
+        if has_synced && fx_enable {
+            if let Some(cur_line) = active_lyric_line.as_ref() {
+                let fx_light = if transparent_bg { false } else { p.light };
+                let fx_ink = if transparent_bg {
+                    active_col
+                } else {
+                    p.ink
+                };
+                // Full 9+1 Dynamic Island lyric transitions, word-progress sweep / per-word
+                // playback, and Fluid Ambient Glow vs Grayscale palette on Desktop Lyrics too.
+                crate::lyrics_fx::render_active_lyric(
+                    &self.graphics,
+                    main_rect,
+                    Font::LyricHero,
+                    font_scale,
+                    true,
+                    fx_light,
+                    fx_ink,
+                    cur_line,
+                    lyric_pos_ms,
+                    &self.lyric_fx,
+                    true,
+                    fx_glow,
+                    true,
+                );
+            } else {
+                self.draw_stroked_lyric_text(
+                    &main_line,
+                    main_rect,
+                    Font::LyricHero,
+                    font_scale,
+                    active_col,
+                    transparent_bg,
+                    p.light,
+                );
+            }
+        } else if karaoke && has_synced {
             // 1. Draw full base line with crisp dark stroke
             self.draw_stroked_lyric_text(
                 &main_line,
@@ -431,17 +511,41 @@ impl DesktopWidgetState {
                 transparent_bg,
                 p.light,
             );
-            // 2. Sweep active karaoke highlight across estimated text width centered inside main_rect
-            let chars_est = main_line.chars().count().max(1) as f32;
-            let char_px = 18.0 * font_scale;
-            let est_w = (chars_est * char_px).min(main_rect.right - main_rect.left);
-            let text_left = (main_rect.left + main_rect.right - est_w) * 0.5;
-            let sweep_w = (est_w * line_progress).clamp(0.0, est_w);
+            // 2. Sweep active karaoke highlight using exact DirectWrite text metrics (and exact
+            //    per-word timestamps whenever available, eliminating CJK/Latin width drift).
+            let (text_left, sweep_w) = if let Some((tl, _tw, cut_x)) = active_lyric_line
+                .as_ref()
+                .and_then(|line| {
+                    crate::lyrics_fx::compute_word_sweep_x(
+                        &self.graphics,
+                        line,
+                        lyric_pos_ms,
+                        main_rect,
+                        Font::LyricHero,
+                        true,
+                        font_scale,
+                    )
+                }) {
+                (tl, (cut_x - tl).max(0.0))
+            } else {
+                let m = self.graphics.measure_lyric_word_spans(
+                    &main_line,
+                    &[],
+                    main_rect,
+                    Font::LyricHero,
+                    true,
+                    font_scale,
+                );
+                (
+                    m.text_left,
+                    (m.text_width * line_progress).clamp(0.0, m.text_width),
+                )
+            };
             if sweep_w > 1.0 {
                 let clip_r = Rect::xywh(
-                    text_left,
+                    text_left - 2.0,
                     main_rect.top - 4.0,
-                    sweep_w,
+                    sweep_w + 2.0,
                     (main_rect.bottom - main_rect.top) + 8.0,
                 );
                 self.graphics.with_clip(clip_r, || {
@@ -547,9 +651,54 @@ impl DesktopWidgetState {
             ("×", 24.0, HitAction::LyricsClose, false),
         ];
         let gap = 4.0;
-        let total_w: f32 = buttons.iter().map(|b| b.1).sum::<f32>()
+        let max_pill_w = (w - 12.0).max(60.0);
+        let max_inner_w = (max_pill_w - 14.0).max(40.0);
+        let full_w: f32 = buttons.iter().map(|b| b.1).sum::<f32>()
             + gap * (buttons.len().saturating_sub(1)) as f32;
-        let pill_w = (total_w + 14.0).min(w - 12.0);
+        // Narrow widths (e.g. 4×1 = 352dp): keep essential playback + lock + close buttons intact
+        // instead of silently truncating the trailing lock/close buttons via `break`.
+        let visible_buttons: Vec<(&str, f32, HitAction, bool)> = if full_w <= max_inner_w {
+            buttons
+        } else {
+            let mut essential: Vec<(&str, f32, HitAction, bool)> = buttons
+                .into_iter()
+                .filter(|(_, _, act, _)| {
+                    matches!(
+                        act,
+                        HitAction::MediaPrev
+                            | HitAction::MediaPlayPause
+                            | HitAction::MediaNext
+                            | HitAction::LyricsFontStep(_)
+                            | HitAction::LyricsToggleDual
+                            | HitAction::LyricsToggleTransparent
+                            | HitAction::LyricsToggleLock
+                            | HitAction::LyricsClose
+                    )
+                })
+                .collect();
+            let tail_keep = 2usize.min(essential.len());
+            let mut tail = essential.split_off(essential.len().saturating_sub(tail_keep));
+            let tail_w: f32 = tail.iter().map(|b| b.1).sum::<f32>()
+                + gap * (tail.len().saturating_sub(1)) as f32;
+            let mut out = Vec::new();
+            let mut used = 0.0_f32;
+            for btn in essential {
+                let next_used = if out.is_empty() {
+                    btn.1
+                } else {
+                    used + gap + btn.1
+                };
+                if next_used + gap + tail_w <= max_inner_w {
+                    used = next_used;
+                    out.push(btn);
+                }
+            }
+            out.append(&mut tail);
+            out
+        };
+        let total_w: f32 = visible_buttons.iter().map(|b| b.1).sum::<f32>()
+            + gap * (visible_buttons.len().saturating_sub(1)) as f32;
+        let pill_w = (total_w + 14.0).min(max_pill_w);
         let pill_x = ((w - pill_w) * 0.5).max(6.0);
         let pill_r = Rect::xywh(pill_x, 5.0, pill_w, 24.0);
         self.graphics.rounded(
@@ -565,8 +714,8 @@ impl DesktopWidgetState {
         );
 
         let mut x = pill_x + 7.0;
-        for (idx, (label, bw, action, active)) in buttons.into_iter().enumerate() {
-            if x + bw > pill_r.right - 4.0 {
+        for (idx, (label, bw, action, active)) in visible_buttons.into_iter().enumerate() {
+            if x + bw > pill_r.right - 3.0 {
                 break;
             }
             let r = Rect::xywh(x, 7.0, bw, 20.0);

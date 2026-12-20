@@ -3,9 +3,11 @@
 //! automatic failover, plus dual-engine Nominatim + Open-Meteo city/county/district geocoding.
 
 use std::{
+    collections::HashMap,
     fs,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -13,11 +15,637 @@ use xz_core::{app_data_dir, WeatherProvider};
 
 const CACHE_TTL_SECS: u64 = 30 * 60;
 const WEATHER_BODY_LIMIT: usize = 384 * 1024;
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(10 * 60);
+const SEARCH_CACHE_MAX: usize = 64;
+const CITY_CACHE_MAX: usize = 24;
+#[cfg(windows)]
+const SEARCH_TIMEOUT_MS: i32 = 2200;
+#[cfg(windows)]
+const SEARCH_DEADLINE: Duration = Duration::from_millis(3500);
 #[cfg(windows)]
 const WEATHER_USER_AGENT: &str =
-    "XzIsland-Native/6.5 (+https://github.com/XiaozhuangXzsg/XzWinTools)";
+    "XzIsland-Native/6.6 (+https://github.com/XiaozhuangXzsg/XzWinTools)";
 #[cfg(windows)]
 const WEATHER_JSON_HEADERS: &str = "Accept: application/json\r\n";
+
+struct BuiltinCityEntry {
+    name: &'static str,
+    admin1: &'static str,
+    country: &'static str,
+    aliases: &'static str,
+    latitude: f64,
+    longitude: f64,
+}
+
+/// Curated zero-latency local index of Chinese provincial capitals, major prefectures/counties,
+/// and global hubs so interactive city search shows instant candidates in <1ms while live APIs race.
+const BUILTIN_CITIES: &[BuiltinCityEntry] = &[
+    BuiltinCityEntry {
+        name: "北京",
+        admin1: "北京市",
+        country: "中国",
+        aliases: "beijing bj 朝阳 海淀",
+        latitude: 39.9042,
+        longitude: 116.4074,
+    },
+    BuiltinCityEntry {
+        name: "上海",
+        admin1: "上海市",
+        country: "中国",
+        aliases: "shanghai sh 浦东 徐汇",
+        latitude: 31.2304,
+        longitude: 121.4737,
+    },
+    BuiltinCityEntry {
+        name: "广州",
+        admin1: "广东省",
+        country: "中国",
+        aliases: "guangzhou gz 天河 越秀",
+        latitude: 23.1291,
+        longitude: 113.2644,
+    },
+    BuiltinCityEntry {
+        name: "深圳",
+        admin1: "广东省",
+        country: "中国",
+        aliases: "shenzhen sz 南山 福田",
+        latitude: 22.5431,
+        longitude: 114.0579,
+    },
+    BuiltinCityEntry {
+        name: "杭州",
+        admin1: "浙江省",
+        country: "中国",
+        aliases: "hangzhou hz 西湖 余杭",
+        latitude: 30.2741,
+        longitude: 120.1551,
+    },
+    BuiltinCityEntry {
+        name: "成都",
+        admin1: "四川省",
+        country: "中国",
+        aliases: "chengdu cd 锦江 武侯",
+        latitude: 30.5728,
+        longitude: 104.0668,
+    },
+    BuiltinCityEntry {
+        name: "重庆",
+        admin1: "重庆市",
+        country: "中国",
+        aliases: "chongqing cq 渝中 南岸",
+        latitude: 29.5630,
+        longitude: 106.5516,
+    },
+    BuiltinCityEntry {
+        name: "南京",
+        admin1: "江苏省",
+        country: "中国",
+        aliases: "nanjing nj 鼓楼 玄武",
+        latitude: 32.0603,
+        longitude: 118.7969,
+    },
+    BuiltinCityEntry {
+        name: "苏州",
+        admin1: "江苏省",
+        country: "中国",
+        aliases: "suzhou 昆山 姑苏",
+        latitude: 31.2989,
+        longitude: 120.5853,
+    },
+    BuiltinCityEntry {
+        name: "武汉",
+        admin1: "湖北省",
+        country: "中国",
+        aliases: "wuhan wh 武昌 汉口",
+        latitude: 30.5928,
+        longitude: 114.3055,
+    },
+    BuiltinCityEntry {
+        name: "西安",
+        admin1: "陕西省",
+        country: "中国",
+        aliases: "xian xi'an 雁塔 碑林",
+        latitude: 34.3416,
+        longitude: 108.9398,
+    },
+    BuiltinCityEntry {
+        name: "天津",
+        admin1: "天津市",
+        country: "中国",
+        aliases: "tianjin tj 和平 滨海",
+        latitude: 39.0842,
+        longitude: 117.2009,
+    },
+    BuiltinCityEntry {
+        name: "郑州",
+        admin1: "河南省",
+        country: "中国",
+        aliases: "zhengzhou zz 金水",
+        latitude: 34.7466,
+        longitude: 113.6253,
+    },
+    BuiltinCityEntry {
+        name: "长沙",
+        admin1: "湖南省",
+        country: "中国",
+        aliases: "changsha cs 岳麓 芙蓉",
+        latitude: 28.2282,
+        longitude: 112.9388,
+    },
+    BuiltinCityEntry {
+        name: "青岛",
+        admin1: "山东省",
+        country: "中国",
+        aliases: "qingdao qd 市南 崂山",
+        latitude: 36.0671,
+        longitude: 120.3826,
+    },
+    BuiltinCityEntry {
+        name: "济南",
+        admin1: "山东省",
+        country: "中国",
+        aliases: "jinan jn 历下",
+        latitude: 36.6512,
+        longitude: 117.1201,
+    },
+    BuiltinCityEntry {
+        name: "沈阳",
+        admin1: "辽宁省",
+        country: "中国",
+        aliases: "shenyang sy 沈河",
+        latitude: 41.8057,
+        longitude: 123.4315,
+    },
+    BuiltinCityEntry {
+        name: "大连",
+        admin1: "辽宁省",
+        country: "中国",
+        aliases: "dalian dl 中山",
+        latitude: 38.9140,
+        longitude: 121.6147,
+    },
+    BuiltinCityEntry {
+        name: "哈尔滨",
+        admin1: "黑龙江省",
+        country: "中国",
+        aliases: "harbin haerbin hrb 南岗",
+        latitude: 45.8038,
+        longitude: 126.5349,
+    },
+    BuiltinCityEntry {
+        name: "长春",
+        admin1: "吉林省",
+        country: "中国",
+        aliases: "changchun cc 朝阳",
+        latitude: 43.8171,
+        longitude: 125.3235,
+    },
+    BuiltinCityEntry {
+        name: "福州",
+        admin1: "福建省",
+        country: "中国",
+        aliases: "fuzhou fz 鼓楼",
+        latitude: 26.0745,
+        longitude: 119.2965,
+    },
+    BuiltinCityEntry {
+        name: "厦门",
+        admin1: "福建省",
+        country: "中国",
+        aliases: "xiamen xm 思明 湖里",
+        latitude: 24.4798,
+        longitude: 118.0894,
+    },
+    BuiltinCityEntry {
+        name: "合肥",
+        admin1: "安徽省",
+        country: "中国",
+        aliases: "hefei hf 庐阳 蜀山",
+        latitude: 31.8206,
+        longitude: 117.2272,
+    },
+    BuiltinCityEntry {
+        name: "南昌",
+        admin1: "江西省",
+        country: "中国",
+        aliases: "nanchang nc 东湖",
+        latitude: 28.6820,
+        longitude: 115.8579,
+    },
+    BuiltinCityEntry {
+        name: "昆明",
+        admin1: "云南省",
+        country: "中国",
+        aliases: "kunming km 五华",
+        latitude: 25.0389,
+        longitude: 102.7183,
+    },
+    BuiltinCityEntry {
+        name: "贵阳",
+        admin1: "贵州省",
+        country: "中国",
+        aliases: "guiyang gy 南明",
+        latitude: 26.6470,
+        longitude: 106.6302,
+    },
+    BuiltinCityEntry {
+        name: "南宁",
+        admin1: "广西壮族自治区",
+        country: "中国",
+        aliases: "nanning nn 青秀",
+        latitude: 22.8170,
+        longitude: 108.3665,
+    },
+    BuiltinCityEntry {
+        name: "海口",
+        admin1: "海南省",
+        country: "中国",
+        aliases: "haikou hk 美兰",
+        latitude: 20.0440,
+        longitude: 110.1999,
+    },
+    BuiltinCityEntry {
+        name: "三亚",
+        admin1: "海南省",
+        country: "中国",
+        aliases: "sanya 吉阳 天涯",
+        latitude: 18.2528,
+        longitude: 109.5119,
+    },
+    BuiltinCityEntry {
+        name: "石家庄",
+        admin1: "河北省",
+        country: "中国",
+        aliases: "shijiazhuang sjz 长安",
+        latitude: 38.0428,
+        longitude: 114.5149,
+    },
+    BuiltinCityEntry {
+        name: "太原",
+        admin1: "山西省",
+        country: "中国",
+        aliases: "taiyuan ty 小店",
+        latitude: 37.8706,
+        longitude: 112.5489,
+    },
+    BuiltinCityEntry {
+        name: "呼和浩特",
+        admin1: "内蒙古自治区",
+        country: "中国",
+        aliases: "hohhot huhehaote 新城",
+        latitude: 40.8426,
+        longitude: 111.7492,
+    },
+    BuiltinCityEntry {
+        name: "兰州",
+        admin1: "甘肃省",
+        country: "中国",
+        aliases: "lanzhou lz 城关 七里河 安宁",
+        latitude: 36.0611,
+        longitude: 103.8343,
+    },
+    BuiltinCityEntry {
+        name: "榆中县",
+        admin1: "兰州市 · 甘肃省",
+        country: "中国",
+        aliases: "yuzhong 甘肃省兰州市榆中县 榆中",
+        latitude: 35.8442,
+        longitude: 104.1145,
+    },
+    BuiltinCityEntry {
+        name: "天水",
+        admin1: "甘肃省",
+        country: "中国",
+        aliases: "tianshui 秦州 麦积",
+        latitude: 34.5809,
+        longitude: 105.7249,
+    },
+    BuiltinCityEntry {
+        name: "西宁",
+        admin1: "青海省",
+        country: "中国",
+        aliases: "xining xn 城中",
+        latitude: 36.6171,
+        longitude: 101.7782,
+    },
+    BuiltinCityEntry {
+        name: "银川",
+        admin1: "宁夏回族自治区",
+        country: "中国",
+        aliases: "yinchuan yc 兴庆",
+        latitude: 38.4872,
+        longitude: 106.2309,
+    },
+    BuiltinCityEntry {
+        name: "乌鲁木齐",
+        admin1: "新疆维吾尔自治区",
+        country: "中国",
+        aliases: "urumqi wulumuqi 天山",
+        latitude: 43.8256,
+        longitude: 87.6168,
+    },
+    BuiltinCityEntry {
+        name: "拉萨",
+        admin1: "西藏自治区",
+        country: "中国",
+        aliases: "lhasa lasa 城关",
+        latitude: 29.6500,
+        longitude: 91.1000,
+    },
+    BuiltinCityEntry {
+        name: "宁波",
+        admin1: "浙江省",
+        country: "中国",
+        aliases: "ningbo nb 海曙 鄞州",
+        latitude: 29.8683,
+        longitude: 121.5440,
+    },
+    BuiltinCityEntry {
+        name: "温州",
+        admin1: "浙江省",
+        country: "中国",
+        aliases: "wenzhou wz 鹿城",
+        latitude: 28.0006,
+        longitude: 120.6721,
+    },
+    BuiltinCityEntry {
+        name: "无锡",
+        admin1: "江苏省",
+        country: "中国",
+        aliases: "wuxi wx 梁溪",
+        latitude: 31.4912,
+        longitude: 120.3119,
+    },
+    BuiltinCityEntry {
+        name: "佛山",
+        admin1: "广东省",
+        country: "中国",
+        aliases: "foshan fs 禅城 顺德",
+        latitude: 23.0215,
+        longitude: 113.1214,
+    },
+    BuiltinCityEntry {
+        name: "东莞",
+        admin1: "广东省",
+        country: "中国",
+        aliases: "dongguan dg 南城",
+        latitude: 23.0207,
+        longitude: 113.7518,
+    },
+    BuiltinCityEntry {
+        name: "珠海",
+        admin1: "广东省",
+        country: "中国",
+        aliases: "zhuhai zh 香洲",
+        latitude: 22.2707,
+        longitude: 113.5767,
+    },
+    BuiltinCityEntry {
+        name: "香港",
+        admin1: "香港特别行政区",
+        country: "中国",
+        aliases: "hong kong hongkong hk",
+        latitude: 22.3193,
+        longitude: 114.1694,
+    },
+    BuiltinCityEntry {
+        name: "澳门",
+        admin1: "澳门特别行政区",
+        country: "中国",
+        aliases: "macau macao mo",
+        latitude: 22.1987,
+        longitude: 113.5439,
+    },
+    BuiltinCityEntry {
+        name: "台北",
+        admin1: "台湾省",
+        country: "中国",
+        aliases: "taipei taibei",
+        latitude: 25.0330,
+        longitude: 121.5654,
+    },
+    BuiltinCityEntry {
+        name: "东京",
+        admin1: "东京都",
+        country: "日本",
+        aliases: "tokyo dongjing jp",
+        latitude: 35.6762,
+        longitude: 139.6503,
+    },
+    BuiltinCityEntry {
+        name: "大阪",
+        admin1: "大阪府",
+        country: "日本",
+        aliases: "osaka daban",
+        latitude: 34.6937,
+        longitude: 135.5023,
+    },
+    BuiltinCityEntry {
+        name: "京都",
+        admin1: "京都府",
+        country: "日本",
+        aliases: "kyoto jingdu",
+        latitude: 35.0116,
+        longitude: 135.7681,
+    },
+    BuiltinCityEntry {
+        name: "首尔",
+        admin1: "首尔特别市",
+        country: "韩国",
+        aliases: "seoul shouer kr",
+        latitude: 37.5665,
+        longitude: 126.9780,
+    },
+    BuiltinCityEntry {
+        name: "新加坡",
+        admin1: "新加坡",
+        country: "新加坡",
+        aliases: "singapore xinjiapo sg",
+        latitude: 1.3521,
+        longitude: 103.8198,
+    },
+    BuiltinCityEntry {
+        name: "曼谷",
+        admin1: "曼谷",
+        country: "泰国",
+        aliases: "bangkok mangu",
+        latitude: 13.7563,
+        longitude: 100.5018,
+    },
+    BuiltinCityEntry {
+        name: "悉尼",
+        admin1: "新南威尔士州",
+        country: "澳大利亚",
+        aliases: "sydney xini au",
+        latitude: -33.8688,
+        longitude: 151.2093,
+    },
+    BuiltinCityEntry {
+        name: "墨尔本",
+        admin1: "维多利亚州",
+        country: "澳大利亚",
+        aliases: "melbourne moerben",
+        latitude: -37.8136,
+        longitude: 144.9631,
+    },
+    BuiltinCityEntry {
+        name: "伦敦",
+        admin1: "英格兰",
+        country: "英国",
+        aliases: "london lundun uk",
+        latitude: 51.5072,
+        longitude: -0.1276,
+    },
+    BuiltinCityEntry {
+        name: "巴黎",
+        admin1: "法兰西岛",
+        country: "法国",
+        aliases: "paris bali fr",
+        latitude: 48.8566,
+        longitude: 2.3522,
+    },
+    BuiltinCityEntry {
+        name: "柏林",
+        admin1: "柏林",
+        country: "德国",
+        aliases: "berlin bolin de",
+        latitude: 52.5200,
+        longitude: 13.4050,
+    },
+    BuiltinCityEntry {
+        name: "纽约",
+        admin1: "纽约州",
+        country: "美国",
+        aliases: "new york newyork nyc niuyue",
+        latitude: 40.7128,
+        longitude: -74.0060,
+    },
+    BuiltinCityEntry {
+        name: "洛杉矶",
+        admin1: "加利福尼亚州",
+        country: "美国",
+        aliases: "los angeles la luoshanji",
+        latitude: 34.0522,
+        longitude: -118.2437,
+    },
+    BuiltinCityEntry {
+        name: "旧金山",
+        admin1: "加利福尼亚州",
+        country: "美国",
+        aliases: "san francisco sf jiujinshan",
+        latitude: 37.7749,
+        longitude: -122.4194,
+    },
+    BuiltinCityEntry {
+        name: "西雅图",
+        admin1: "华盛顿州",
+        country: "美国",
+        aliases: "seattle xiyatu",
+        latitude: 47.6062,
+        longitude: -122.3321,
+    },
+    BuiltinCityEntry {
+        name: "多伦多",
+        admin1: "安大略省",
+        country: "加拿大",
+        aliases: "toronto duolunduo ca",
+        latitude: 43.6532,
+        longitude: -79.3832,
+    },
+    BuiltinCityEntry {
+        name: "温哥华",
+        admin1: "不列颠哥伦比亚省",
+        country: "加拿大",
+        aliases: "vancouver wengehua",
+        latitude: 49.2827,
+        longitude: -123.1207,
+    },
+];
+
+type SearchCacheMap = HashMap<String, (Instant, Vec<WeatherLocationOption>)>;
+static SEARCH_CACHE: OnceLock<Mutex<SearchCacheMap>> = OnceLock::new();
+static CITY_SNAP_CACHE: OnceLock<Mutex<HashMap<String, WeatherSnapshot>>> = OnceLock::new();
+
+fn search_cache() -> &'static Mutex<SearchCacheMap> {
+    SEARCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn city_snap_cache() -> &'static Mutex<HashMap<String, WeatherSnapshot>> {
+    CITY_SNAP_CACHE.get_or_init(|| {
+        let map = fs::read(cities_cache_path())
+            .ok()
+            .and_then(|bytes| {
+                serde_json::from_slice::<HashMap<String, WeatherSnapshot>>(&bytes).ok()
+            })
+            .unwrap_or_default();
+        Mutex::new(map)
+    })
+}
+
+/// Instant (<1ms) offline search over curated Chinese cities/counties & global hubs.
+pub fn search_local_weather_locations(query: &str) -> Vec<WeatherLocationOption> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let fallbacks: Vec<String> = fallback_cjk_queries(query)
+        .into_iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+    let mut scored: Vec<(u8, WeatherLocationOption)> = Vec::new();
+    for entry in BUILTIN_CITIES {
+        let name_l = entry.name.to_lowercase();
+        let admin_l = entry.admin1.to_lowercase();
+        let country_l = entry.country.to_lowercase();
+        let aliases_l = entry.aliases.to_lowercase();
+        let score = if name_l == q {
+            0
+        } else if name_l.starts_with(&q) {
+            1
+        } else if fallbacks
+            .iter()
+            .any(|f| name_l == *f || name_l.starts_with(f))
+        {
+            2
+        } else if aliases_l
+            .split_whitespace()
+            .any(|tok| tok == q || tok.starts_with(&q))
+        {
+            3
+        } else if name_l.contains(&q)
+            || admin_l.contains(&q)
+            || aliases_l.contains(&q)
+            || country_l == q
+        {
+            4
+        } else if fallbacks
+            .iter()
+            .any(|f| name_l.contains(f) || aliases_l.contains(f))
+        {
+            5
+        } else {
+            continue;
+        };
+        let display_name = if entry.admin1.is_empty() || entry.admin1 == entry.name {
+            format!("{} · {}", entry.name, entry.country)
+        } else {
+            format!("{} · {}", entry.name, entry.admin1)
+        };
+        scored.push((
+            score,
+            WeatherLocationOption {
+                name: entry.name.to_owned(),
+                display_name,
+                admin1: entry.admin1.to_owned(),
+                country: entry.country.to_owned(),
+                latitude: entry.latitude,
+                longitude: entry.longitude,
+            },
+        ));
+    }
+    scored.sort_by_key(|(s, _)| *s);
+    scored.into_iter().take(8).map(|(_, o)| o).collect()
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub enum WeatherIconKind {
@@ -247,6 +875,31 @@ fn cache_path() -> PathBuf {
     app_data_dir().join("weather_cache.json")
 }
 
+fn cities_cache_path() -> PathBuf {
+    app_data_dir().join("weather_cities_cache.json")
+}
+
+pub fn weather_cache_key(
+    saved: Option<&xz_core::SavedWeatherCity>,
+    city_override: Option<&str>,
+    provider: WeatherProvider,
+) -> String {
+    if let Some(loc) = saved {
+        format!(
+            "coord:{:.3},{:.3}|p:{}",
+            loc.latitude,
+            loc.longitude,
+            provider.slug()
+        )
+    } else {
+        format!(
+            "{}|p:{}",
+            city_override.unwrap_or("").trim(),
+            provider.slug()
+        )
+    }
+}
+
 fn now_unix_sec() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -258,9 +911,60 @@ pub fn load_cached_weather() -> Option<WeatherSnapshot> {
     serde_json::from_slice::<WeatherSnapshot>(&bytes).ok()
 }
 
+/// Looks up the latest cached `WeatherSnapshot` for a specific saved city (or auto location),
+/// matching either exact provider key or any cached provider for the same coordinates.
+pub fn load_cached_weather_for_city(
+    saved: Option<&xz_core::SavedWeatherCity>,
+    city_override: Option<&str>,
+    provider: WeatherProvider,
+) -> Option<WeatherSnapshot> {
+    let exact_key = weather_cache_key(saved, city_override, provider);
+    let prefix = saved.map(|loc| format!("coord:{:.3},{:.3}|", loc.latitude, loc.longitude));
+    if let Ok(map) = city_snap_cache().lock() {
+        if let Some(snap) = map.get(&exact_key) {
+            return Some(snap.clone());
+        }
+        if let Some(ref pfx) = prefix {
+            if let Some((_, snap)) = map.iter().find(|(k, _)| k.starts_with(pfx)) {
+                return Some(snap.clone());
+            }
+        } else if city_override.unwrap_or("").trim().is_empty() {
+            if let Some((_, snap)) = map.iter().find(|(k, _)| k.starts_with("|p:")) {
+                return Some(snap.clone());
+            }
+        }
+    }
+    load_cached_weather().filter(|c| {
+        c.query_city_override == exact_key
+            || prefix
+                .as_ref()
+                .is_some_and(|pfx| c.query_city_override.starts_with(pfx))
+            || (saved.is_none()
+                && city_override.unwrap_or("").trim().is_empty()
+                && c.query_city_override.starts_with("|p:"))
+    })
+}
+
 fn save_cached_weather(snap: &WeatherSnapshot) {
     if let Ok(bytes) = serde_json::to_vec_pretty(snap) {
         let _ = xz_core::atomic_write_bytes(&cache_path(), &bytes);
+    }
+    if !snap.query_city_override.is_empty() {
+        if let Ok(mut map) = city_snap_cache().lock() {
+            map.insert(snap.query_city_override.clone(), snap.clone());
+            if map.len() > CITY_CACHE_MAX {
+                let oldest = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.fetched_unix_sec)
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest {
+                    map.remove(&k);
+                }
+            }
+            if let Ok(bytes) = serde_json::to_vec(&*map) {
+                let _ = xz_core::atomic_write_bytes(&cities_cache_path(), &bytes);
+            }
+        }
     }
 }
 
@@ -1081,99 +1785,184 @@ pub fn parse_geocoding_results(bytes: &[u8]) -> Vec<WeatherLocationOption> {
         .collect()
 }
 
-/// Searches cities, counties, and districts worldwide using a dual-engine zero-key pipeline
-/// (OpenStreetMap Nominatim + Open-Meteo Geocoding, merged & deduplicated up to 8 candidates).
-pub fn search_weather_locations(query: &str, lang: &str) -> Vec<WeatherLocationOption> {
+/// Searches cities, counties, and districts worldwide with:
+/// 1. 0ms session memory cache & <1ms built-in Chinese/global city index;
+/// 2. Parallel racing across Open-Meteo + OpenStreetMap Nominatim with tight interactive timeouts;
+/// 3. Progressive `on_batch(results, is_final)` updates so UI displays hits as soon as the fastest source responds.
+pub fn search_weather_locations_progressive<F>(query: &str, lang: &str, mut on_batch: F)
+where
+    F: FnMut(Vec<WeatherLocationOption>, bool),
+{
     let trimmed = query.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        on_batch(Vec::new(), true);
+        return;
     }
+    let api_lang = if lang.len() >= 2 && lang[..2].eq_ignore_ascii_case("en") {
+        "en"
+    } else {
+        "zh"
+    };
+    let cache_key = format!("{}|{}", trimmed.to_lowercase(), api_lang);
+    if let Ok(cache) = search_cache().lock() {
+        if let Some((ts, cached)) = cache.get(&cache_key) {
+            if ts.elapsed() < SEARCH_CACHE_TTL {
+                on_batch(cached.clone(), true);
+                return;
+            }
+        }
+    }
+
+    let local = search_local_weather_locations(trimmed);
+    if !local.is_empty() {
+        on_batch(local.clone(), false);
+    }
+
     #[cfg(windows)]
     {
-        let api_lang = if lang.len() >= 2 && lang[..2].eq_ignore_ascii_case("en") {
-            "en"
-        } else {
-            "zh"
-        };
-        let has_non_ascii = !trimmed.is_ascii();
-        let query_nominatim = |q: &str| -> Vec<WeatherLocationOption> {
-            let encoded = url_encode_query(q);
-            let accept_lang = if api_lang == "en" {
-                "en"
-            } else {
-                "zh-CN,zh;q=0.9,en;q=0.5"
-            };
-            let url = format!(
-                "https://nominatim.openstreetmap.org/search?q={encoded}&format=jsonv2&addressdetails=1&accept-language={accept_lang}&limit=8"
-            );
-            crate::winhttp::get_public_https_with_headers(
-                &url,
-                WEATHER_USER_AGENT,
-                WEATHER_JSON_HEADERS,
-                128 * 1024,
-            )
-            .map(|bytes| parse_nominatim_results(&bytes))
-            .unwrap_or_default()
-        };
-        let query_open_meteo = |q: &str| -> Vec<WeatherLocationOption> {
-            let encoded = url_encode_query(q);
-            let url = format!(
-                "https://geocoding-api.open-meteo.com/v1/search?name={encoded}&count=6&language={api_lang}&format=json"
-            );
-            crate::winhttp::get_public_https_with_headers(
-                &url,
-                WEATHER_USER_AGENT,
-                WEATHER_JSON_HEADERS,
-                64 * 1024,
-            )
-            .map(|bytes| parse_geocoding_results(&bytes))
-            .unwrap_or_default()
-        };
+        use std::sync::mpsc;
 
-        if has_non_ascii {
-            // Chinese provinces/prefectures/counties/districts (e.g. 榆中县, 甘肃省兰州市榆中县):
-            // Nominatim covers every Chinese county accurately; merge Open-Meteo when helpful.
-            let mut nom = query_nominatim(trimmed);
-            if nom.is_empty() {
-                for alt in fallback_cjk_queries(trimmed) {
-                    let hits = query_nominatim(&alt);
-                    if !hits.is_empty() {
-                        nom = hits;
-                        break;
+        let has_non_ascii = !trimmed.is_ascii();
+        let q_nom = trimmed.to_owned();
+        let q_om = trimmed.to_owned();
+        let lang_nom = api_lang.to_owned();
+        let lang_om = api_lang.to_owned();
+        let (tx, rx) = mpsc::channel::<(bool, Vec<WeatherLocationOption>)>();
+
+        let tx_om = tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("xz-geo-om".into())
+            .spawn(move || {
+                let query_om = |q: &str| -> Vec<WeatherLocationOption> {
+                    let encoded = url_encode_query(q);
+                    let url = format!(
+                        "https://geocoding-api.open-meteo.com/v1/search?name={encoded}&count=6&language={lang_om}&format=json"
+                    );
+                    crate::winhttp::get_public_https_with_headers_and_timeout(
+                        &url,
+                        WEATHER_USER_AGENT,
+                        WEATHER_JSON_HEADERS,
+                        64 * 1024,
+                        SEARCH_TIMEOUT_MS,
+                        SEARCH_DEADLINE,
+                    )
+                    .map(|bytes| parse_geocoding_results(&bytes))
+                    .unwrap_or_default()
+                };
+                let mut hits = query_om(&q_om);
+                if hits.is_empty() && has_non_ascii {
+                    if let Some(alt) = fallback_cjk_queries(&q_om).into_iter().next() {
+                        hits = query_om(&alt);
                     }
                 }
+                let _ = tx_om.send((false, hits));
+            });
+
+        let _ = std::thread::Builder::new()
+            .name("xz-geo-nom".into())
+            .spawn(move || {
+                let query_nom = |q: &str| -> Vec<WeatherLocationOption> {
+                    let encoded = url_encode_query(q);
+                    let accept_lang = if lang_nom == "en" {
+                        "en"
+                    } else {
+                        "zh-CN,zh;q=0.9,en;q=0.5"
+                    };
+                    let url = format!(
+                        "https://nominatim.openstreetmap.org/search?q={encoded}&format=jsonv2&addressdetails=1&accept-language={accept_lang}&limit=8"
+                    );
+                    crate::winhttp::get_public_https_with_headers_and_timeout(
+                        &url,
+                        WEATHER_USER_AGENT,
+                        WEATHER_JSON_HEADERS,
+                        128 * 1024,
+                        SEARCH_TIMEOUT_MS,
+                        SEARCH_DEADLINE,
+                    )
+                    .map(|bytes| parse_nominatim_results(&bytes))
+                    .unwrap_or_default()
+                };
+                let mut hits = query_nom(&q_nom);
+                if hits.is_empty() && has_non_ascii {
+                    if let Some(alt) = fallback_cjk_queries(&q_nom).into_iter().next() {
+                        hits = query_nom(&alt);
+                    }
+                }
+                let _ = tx.send((true, hits));
+            });
+
+        let mut om_hits: Vec<WeatherLocationOption> = Vec::new();
+        let mut nom_hits: Vec<WeatherLocationOption> = Vec::new();
+        let mut received = 0u8;
+        let overall_deadline = Instant::now() + Duration::from_millis(4200);
+        while received < 2 {
+            let rem = overall_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
             }
-            let om = if nom.len() < 4 {
-                let mut hits = query_open_meteo(trimmed);
-                if hits.is_empty() {
-                    for alt in fallback_cjk_queries(trimmed) {
-                        let sub = query_open_meteo(&alt);
-                        if !sub.is_empty() {
-                            hits = sub;
-                            break;
-                        }
+            match rx.recv_timeout(rem) {
+                Ok((is_nom, hits)) => {
+                    received += 1;
+                    if is_nom {
+                        nom_hits = hits;
+                    } else {
+                        om_hits = hits;
+                    }
+                    let primary = if has_non_ascii {
+                        merge_location_candidates(local.clone(), nom_hits.clone(), 8)
+                    } else {
+                        merge_location_candidates(local.clone(), om_hits.clone(), 8)
+                    };
+                    let combined = if has_non_ascii {
+                        merge_location_candidates(primary, om_hits.clone(), 8)
+                    } else {
+                        merge_location_candidates(primary, nom_hits.clone(), 8)
+                    };
+                    if received < 2 && !combined.is_empty() {
+                        on_batch(combined, false);
                     }
                 }
-                hits
-            } else {
-                Vec::new()
-            };
-            merge_location_candidates(nom, om, 8)
-        } else {
-            let om = query_open_meteo(trimmed);
-            let nom = if om.len() < 3 {
-                query_nominatim(trimmed)
-            } else {
-                Vec::new()
-            };
-            merge_location_candidates(om, nom, 8)
+                Err(_) => break,
+            }
         }
+
+        let final_list = if has_non_ascii {
+            let primary = merge_location_candidates(local, nom_hits, 8);
+            merge_location_candidates(primary, om_hits, 8)
+        } else {
+            let primary = merge_location_candidates(local, om_hits, 8);
+            merge_location_candidates(primary, nom_hits, 8)
+        };
+        if !final_list.is_empty() {
+            if let Ok(mut cache) = search_cache().lock() {
+                if cache.len() >= SEARCH_CACHE_MAX {
+                    if let Some(old_k) = cache
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&old_k);
+                    }
+                }
+                cache.insert(cache_key, (Instant::now(), final_list.clone()));
+            }
+        }
+        on_batch(final_list, true);
     }
     #[cfg(not(windows))]
     {
-        let _ = lang;
-        Vec::new()
+        on_batch(local, true);
     }
+}
+
+/// Searches cities, counties, and districts worldwide using local instant index +
+/// parallel racing (Open-Meteo + OpenStreetMap Nominatim), merged & deduplicated up to 8 candidates.
+pub fn search_weather_locations(query: &str, lang: &str) -> Vec<WeatherLocationOption> {
+    let mut out = Vec::new();
+    search_weather_locations_progressive(query, lang, |batch, _| {
+        out = batch;
+    });
+    out
 }
 
 #[cfg(windows)]
@@ -1378,14 +2167,9 @@ pub fn fetch_weather_for_saved_city_with_provider(
     force_refresh: bool,
 ) -> WeatherSnapshot {
     if let Some(loc) = saved {
-        let key = format!(
-            "coord:{:.3},{:.3}|p:{}",
-            loc.latitude,
-            loc.longitude,
-            provider.slug()
-        );
+        let key = weather_cache_key(Some(loc), None, provider);
         let now = now_unix_sec();
-        let cached = load_cached_weather();
+        let cached = load_cached_weather_for_city(Some(loc), None, provider);
         if !force_refresh {
             if let Some(c) = &cached {
                 if c.query_city_override == key
@@ -1432,9 +2216,9 @@ pub fn fetch_weather_snapshot_with_provider(
     force_refresh: bool,
 ) -> WeatherSnapshot {
     let override_norm = city_override.unwrap_or("").trim().to_owned();
-    let cache_key = format!("{}|p:{}", override_norm, provider.slug());
+    let cache_key = weather_cache_key(None, Some(&override_norm), provider);
     let now = now_unix_sec();
-    let cached = load_cached_weather();
+    let cached = load_cached_weather_for_city(None, Some(&override_norm), provider);
     if !force_refresh {
         if let Some(c) = &cached {
             if c.query_city_override == cache_key
@@ -1668,6 +2452,20 @@ mod tests {
         assert_eq!(wttr.sunset, "17:52");
         assert_eq!(wttr.daily.len(), 1);
         assert_eq!(wttr.hourly.len(), 2);
+    }
+
+    #[test]
+    fn local_city_index_returns_instant_cjk_and_global_hits() {
+        let yz = search_local_weather_locations("榆中县");
+        assert!(!yz.is_empty());
+        assert_eq!(yz[0].name, "榆中县");
+
+        let yz_full = search_local_weather_locations("甘肃省兰州市榆中县");
+        assert!(yz_full.iter().any(|c| c.name == "榆中县"));
+
+        let tk = search_local_weather_locations("tokyo");
+        assert!(!tk.is_empty());
+        assert_eq!(tk[0].name, "东京");
     }
 
     #[test]

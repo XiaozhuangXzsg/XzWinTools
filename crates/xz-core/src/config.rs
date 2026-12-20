@@ -655,6 +655,15 @@ pub struct PersonalizationConfig {
     pub peek_pinned: bool,
     #[serde(default = "default_true")]
     pub smart_immersive_lyrics: bool,
+    /// Master switch for Dynamic Island lyric transition animations (disable for crisp static cuts).
+    #[serde(default = "default_true")]
+    pub enable_lyric_transition: bool,
+    /// Lyric transition effect mode for Dynamic Island (Random covers all 9 concrete effects per track).
+    #[serde(default)]
+    pub lyric_transition_mode: LyricTransitionMode,
+    /// Fluid ambient glow extracted from album cover dual palette; drives Flip/Typewriter/Ink/Particles colors.
+    #[serde(default = "default_true")]
+    pub enable_fluid_ambient_glow: bool,
     #[serde(default = "default_true")]
     pub wheel_resize_island: bool,
     pub dormant_width: f32,
@@ -800,6 +809,72 @@ pub enum MediaVisualEffect {
     Minimal,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LyricTransitionMode {
+    /// Randomly picks one of all 9 concrete transitions on each track change.
+    #[default]
+    Random,
+    /// Soft blur cross-fade (shows word-by-word singing progress when word timings exist).
+    BlurFade,
+    /// Elastic slide transition (shows word-by-word singing progress when word timings exist).
+    Slide,
+    /// Clean cross-fade (shows word-by-word singing progress when word timings exist).
+    Fade,
+    /// 3D card flip per word/syllable (follows fluid ambient glow, or grayscale when off).
+    Flip,
+    /// Typewriter character reveal with cursor (follows fluid ambient glow, or grayscale when off).
+    Typewriter,
+    /// Particle burst/coalesce per word (follows fluid ambient glow, or grayscale when off).
+    Particles,
+    /// Ink wash diffusion per word (follows fluid ambient glow, or grayscale when off).
+    Ink,
+    /// Drifting crystalline snowflakes per word.
+    Snowflake,
+    /// Floating sakura petals per word.
+    Sakura,
+}
+
+impl LyricTransitionMode {
+    pub const ALL_CONCRETE: [Self; 9] = [
+        Self::BlurFade,
+        Self::Slide,
+        Self::Fade,
+        Self::Flip,
+        Self::Typewriter,
+        Self::Particles,
+        Self::Ink,
+        Self::Snowflake,
+        Self::Sakura,
+    ];
+
+    /// Transitions that display smooth word-level singing progress when word timings are available.
+    pub const fn uses_word_progress(self) -> bool {
+        matches!(self, Self::BlurFade | Self::Slide | Self::Fade)
+    }
+
+    /// Transitions that play word-by-word according to each word's timestamp when available.
+    pub const fn plays_by_word_timing(self) -> bool {
+        matches!(
+            self,
+            Self::Flip
+                | Self::Typewriter
+                | Self::Particles
+                | Self::Ink
+                | Self::Snowflake
+                | Self::Sakura
+        )
+    }
+
+    /// Transitions whose accent colors follow the Fluid Ambient Glow palette (grayscale when off).
+    pub const fn follows_fluid_glow(self) -> bool {
+        matches!(
+            self,
+            Self::Flip | Self::Typewriter | Self::Ink | Self::Particles
+        )
+    }
+}
+
 fn default_media_beat_intensity() -> f32 {
     1.0
 }
@@ -869,6 +944,9 @@ impl Default for PersonalizationConfig {
             desktop_lyrics_color_preset: 0,
             peek_pinned: false,
             smart_immersive_lyrics: true,
+            enable_lyric_transition: true,
+            lyric_transition_mode: LyricTransitionMode::Random,
+            enable_fluid_ambient_glow: true,
             wheel_resize_island: true,
             dormant_width: default_island_width(),
             dormant_height: 6.0,
@@ -1254,11 +1332,88 @@ impl WidgetTheme {
 
 pub const DEFAULT_IDLE_CLEANER: (f32, f32) = (116., 46.);
 
+/// iOS / macOS 风格桌面悬浮窗网格基准单元边长（dp）。
+/// 精致紧凑尺寸序列：`1 = 64dp`、`2 = 144dp`、`3 = 224dp`、`4 = 304dp`，
+/// 严格满足 `2×2 + 16dp + 2×2 == 4×2 (304dp)` 与 `4×2 + 16dp + 4×2 == 4×4 (304dp)`。
+pub const WIDGET_GRID_UNIT_DP: f32 = 64.0;
+/// 悬浮窗标准网格间距（dp），与桌面 16dp 磁吸对齐步长严丝合缝。
+pub const WIDGET_GRID_GUTTER_DP: f32 = 16.0;
+
+/// 规范的 iOS 网格比例（`cols × rows`，每轴基准 1..=4，桌面歌词等宽条可扩展至 6/8）。
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct WidgetGridSpan {
+    pub cols: u8,
+    pub rows: u8,
+}
+
+impl WidgetGridSpan {
+    pub const fn new(cols: u8, rows: u8) -> Self {
+        Self { cols, rows }
+    }
+
+    pub const fn size_dp(self) -> (f32, f32) {
+        let c = if self.cols == 0 { 1 } else { self.cols } as f32;
+        let r = if self.rows == 0 { 1 } else { self.rows } as f32;
+        (
+            c * WIDGET_GRID_UNIT_DP + (c - 1.0) * WIDGET_GRID_GUTTER_DP,
+            r * WIDGET_GRID_UNIT_DP + (r - 1.0) * WIDGET_GRID_GUTTER_DP,
+        )
+    }
+
+    /// 判断给定逻辑宽高是否在容差（dp）内匹配当前规范网格比例。
+    pub fn matches(self, width: f32, height: f32, tolerance: f32) -> bool {
+        let (tw, th) = self.size_dp();
+        (width - tw).abs() <= tolerance && (height - th).abs() <= tolerance
+    }
+
+    /// 简短规格标签（如 `2×2`、`4×2`、`4×4`）。
+    pub fn short_label(self) -> String {
+        format!("{}×{}", self.cols, self.rows)
+    }
+
+    /// 带形态说明的右键菜单标签（如 `4×2 横向中卡`）。
+    pub fn menu_label(self) -> String {
+        let desc = match (self.cols, self.rows) {
+            (1, 1) => "迷你方格",
+            (2, 1) => "紧凑横条",
+            (3, 1) => "精简横条",
+            (4, 1) => "纤细横条",
+            (6, 1) => "标准宽条",
+            (8, 1) => "超宽横条",
+            (6, 2) => "双行宽卡",
+            (2, 2) => "方形小卡",
+            (3, 2) => "紧凑横卡",
+            (3, 3) => "方形中卡",
+            (4, 2) => "横向中卡",
+            (4, 3) => "宽幅信息卡",
+            (4, 4) => "方形大卡",
+            _ if self.cols > self.rows => "横向卡片",
+            _ if self.rows > self.cols => "纵向卡片",
+            _ => "方形卡片",
+        };
+        format!("{}×{} {}", self.cols, self.rows, desc)
+    }
+}
+
 pub fn clamp_widget_size(width: f32, height: f32) -> (f32, f32) {
     (
         clamp_or_default(width, 76., 360., DEFAULT_IDLE_CLEANER.0),
         clamp_or_default(height, 38., 220., DEFAULT_IDLE_CLEANER.1),
     )
+}
+
+/// 常规桌面悬浮窗（含 4×4 大卡与宽屏桌面歌词）的安全持久化尺寸范围，避免误套用旧 `idle_cleaner` 360×220 上限。
+pub fn clamp_desktop_widget_size(width: f32, height: f32) -> (f32, f32) {
+    let def = WidgetGridSpan::new(4, 2).size_dp();
+    (
+        clamp_or_default(width, 72.0, 1440.0, def.0),
+        clamp_or_default(height, 38.0, 1080.0, def.1),
+    )
+}
+
+fn is_cleaner_widget_id(plugin_id: &str) -> bool {
+    let lower = plugin_id.trim().to_ascii_lowercase();
+    lower == "cleaner" || lower.ends_with(".cleaner") || lower.contains("idle_cleaner")
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -1475,12 +1630,18 @@ impl Default for WidgetInstanceConfig {
 impl WidgetInstanceConfig {
     pub fn sanitize(&mut self) {
         self.opacity = clamp_or_default(self.opacity, 0.45, 0.98, 0.84);
-        self.width = self
-            .width
-            .map(|w| clamp_widget_size(w, DEFAULT_IDLE_CLEANER.1).0);
-        self.height = self
-            .height
-            .map(|h| clamp_widget_size(DEFAULT_IDLE_CLEANER.0, h).1);
+        if is_cleaner_widget_id(&self.plugin_id) {
+            self.width = self
+                .width
+                .map(|w| clamp_widget_size(w, DEFAULT_IDLE_CLEANER.1).0);
+            self.height = self
+                .height
+                .map(|h| clamp_widget_size(DEFAULT_IDLE_CLEANER.0, h).1);
+        } else {
+            let def = WidgetGridSpan::new(4, 2).size_dp();
+            self.width = self.width.map(|w| clamp_desktop_widget_size(w, def.1).0);
+            self.height = self.height.map(|h| clamp_desktop_widget_size(def.0, h).1);
+        }
         if let Some(c) = &mut self.city {
             let trimmed = c.trim().chars().take(48).collect::<String>();
             if trimmed.is_empty() {
@@ -2447,6 +2608,7 @@ pub fn save_todos(todos: &[TodoItem]) -> Result<(), String> {
 }
 
 const CURRENT_WIDGET_LAYER_SCHEMA: u8 = 1;
+const CURRENT_WIDGET_SIZE_SCHEMA: u8 = 1;
 
 fn is_desktop_lyrics_widget_id(plugin_id: &str) -> bool {
     plugin_id == "builtin.desktop_lyrics" || plugin_id.starts_with("builtin.desktop_lyrics:")
@@ -2456,28 +2618,48 @@ fn is_desktop_lyrics_widget_id(plugin_id: &str) -> bool {
 #[serde(default)]
 struct WidgetStore {
     layer_schema_version: u8,
+    size_schema_version: u8,
     widgets: Vec<WidgetInstanceConfig>,
 }
 
-fn migrate_widget_store_layer_defaults(store: &mut WidgetStore) -> bool {
-    if store.layer_schema_version >= CURRENT_WIDGET_LAYER_SCHEMA {
-        return false;
-    }
-    for widget in &mut store.widgets {
-        if !is_desktop_lyrics_widget_id(&widget.plugin_id) {
-            widget.always_on_top = false;
+fn migrate_widget_store_defaults(store: &mut WidgetStore) -> bool {
+    let mut changed = false;
+    if store.layer_schema_version < CURRENT_WIDGET_LAYER_SCHEMA {
+        for widget in &mut store.widgets {
+            if !is_desktop_lyrics_widget_id(&widget.plugin_id) {
+                widget.always_on_top = false;
+            }
         }
+        store.layer_schema_version = CURRENT_WIDGET_LAYER_SCHEMA;
+        changed = true;
     }
-    store.layer_schema_version = CURRENT_WIDGET_LAYER_SCHEMA;
-    true
+    if store.size_schema_version < CURRENT_WIDGET_SIZE_SCHEMA {
+        // 一次性迁移：清空历史参差不齐/被旧 360×220 截断过的内置悬浮窗尺寸，使其统一对齐至新版
+        // 精致 iOS 网格比例（64/144/224/304 dp）；后续用户手动拖拽或选定比例将永久保留。
+        for widget in &mut store.widgets {
+            if widget.plugin_id.starts_with("builtin.") {
+                widget.width = None;
+                widget.height = None;
+                widget.weather_layout_mode = 0;
+                widget.media_layout_tier = 0;
+                widget.compact_style = false;
+            }
+        }
+        store.size_schema_version = CURRENT_WIDGET_SIZE_SCHEMA;
+        changed = true;
+    }
+    changed
 }
 
 fn load_widget_configs_at(path: PathBuf) -> Vec<WidgetInstanceConfig> {
     let mut store: WidgetStore = load_store(path.clone());
-    if !store.widgets.is_empty() && store.layer_schema_version < CURRENT_WIDGET_LAYER_SCHEMA {
+    if !store.widgets.is_empty()
+        && (store.layer_schema_version < CURRENT_WIDGET_LAYER_SCHEMA
+            || store.size_schema_version < CURRENT_WIDGET_SIZE_SCHEMA)
+    {
         if let Ok(_lock) = lock_widget_store(&path) {
             let mut locked: WidgetStore = load_store(path.clone());
-            if migrate_widget_store_layer_defaults(&mut locked) {
+            if migrate_widget_store_defaults(&mut locked) {
                 for widget in &mut locked.widgets {
                     widget.sanitize();
                 }
@@ -2485,7 +2667,7 @@ fn load_widget_configs_at(path: PathBuf) -> Vec<WidgetInstanceConfig> {
             }
             store = locked;
         } else {
-            migrate_widget_store_layer_defaults(&mut store);
+            migrate_widget_store_defaults(&mut store);
         }
     }
     for widget in &mut store.widgets {
@@ -2582,11 +2764,12 @@ fn update_widget_store(path: PathBuf, cfg: &WidgetInstanceConfig) -> Result<(), 
         Ok(raw) => toml::from_str(&raw).map_err(|error| error.to_string())?,
         Err(error) if error.kind() == io::ErrorKind::NotFound => WidgetStore {
             layer_schema_version: CURRENT_WIDGET_LAYER_SCHEMA,
+            size_schema_version: CURRENT_WIDGET_SIZE_SCHEMA,
             widgets: Vec::new(),
         },
         Err(error) => return Err(error.to_string()),
     };
-    migrate_widget_store_layer_defaults(&mut store);
+    migrate_widget_store_defaults(&mut store);
     let mut cfg = cfg.clone();
     cfg.sanitize();
     if let Some(existing) = store
@@ -4159,5 +4342,128 @@ liquid_glass_engine = "glisse"
                 .always_on_top
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lyric_transition_config_defaults_round_trip_and_classifications() {
+        let defaults = AppConfig::default();
+        assert!(defaults.personalization.enable_lyric_transition);
+        assert_eq!(
+            defaults.personalization.lyric_transition_mode,
+            LyricTransitionMode::Random
+        );
+        assert!(defaults.personalization.enable_fluid_ambient_glow);
+        assert_eq!(LyricTransitionMode::ALL_CONCRETE.len(), 9);
+
+        // Progress-group vs word-playback-group partition is exact across all 9 concrete modes.
+        for mode in LyricTransitionMode::ALL_CONCRETE {
+            assert_ne!(mode, LyricTransitionMode::Random);
+            assert_ne!(mode.uses_word_progress(), mode.plays_by_word_timing());
+        }
+        assert!(LyricTransitionMode::BlurFade.uses_word_progress());
+        assert!(LyricTransitionMode::Slide.uses_word_progress());
+        assert!(LyricTransitionMode::Fade.uses_word_progress());
+        assert!(LyricTransitionMode::Flip.follows_fluid_glow());
+        assert!(LyricTransitionMode::Typewriter.follows_fluid_glow());
+        assert!(LyricTransitionMode::Ink.follows_fluid_glow());
+        assert!(LyricTransitionMode::Particles.follows_fluid_glow());
+        assert!(!LyricTransitionMode::Snowflake.follows_fluid_glow());
+        assert!(!LyricTransitionMode::Sakura.follows_fluid_glow());
+
+        // Legacy TOML missing the new fields deserializes cleanly to defaults.
+        let legacy: AppConfig = toml::from_str("[personalization]\nfont_scale = 1.0\n").unwrap();
+        assert!(legacy.personalization.enable_lyric_transition);
+        assert_eq!(
+            legacy.personalization.lyric_transition_mode,
+            LyricTransitionMode::Random
+        );
+        assert!(legacy.personalization.enable_fluid_ambient_glow);
+
+        // Round-trip every mode.
+        for mode in
+            std::iter::once(LyricTransitionMode::Random).chain(LyricTransitionMode::ALL_CONCRETE)
+        {
+            let mut cfg = AppConfig::default();
+            cfg.personalization.enable_lyric_transition = false;
+            cfg.personalization.lyric_transition_mode = mode;
+            cfg.personalization.enable_fluid_ambient_glow = false;
+            let raw = toml::to_string_pretty(&cfg).unwrap();
+            let parsed: AppConfig = toml::from_str(&raw).unwrap();
+            assert!(!parsed.personalization.enable_lyric_transition);
+            assert_eq!(parsed.personalization.lyric_transition_mode, mode);
+            assert!(!parsed.personalization.enable_fluid_ambient_glow);
+        }
+    }
+
+    #[test]
+    fn ios_widget_grid_span_math_and_desktop_widget_sanitize_preserve_large_sizes() {
+        let g11 = WidgetGridSpan::new(1, 1).size_dp();
+        let g22 = WidgetGridSpan::new(2, 2).size_dp();
+        let g33 = WidgetGridSpan::new(3, 3).size_dp();
+        let g42 = WidgetGridSpan::new(4, 2).size_dp();
+        let g43 = WidgetGridSpan::new(4, 3).size_dp();
+        let g44 = WidgetGridSpan::new(4, 4).size_dp();
+        assert_eq!(g11, (64.0, 64.0));
+        assert_eq!(g22, (144.0, 144.0));
+        assert_eq!(g33, (224.0, 224.0));
+        assert_eq!(g42, (304.0, 144.0));
+        assert_eq!(g43, (304.0, 224.0));
+        assert_eq!(g44, (304.0, 304.0));
+        // 严格网格对齐等式：两块 2×2 + 16dp 间距 == 4×2；两块 4×2 叠放 + 16dp 间距 == 4×4
+        assert_eq!(g22.0 * 2.0 + WIDGET_GRID_GUTTER_DP, g42.0);
+        assert_eq!(g42.1 * 2.0 + WIDGET_GRID_GUTTER_DP, g44.1);
+        assert_eq!(g11.0 + WIDGET_GRID_GUTTER_DP + g33.0, g44.0);
+        assert!(WidgetGridSpan::new(4, 4).matches(304.0, 304.0, 8.0));
+        assert!(!WidgetGridSpan::new(4, 4).matches(304.0, 224.0, 8.0));
+
+        // 常规桌面悬浮窗 4×4 与宽屏桌面歌词经 sanitize 后不被截断压扁
+        let mut weather = WidgetInstanceConfig {
+            plugin_id: "builtin.weather".into(),
+            width: Some(304.0),
+            height: Some(304.0),
+            ..Default::default()
+        };
+        weather.sanitize();
+        assert_eq!((weather.width, weather.height), (Some(304.0), Some(304.0)));
+
+        let mut lyrics = WidgetInstanceConfig {
+            plugin_id: "builtin.desktop_lyrics".into(),
+            width: Some(624.0),
+            height: Some(64.0),
+            ..Default::default()
+        };
+        lyrics.sanitize();
+        assert_eq!((lyrics.width, lyrics.height), (Some(624.0), Some(64.0)));
+
+        // 旧 schema 迁移会一次性清掉旧内置悬浮窗残留脏尺寸，之后用户自定义尺寸永久保留
+        let mut legacy_store = WidgetStore {
+            layer_schema_version: 1,
+            size_schema_version: 0,
+            widgets: vec![WidgetInstanceConfig {
+                plugin_id: "builtin.clock_calendar".into(),
+                width: Some(348.0),
+                height: Some(174.0),
+                ..Default::default()
+            }],
+        };
+        assert!(migrate_widget_store_defaults(&mut legacy_store));
+        assert_eq!(legacy_store.size_schema_version, CURRENT_WIDGET_SIZE_SCHEMA);
+        assert_eq!(
+            (
+                legacy_store.widgets[0].width,
+                legacy_store.widgets[0].height
+            ),
+            (None, None)
+        );
+        legacy_store.widgets[0].width = Some(380.0);
+        legacy_store.widgets[0].height = Some(190.0);
+        assert!(!migrate_widget_store_defaults(&mut legacy_store));
+        assert_eq!(
+            (
+                legacy_store.widgets[0].width,
+                legacy_store.widgets[0].height
+            ),
+            (Some(380.0), Some(190.0))
+        );
     }
 }

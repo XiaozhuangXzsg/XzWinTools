@@ -94,7 +94,7 @@ const REGIONAL_ACQUIRE_INTERVAL: Duration = Duration::from_millis(33);
 const SHARED_POLL_MIN_INTERVAL: Duration = Duration::from_millis(8);
 const SHARED_DIRTY_HISTORY_CAP: usize = 16;
 const SHARED_MONITOR_IDLE_TTL: Duration = Duration::from_secs(15);
-const WGC_HOST_RECHECK_INTERVAL: Duration = Duration::from_millis(600);
+const WGC_HOST_RECHECK_INTERVAL: Duration = Duration::from_millis(2000);
 const LUMA_GRID_SAMPLES: u32 = 16;
 
 /// Backdrop source selection for a window's GPU glass pipeline.
@@ -265,21 +265,27 @@ impl WgcWallpaperActor {
         let _ = self.tx.try_send(WgcActorCmd::Reset);
     }
 
-    fn poll(&self, device: &ID3D11Device) -> WgcActorReply {
+    fn poll(&self, device: &ID3D11Device, wait_timeout: Duration) -> WgcActorReply {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self
             .tx
-            .send(WgcActorCmd::Poll {
+            .try_send(WgcActorCmd::Poll {
                 device: SendDevice(device.clone()),
                 reply: reply_tx,
             })
             .is_err()
         {
-            return WgcActorReply::TransientError;
+            return WgcActorReply::NoNewFrame {
+                ready: true,
+                desktop_rect: [0; 4],
+            };
         }
         reply_rx
-            .recv_timeout(Duration::from_millis(250))
-            .unwrap_or(WgcActorReply::TransientError)
+            .recv_timeout(wait_timeout)
+            .unwrap_or(WgcActorReply::NoNewFrame {
+                ready: true,
+                desktop_rect: [0; 4],
+            })
     }
 }
 
@@ -497,6 +503,7 @@ impl SharedDesktopCapture {
         device: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
         last_seen_seq: u64,
+        allow_blocking_poll: bool,
     ) -> SharedWallpaperPollOutcome {
         let Ok(mut hub) = self.inner.lock() else {
             return SharedWallpaperPollOutcome {
@@ -525,6 +532,25 @@ impl SharedDesktopCapture {
                 borderless_unsupported: true,
             };
         }
+        // Fast drag path: when a live wallpaper texture is already cached on GPU, reuse it with
+        // 0ms wait so high-refresh dragging stays strictly locked to the cursor while HLSL still
+        // refracts the exact new window coordinates in real time.
+        if (!allow_blocking_poll) && wp.ready && wp.live.is_some() {
+            let live_texture = wp.live.as_ref().map(|l| LiveTexture {
+                texture: l.texture.clone(),
+                srv: l.srv.clone(),
+                size: l.size,
+                rotation: l.rotation,
+            });
+            return SharedWallpaperPollOutcome {
+                live_ready: true,
+                live_texture,
+                desktop_rect: wp.desktop_rect,
+                seq: wp.seq,
+                has_new_frame: wp.seq != 0 && wp.seq != last_seen_seq,
+                borderless_unsupported: false,
+            };
+        }
         if wp.retry_at.is_none_or(|at| now >= at) {
             let should_poll = wp.live.is_none()
                 || wp
@@ -536,7 +562,14 @@ impl SharedDesktopCapture {
                     wp.actor = WgcWallpaperActor::spawn();
                 }
                 if let Some(actor) = &wp.actor {
-                    match actor.poll(device) {
+                    // When a live wallpaper texture is already cached, never stall sibling widgets
+                    // holding `gpu_lock` for 250ms — use a brief 10ms budget and reuse the latest frame.
+                    let timeout = if wp.ready && wp.live.is_some() {
+                        Duration::from_millis(10)
+                    } else {
+                        Duration::from_millis(180)
+                    };
+                    match actor.poll(device, timeout) {
                         WgcActorReply::Frame {
                             source,
                             target_size,
@@ -784,6 +817,9 @@ pub(crate) struct GpuBackdrop {
     /// Lyrics, Main Island), never silently fall back to the static desktop wallpaper over
     /// open app windows; fall back to `RegionalCapture` (WDA_EXCLUDEFROMCAPTURE BitBlt) instead.
     allow_wallpaper_fallback: bool,
+    /// Active while a widget is being dragged across the desktop: skips blocking WGC waits and
+    /// reuses the latest cached wallpaper texture for 0ms drag-to-cursor responsiveness.
+    drag_fast_path: bool,
 }
 
 impl GpuBackdrop {
@@ -802,6 +838,14 @@ impl GpuBackdrop {
         if !allow {
             self.wallpapers.clear();
         }
+    }
+
+    pub(crate) fn set_drag_fast_path(&mut self, active: bool) {
+        self.drag_fast_path = active;
+    }
+
+    pub(crate) fn source_mode(&self) -> BackdropSourceMode {
+        self.source_mode
     }
 
     pub(crate) fn set_source_mode(&mut self, mode: BackdropSourceMode) {
@@ -971,7 +1015,12 @@ impl GpuBackdrop {
             if self.shared_capture.is_some() {
                 self.ensure_wallpaper_subscription();
                 let shared = self.shared_capture.as_ref().unwrap();
-                let outcome = shared.poll_wallpaper(device, ctx, self.last_wallpaper_seq);
+                let outcome = shared.poll_wallpaper(
+                    device,
+                    ctx,
+                    self.last_wallpaper_seq,
+                    !self.drag_fast_path,
+                );
                 if outcome.borderless_unsupported {
                     self.wgc_borderless_unsupported = true;
                 } else {
@@ -1422,7 +1471,12 @@ impl GpuBackdrop {
             if self.shared_capture.is_some() {
                 self.ensure_wallpaper_subscription();
                 let shared = self.shared_capture.as_ref().unwrap();
-                let outcome = shared.poll_wallpaper(device, ctx, self.last_wallpaper_seq);
+                let outcome = shared.poll_wallpaper(
+                    device,
+                    ctx,
+                    self.last_wallpaper_seq,
+                    !self.drag_fast_path,
+                );
                 if outcome.borderless_unsupported {
                     self.wgc_borderless_unsupported = true;
                     return true;
@@ -1617,6 +1671,7 @@ impl GpuBackdrop {
         self.luma_pending_since = None;
         self.live_luminance = None;
         self.live_luma_grid = None;
+        self.live_rgb_grid = None;
         self.last_shared_seq = 0;
         self.last_wallpaper_seq = 0;
         self.pending_live_frame = false;
@@ -1625,6 +1680,7 @@ impl GpuBackdrop {
         self.fade = 0.0;
         self.luminance = None;
         self.luma_grid = None;
+        self.rgb_grid = None;
     }
 
     /// Releases live capture AND idle GPU staging/wallpaper textures when entering deep sleep.
@@ -2195,13 +2251,20 @@ impl LiveCapture {
     fn collect_dirty_rects(&self, metadata_bytes: u32) -> Option<Vec<[i32; 4]>> {
         let [ox, oy, _, _] = self.desktop_rect;
         let mut combined: Vec<[i32; 4]> = Vec::new();
-        let max_rects = (metadata_bytes as usize / size_of::<RECT>()).clamp(1, 256);
-        let mut rects = vec![RECT::default(); max_rects];
+        let max_rects = (metadata_bytes as usize / size_of::<RECT>()).clamp(1, 128);
+        let mut stack_rects = [RECT::default(); 64];
+        let mut heap_rects: Vec<RECT> = Vec::new();
+        let rects_slice: &mut [RECT] = if max_rects <= stack_rects.len() {
+            &mut stack_rects[..max_rects]
+        } else {
+            heap_rects.resize(max_rects, RECT::default());
+            &mut heap_rects
+        };
         let mut required = 0u32;
         let dirty_res = unsafe {
             self.duplication.GetFrameDirtyRects(
-                (rects.len() * size_of::<RECT>()) as u32,
-                rects.as_mut_ptr(),
+                std::mem::size_of_val(rects_slice) as u32,
+                rects_slice.as_mut_ptr(),
                 &mut required,
             )
         };
@@ -2209,28 +2272,30 @@ impl LiveCapture {
             return None;
         }
         if required > 0 {
-            let count = (required as usize / size_of::<RECT>()).min(rects.len());
+            let count = (required as usize / size_of::<RECT>()).min(rects_slice.len());
+            combined.reserve(count);
             combined.extend(
-                rects[..count]
+                rects_slice[..count]
                     .iter()
                     .map(|r| [ox + r.left, oy + r.top, ox + r.right, oy + r.bottom]),
             );
         }
         let max_moves =
-            (metadata_bytes as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()).clamp(1, 64);
-        let mut moves = vec![DXGI_OUTDUPL_MOVE_RECT::default(); max_moves];
+            (metadata_bytes as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()).clamp(1, 32);
+        let mut moves = [DXGI_OUTDUPL_MOVE_RECT::default(); 32];
+        let moves_slice = &mut moves[..max_moves];
         let mut move_required = 0u32;
         let move_res = unsafe {
             self.duplication.GetFrameMoveRects(
-                (moves.len() * size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
-                moves.as_mut_ptr(),
+                std::mem::size_of_val(moves_slice) as u32,
+                moves_slice.as_mut_ptr(),
                 &mut move_required,
             )
         };
         if move_res.is_ok() && move_required > 0 {
-            let count =
-                (move_required as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>()).min(moves.len());
-            combined.extend(moves[..count].iter().map(|m| {
+            let count = (move_required as usize / size_of::<DXGI_OUTDUPL_MOVE_RECT>())
+                .min(moves_slice.len());
+            combined.extend(moves_slice[..count].iter().map(|m| {
                 let d = m.DestinationRect;
                 [ox + d.left, oy + d.top, ox + d.right, oy + d.bottom]
             }));

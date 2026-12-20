@@ -39,8 +39,8 @@ use xz_bridges::{
 use xz_core::{
     current_clock_datetime, load_config, load_todos, load_widget_config, save_todos,
     save_widget_config, unix_time_ms, AppConfig, DockEdge, FileSortMode, FileViewMode,
-    LyricsStatus, RuntimeSnapshot, SpringChannel, TodoItem, WallpaperPalette, WidgetInstanceConfig,
-    WidgetTheme,
+    LyricsStatus, RuntimeSnapshot, SpringChannel, TodoItem, WallpaperPalette, WidgetGridSpan,
+    WidgetInstanceConfig, WidgetTheme,
 };
 
 use crate::{
@@ -150,57 +150,195 @@ impl BuiltinWidgetKind {
         }
     }
 
-    pub fn default_size(self) -> (f32, f32) {
+    pub const ALL: [Self; 22] = [
+        Self::FileBox,
+        Self::NotesTodo,
+        Self::SysMonitor,
+        Self::MiniMedia,
+        Self::DesktopLyrics,
+        Self::ClockCalendar,
+        Self::Weather,
+        Self::SunArc,
+        Self::Batteries,
+        Self::WorldClock,
+        Self::CompactStats,
+        Self::QuickControls,
+        Self::Photos,
+        Self::Notifications,
+        Self::WidgetStack,
+        Self::FocusTimer,
+        Self::Storage,
+        Self::Countdown,
+        Self::Clipboard,
+        Self::StickyNote,
+        Self::AppLauncher,
+        Self::GeminiChat,
+    ];
+
+    /// 规范 iOS 网格默认比例（`U = 64dp, G = 16dp`：`1=64, 2=144, 3=224, 4=304`）。
+    /// 所有常规悬浮窗默认宽度严格统一为 2 格 (`144dp`) 或 4 格 (`304dp`)，两块 2 格并排加 16dp 间距严格等于一块 4 格。
+    pub const fn default_grid_span(self) -> WidgetGridSpan {
         match self {
-            Self::FileBox => (388.0, 284.0),
-            Self::NotesTodo => (320.0, 268.0),
-            Self::SysMonitor => (316.0, 236.0),
-            Self::MiniMedia => (372.0, 114.0),
-            Self::DesktopLyrics => (600.0, 108.0),
-            Self::ClockCalendar => (348.0, 186.0),
-            Self::Weather => (332.0, 296.0),
-            Self::SunArc => (172.0, 172.0),
-            Self::Batteries => (332.0, 198.0),
-            Self::WorldClock => (328.0, 186.0),
-            Self::CompactStats => (332.0, 56.0),
-            Self::QuickControls => (264.0, 192.0),
-            Self::Photos => (248.0, 248.0),
-            Self::Notifications => (348.0, 396.0),
-            Self::WidgetStack => (344.0, 296.0),
-            Self::FocusTimer => (224.0, 224.0),
-            Self::Storage => (316.0, 196.0),
-            Self::Countdown => (312.0, 224.0),
-            Self::Clipboard => (320.0, 260.0),
-            Self::StickyNote => (264.0, 236.0),
-            Self::AppLauncher => (332.0, 196.0),
-            Self::GeminiChat => (356.0, 380.0),
+            Self::SunArc | Self::FocusTimer | Self::Photos | Self::StickyNote => {
+                WidgetGridSpan::new(2, 2)
+            }
+            Self::CompactStats => WidgetGridSpan::new(4, 1),
+            Self::ClockCalendar
+            | Self::Batteries
+            | Self::WorldClock
+            | Self::Storage
+            | Self::AppLauncher
+            | Self::MiniMedia
+            | Self::Countdown
+            | Self::QuickControls => WidgetGridSpan::new(4, 2),
+            Self::SysMonitor
+            | Self::NotesTodo
+            | Self::Clipboard
+            | Self::FileBox
+            | Self::WidgetStack => WidgetGridSpan::new(4, 3),
+            Self::Weather | Self::Notifications | Self::GeminiChat => WidgetGridSpan::new(4, 4),
+            Self::DesktopLyrics => WidgetGridSpan::new(6, 1),
         }
+    }
+
+    /// 右键菜单智能精选的规范比例列表（仍支持右下角手动自由缩放）。
+    pub const fn grid_presets(self) -> &'static [WidgetGridSpan] {
+        const S_22_32_33: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(2, 2),
+            WidgetGridSpan::new(3, 2),
+            WidgetGridSpan::new(3, 3),
+        ];
+        const S_PHOTOS: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(2, 2),
+            WidgetGridSpan::new(3, 3),
+            WidgetGridSpan::new(4, 2),
+            WidgetGridSpan::new(4, 4),
+        ];
+        const S_STICKY: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(2, 2),
+            WidgetGridSpan::new(3, 2),
+            WidgetGridSpan::new(3, 3),
+            WidgetGridSpan::new(4, 3),
+            WidgetGridSpan::new(4, 4),
+        ];
+        const S_COMPACT_BAR: &[WidgetGridSpan] =
+            &[WidgetGridSpan::new(3, 1), WidgetGridSpan::new(4, 1)];
+        const S_MED_WIDE: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(2, 2),
+            WidgetGridSpan::new(3, 2),
+            WidgetGridSpan::new(4, 2),
+            WidgetGridSpan::new(4, 3),
+        ];
+        const S_CLOCK_WIDE: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(3, 2),
+            WidgetGridSpan::new(4, 2),
+            WidgetGridSpan::new(4, 3),
+        ];
+        const S_MEDIA: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(2, 2),
+            WidgetGridSpan::new(4, 1),
+            WidgetGridSpan::new(4, 2),
+            WidgetGridSpan::new(4, 4),
+        ];
+        const S_INFO_3_4: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(3, 2),
+            WidgetGridSpan::new(4, 2),
+            WidgetGridSpan::new(4, 3),
+            WidgetGridSpan::new(4, 4),
+        ];
+        const S_LIST_CARD: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(3, 3),
+            WidgetGridSpan::new(4, 2),
+            WidgetGridSpan::new(4, 3),
+            WidgetGridSpan::new(4, 4),
+        ];
+        const S_FILE_BOX: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(3, 3),
+            WidgetGridSpan::new(4, 3),
+            WidgetGridSpan::new(4, 4),
+        ];
+        const S_WEATHER_STACK: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(2, 2),
+            WidgetGridSpan::new(4, 2),
+            WidgetGridSpan::new(4, 3),
+            WidgetGridSpan::new(4, 4),
+        ];
+        const S_NOTIF: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(4, 2),
+            WidgetGridSpan::new(4, 3),
+            WidgetGridSpan::new(4, 4),
+        ];
+        const S_AI: &[WidgetGridSpan] = &[WidgetGridSpan::new(4, 3), WidgetGridSpan::new(4, 4)];
+        const S_LYRICS: &[WidgetGridSpan] = &[
+            WidgetGridSpan::new(4, 1),
+            WidgetGridSpan::new(6, 1),
+            WidgetGridSpan::new(8, 1),
+            WidgetGridSpan::new(6, 2),
+        ];
+        match self {
+            Self::SunArc | Self::FocusTimer => S_22_32_33,
+            Self::Photos => S_PHOTOS,
+            Self::StickyNote => S_STICKY,
+            Self::CompactStats => S_COMPACT_BAR,
+            Self::QuickControls
+            | Self::Batteries
+            | Self::Storage
+            | Self::AppLauncher
+            | Self::Countdown => S_MED_WIDE,
+            Self::ClockCalendar | Self::WorldClock => S_CLOCK_WIDE,
+            Self::MiniMedia => S_MEDIA,
+            Self::SysMonitor => S_INFO_3_4,
+            Self::NotesTodo | Self::Clipboard => S_LIST_CARD,
+            Self::FileBox => S_FILE_BOX,
+            Self::Weather | Self::WidgetStack => S_WEATHER_STACK,
+            Self::Notifications => S_NOTIF,
+            Self::GeminiChat => S_AI,
+            Self::DesktopLyrics => S_LYRICS,
+        }
+    }
+
+    pub fn preset_menu_label(self, span: WidgetGridSpan) -> String {
+        match (self, span.cols, span.rows) {
+            (Self::Weather, 2, 2) => "2×2 方形天气详情".into(),
+            (Self::Weather, 4, 2) => "4×2 横向逐小时预报".into(),
+            (Self::Weather, 4, 3) => "4×3 紧凑多日预报".into(),
+            (Self::Weather, 4, 4) => "4×4 5 日预报大卡".into(),
+            (Self::MiniMedia, 2, 2) => "2×2 方形封面卡".into(),
+            (Self::MiniMedia, 4, 1) => "4×1 纤细播放条".into(),
+            (Self::MiniMedia, 4, 2) => "4×2 横向标准卡".into(),
+            (Self::MiniMedia, 4, 4) => "4×4 大号展开卡（歌词+频谱）".into(),
+            _ => span.menu_label(),
+        }
+    }
+
+    pub fn default_size(self) -> (f32, f32) {
+        self.default_grid_span().size_dp()
     }
 
     pub fn min_max_size(self) -> ((f32, f32), (f32, f32)) {
         match self {
-            Self::FileBox => ((260.0, 180.0), (680.0, 540.0)),
-            Self::NotesTodo => ((240.0, 160.0), (540.0, 520.0)),
-            Self::SysMonitor => ((260.0, 188.0), (520.0, 380.0)),
-            Self::MiniMedia => ((176.0, 96.0), (520.0, 420.0)),
-            Self::DesktopLyrics => ((340.0, 66.0), (1080.0, 176.0)),
-            Self::ClockCalendar => ((284.0, 164.0), (500.0, 276.0)),
-            Self::Weather => ((168.0, 168.0), (440.0, 380.0)),
-            Self::SunArc => ((152.0, 152.0), (260.0, 240.0)),
-            Self::Batteries => ((240.0, 148.0), (460.0, 320.0)),
-            Self::WorldClock => ((240.0, 136.0), (460.0, 300.0)),
-            Self::CompactStats => ((260.0, 48.0), (520.0, 76.0)),
-            Self::QuickControls => ((168.0, 160.0), (380.0, 260.0)),
-            Self::Photos => ((168.0, 168.0), (520.0, 460.0)),
-            Self::Notifications => ((280.0, 200.0), (520.0, 680.0)),
-            Self::WidgetStack => ((280.0, 180.0), (520.0, 560.0)),
-            Self::FocusTimer => ((184.0, 184.0), (320.0, 320.0)),
-            Self::Storage => ((240.0, 140.0), (480.0, 380.0)),
-            Self::Countdown => ((240.0, 148.0), (480.0, 420.0)),
-            Self::Clipboard => ((250.0, 168.0), (480.0, 520.0)),
-            Self::StickyNote => ((200.0, 160.0), (480.0, 480.0)),
-            Self::AppLauncher => ((184.0, 140.0), (480.0, 360.0)),
-            Self::GeminiChat => ((280.0, 240.0), (540.0, 660.0)),
+            Self::FileBox => ((224.0, 144.0), (640.0, 520.0)),
+            Self::NotesTodo => ((224.0, 144.0), (520.0, 520.0)),
+            Self::SysMonitor => ((224.0, 144.0), (520.0, 400.0)),
+            Self::MiniMedia => ((144.0, 64.0), (520.0, 440.0)),
+            Self::DesktopLyrics => ((304.0, 58.0), (1080.0, 168.0)),
+            Self::ClockCalendar => ((224.0, 140.0), (520.0, 352.0)),
+            Self::Weather => ((144.0, 144.0), (520.0, 440.0)),
+            Self::SunArc => ((140.0, 140.0), (352.0, 352.0)),
+            Self::Batteries => ((144.0, 140.0), (520.0, 352.0)),
+            Self::WorldClock => ((224.0, 136.0), (520.0, 352.0)),
+            Self::CompactStats => ((224.0, 52.0), (520.0, 96.0)),
+            Self::QuickControls => ((144.0, 140.0), (460.0, 352.0)),
+            Self::Photos => ((140.0, 140.0), (520.0, 520.0)),
+            Self::Notifications => ((224.0, 144.0), (520.0, 640.0)),
+            Self::WidgetStack => ((144.0, 144.0), (520.0, 520.0)),
+            Self::FocusTimer => ((140.0, 140.0), (352.0, 352.0)),
+            Self::Storage => ((144.0, 136.0), (520.0, 380.0)),
+            Self::Countdown => ((144.0, 140.0), (520.0, 400.0)),
+            Self::Clipboard => ((224.0, 144.0), (520.0, 520.0)),
+            Self::StickyNote => ((144.0, 144.0), (520.0, 520.0)),
+            Self::AppLauncher => ((144.0, 136.0), (520.0, 380.0)),
+            Self::GeminiChat => ((224.0, 224.0), (540.0, 640.0)),
         }
     }
 
@@ -292,6 +430,7 @@ enum HitAction {
     PhotoPrev,
     PhotoNext,
     PhotoTogglePause,
+    WeatherOpenCities,
     WeatherSearchCity,
     WeatherCycleCity(isize),
     CalendarToggleDate(i32, u8, u8),
@@ -390,7 +529,7 @@ enum Event {
     Down(POINT),
     Up(POINT),
     Double(POINT),
-    MiddleUp,
+    MiddleDown,
     RightUp(POINT),
     Scroll(i16),
     DropFiles(Vec<PathBuf>),
@@ -415,6 +554,7 @@ thread_local! {
     static DW_EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static DW_RESIZE_CURSOR: Cell<bool> = const { Cell::new(false) };
     static DW_LOCK_DESKTOP: Cell<bool> = const { Cell::new(true) };
+    static DW_CLICK_THROUGH: Cell<bool> = const { Cell::new(false) };
     static DW_IME_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static DW_IME_CARET_PX: Cell<(i32, i32)> = const { Cell::new((32, 260)) };
     static DW_AI_INPUT_RECT_PX: Cell<[i32; 4]> = const { Cell::new([0; 4]) };
@@ -426,6 +566,9 @@ unsafe extern "system" fn dw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         y: (lp.0 >> 16) as i16 as i32,
     };
     let ev = match msg {
+        WM_NCHITTEST if DW_CLICK_THROUGH.get() => {
+            return LRESULT(HTTRANSPARENT as isize);
+        }
         WM_WINDOWPOSCHANGING if DW_LOCK_DESKTOP.get() && !DW_IME_ACTIVE.get() => {
             filter_windowposchanging(lp);
             return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
@@ -487,7 +630,7 @@ unsafe extern "system" fn dw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
         WM_LBUTTONDOWN => Event::Down(pt()),
         WM_LBUTTONUP => Event::Up(pt()),
         WM_LBUTTONDBLCLK => Event::Double(pt()),
-        WM_MBUTTONUP => Event::MiddleUp,
+        WM_MBUTTONDOWN => Event::MiddleDown,
         WM_RBUTTONUP => Event::RightUp(pt()),
         WM_MOUSEWHEEL => Event::Scroll((wp.0 >> 16) as i16),
         WM_DROPFILES => {
@@ -668,6 +811,87 @@ fn should_freeze_desktop_backdrop(
         })
 }
 
+struct MiniMediaFrameSnap {
+    has_media: bool,
+    title: String,
+    artist: String,
+    source_app: String,
+    active_lyric: Option<String>,
+    active_trans: Option<String>,
+    lyrics_window: Vec<(String, Option<String>, bool)>,
+    playing: bool,
+    pos_sec: f64,
+    dur_sec: f64,
+    sessions_len: usize,
+    session_idx: usize,
+    spectrum: [f32; 6],
+    spectrum_active: bool,
+    vol_pct: u8,
+    muted: bool,
+    sleep_rem: Option<u32>,
+}
+
+struct LyricFxStepPayload {
+    track_key: String,
+    lines: Vec<xz_core::LyricLine>,
+    active_idx: Option<usize>,
+    pos_ms: u64,
+    is_playing: bool,
+}
+
+struct DesktopLyricsFrameSnap {
+    main_line: String,
+    next_line: String,
+    playing: bool,
+    line_progress: f32,
+    has_synced: bool,
+    active_lyric_line: Option<xz_core::LyricLine>,
+    lyric_pos_ms: u64,
+    audio_peak: f32,
+    fx_step_payload: Option<LyricFxStepPayload>,
+}
+
+struct SysMonitorFrameSnap {
+    cpu: f32,
+    cpu_ghz: f32,
+    gpu_opt: Option<f32>,
+    gpu_vram: f32,
+    ram: f32,
+    ram_used: f32,
+    ram_total: f32,
+    down: f32,
+    up: f32,
+    disk_r: f32,
+    disk_w: f32,
+    peripherals: Vec<xz_core::PeripheralBatteryInfo>,
+}
+
+struct BatteriesFrameSnap {
+    pc_bat: Option<u8>,
+    pc_charging: bool,
+    peripherals: Vec<xz_core::PeripheralBatteryInfo>,
+}
+
+#[derive(Default)]
+enum FrameRuntimeSnapshot {
+    #[default]
+    Empty,
+    MiniMedia(Box<MiniMediaFrameSnap>),
+    DesktopLyrics(Box<DesktopLyricsFrameSnap>),
+    SysMonitor(Box<SysMonitorFrameSnap>),
+    Batteries(Box<BatteriesFrameSnap>),
+    CompactStats {
+        cpu: f32,
+        gpu: f32,
+        ram: f32,
+        disk: f32,
+    },
+    QuickControls {
+        muted: bool,
+        vol_pct: u8,
+    },
+}
+
 struct DesktopWidgetState {
     kind: BuiltinWidgetKind,
     hwnd: HWND,
@@ -706,6 +930,7 @@ struct DesktopWidgetState {
     gpu_history: VecDeque<f32>,
     sys_seeded: bool,
     last_refresh: Instant,
+    last_env_poll: Instant,
     click_through: bool,
     fold_spring: SpringChannel,
     press_spring: SpringChannel,
@@ -775,6 +1000,9 @@ struct DesktopWidgetState {
     quick_brightness_rect: Option<Rect>,
     lyrics_locked_applied: bool,
     lyrics_hotkey_registered: bool,
+    lyric_fx: crate::lyrics_fx::LyricFxState,
+    lyric_fx_animating: bool,
+    last_lyric_fx_step: Instant,
     focus_remaining_secs: f32,
     focus_total_secs: f32,
     focus_running: bool,
@@ -791,6 +1019,11 @@ struct DesktopWidgetState {
     occluded_by_app: bool,
     occluded_cleared_at: Option<Instant>,
     clean_since: Option<Instant>,
+    // Pre-captured per-frame snapshot from `runtime` populated strictly BEFORE `lock_gpu_frame()`
+    // so rendering code inside `_gpu_frame` never acquires `runtime.lock()` (eliminating AB-BA deadlocks).
+    frame_rt: FrameRuntimeSnapshot,
+    // Last physical origin applied to HWND via `SetWindowPos`, avoiding redundant Win32 calls during drag.
+    last_applied_pos: POINT,
 }
 
 impl Drop for DesktopWidgetState {
@@ -1002,12 +1235,12 @@ fn run_native(
         size_dp
     };
 
-    let (work, dpi) = work_area_for(POINT {
+    let (work, mut dpi) = work_area_for(POINT {
         x: config.x.unwrap_or(0),
         y: config.y.unwrap_or(0),
     });
-    let sc = dpi as f32 / 96.0;
-    let phys = (
+    let mut sc = dpi as f32 / 96.0;
+    let mut phys = (
         (visible_dp.0 * sc).ceil() as i32,
         (visible_dp.1 * sc).ceil() as i32,
     );
@@ -1115,12 +1348,15 @@ fn run_native(
         kind == BuiltinWidgetKind::DesktopLyrics && app_cfg.personalization.desktop_lyrics_locked;
     let lock_desktop = !config.always_on_top;
     DW_LOCK_DESKTOP.set(lock_desktop);
+    DW_CLICK_THROUGH.set(click_through);
     let mut ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
     if !lock_desktop {
         ex_style |= WS_EX_TOPMOST;
     }
     if click_through {
-        ex_style |= WS_EX_TRANSPARENT;
+        // Win32 requires WS_EX_LAYERED paired with WS_EX_TRANSPARENT on DirectComposition windows
+        // so both left-click and right-click pass straight through to underlying apps.
+        ex_style |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
     }
     let title = format!("{WIDGET_TITLE_PREFIX}{} [{id}]", kind.title());
     let wide_title = wide(&title);
@@ -1140,6 +1376,28 @@ fn run_native(
             None,
         )?
     };
+    // Calibrate immediately against the OS-assigned per-monitor DPI so the very first frame
+    // never mismatches HWND bounds vs swapchain bounds (prevents right-edge clipping on open).
+    let actual_dpi = unsafe { GetDpiForWindow(hwnd) };
+    if actual_dpi >= 96 && actual_dpi != dpi {
+        dpi = actual_dpi;
+        sc = dpi as f32 / 96.0;
+        phys = (
+            (visible_dp.0 * sc).ceil() as i32,
+            (visible_dp.1 * sc).ceil() as i32,
+        );
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                pos.x,
+                pos.y,
+                phys.0,
+                phys.1,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
     struct WidgetWindowGuard(HWND);
     impl Drop for WidgetWindowGuard {
         fn drop(&mut self) {
@@ -1413,6 +1671,7 @@ fn run_native(
         gpu_history: VecDeque::from(vec![0.0; 36]),
         sys_seeded: false,
         last_refresh: Instant::now(),
+        last_env_poll: Instant::now() - Duration::from_secs(2),
         click_through,
         fold_spring: SpringChannel::new(initial_fold),
         press_spring: SpringChannel::new(100.0),
@@ -1484,6 +1743,9 @@ fn run_native(
         quick_brightness_rect: None,
         lyrics_locked_applied: click_through,
         lyrics_hotkey_registered: false,
+        lyric_fx: crate::lyrics_fx::LyricFxState::default(),
+        lyric_fx_animating: false,
+        last_lyric_fx_step: Instant::now(),
         focus_remaining_secs: initial_focus_secs,
         focus_total_secs: initial_focus_secs,
         focus_running: false,
@@ -1497,8 +1759,13 @@ fn run_native(
         occluded_by_app: false,
         occluded_cleared_at: None,
         clean_since: None,
+        frame_rt: FrameRuntimeSnapshot::Empty,
+        last_applied_pos: pos,
     };
     state.register_lyrics_hotkey();
+    if click_through {
+        ensure_lyrics_middle_unlock_hook(hwnd, true);
+    }
     state.enqueue_missing_icons();
     state.enqueue_notif_icons();
     if state.kind == BuiltinWidgetKind::WidgetStack {
@@ -1527,10 +1794,16 @@ fn run_native(
     if lock_desktop {
         let _ = attach_desktop_owner(hwnd);
     }
-    let _desktop_watcher = ForegroundDesktopWatcher::start(hwnd);
+    let _desktop_watcher = if lock_desktop {
+        Some(ForegroundDesktopWatcher::start(hwnd))
+    } else {
+        None
+    };
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = SetTimer(hwnd, TIMER_DESKTOP_GUARD, 600, None);
+        if lock_desktop {
+            let _ = SetTimer(hwnd, TIMER_DESKTOP_GUARD, 1500, None);
+        }
     }
     if lock_desktop {
         sync_desktop_layer(hwnd);
@@ -1689,10 +1962,16 @@ fn run_native(
         } else {
             Duration::ZERO
         };
+        let drag_translating = state.drag.as_ref().is_some_and(|d| d.moved && !d.resizing);
         let idle_poll_ms = if state.pointer.is_some() { 65 } else { 180 };
         let poll_due = backdrop_active
             || state.last_live_poll.elapsed() >= Duration::from_millis(idle_poll_ms);
-        if !dirty && live_backdrop_eligible && poll_due && now - last_frame >= frame_interval {
+        if !dirty
+            && !drag_translating
+            && live_backdrop_eligible
+            && poll_due
+            && now - last_frame >= frame_interval
+        {
             state.last_live_poll = now;
             state.sync_dpi_from_hwnd();
             let (w_dp, h_dp) = state.visible_dp();
@@ -1708,7 +1987,11 @@ fn run_native(
         if now - last_frame >= frame_interval {
             if state.animated() {
                 if state.step_springs(now) {
-                    let _ = state.sync_window_rect();
+                    if state.drag.as_ref().is_some_and(|d| d.moved && !d.resizing) {
+                        let _ = state.move_window_pos_only();
+                    } else {
+                        let _ = state.sync_window_rect();
+                    }
                 }
                 dirty = true;
             } else {
@@ -1828,7 +2111,12 @@ fn run_native(
             } else {
                 state.graphics.trim_idle_light();
             }
-            xz_bridges::environment::trim_working_set();
+            // In unified `--widgets-host` mode, never invoke process-wide K32EmptyWorkingSet from
+            // a single idle widget thread — doing so evicts active sibling widgets' pages and
+            // triggers hard page-fault micro-stutters.
+            if shared_gpu.is_none() {
+                xz_bridges::environment::trim_working_set();
+            }
             idle_trimmed = true;
         }
         timer.wait(
@@ -1893,6 +2181,7 @@ impl DesktopWidgetState {
         let win_dpi = unsafe { GetDpiForWindow(self.hwnd) };
         if win_dpi >= 96 && win_dpi != self.dpi {
             self.dpi = win_dpi;
+            let _ = self.sync_window_rect();
         }
     }
 
@@ -1929,6 +2218,7 @@ impl DesktopWidgetState {
             || self.calendar_slide_spring.is_moving()
             || self.size_spring_w.is_moving()
             || self.size_spring_h.is_moving()
+            || self.lyric_fx_animating
             || self.notif_animations_active()
             || self
                 .media_vol_hud
@@ -1960,25 +2250,25 @@ impl DesktopWidgetState {
             } else {
                 (380.0, 0.88)
             };
-            // Crisp underdamped magnetic catch when locked onto an invisible guide;
-            // rapid high-stiffness catch-up immediately after breakaway so free drag stays 1:1.
+            // Crisp high-stiffness snap catch only while locked onto an invisible guide;
+            // free drag and post-breakaway stay 1:1 with the cursor (bypassing spring lag).
             let (pos_stiff_x, pos_damp_x) = if drag_moving {
                 if snapped_x {
-                    (780.0, 0.68)
+                    (1500.0, 0.80)
                 } else {
-                    (1400.0, 0.90)
+                    (1800.0, 0.94)
                 }
             } else {
-                (480.0, 0.84)
+                (520.0, 0.86)
             };
             let (pos_stiff_y, pos_damp_y) = if drag_moving {
                 if snapped_y {
-                    (780.0, 0.68)
+                    (1500.0, 0.80)
                 } else {
-                    (1400.0, 0.90)
+                    (1800.0, 0.94)
                 }
             } else {
-                (480.0, 0.84)
+                (520.0, 0.86)
             };
             self.lifecycle_spring.step_tuned(dt, l_stiff, l_damp);
             self.fold_spring.step_tuned(dt, 440.0, 0.94);
@@ -2014,7 +2304,7 @@ impl DesktopWidgetState {
             && (was_geom || self.size_spring_w.is_moving() || self.size_spring_h.is_moving())
         {
             self.size_dp = (
-                self.size_spring_w.value.max(180.0),
+                self.size_spring_w.value.max(140.0),
                 self.size_spring_h.value.max(52.0),
             );
         }
@@ -2230,14 +2520,76 @@ impl DesktopWidgetState {
         pt.0 >= w - RESIZE_ZONE && pt.1 >= h - RESIZE_ZONE
     }
 
+    fn apply_grid_span(&mut self, span: WidgetGridSpan) -> Result<()> {
+        let ((min_w, min_h), (max_w, max_h)) = self.kind.min_max_size();
+        let (w, h) = span.size_dp();
+        let clamped = (w.clamp(min_w, max_w), h.clamp(min_h, max_h));
+        self.size_dp = clamped;
+        self.size_spring_w = SpringChannel::new(clamped.0);
+        self.size_spring_h = SpringChannel::new(clamped.1);
+        self.set_collapsed(false);
+        self.dock_spring.target = 0.0;
+        if self.effective_kind() == BuiltinWidgetKind::Weather {
+            let mode = if span.cols <= 2 {
+                3
+            } else if span.rows <= 2 {
+                2
+            } else {
+                1
+            };
+            self.config.weather_layout_mode = mode;
+            self.config.compact_style = mode == 3;
+        } else if self.effective_kind() == BuiltinWidgetKind::MiniMedia {
+            let tier = if span.cols <= 2 && span.rows >= 2 {
+                1
+            } else if span.rows >= 3 {
+                3
+            } else {
+                2
+            };
+            self.config.media_layout_tier = tier;
+            self.config.compact_style = tier == 1;
+        }
+        self.sync_window_rect()?;
+        self.persist();
+        Ok(())
+    }
+
+    /// Zero-GPU-lock translation-only HWND move used during pointer dragging so high-polling-rate
+    /// mouse motion never stalls behind `resize_at_least` or sibling GPU frames.
+    fn move_window_pos_only(&mut self) -> Result<()> {
+        let (w_dp, h_dp) = self.visible_dp();
+        let sc = self.scale();
+        let phys = ((w_dp * sc).ceil() as i32, (h_dp * sc).ceil() as i32);
+        let pt = self.effective_window_pos(phys);
+        if pt == self.last_applied_pos {
+            return Ok(());
+        }
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                pt.x,
+                pt.y,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_NOREDRAW,
+            )?;
+        }
+        self.last_applied_pos = pt;
+        Ok(())
+    }
+
     fn sync_window_rect(&mut self) -> Result<()> {
         let (w_dp, h_dp) = self.visible_dp();
         let sc = self.scale();
         let phys = ((w_dp * sc).ceil() as i32, (h_dp * sc).ceil() as i32);
         let pt = self.effective_window_pos(phys);
+        // Use 64px-bucketed resize_at_least so drag-resizing and spring fold/unfold animations
+        // avoid per-frame SwapChain::ResizeBuffers + d3d_ctx.Flush() pipeline stalls.
         let _ = self
             .graphics
-            .resize(phys.0.max(1) as u32, phys.1.max(1) as u32, self.dpi);
+            .resize_at_least(phys.0.max(1) as u32, phys.1.max(1) as u32, self.dpi);
         unsafe {
             SetWindowPos(
                 self.hwnd,
@@ -2249,6 +2601,7 @@ impl DesktopWidgetState {
                 SWP_NOACTIVATE | SWP_NOZORDER,
             )?;
         }
+        self.last_applied_pos = pt;
         Ok(())
     }
 
@@ -2342,20 +2695,25 @@ impl DesktopWidgetState {
 
     fn refresh_data(&mut self) -> bool {
         let mut changed = false;
-        let next_cfg_stamp = config_file_stamp();
-        if next_cfg_stamp != self.config_file_stamp {
-            self.config_file_stamp = next_cfg_stamp;
-            let config = load_config();
-            if self.app_cfg != config {
-                self.app_cfg = config;
+        // Throttle filesystem config stat & wallpaper palette polling to >= 1s so high-frequency
+        // widgets (DesktopLyrics 33ms / MiniMedia 50ms) don't hammer disk/registry 20-30 times/s.
+        if self.last_env_poll.elapsed() >= Duration::from_secs(1) {
+            self.last_env_poll = Instant::now();
+            let next_cfg_stamp = config_file_stamp();
+            if next_cfg_stamp != self.config_file_stamp {
+                self.config_file_stamp = next_cfg_stamp;
+                let config = load_config();
+                if self.app_cfg != config {
+                    self.app_cfg = config;
+                    changed = true;
+                }
+            }
+            if let Some(next_palette) = xz_bridges::wallpaper::sample_wallpaper_if_changed(
+                self.wallpaper_palette.wallpaper_stamp,
+            ) {
+                self.wallpaper_palette = next_palette;
                 changed = true;
             }
-        }
-        if let Some(next_palette) = xz_bridges::wallpaper::sample_wallpaper_if_changed(
-            self.wallpaper_palette.wallpaper_stamp,
-        ) {
-            self.wallpaper_palette = next_palette;
-            changed = true;
         }
         match self.kind {
             BuiltinWidgetKind::FileBox => {
@@ -2702,8 +3060,10 @@ impl DesktopWidgetState {
                     self.click_through = false;
                 }
             }
-            Event::MiddleUp => {
-                if self.kind == BuiltinWidgetKind::DesktopLyrics {
+            Event::MiddleDown => {
+                if self.kind == BuiltinWidgetKind::DesktopLyrics
+                    && !self.app_cfg.personalization.desktop_lyrics_locked
+                {
                     self.toggle_lyrics_middle_lock();
                     self.click_through = self.app_cfg.personalization.desktop_lyrics_locked;
                 }
@@ -2725,6 +3085,7 @@ impl DesktopWidgetState {
                         let _ = unsafe { GetCursorPos(&mut cur) };
                         drag.origin_cursor = cur;
                         drag.origin_pos = self.pos;
+                        drag.origin_size = self.size_dp;
                         if !drag.resizing && drag.file_drag_idx.is_none() {
                             drag.sibling_rects =
                                 crate::widget_snap::collect_sibling_widget_rects(self.hwnd);
@@ -2831,6 +3192,11 @@ impl DesktopWidgetState {
                                 );
                                 self.size_spring_w = SpringChannel::new(self.size_dp.0);
                                 self.size_spring_h = SpringChannel::new(self.size_dp.1);
+                                // Manual resize releases locked weather/media tier presets so the
+                                // card adapts smoothly to any user-chosen aspect ratio.
+                                self.config.weather_layout_mode = 0;
+                                self.config.media_layout_tier = 0;
+                                self.config.compact_style = false;
                             } else {
                                 let (work, dpi) = work_area_for(cur);
                                 let (w_dp, h_dp) = self.visible_dp();
@@ -2858,21 +3224,18 @@ impl DesktopWidgetState {
                                     }
                                 };
                                 let motion_on = self.app_cfg.personalization.enable_liquid_motion;
+                                // Keep free dragging and immediate post-breakaway strictly 1:1
+                                // locked to cursor coordinates (0-frame lag). Only apply a crisp
+                                // high-stiffness spring during the brief magnetic lock-in onto an
+                                // invisible guide, and NEVER reset `self.last_step` here (doing so
+                                // starves spring dt under 125-1000Hz mice).
                                 let (chase_x, chase_y) = if let Some(d) = self.drag.as_mut() {
-                                    if snap.is_snapped_x() || snap.just_released_x {
-                                        d.snap_chase.0 = motion_on;
-                                    } else if d.snap_chase.0
-                                        && (self.pos_spring_x.value - snap.x as f32).abs() <= 2.5
-                                    {
-                                        d.snap_chase.0 = false;
-                                    }
-                                    if snap.is_snapped_y() || snap.just_released_y {
-                                        d.snap_chase.1 = motion_on;
-                                    } else if d.snap_chase.1
-                                        && (self.pos_spring_y.value - snap.y as f32).abs() <= 2.5
-                                    {
-                                        d.snap_chase.1 = false;
-                                    }
+                                    d.snap_chase.0 = motion_on
+                                        && snap.is_snapped_x()
+                                        && (self.pos_spring_x.value - snap.x as f32).abs() > 1.5;
+                                    d.snap_chase.1 = motion_on
+                                        && snap.is_snapped_y()
+                                        && (self.pos_spring_y.value - snap.y as f32).abs() > 1.5;
                                     d.snap_chase
                                 } else {
                                     (false, false)
@@ -2883,7 +3246,7 @@ impl DesktopWidgetState {
                                     if snap.just_snapped_x {
                                         let dir =
                                             (snap.x as f32 - self.pos_spring_x.value).signum();
-                                        self.pos_spring_x.velocity += dir * 260.0 * sc;
+                                        self.pos_spring_x.velocity += dir * 320.0 * sc;
                                     }
                                 } else {
                                     self.pos_spring_x = SpringChannel::new(snap.x as f32);
@@ -2892,16 +3255,14 @@ impl DesktopWidgetState {
                                     if snap.just_snapped_y {
                                         let dir =
                                             (snap.y as f32 - self.pos_spring_y.value).signum();
-                                        self.pos_spring_y.velocity += dir * 260.0 * sc;
+                                        self.pos_spring_y.velocity += dir * 320.0 * sc;
                                     }
                                 } else {
                                     self.pos_spring_y = SpringChannel::new(snap.y as f32);
                                 }
                                 if motion_on && (snap.just_snapped_x || snap.just_snapped_y) {
-                                    // Subtle physical micro-pulse (~0.8% hardware DComp dip) on
-                                    // magnetic engage so the invisible alignment catch feels alive.
                                     self.press_spring.target = 100.0;
-                                    self.press_spring.velocity = -48.0;
+                                    self.press_spring.velocity = -42.0;
                                 } else if !self.press_spring.is_moving() {
                                     self.press_spring = SpringChannel::new(100.0);
                                 }
@@ -2909,9 +3270,11 @@ impl DesktopWidgetState {
                                     x: self.pos_spring_x.value.round() as i32,
                                     y: self.pos_spring_y.value.round() as i32,
                                 };
-                                self.last_step = Instant::now();
+                                self.move_window_pos_only()?;
                             }
-                            self.sync_window_rect()?;
+                            if resizing {
+                                self.sync_window_rect()?;
+                            }
                         }
                     }
                 }
@@ -3119,7 +3482,8 @@ impl DesktopWidgetState {
                     && !matches!(
                         hit,
                         Some(
-                            HitAction::WeatherSearchCity
+                            HitAction::WeatherOpenCities
+                                | HitAction::WeatherSearchCity
                                 | HitAction::WeatherCycleCity(_)
                                 | HitAction::ToggleFold
                                 | HitAction::CycleTheme
@@ -3221,6 +3585,13 @@ impl DesktopWidgetState {
                         }
                         return Ok(true);
                     }
+                }
+                if self.effective_kind() == BuiltinWidgetKind::Weather
+                    && !self.config.saved_cities.is_empty()
+                {
+                    let step = if delta < 0 { 1 } else { -1 };
+                    self.handle_click_action(HitAction::WeatherCycleCity(step))?;
+                    return Ok(true);
                 }
                 if self.effective_kind() == BuiltinWidgetKind::MiniMedia {
                     if let Some(rt) = &self.runtime {
@@ -3845,6 +4216,9 @@ impl DesktopWidgetState {
                     self.load_current_photo_bytes();
                 }
             }
+            HitAction::WeatherOpenCities => {
+                self.open_weather_cities_manager(false);
+            }
             HitAction::WeatherSearchCity => {
                 self.open_weather_city_search_dialog();
             }
@@ -3854,17 +4228,27 @@ impl DesktopWidgetState {
                     self.config.active_city_index = (self.config.active_city_index as isize + delta)
                         .rem_euclid(total as isize)
                         as usize;
-                    if self.config.active_city_index == 0 {
+                    let saved_opt = if self.config.active_city_index == 0 {
                         self.config.city = None;
-                    } else if let Some(c) = self
-                        .config
-                        .saved_cities
-                        .get(self.config.active_city_index - 1)
-                    {
-                        self.config.city = Some(c.name.clone());
+                        None
+                    } else {
+                        let found = self
+                            .config
+                            .saved_cities
+                            .get(self.config.active_city_index - 1)
+                            .cloned();
+                        self.config.city = found.as_ref().map(|c| c.name.clone());
+                        found
+                    };
+                    if let Some(cached) = xz_bridges::weather::load_cached_weather_for_city(
+                        saved_opt.as_ref(),
+                        None,
+                        self.active_weather_provider(),
+                    ) {
+                        self.weather = cached;
                     }
                     self.persist();
-                    self.spawn_weather_fetch(true);
+                    self.spawn_weather_fetch(false);
                 }
             }
             HitAction::CalendarToggleDate(year, month, day) => {
@@ -4059,14 +4443,8 @@ impl DesktopWidgetState {
             ) {
                 items.push(MenuItem::section("天气与日照"));
                 items.push(MenuItem::action(46, "立即刷新实时天气", false));
+                items.push(MenuItem::action(53, "城市列表与编辑…", false));
                 items.push(MenuItem::action(52, "搜索并添加城市/区县...", false));
-                if self.effective_kind() == BuiltinWidgetKind::Weather {
-                    let cur_mode = self.resolve_weather_mode(self.size_dp.0, self.size_dp.1);
-                    items.push(MenuItem::section("天气形态（双击卡片也可切换）"));
-                    items.push(MenuItem::action(70, "4×4 5 日预报大卡", cur_mode == 1));
-                    items.push(MenuItem::action(71, "4×2 横向逐小时中卡", cur_mode == 2));
-                    items.push(MenuItem::action(72, "2×2 方形详情小卡", cur_mode == 3));
-                }
                 items.push(MenuItem::section("天气预报平台"));
                 let cur_provider = self.active_weather_provider();
                 for (i, prov) in xz_core::WeatherProvider::ALL.into_iter().enumerate() {
@@ -4076,18 +4454,6 @@ impl DesktopWidgetState {
                         cur_provider == prov,
                     ));
                 }
-                items.push(MenuItem::Separator);
-            }
-            if self.kind == BuiltinWidgetKind::MiniMedia {
-                items.push(MenuItem::section("音乐微件形态 (macOS 27)"));
-                let cur_tier = self.resolve_media_tier(self.size_dp.0, self.size_dp.1);
-                items.push(MenuItem::action(60, "2×2 方形封面卡", cur_tier == 1));
-                items.push(MenuItem::action(61, "4×2 横向标准卡", cur_tier == 2));
-                items.push(MenuItem::action(
-                    62,
-                    "4×4 大号展开卡（歌词+频谱）",
-                    cur_tier == 3,
-                ));
                 items.push(MenuItem::Separator);
             }
             if self.kind == BuiltinWidgetKind::DesktopLyrics {
@@ -4124,6 +4490,24 @@ impl DesktopWidgetState {
                 items.push(MenuItem::action(49, "切换下一张照片", false));
                 items.push(MenuItem::Separator);
             }
+            let presets = self.kind.grid_presets();
+            items.push(MenuItem::section(
+                if self.effective_kind() == BuiltinWidgetKind::Weather {
+                    "尺寸比例（双击卡片也可切换）"
+                } else {
+                    "尺寸比例（可自由拖拽调整）"
+                },
+            ));
+            for (i, &span) in presets.iter().enumerate() {
+                let checked = span.matches(self.size_dp.0, self.size_dp.1, 10.0);
+                items.push(MenuItem::action(
+                    80 + i,
+                    self.kind.preset_menu_label(span),
+                    checked,
+                ));
+            }
+            items.push(MenuItem::action(35, "恢复默认大小", false));
+            items.push(MenuItem::Separator);
             items.push(MenuItem::section("琉璃主题"));
             for (i, theme) in WidgetTheme::ALL.into_iter().enumerate() {
                 items.push(MenuItem::action(
@@ -4167,7 +4551,7 @@ impl DesktopWidgetState {
                     self.config.collapsed,
                 ));
             }
-            items.push(MenuItem::action(35, "恢复默认尺寸", false));
+            items.push(MenuItem::action(37, "悬浮窗设置…", false));
             items.push(MenuItem::Separator);
             items.push(MenuItem::danger(39, "关闭悬浮窗"));
 
@@ -4241,11 +4625,12 @@ impl DesktopWidgetState {
                     self.persist();
                 }
                 35 => {
-                    self.size_dp = self.kind.default_size();
-                    self.set_collapsed(false);
-                    self.dock_spring.target = 0.0;
-                    self.sync_window_rect()?;
-                    self.persist();
+                    self.config.weather_layout_mode = 0;
+                    self.config.media_layout_tier = 0;
+                    self.config.compact_style = false;
+                    let def = self.kind.default_grid_span();
+                    self.apply_grid_span(def)?;
+                    self.set_status(format!("已恢复默认大小（{}）", def.short_label()));
                 }
                 36 => {
                     self.config.auto_dock_edge = !self.config.auto_dock_edge;
@@ -4253,6 +4638,22 @@ impl DesktopWidgetState {
                         self.dock_spring.target = 0.0;
                     }
                     self.persist();
+                }
+                37 => {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let _ = std::process::Command::new(exe)
+                            .args(["--settings", "--tab", "widgets"])
+                            .spawn();
+                    }
+                }
+                80..=89 => {
+                    if let Some(&span) = self.kind.grid_presets().get(cmd - 80) {
+                        self.apply_grid_span(span)?;
+                        self.set_status(format!(
+                            "已切换尺寸：{}",
+                            self.kind.preset_menu_label(span)
+                        ));
+                    }
                 }
                 39 => return Ok(self.begin_close()),
                 50 if self.kind == BuiltinWidgetKind::WidgetStack => {
@@ -4266,6 +4667,9 @@ impl DesktopWidgetState {
                 }
                 52 => {
                     self.open_weather_city_search_dialog();
+                }
+                53 => {
+                    self.open_weather_cities_manager(false);
                 }
                 45 => {
                     self.clock_digital = !self.clock_digital;
@@ -4306,21 +4710,22 @@ impl DesktopWidgetState {
                 47 => {
                     self.config.compact_style = !self.config.compact_style;
                     if self.kind == BuiltinWidgetKind::Weather {
-                        self.size_dp = if self.config.compact_style {
-                            (184.0, 184.0)
+                        let span = if self.config.compact_style {
+                            WidgetGridSpan::new(2, 2)
                         } else {
-                            (332.0, 296.0)
+                            WidgetGridSpan::new(4, 4)
                         };
-                        self.sync_window_rect()?;
+                        self.apply_grid_span(span)?;
                     } else if self.kind == BuiltinWidgetKind::MiniMedia {
-                        self.size_dp = if self.config.compact_style {
-                            (184.0, 184.0)
+                        let span = if self.config.compact_style {
+                            WidgetGridSpan::new(2, 2)
                         } else {
-                            (356.0, 104.0)
+                            WidgetGridSpan::new(4, 2)
                         };
-                        self.sync_window_rect()?;
+                        self.apply_grid_span(span)?;
+                    } else {
+                        self.persist();
                     }
-                    self.persist();
                 }
                 48 => {
                     let presets: &[&[&str]] = &[
@@ -4518,23 +4923,10 @@ impl DesktopWidgetState {
             ..liuli.glow_color
         };
 
-        // Pre-update album art for BOTH standalone MiniMedia and WidgetStack-hosted MiniMedia
-        // using strict track signature + content hash to eliminate stale/mismatched covers.
-        if self.effective_kind() == BuiltinWidgetKind::MiniMedia {
-            if let Some(rt) = &self.runtime {
-                if let Ok(s) = rt.lock() {
-                    let sig = format!(
-                        "{}|{}|{}|{}",
-                        s.media.source_app, s.media.title, s.media.artist, s.media.album
-                    );
-                    self.graphics.update_artwork_for_track(
-                        &sig,
-                        s.media.artwork_hash,
-                        &s.media.thumbnail_bytes,
-                    );
-                }
-            }
-        }
+        // Capture per-frame `RuntimeSnapshot` data and optional album artwork bytes strictly
+        // OUTSIDE `lock_gpu_frame()`, then release `runtime` before any GPU lock/upload so
+        // `runtime` and `GpuLock` are 100% disjoint across all concurrent widget threads.
+        self.prepare_frame_runtime_snapshot();
 
         let now_draw = Instant::now();
         let gpu_dt = now_draw
@@ -4579,16 +4971,31 @@ impl DesktopWidgetState {
             self.graphics.release_gpu_backdrop();
         }
         let want_live = !backdrop_disabled && !desktop_frozen;
+        let drag_translating = self.drag.as_ref().is_some_and(|d| d.moved && !d.resizing);
+        self.graphics
+            .set_gpu_backdrop_drag_fast_path(drag_translating);
         // Preload monitor wallpaper via WIC outside the GPU frame lock so disk I/O never stalls
-        // sibling widget threads.
-        if !transparent_lyrics && !freeze_blur {
+        // sibling widget threads (skipped during live drag since cached wallpaper is already on GPU).
+        if !transparent_lyrics && !freeze_blur && !drag_translating {
             self.graphics.prepare_gpu_wallpaper(widget_rect);
         }
         // Serialize the entire D3D11 liquid glass + Direct2D + Present frame on SharedGpuCore
         // so concurrent widget threads can never clobber shared immediate-context state.
         let _gpu_frame = self.graphics.lock_gpu_frame();
-        self.graphics
-            .ensure_surface_size(phys.0.max(1) as u32, phys.1.max(1) as u32, self.dpi)?;
+        let sizing_active = self.drag.as_ref().is_some_and(|d| d.resizing)
+            || self.fold_spring.is_moving()
+            || self.size_spring_w.is_moving()
+            || self.size_spring_h.is_moving();
+        if sizing_active {
+            self.graphics
+                .resize_at_least(phys.0.max(1) as u32, phys.1.max(1) as u32, self.dpi)?;
+        } else {
+            self.graphics.ensure_surface_size(
+                phys.0.max(1) as u32,
+                phys.1.max(1) as u32,
+                self.dpi,
+            )?;
+        }
         let gp = &self.app_cfg.personalization;
         let mut applied_tint_rgba = [0.0f32; 4];
         let gpu_drawn = if !transparent_lyrics {
@@ -4657,19 +5064,24 @@ impl DesktopWidgetState {
                 optics.bezel_width_dp
             };
             let adaptive_light = if is_pure_black { 0.16 } else { 0.56 };
+            let dark_rim_atten = if !p.light {
+                0.34 + ((self.smoothed_luma - 0.08) / 0.40).clamp(0.0, 1.0) * 0.66
+            } else {
+                1.0
+            };
             let rim_top_rgba = if is_pure_black {
                 [
                     rim_top.r,
                     rim_top.g,
                     rim_top.b,
-                    (rim_top.a * 0.46).clamp(0.0, 0.30),
+                    (rim_top.a * 0.34 * dark_rim_atten).clamp(0.0, 0.22),
                 ]
             } else {
                 [
                     rim_top.r,
                     rim_top.g,
                     rim_top.b,
-                    (rim_top.a * 0.65).clamp(0.0, 0.46),
+                    (rim_top.a * 0.56 * dark_rim_atten).clamp(0.0, 0.42),
                 ]
             };
             let rim_bottom_rgba = if is_pure_black {
@@ -4677,18 +5089,24 @@ impl DesktopWidgetState {
                     liuli.rim_bottom.r,
                     liuli.rim_bottom.g,
                     liuli.rim_bottom.b,
-                    (liuli.rim_bottom.a * 0.42).clamp(0.0, 0.22),
+                    (liuli.rim_bottom.a * 0.30 * dark_rim_atten).clamp(0.0, 0.16),
                 ]
             } else {
                 [
                     liuli.rim_bottom.r,
                     liuli.rim_bottom.g,
                     liuli.rim_bottom.b,
-                    (liuli.rim_bottom.a * 0.60).clamp(0.0, 0.34),
+                    (liuli.rim_bottom.a * 0.48 * dark_rim_atten).clamp(0.0, 0.28),
                 ]
             };
+            let bounds_px = [
+                0.5,
+                0.5,
+                (w * sc).min(phys.0 as f32) - 0.5,
+                (h * sc).min(phys.1 as f32) - 0.5,
+            ];
             let params = LiquidGlassParams {
-                bounds_px: [0.0, 0.0, w * sc, h * sc],
+                bounds_px,
                 widget_screen_pos_px: [widget_rect[0], widget_rect[1]],
                 dpi_scale: sc,
                 corner_radius_px: radius * sc,
@@ -4736,7 +5154,7 @@ impl DesktopWidgetState {
                 self.clean_since = None;
                 let fallback_freeze = self.graphics.has_clean_liquid_blur();
                 let fallback_params = LiquidGlassParams {
-                    bounds_px: [0.0, 0.0, w * sc, h * sc],
+                    bounds_px,
                     widget_screen_pos_px: [widget_rect[0], widget_rect[1]],
                     dpi_scale: sc,
                     corner_radius_px: radius * sc,
@@ -4930,10 +5348,11 @@ impl DesktopWidgetState {
                     ..p.accent
                 },
             );
-            let life = self.lifecycle_spring.value.clamp(0.0, 1.04);
-            let vis_alpha = life.clamp(0.0, 1.0);
-            let vis_scale = (0.88 + 0.12 * life) * press_scale;
-            let vis_slide = (1.0 - vis_alpha) * 14.0 * sc;
+            let life = self.lifecycle_spring.value.clamp(0.0, 1.0);
+            let vis_alpha = life;
+            let vis_scale = (0.90 + 0.10 * life) * press_scale.min(1.0);
+            let max_slide = ((1.0 - vis_scale) * phys.1 as f32 * 0.45).max(0.0);
+            let vis_slide = ((1.0 - vis_alpha) * 14.0 * sc).min(max_slide);
             self.graphics.set_visual_presence_offset(
                 vis_alpha,
                 vis_scale,
@@ -5098,12 +5517,14 @@ impl DesktopWidgetState {
                 .line((w - 7.0, h - 5.0), (w - 5.0, h - 7.0), 1.3, p.muted);
         }
 
-        let life = self.lifecycle_spring.value.clamp(0.0, 1.04);
-        let vis_alpha = life.clamp(0.0, 1.0);
-        // Apple / macOS 27 spring materialization + tactile press bounce via hardware DComp
-        // transform (zero offscreen content_layer reallocations or multi-EndDraw flashes).
-        let vis_scale = (0.88 + 0.12 * life) * press_scale;
-        let vis_slide = (1.0 - vis_alpha) * 14.0 * sc + self.stack_slide_spring.value * sc;
+        let life = self.lifecycle_spring.value.clamp(0.0, 1.0);
+        let vis_alpha = life;
+        // Clamp visual presence scale strictly <= 1.0 and keep entrance slide within the scaled
+        // margin so zero-margin widget HWNDs never clip right/bottom rounded borders during open.
+        let vis_scale = (0.90 + 0.10 * life) * press_scale.min(1.0);
+        let max_slide = ((1.0 - vis_scale) * phys.1 as f32 * 0.45).max(0.0);
+        let vis_slide =
+            ((1.0 - vis_alpha) * 14.0 * sc).min(max_slide) + self.stack_slide_spring.value * sc;
         self.graphics.set_visual_presence_offset(
             vis_alpha,
             vis_scale,
@@ -5799,6 +6220,266 @@ impl DesktopWidgetState {
     /// Zero nested boxes, monochrome-restrained inline CPU/GPU header, smooth Catmull-Rom
     /// dual-line waveform, integrated RAM bar, 1px hairline divider, I/O throughput, and
     /// borderless 2.4G/BT wireless peripheral battery list.
+    fn lock_runtime(&self) -> Option<std::sync::MutexGuard<'_, RuntimeSnapshot>> {
+        debug_assert!(
+            !crate::dcomp::current_thread_holds_gpu_lock(),
+            "AB-BA deadlock guard: never acquire runtime lock while holding GpuLock"
+        );
+        self.runtime.as_ref().and_then(|rt| rt.lock().ok())
+    }
+
+    fn prepare_frame_runtime_snapshot(&mut self) {
+        if self.kind == BuiltinWidgetKind::WidgetStack {
+            self.ensure_stack_items();
+        }
+        let eff = self.effective_kind();
+        let needs_rt = matches!(
+            eff,
+            BuiltinWidgetKind::MiniMedia
+                | BuiltinWidgetKind::DesktopLyrics
+                | BuiltinWidgetKind::SysMonitor
+                | BuiltinWidgetKind::Batteries
+                | BuiltinWidgetKind::CompactStats
+                | BuiltinWidgetKind::QuickControls
+        );
+        if !needs_rt {
+            self.frame_rt = FrameRuntimeSnapshot::Empty;
+            return;
+        }
+
+        let lang = xz_core::UiLang::from_code(&self.app_cfg.general.language);
+        let now = Instant::now();
+        let mut pending_artwork: Option<(String, u64, Vec<u8>)> = None;
+
+        let snap = if let Some(s) = self.lock_runtime() {
+            if matches!(
+                eff,
+                BuiltinWidgetKind::MiniMedia | BuiltinWidgetKind::DesktopLyrics
+            ) {
+                let sig = format!(
+                    "{}|{}|{}|{}",
+                    s.media.source_app, s.media.title, s.media.artist, s.media.album
+                );
+                if self.graphics.artwork_changed_for_track(
+                    &sig,
+                    s.media.artwork_hash,
+                    &s.media.thumbnail_bytes,
+                ) {
+                    pending_artwork =
+                        Some((sig, s.media.artwork_hash, s.media.thumbnail_bytes.clone()));
+                }
+            }
+
+            match eff {
+                BuiltinWidgetKind::MiniMedia => {
+                    let (t, a) = xz_core::clean_media_metadata(
+                        &s.media.title,
+                        &s.media.artist,
+                        &s.media.source_app,
+                    );
+                    let has_active =
+                        !t.trim().is_empty() || !a.trim().is_empty() || s.media.is_playing;
+                    let key = track_key(&t, &a);
+                    let mut cur_line: Option<String> = None;
+                    let mut cur_trans: Option<String> = None;
+                    let mut window_lines: Vec<(String, Option<String>, bool)> = Vec::new();
+                    if s.lyrics.status == LyricsStatus::Synced && s.lyrics.track_key == key {
+                        let ms = s.interpolated_position_ms(
+                            now,
+                            s.config.personalization.lyric_offset_ms,
+                        );
+                        if let Some(idx) = active_lyric_index(&s.lyrics.lines, ms) {
+                            cur_line = Some(s.lyrics.lines[idx].text.clone());
+                            if s.config.personalization.show_lyric_translation {
+                                cur_trans = s.lyrics.lines[idx].translation.clone();
+                            }
+                            let start = idx.saturating_sub(1);
+                            let end = (idx + 3).min(s.lyrics.lines.len());
+                            for i in start..end {
+                                let tr_txt = if s.config.personalization.show_lyric_translation {
+                                    s.lyrics.lines[i].translation.clone()
+                                } else {
+                                    None
+                                };
+                                window_lines.push((
+                                    s.lyrics.lines[i].text.clone(),
+                                    tr_txt,
+                                    i == idx,
+                                ));
+                            }
+                        }
+                    }
+                    let interp_pos = if s.media.is_playing {
+                        (s.interpolated_position_ms(now, 0) as f64 / 1000.0)
+                            .clamp(0.0, s.media.duration_sec.max(0.0))
+                    } else {
+                        s.media.position_sec.max(0.0)
+                    };
+                    FrameRuntimeSnapshot::MiniMedia(Box::new(MiniMediaFrameSnap {
+                        has_media: has_active,
+                        title: if t.is_empty() {
+                            xz_core::tr(lang, "等待媒体播放", "Ready to Play").to_owned()
+                        } else {
+                            t
+                        },
+                        artist: if a.is_empty() {
+                            xz_core::tr(lang, "播放音乐或视频即可联动", "Start playing audio")
+                                .to_owned()
+                        } else {
+                            a
+                        },
+                        source_app: s.media.source_app.clone(),
+                        active_lyric: cur_line,
+                        active_trans: cur_trans,
+                        lyrics_window: window_lines,
+                        playing: s.media.is_playing,
+                        pos_sec: interp_pos,
+                        dur_sec: s.media.duration_sec.max(0.0),
+                        sessions_len: s.media_sessions.len(),
+                        session_idx: s.active_media_session,
+                        spectrum: s.audio_spectrum,
+                        spectrum_active: s.audio_spectrum_active,
+                        vol_pct: s.system.volume_percent,
+                        muted: s.system.muted,
+                        sleep_rem: s.sleep_timer_remaining_sec,
+                    }))
+                }
+                BuiltinWidgetKind::DesktopLyrics => {
+                    let dual_line = self.app_cfg.personalization.desktop_lyrics_dual_line;
+                    let show_trans = self.app_cfg.personalization.show_lyric_translation;
+                    let (t, a) = xz_core::clean_media_metadata(
+                        &s.media.title,
+                        &s.media.artist,
+                        &s.media.source_app,
+                    );
+                    let key = track_key(&t, &a);
+                    let peak = s.audio_spectrum.iter().copied().fold(0.0_f32, f32::max);
+                    let mut fx_step_payload = None;
+                    let snap =
+                        if s.lyrics.status == LyricsStatus::Synced && s.lyrics.track_key == key {
+                            let ms = s.interpolated_position_ms(
+                                now,
+                                s.config.personalization.lyric_offset_ms,
+                            );
+                            let active_idx = active_lyric_index(&s.lyrics.lines, ms);
+                            fx_step_payload = Some(LyricFxStepPayload {
+                                track_key: key,
+                                lines: s.lyrics.lines.clone(),
+                                active_idx,
+                                pos_ms: ms,
+                                is_playing: s.media.is_playing,
+                            });
+                            if let Some(idx) = active_idx {
+                                let cur_line = s.lyrics.lines[idx].clone();
+                                let cur = cur_line.text.clone();
+                                let sub = if dual_line {
+                                    if show_trans {
+                                        cur_line.translation.clone()
+                                    } else {
+                                        None
+                                    }
+                                    .or_else(|| s.lyrics.lines.get(idx + 1).map(|l| l.text.clone()))
+                                    .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                let prog = cur_line.word_progress_ratio(ms).unwrap_or_else(|| {
+                                    compute_karaoke_progress(&s.lyrics.lines, idx, ms)
+                                });
+                                Some(DesktopLyricsFrameSnap {
+                                    main_line: cur,
+                                    next_line: sub,
+                                    playing: s.media.is_playing,
+                                    line_progress: prog,
+                                    has_synced: true,
+                                    active_lyric_line: Some(cur_line),
+                                    lyric_pos_ms: ms,
+                                    audio_peak: peak,
+                                    fx_step_payload: fx_step_payload.take(),
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    let snap = snap.unwrap_or_else(|| {
+                        let fallback = if t.is_empty() {
+                            xz_core::tr(
+                                lang,
+                                "XzIsland 桌面歌词 · 等待播放音乐或 B站/YouTube CC 字幕",
+                                "XzIsland Lyrics · Waiting for Music or CC",
+                            )
+                            .to_owned()
+                        } else if a.is_empty() {
+                            t
+                        } else {
+                            format!("{t} - {a}")
+                        };
+                        DesktopLyricsFrameSnap {
+                            main_line: fallback,
+                            next_line: String::new(),
+                            playing: s.media.is_playing,
+                            line_progress: 1.0,
+                            has_synced: false,
+                            active_lyric_line: None,
+                            lyric_pos_ms: 0,
+                            audio_peak: peak,
+                            fx_step_payload,
+                        }
+                    });
+                    FrameRuntimeSnapshot::DesktopLyrics(Box::new(snap))
+                }
+                BuiltinWidgetKind::SysMonitor => {
+                    FrameRuntimeSnapshot::SysMonitor(Box::new(SysMonitorFrameSnap {
+                        cpu: s.system.cpu_percent.clamp(0.0, 100.0),
+                        cpu_ghz: s.system.cpu_freq_ghz,
+                        gpu_opt: s.system.gpu_percent.map(|g| g.clamp(0.0, 100.0)),
+                        gpu_vram: s.system.gpu_vram_used_gb,
+                        ram: s.system.memory_percent.clamp(0.0, 100.0),
+                        ram_used: s.system.memory_used_gb,
+                        ram_total: s.system.memory_total_gb,
+                        down: s.system.download_bps,
+                        up: s.system.upload_bps,
+                        disk_r: s.system.disk_read_bps,
+                        disk_w: s.system.disk_write_bps,
+                        peripherals: s.peripheral_batteries.clone(),
+                    }))
+                }
+                BuiltinWidgetKind::Batteries => {
+                    FrameRuntimeSnapshot::Batteries(Box::new(BatteriesFrameSnap {
+                        pc_bat: s.system.battery_percent,
+                        pc_charging: s.system.battery_charging,
+                        peripherals: s.peripheral_batteries.clone(),
+                    }))
+                }
+                BuiltinWidgetKind::CompactStats => {
+                    let d_bps = s.system.disk_read_bps + s.system.disk_write_bps;
+                    let disk_pct = ((d_bps / (200.0 * 1024.0 * 1024.0)) * 100.0).clamp(2.0, 100.0);
+                    FrameRuntimeSnapshot::CompactStats {
+                        cpu: s.system.cpu_percent.clamp(0.0, 100.0),
+                        gpu: s.system.gpu_percent.unwrap_or(0.0).clamp(0.0, 100.0),
+                        ram: s.system.memory_percent.clamp(0.0, 100.0),
+                        disk: disk_pct,
+                    }
+                }
+                BuiltinWidgetKind::QuickControls => FrameRuntimeSnapshot::QuickControls {
+                    muted: s.system.muted,
+                    vol_pct: s.system.volume_percent,
+                },
+                _ => FrameRuntimeSnapshot::Empty,
+            }
+        } else {
+            FrameRuntimeSnapshot::Empty
+        };
+
+        self.frame_rt = snap;
+        // `runtime` lock is already dropped above; now safe to decode/upload cover art via `GpuLock`.
+        if let Some((sig, hash, bytes)) = pending_artwork {
+            self.graphics.update_artwork_for_track(&sig, hash, &bytes);
+        }
+    }
+
     fn draw_sys_monitor(&mut self, body: Rect, p: Palette) {
         let (
             cpu,
@@ -5813,27 +6494,23 @@ impl DesktopWidgetState {
             disk_r,
             disk_w,
             peripherals,
-        ) = self
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.lock().ok())
-            .map(|s| {
-                (
-                    s.system.cpu_percent.clamp(0.0, 100.0),
-                    s.system.cpu_freq_ghz,
-                    s.system.gpu_percent.map(|g| g.clamp(0.0, 100.0)),
-                    s.system.gpu_vram_used_gb,
-                    s.system.memory_percent.clamp(0.0, 100.0),
-                    s.system.memory_used_gb,
-                    s.system.memory_total_gb,
-                    s.system.download_bps,
-                    s.system.upload_bps,
-                    s.system.disk_read_bps,
-                    s.system.disk_write_bps,
-                    s.peripheral_batteries.clone(),
-                )
-            })
-            .unwrap_or((
+        ) = if let FrameRuntimeSnapshot::SysMonitor(snap) = &self.frame_rt {
+            (
+                snap.cpu,
+                snap.cpu_ghz,
+                snap.gpu_opt,
+                snap.gpu_vram,
+                snap.ram,
+                snap.ram_used,
+                snap.ram_total,
+                snap.down,
+                snap.up,
+                snap.disk_r,
+                snap.disk_w,
+                snap.peripherals.clone(),
+            )
+        } else {
+            (
                 0.0,
                 0.0,
                 None,
@@ -5846,7 +6523,8 @@ impl DesktopWidgetState {
                 0.0,
                 0.0,
                 Vec::new(),
-            ));
+            )
+        };
 
         if !self.sys_seeded {
             let g0 = gpu_opt.unwrap_or(0.0);
@@ -6885,11 +7563,13 @@ mod tests {
                 time_ms: 1000,
                 text: "Hello".into(),
                 translation: None,
+                words: Vec::new(),
             },
             xz_core::LyricLine {
                 time_ms: 3000,
                 text: "World".into(),
                 translation: None,
+                words: Vec::new(),
             },
         ];
         assert!((compute_karaoke_progress(&sample_lines, 0, 2000) - 0.5).abs() < 0.01);
@@ -7130,6 +7810,41 @@ mod tests {
             let en = hover_hint_for_action(&action, xz_core::UiLang::from_code("en-US"));
             assert!(zh.is_some_and(|s| !s.is_empty()), "missing zh tooltip");
             assert!(en.is_some_and(|s| !s.is_empty()), "missing en tooltip");
+        }
+    }
+
+    #[test]
+    fn all_builtin_widget_grid_spans_and_presets_are_valid_and_within_bounds() {
+        for kind in BuiltinWidgetKind::ALL {
+            let ((min_w, min_h), (max_w, max_h)) = kind.min_max_size();
+            let def = kind.default_grid_span();
+            if kind != BuiltinWidgetKind::DesktopLyrics {
+                assert!(
+                    def.cols == 2 || def.cols == 4,
+                    "{kind:?} default width must be strictly 2 or 4 grid cols for uniform alignment, got {def:?}"
+                );
+            }
+            let (dw, dh) = def.size_dp();
+            assert_eq!(kind.default_size(), (dw, dh));
+            assert!(
+                dw >= min_w && dw <= max_w && dh >= min_h && dh <= max_h,
+                "{kind:?} default {def:?} ({dw}x{dh}) outside min_max ({min_w}x{min_h}..{max_w}x{max_h})"
+            );
+            let presets = kind.grid_presets();
+            assert!(!presets.is_empty() && presets.len() <= 10);
+            assert!(
+                presets.contains(&def),
+                "{kind:?} grid_presets must include its default span {def:?}"
+            );
+            let mut seen = HashSet::new();
+            for &span in presets {
+                assert!(seen.insert(span), "{kind:?} duplicate preset {span:?}");
+                let (pw, ph) = span.size_dp();
+                assert!(
+                    pw >= min_w && pw <= max_w && ph >= min_h && ph <= max_h,
+                    "{kind:?} preset {span:?} ({pw}x{ph}) outside min_max ({min_w}x{min_h}..{max_w}x{max_h})"
+                );
+            }
         }
     }
 }

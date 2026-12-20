@@ -30,9 +30,9 @@ impl DesktopWidgetState {
             2 => 2,
             3 => 3,
             _ => {
-                if self.config.compact_style || (w <= 248.0 && h >= 142.0) {
+                if self.config.compact_style || (w <= 200.0 && h >= 120.0) {
                     1
-                } else if h >= 210.0 && w >= 260.0 {
+                } else if h >= 190.0 && w >= 220.0 {
                     3
                 } else {
                     2
@@ -42,19 +42,19 @@ impl DesktopWidgetState {
     }
 
     fn apply_media_tier_size(&mut self, tier: u8) -> Result<()> {
-        self.config.media_layout_tier = tier.min(3);
-        self.config.compact_style = tier == 1;
+        let tier = tier.min(3);
         if self.kind == BuiltinWidgetKind::MiniMedia {
-            self.size_dp = match tier {
-                1 => (196.0, 196.0),
-                3 => (356.0, 336.0),
-                _ => (372.0, 116.0),
+            let span = match tier {
+                1 => WidgetGridSpan::new(2, 2),
+                3 => WidgetGridSpan::new(4, 4),
+                _ => WidgetGridSpan::new(4, 2),
             };
-            self.size_spring_w.target = self.size_dp.0;
-            self.size_spring_h.target = self.size_dp.1;
-            self.sync_window_rect()?;
+            self.apply_grid_span(span)?;
+        } else {
+            self.config.media_layout_tier = tier;
+            self.config.compact_style = tier == 1;
+            self.persist();
         }
-        self.persist();
         Ok(())
     }
 
@@ -324,7 +324,6 @@ impl DesktopWidgetState {
 
     fn draw_mini_media(&mut self, w: f32, h: f32, p: Palette, hover_t: f32) {
         let lang = xz_core::UiLang::from_code(&self.app_cfg.general.language);
-        let now = Instant::now();
         let (
             has_media,
             title,
@@ -343,96 +342,47 @@ impl DesktopWidgetState {
             vol_pct,
             muted,
             sleep_rem,
-        ) = self
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.lock().ok())
-            .map(|s| {
-                let (t, a) = xz_core::clean_media_metadata(
-                    &s.media.title,
-                    &s.media.artist,
-                    &s.media.source_app,
-                );
-                let has_active = !t.trim().is_empty() || !a.trim().is_empty() || s.media.is_playing;
-                let key = track_key(&t, &a);
-                let mut cur_line: Option<String> = None;
-                let mut cur_trans: Option<String> = None;
-                let mut window_lines: Vec<(String, Option<String>, bool)> = Vec::new();
-                if s.lyrics.status == LyricsStatus::Synced && s.lyrics.track_key == key {
-                    let ms =
-                        s.interpolated_position_ms(now, s.config.personalization.lyric_offset_ms);
-                    if let Some(idx) = active_lyric_index(&s.lyrics.lines, ms) {
-                        cur_line = Some(s.lyrics.lines[idx].text.clone());
-                        if s.config.personalization.show_lyric_translation {
-                            cur_trans = s.lyrics.lines[idx].translation.clone();
-                        }
-                        let start = idx.saturating_sub(1);
-                        let end = (idx + 3).min(s.lyrics.lines.len());
-                        for i in start..end {
-                            let tr_txt = if s.config.personalization.show_lyric_translation {
-                                s.lyrics.lines[i].translation.clone()
-                            } else {
-                                None
-                            };
-                            window_lines.push((s.lyrics.lines[i].text.clone(), tr_txt, i == idx));
-                        }
-                    }
-                }
-                let interp_pos = if s.media.is_playing {
-                    (s.interpolated_position_ms(now, 0) as f64 / 1000.0)
-                        .clamp(0.0, s.media.duration_sec.max(0.0))
-                } else {
-                    s.media.position_sec.max(0.0)
-                };
-                (
-                    has_active,
-                    if t.is_empty() {
-                        xz_core::tr(lang, "等待媒体播放", "Ready to Play").to_owned()
-                    } else {
-                        t
-                    },
-                    if a.is_empty() {
-                        xz_core::tr(lang, "播放音乐或视频即可联动", "Start playing audio").to_owned()
-                    } else {
-                        a
-                    },
-                    s.media.source_app.clone(),
-                    cur_line,
-                    cur_trans,
-                    window_lines,
-                    s.media.is_playing,
-                    interp_pos,
-                    s.media.duration_sec.max(0.0),
-                    s.media_sessions.len(),
-                    s.active_media_session,
-                    s.audio_spectrum,
-                    s.audio_spectrum_active,
-                    s.system.volume_percent,
-                    s.system.muted,
-                    s.sleep_timer_remaining_sec,
-                )
-            })
-            .unwrap_or_else(|| {
-                (
-                    false,
-                    xz_core::tr(lang, "等待媒体播放", "Ready to Play").to_owned(),
-                    xz_core::tr(lang, "播放音乐或视频即可联动", "Start playing audio").to_owned(),
-                    String::new(),
-                    None,
-                    None,
-                    Vec::new(),
-                    false,
-                    0.0,
-                    0.0,
-                    0,
-                    0,
-                    [0.0; 6],
-                    false,
-                    50,
-                    false,
-                    None,
-                )
-            });
+        ) = if let FrameRuntimeSnapshot::MiniMedia(snap) = std::mem::take(&mut self.frame_rt) {
+            (
+                snap.has_media,
+                snap.title,
+                snap.artist,
+                snap.source_app,
+                snap.active_lyric,
+                snap.active_trans,
+                snap.lyrics_window,
+                snap.playing,
+                snap.pos_sec,
+                snap.dur_sec,
+                snap.sessions_len,
+                snap.session_idx,
+                snap.spectrum,
+                snap.spectrum_active,
+                snap.vol_pct,
+                snap.muted,
+                snap.sleep_rem,
+            )
+        } else {
+            (
+                false,
+                xz_core::tr(lang, "等待媒体播放", "Ready to Play").to_owned(),
+                xz_core::tr(lang, "播放音乐或视频即可联动", "Start playing audio").to_owned(),
+                String::new(),
+                None,
+                None,
+                Vec::new(),
+                false,
+                0.0,
+                0.0,
+                0,
+                0,
+                [0.0; 6],
+                false,
+                50,
+                false,
+                None,
+            )
+        };
 
         let pos_frac = if dur_sec > 0.5 {
             (pos_sec / dur_sec).clamp(0.0, 1.0) as f32
@@ -670,13 +620,14 @@ impl DesktopWidgetState {
         spectrum: [f32; 6],
         spectrum_active: bool,
     ) {
-        let pad = 14.0;
+        let slim_bar = h <= 92.0;
+        let pad = if slim_bar { 10.0 } else { 14.0 };
         let art_r_corner = media_concentric_radius(MEDIA_CARD_OUTER_RADIUS, pad);
-        let art_size = (h - pad * 2.0).clamp(64.0, 88.0);
+        let art_size = (h - pad * 2.0).clamp(48.0, 96.0);
         let art_rect = Rect::xywh(pad, (h - art_size) * 0.5, art_size, art_size);
         self.draw_media_artwork_slot(art_rect, art_r_corner, has_media, p, album_accent);
 
-        let text_x = pad + art_size + 13.0;
+        let text_x = pad + art_size + if slim_bar { 10.0 } else { 13.0 };
         // Streamlined top-right utility buttons (max 2 pure vector >=26dp pills: Audio Route + Swap Source)
         let mut top_right = w - pad;
         let out_r = Rect::xywh(top_right - 26.0, 11.0, 26.0, 26.0);
@@ -740,8 +691,8 @@ impl DesktopWidgetState {
         }
 
         let ctrl_w = 98.0;
-        let title_w = (top_right - text_x - 8.0).max(60.0);
-        let title_y = 14.0;
+        let title_w = (top_right - text_x - 8.0).max(24.0);
+        let title_y = if slim_bar { 10.0 } else { 14.0 };
         let title_r = Rect::xywh(text_x, title_y, title_w, 22.0);
         self.graphics
             .text_crisp(title, title_r, Font::Ui, p.ink, false, p.light);
@@ -750,10 +701,10 @@ impl DesktopWidgetState {
             action: HitAction::MediaActivateSource,
         });
 
-        let sub_w = (w - text_x - ctrl_w - pad - 8.0).max(60.0);
+        let sub_w = (w - text_x - ctrl_w - pad - 8.0).max(24.0);
         self.graphics.text_crisp(
             subtitle,
-            Rect::xywh(text_x, title_y + 22.0, sub_w, 18.0),
+            Rect::xywh(text_x, title_y + if slim_bar { 19.0 } else { 22.0 }, sub_w, 18.0),
             Font::Small,
             p.muted,
             false,

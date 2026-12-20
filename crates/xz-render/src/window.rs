@@ -1263,6 +1263,8 @@ struct Interaction {
     lyric_scroll: SpringChannel,
     lyric_pop: SpringChannel,
     lyric_index: Option<usize>,
+    lyric_fx: crate::lyrics_fx::LyricFxState,
+    lyric_fx_animating: bool,
     immersive_override: Option<bool>,
     immersive_track: (String, String, String),
     suppress_hover: bool,
@@ -1526,6 +1528,8 @@ impl Interaction {
             lyric_scroll: SpringChannel::new(0.),
             lyric_pop: SpringChannel::new(0.),
             lyric_index: None,
+            lyric_fx: crate::lyrics_fx::LyricFxState::default(),
+            lyric_fx_animating: false,
             immersive_override: None,
             immersive_track: Default::default(),
             suppress_hover: false,
@@ -2207,13 +2211,10 @@ impl Interaction {
     }
 
     fn update_lyrics(&mut self, s: &RuntimeSnapshot, visible: bool) {
+        let (_, lines) = renderer::current_lyrics(s);
+        let pos_ms = renderer::lyric_position_ms(s);
         let active = visible
-            .then(|| {
-                xz_bridges::lyrics::active_lyric_index(
-                    renderer::current_lyrics(s).1,
-                    renderer::lyric_position_ms(s),
-                )
-            })
+            .then(|| xz_bridges::lyrics::active_lyric_index(lines, pos_ms))
             .flatten();
         if active != self.lyric_index {
             let index = active.unwrap_or_default() as f32;
@@ -2225,6 +2226,41 @@ impl Interaction {
             self.lyric_pop.target = 0.;
             self.lyric_index = active;
         }
+    }
+
+    fn step_lyric_fx(&mut self, dt: f32, s: &RuntimeSnapshot, visible: bool) {
+        let p = &s.config.personalization;
+        if !visible {
+            self.lyric_fx.clear_effects();
+            self.lyric_fx_animating = false;
+            return;
+        }
+        let (_, lines) = renderer::current_lyrics(s);
+        let pos_ms = renderer::lyric_position_ms(s);
+        let active = xz_bridges::lyrics::active_lyric_index(lines, pos_ms);
+        let (clean_title, clean_artist) =
+            xz_core::clean_media_metadata(&s.media.title, &s.media.artist, &s.media.source_app);
+        let tkey = xz_bridges::lyrics::track_key(&clean_title, &clean_artist);
+        self.lyric_fx.step(
+            dt,
+            &tkey,
+            lines,
+            active,
+            pos_ms,
+            s.media.is_playing,
+            p.enable_lyric_transition,
+            p.lyric_transition_mode,
+            p.enable_fluid_ambient_glow,
+        );
+        let has_words = active
+            .and_then(|i| lines.get(i))
+            .is_some_and(xz_core::LyricLine::has_word_timings);
+        self.lyric_fx_animating = self.lyric_fx.is_animating(
+            p.enable_lyric_transition,
+            s.media.is_playing,
+            has_words,
+            p.enable_fluid_ambient_glow,
+        );
     }
 
     fn audio_index_at(&self, local: (f32, f32)) -> Option<usize> {
@@ -2335,6 +2371,19 @@ impl Interaction {
                     }
                 }
                 if self.edit.active {
+                    // Remove badges take absolute precedence over adjacent dividers and slot drags:
+                    // commit immediately on press so a single click always removes the module cleanly
+                    // without ever getting swallowed by micro-jitter or PressTracker drag thresholds.
+                    if let Some(target) = self.hits.iter().rev().find_map(|hit| match hit.action {
+                        Action::EditRemove(target) if hit.rect.contains(local.0, local.1) => {
+                            Some(target)
+                        }
+                        _ => None,
+                    }) {
+                        self.handle_edit_click(s, &Action::EditRemove(target));
+                        self.hits.clear();
+                        return Effect::None;
+                    }
                     if let Some(hit) =
                         self.hits.iter().rev().find(|hit| {
                             is_edit_hit(&hit.action) && hit.rect.contains(local.0, local.1)
@@ -3628,6 +3677,27 @@ impl Interaction {
         }
         Effect::None
     }
+}
+
+fn resolve_hovered_tip(
+    eligible: bool,
+    widgets_popover_open: bool,
+    hits: &[Hit],
+    x: f32,
+    y: f32,
+) -> Option<(&'static str, Rect)> {
+    // Suppress all hover tooltips inside the Desktop Widgets toggle popover so underlying
+    // Notifications ("点击打开对应软件") never leak through and the popover stays clean.
+    if !eligible || widgets_popover_open {
+        return None;
+    }
+    // Traverse in reverse (top-most drawn control first) so overlays always win over background hits.
+    hits.iter().rev().find_map(|h| {
+        h.rect
+            .contains(x, y)
+            .then(|| h.action.tip().map(|tip| (tip, h.rect)))
+            .flatten()
+    })
 }
 
 fn workbench_view_enabled(s: &RuntimeSnapshot, view: WorkbenchView) -> bool {
@@ -5211,17 +5281,13 @@ pub(crate) fn run(
                 dirty = true;
             }
         }
-        let tip =
-            (inside && frame_state == NotchState::ExpandedPanel && interaction.tracker.is_none())
-                .then(|| {
-                    interaction.hits.iter().find_map(|h| {
-                        h.rect
-                            .contains(x, y)
-                            .then(|| h.action.tip().map(|tip| (tip, h.rect)))
-                            .flatten()
-                    })
-                })
-                .flatten();
+        let tip = resolve_hovered_tip(
+            inside && frame_state == NotchState::ExpandedPanel && interaction.tracker.is_none(),
+            interaction.widgets_popover,
+            &interaction.hits,
+            x,
+            y,
+        );
         dirty |= tip.map(|(label, _)| label) != interaction.hovered_tip.map(|(label, _)| label);
         interaction.hovered_tip = tip;
         let surface_dragging = interaction.surface_drag.is_some();
@@ -5329,14 +5395,12 @@ pub(crate) fn run(
                 s.config.display.browser_smart_guard,
                 interaction.hover.browser_maximized,
             );
-            interaction.update_lyrics(
-                &s,
-                (s.state == NotchState::ExpandedPanel
-                    && interaction.lyrics_mode
-                    && !interaction.audio_pane)
-                    || (content_for(s.state, p.island_style) == NotchState::HoverPeek
-                        && immersive_music),
-            );
+            let lyrics_visible = (s.state == NotchState::ExpandedPanel
+                && interaction.lyrics_mode
+                && !interaction.audio_pane)
+                || (content_for(s.state, p.island_style) == NotchState::HoverPeek
+                    && immersive_music);
+            interaction.update_lyrics(&s, lyrics_visible);
             let visible_bar = p.island_style == IslandStyle::Capsule || p.peek_pinned;
             dirty |= toolbox_changed && (s.state != NotchState::Dormant || visible_bar);
             interaction.audio_scroll.target = interaction
@@ -5503,6 +5567,7 @@ pub(crate) fn run(
                 .any(SpringChannel::is_moving)
                 || matches!(interaction.surface_drag, Some(SurfaceDrag::Seek(_)))
                     && interaction.seek_preview.is_moving()
+                || interaction.lyric_fx_animating
                 || (s.state == NotchState::ExpandedPanel
                     && interaction
                         .press
@@ -5919,6 +5984,15 @@ pub(crate) fn run(
                     *channel = SpringChannel::new(channel.target);
                 }
             }
+            if !sleeping {
+                if let Ok(s) = runtime.lock() {
+                    let lyrics_vis = (content_state == NotchState::ExpandedPanel
+                        && (interaction.lyrics_mode || interaction.lyrics_blend.value > 0.5)
+                        && !interaction.audio_pane)
+                        || (content_state == NotchState::HoverPeek && immersive_music);
+                    interaction.step_lyric_fx(dt, &s, lyrics_vis);
+                }
+            }
             if motion {
                 interaction.edit_overlay.step_tuned(dt, 380., 0.66);
                 interaction.volume_scrub_open.step_tuned(dt, 420., 0.76);
@@ -6204,6 +6278,7 @@ pub(crate) fn run(
                     interaction.plugin_detail_id.as_deref(),
                     &interaction.open_widgets,
                     Some((&interaction.ai_input, interaction.ai_input_focused)),
+                    Some(&interaction.lyric_fx),
                     &mut draw_out,
                 );
                 res.map(|hits| Some((hits, signature, draw_out, ai_generating)))
@@ -7925,6 +8000,90 @@ mod tests {
         assert!(!s.config.personalization.clock.show_seconds);
         interaction.handle_edit_click(&mut s, &Action::EditDone);
         assert!(!interaction.edit.active);
+    }
+
+    #[test]
+    fn widgets_popover_suppresses_underlying_notification_tooltip() {
+        let notif_rect = Rect::xywh(20.0, 60.0, 320.0, 56.0);
+        let toggle_rect = Rect::xywh(140.0, 72.0, 160.0, 32.0);
+        let hits = vec![
+            Hit {
+                rect: notif_rect,
+                action: Action::OpenNotificationApp("微信".into()),
+            },
+            Hit {
+                rect: toggle_rect,
+                action: Action::ToggleWidget("builtin.weather".into()),
+            },
+        ];
+        // When widgets popover is open, tooltip is strictly suppressed (no "点击打开对应软件").
+        assert_eq!(resolve_hovered_tip(true, true, &hits, 180.0, 84.0), None);
+        // When popover is closed, reverse z-order picks the topmost hit rather than bottom-most.
+        assert_eq!(
+            resolve_hovered_tip(true, false, &hits, 180.0, 84.0).map(|(t, _)| t),
+            Some("点击显示或隐藏悬浮窗")
+        );
+        assert_eq!(
+            resolve_hovered_tip(true, false, &hits, 40.0, 84.0).map(|(t, _)| t),
+            Some("点击打开对应软件")
+        );
+    }
+
+    #[test]
+    fn peek_edit_remove_badge_closes_module_on_first_click_over_adjacent_divider() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.config.personalization.island_style = IslandStyle::Capsule;
+        s.state = NotchState::HoverPeek;
+        let enabled_before = s
+            .config
+            .personalization
+            .peek_bar
+            .items
+            .iter()
+            .filter(|i| i.enabled)
+            .count();
+        assert!(enabled_before >= 2);
+        let target_idx = s
+            .config
+            .personalization
+            .peek_bar
+            .items
+            .iter()
+            .enumerate()
+            .find_map(|(i, it)| it.enabled.then_some(i))
+            .unwrap();
+
+        let mut interaction = Interaction::new();
+        interaction.edit.active = true;
+        interaction.edit.layer = Some(EditLayer::Peek);
+        // Even if an adjacent EditDivider overlaps the left half of the remove badge,
+        // the remove badge sits above it in `hits` and triggers immediately on first press.
+        interaction.hits = vec![
+            Hit {
+                rect: Rect::xywh(100.0, 4.0, 96.0, 34.0),
+                action: Action::Slot(Slot::Peek(target_idx)),
+            },
+            Hit {
+                rect: Rect::xywh(92.0, 7.0, 14.0, 28.0),
+                action: Action::EditDivider(EditLayer::Peek, 0),
+            },
+            Hit {
+                rect: Rect::xywh(94.0, 0.0, 24.0, 24.0),
+                action: Action::EditRemove(EditTarget::Peek(target_idx)),
+            },
+        ];
+        let pos = panel_placement();
+        let t0 = Instant::now();
+        // Press directly on the overlapping left edge (x=98, y=10) -> removed in 1 click!
+        interaction.event(Event::Down(98, 10, t0), pos, &mut s, &[]);
+        assert!(
+            !s.config.personalization.peek_bar.items[target_idx].enabled,
+            "remove badge must disable target Peek module on the very first click"
+        );
+        assert!(
+            interaction.edit.divider_drag.is_none(),
+            "clicking remove badge must not initiate divider drag"
+        );
     }
 
     #[test]

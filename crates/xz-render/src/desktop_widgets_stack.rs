@@ -368,52 +368,62 @@ impl DesktopWidgetState {
         });
     }
 
-    /// Native Win32 live city search & add popup for the Weather widget.
-    fn open_weather_city_search_dialog(&mut self) {
+    /// Opens the iOS-style Weather Cities list, editor & instant search panel.
+    fn open_weather_cities_manager(&mut self, focus_search: bool) {
         let lang_code = self.app_cfg.general.language.clone();
         let lang = xz_core::UiLang::from_code(&lang_code);
-        if let Some(picked) = run_native_city_search_dialog(self.hwnd, &lang_code) {
-            let exists = self.config.saved_cities.iter().position(|c| {
-                (c.latitude - picked.latitude).abs() < 0.02
-                    && (c.longitude - picked.longitude).abs() < 0.02
-            });
-            let idx = if let Some(i) = exists {
-                i
-            } else {
-                self.config.saved_cities.push(xz_core::SavedWeatherCity {
-                    name: picked.name.clone(),
-                    display_name: picked.display_name.clone(),
-                    admin1: picked.admin1.clone(),
-                    country: picked.country.clone(),
-                    latitude: picked.latitude,
-                    longitude: picked.longitude,
-                });
-                self.config.saved_cities.len() - 1
-            };
-            // Index 0 means Auto IP; 1..=N maps to saved_cities[i - 1]
-            self.config.active_city_index = idx + 1;
-            self.config.city = Some(picked.name.clone());
-            self.persist();
-            self.spawn_weather_fetch(true);
-            self.set_status(format!(
-                "{} {}",
-                xz_core::tr(lang, "已添加城市：", "Added city:"),
-                picked.display_name
-            ));
+        let cfg = load_config();
+        let dark_mode = !cfg
+            .personalization
+            .settings_liquid_tone
+            .resolve_is_light(false);
+        let provider = self.active_weather_provider();
+        if let Some(res) = crate::liuli_dialog::show_liuli_weather_cities_dialog(
+            self.hwnd,
+            &lang_code,
+            dark_mode,
+            0x3B82F6,
+            &self.config.saved_cities,
+            self.config.active_city_index,
+            &self.weather,
+            provider,
+            focus_search,
+        ) {
+            if res.changed {
+                self.config.saved_cities = res.saved_cities;
+                self.config.active_city_index =
+                    res.active_city_index.min(self.config.saved_cities.len());
+                let saved_opt = if self.config.active_city_index > 0 {
+                    self.config
+                        .saved_cities
+                        .get(self.config.active_city_index - 1)
+                        .cloned()
+                } else {
+                    None
+                };
+                self.config.city = saved_opt.as_ref().map(|c| c.name.clone());
+                if let Some(cached) = xz_bridges::weather::load_cached_weather_for_city(
+                    saved_opt.as_ref(),
+                    None,
+                    provider,
+                ) {
+                    self.weather = cached;
+                }
+                self.persist();
+                self.spawn_weather_fetch(false);
+                let label = saved_opt
+                    .map(|c| c.display_name)
+                    .unwrap_or_else(|| xz_core::tr(lang, "我的位置", "My Location").to_owned());
+                self.set_status(format!(
+                    "{} {label}",
+                    xz_core::tr(lang, "当前天气城市：", "Active city:")
+                ));
+            }
         }
     }
-}
 
-/// Borderless DirectComposition Liuli/Liquid Glass city search dialog with live Open-Meteo geocoding.
-fn run_native_city_search_dialog(
-    owner: HWND,
-    lang_code: &str,
-) -> Option<xz_bridges::weather::WeatherLocationOption> {
-    let cfg = load_config();
-    let dark_mode = !cfg
-        .personalization
-        .settings_liquid_tone
-        .resolve_is_light(false);
-    let accent_rgb = 0x3B82F6;
-    crate::liuli_dialog::show_liuli_city_search_dialog(owner, lang_code, dark_mode, accent_rgb)
+    /// Native Win32 live city search & add popup for the Weather widget.
+    fn open_weather_city_search_dialog(&mut self) {
+        self.open_weather_cities_manager(true);
+    }
 }

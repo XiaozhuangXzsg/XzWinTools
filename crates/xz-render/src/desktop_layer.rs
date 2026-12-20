@@ -9,12 +9,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
 use windows::{
     core::w,
     Win32::{
         Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-        System::SystemInformation::GetTickCount64,
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
@@ -38,18 +36,19 @@ const EVENT_SYSTEM_MINIMIZESTART: u32 = 0x0016;
 const EVENT_SYSTEM_MINIMIZEEND: u32 = 0x0017;
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const EVENT_OBJECT_HIDE: u32 = 0x8003;
-const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
 const EVENT_OBJECT_CLOAKED: u32 = 0x8017;
 const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 const OBJID_WINDOW: i32 = 0;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
-const WATCH_EVENTS: [(u32, u32); 6] = [
+// Omit high-frequency global EVENT_OBJECT_LOCATIONCHANGE to avoid waking every widget thread
+// on every cursor/scroll/move across the entire OS; MOVESIZEEND + FOREGROUND + MINIMIZE +
+// SHOW/HIDE + CLOAKED/UNCLOAKED fully cover Z-order transitions cleanly.
+const WATCH_EVENTS: [(u32, u32); 5] = [
     (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
     (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
     (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
     (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
-    (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
     (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
 ];
 
@@ -86,7 +85,6 @@ thread_local! {
 struct WindowWatch {
     hwnd: HWND,
     hooks: [*mut c_void; WATCH_EVENTS.len()],
-    last_location_ms: AtomicU64,
     pending_sync: bool,
     closing: bool,
     subclassed: bool,
@@ -158,18 +156,6 @@ unsafe extern "system" fn foreground_event_proc(
         if watch.closing || watch.pending_sync {
             return;
         }
-        if event == EVENT_OBJECT_LOCATIONCHANGE {
-            let now = GetTickCount64().max(1);
-            let last = watch.last_location_ms.load(Ordering::Relaxed);
-            if (last != 0 && now.saturating_sub(last) < 25)
-                || watch
-                    .last_location_ms
-                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_err()
-            {
-                return;
-            }
-        }
         let posted = PostMessageW(watch.hwnd, WM_SYNC_DESKTOP_LAYER, WPARAM(0), LPARAM(0)).is_ok();
         watch.pending_sync = watch.subclassed && posted;
     });
@@ -238,7 +224,6 @@ impl ForegroundDesktopWatcher {
             watches.borrow_mut().push(WindowWatch {
                 hwnd,
                 hooks,
-                last_location_ms: AtomicU64::new(0),
                 pending_sync: false,
                 closing: false,
                 subclassed,

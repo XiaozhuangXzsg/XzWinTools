@@ -3,8 +3,18 @@ pub fn run_settings_window() -> Result<(), String> {
     Err("Settings window is only supported on Windows".into())
 }
 
+#[cfg(not(windows))]
+pub fn run_settings_window_tab(_initial_tab: Option<&str>) -> Result<(), String> {
+    Err("Settings window is only supported on Windows".into())
+}
+
+#[cfg(not(windows))]
+pub fn focus_settings_window_tab(_tab: Option<&str>) -> bool {
+    false
+}
+
 #[cfg(windows)]
-pub use native::run_settings_window;
+pub use native::{focus_settings_window_tab, run_settings_window, run_settings_window_tab};
 
 #[cfg(windows)]
 mod native {
@@ -122,6 +132,51 @@ mod native {
         *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("XzIsland.ReloadConfig")) })
     }
 
+    fn select_tab_window_message() -> u32 {
+        static MSG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("XzIsland.SettingsSelectTab")) })
+    }
+
+    fn parse_tab_arg(arg: Option<&str>) -> Option<SettingsTab> {
+        let s = arg?.trim().to_ascii_lowercase();
+        match s.as_str() {
+            "appearance" | "material" | "theme" => Some(SettingsTab::Appearance),
+            "island" | "notch" => Some(SettingsTab::Island),
+            "widgets" | "widget" | "desktop" => Some(SettingsTab::Widgets),
+            "notifications" | "notify" => Some(SettingsTab::Notifications),
+            "plugins" | "plugin" => Some(SettingsTab::Plugins),
+            "system" | "about" => Some(SettingsTab::System),
+            _ => None,
+        }
+    }
+
+    pub fn focus_settings_window_tab(tab: Option<&str>) -> bool {
+        let hwnd = unsafe { FindWindowW(w!("XzIslandNativeSettingsClass"), None) }.ok();
+        let Some(hwnd) = hwnd else {
+            return false;
+        };
+        if hwnd.0.is_null() {
+            return false;
+        }
+        if let Some(target_tab) = parse_tab_arg(tab) {
+            let msg = select_tab_window_message();
+            if msg != 0 {
+                let idx = SettingsTab::ALL
+                    .iter()
+                    .position(|&t| t == target_tab)
+                    .unwrap_or(0);
+                unsafe {
+                    let _ = PostMessageW(hwnd, msg, WPARAM(idx), LPARAM(0));
+                }
+            }
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    }
+
     enum WinEvent {
         Move(f32, f32),
         Leave,
@@ -138,6 +193,7 @@ mod native {
         SettingChange,
         ExternalConfigReload,
         WidgetsChanged,
+        SelectTabIndex(usize),
         Close,
     }
 
@@ -480,11 +536,15 @@ mod native {
             _ => {
                 let rel_msg = reload_config_window_message();
                 let wid_msg = xz_render::widgets_changed_message();
+                let tab_msg = select_tab_window_message();
                 if rel_msg != 0 && msg == rel_msg {
                     push(WinEvent::ExternalConfigReload);
                     LRESULT(0)
                 } else if wid_msg != 0 && msg == wid_msg {
                     push(WinEvent::WidgetsChanged);
+                    LRESULT(0)
+                } else if tab_msg != 0 && msg == tab_msg {
+                    push(WinEvent::SelectTabIndex(wp.0));
                     LRESULT(0)
                 } else {
                     DefWindowProcW(hwnd, msg, wp, lp)
@@ -1190,6 +1250,8 @@ mod native {
                 ("wheel_cycle", p.enable_wheel_cycle),
                 ("peek_activity", p.peek_on_activity),
                 ("smart_immersive_lyrics", p.smart_immersive_lyrics),
+                ("enable_lyric_transition", p.enable_lyric_transition),
+                ("enable_fluid_ambient_glow", p.enable_fluid_ambient_glow),
                 ("online_lyrics", p.enable_online_lyrics),
                 ("show_lyric_translation", p.show_lyric_translation),
                 ("force_simplified_lyrics", p.force_simplified_chinese_lyrics),
@@ -1573,6 +1635,13 @@ mod native {
                     selected: p.media_visual_effect == v,
                 })
                 .collect(),
+                DropdownId::LyricTransitionMode => LYRIC_TRANSITION_DROPDOWN
+                    .iter()
+                    .map(|&(l, v)| DropdownOption {
+                        label: l.into(),
+                        selected: p.lyric_transition_mode == v,
+                    })
+                    .collect(),
                 DropdownId::ClockTimezone => timezone_options_for_dropdown(&p.clock.timezone)
                     .into_iter()
                     .map(|(label, selected)| DropdownOption { label, selected })
@@ -1891,6 +1960,10 @@ mod native {
                                 _ => MediaVisualEffect::AlbumContour,
                             };
                         }
+                        DropdownId::LyricTransitionMode => {
+                            self.config.personalization.lyric_transition_mode =
+                                lyric_transition_from_dropdown_idx(idx);
+                        }
                         DropdownId::ClockTimezone => {
                             if let Some(&(label, mins)) = TIMEZONE_PRESETS.get(idx) {
                                 self.config.personalization.clock.timezone = match mins {
@@ -2070,6 +2143,16 @@ mod native {
                 Action::ToggleSmartLyrics => {
                     self.config.personalization.smart_immersive_lyrics =
                         !self.config.personalization.smart_immersive_lyrics;
+                    self.persist(graphics);
+                }
+                Action::ToggleLyricTransition => {
+                    self.config.personalization.enable_lyric_transition =
+                        !self.config.personalization.enable_lyric_transition;
+                    self.persist(graphics);
+                }
+                Action::ToggleFluidAmbientGlow => {
+                    self.config.personalization.enable_fluid_ambient_glow =
+                        !self.config.personalization.enable_fluid_ambient_glow;
                     self.persist(graphics);
                 }
                 Action::ToggleOnlineLyrics => {
@@ -3486,6 +3569,10 @@ mod native {
     }
 
     pub fn run_settings_window() -> Result<(), String> {
+        run_settings_window_tab(None)
+    }
+
+    pub fn run_settings_window_tab(initial_tab: Option<&str>) -> Result<(), String> {
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let hinst: HINSTANCE = GetModuleHandleW(None)
@@ -3619,6 +3706,9 @@ mod native {
 
             let can_capture = exclude_from_capture(hwnd);
             let mut app = NativeSettingsApp::new(hwnd, config, can_capture);
+            if let Some(target_tab) = parse_tab_arg(initial_tab) {
+                app.handle_action(Action::SelectTab(target_tab), &mut graphics);
+            }
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             trim_working_set();
@@ -3956,6 +4046,12 @@ mod native {
                                 dirty = true;
                             }
                             if app.refresh_disk_caches(false) {
+                                dirty = true;
+                            }
+                        }
+                        WinEvent::SelectTabIndex(idx) => {
+                            if let Some(&tab) = SettingsTab::ALL.get(idx) {
+                                app.handle_action(Action::SelectTab(tab), &mut graphics);
                                 dirty = true;
                             }
                         }
@@ -4322,6 +4418,38 @@ mod native {
         }
     }
 
+    const LYRIC_TRANSITION_DROPDOWN: &[(&str, xz_core::LyricTransitionMode)] = &[
+        ("随机（每首歌切换）", xz_core::LyricTransitionMode::Random),
+        (
+            "模糊淡变（唱词进度）",
+            xz_core::LyricTransitionMode::BlurFade,
+        ),
+        ("滑动（唱词进度）", xz_core::LyricTransitionMode::Slide),
+        ("渐隐渐现（唱词进度）", xz_core::LyricTransitionMode::Fade),
+        ("翻牌（按字词播放）", xz_core::LyricTransitionMode::Flip),
+        (
+            "打字机（按字词播放）",
+            xz_core::LyricTransitionMode::Typewriter,
+        ),
+        (
+            "粒子（按字词播放）",
+            xz_core::LyricTransitionMode::Particles,
+        ),
+        ("墨水（按字词播放）", xz_core::LyricTransitionMode::Ink),
+        (
+            "雪花（按字词播放）",
+            xz_core::LyricTransitionMode::Snowflake,
+        ),
+        ("樱花瓣（按字词播放）", xz_core::LyricTransitionMode::Sakura),
+    ];
+
+    fn lyric_transition_from_dropdown_idx(idx: usize) -> xz_core::LyricTransitionMode {
+        LYRIC_TRANSITION_DROPDOWN
+            .get(idx)
+            .map(|&(_, mode)| mode)
+            .unwrap_or(xz_core::LyricTransitionMode::Random)
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -4437,6 +4565,31 @@ mod native {
                 (1500, 1020)
             );
             assert_eq!((lw3, lh3), initial_logical);
+        }
+
+        #[test]
+        fn lyric_transition_dropdown_covers_random_and_all_concrete_modes() {
+            assert_eq!(
+                LYRIC_TRANSITION_DROPDOWN.len(),
+                1 + xz_core::LyricTransitionMode::ALL_CONCRETE.len()
+            );
+            assert_eq!(
+                lyric_transition_from_dropdown_idx(0),
+                xz_core::LyricTransitionMode::Random
+            );
+            for (idx, &(_, expected)) in LYRIC_TRANSITION_DROPDOWN.iter().enumerate() {
+                assert_eq!(lyric_transition_from_dropdown_idx(idx), expected);
+            }
+            for mode in xz_core::LyricTransitionMode::ALL_CONCRETE {
+                assert!(
+                    LYRIC_TRANSITION_DROPDOWN.iter().any(|&(_, m)| m == mode),
+                    "missing concrete lyric transition mode {mode:?} in settings dropdown"
+                );
+            }
+            assert_eq!(
+                lyric_transition_from_dropdown_idx(99),
+                xz_core::LyricTransitionMode::Random
+            );
         }
     }
 }

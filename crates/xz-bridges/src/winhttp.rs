@@ -115,6 +115,26 @@ pub fn get_public_https_with_headers(
     headers: &str,
     body_limit: usize,
 ) -> Result<Vec<u8>, String> {
+    get_public_https_with_headers_and_timeout(
+        url,
+        user_agent,
+        headers,
+        body_limit,
+        5000,
+        Duration::from_secs(12),
+    )
+}
+
+/// Bounded HTTPS download with custom headers and explicit per-step timeout & overall deadline.
+/// Used by interactive search flows (e.g. weather city geocoding) to prevent multi-second UI stalls.
+pub fn get_public_https_with_headers_and_timeout(
+    url: &str,
+    user_agent: &str,
+    headers: &str,
+    body_limit: usize,
+    timeout_ms: i32,
+    deadline: Duration,
+) -> Result<Vec<u8>, String> {
     let validated = xz_core::validate_public_https_url(url)?;
     let url = &validated["https://".len()..];
     let split = url.find(['/', '?', '#']).unwrap_or(url.len());
@@ -150,8 +170,8 @@ pub fn get_public_https_with_headers(
         },
         PCWSTR(ua_wide.as_ptr()),
         headers,
-        5000,
-        Duration::from_secs(12),
+        timeout_ms.clamp(500, 15_000),
+        deadline.clamp(Duration::from_millis(800), Duration::from_secs(30)),
         body_limit,
     )
     .ok_or_else(|| format!("无法从 {host} 下载内容"))?;
