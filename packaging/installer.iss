@@ -2,11 +2,11 @@
 ; 由 scripts/build-release.ps1 或 GitHub Actions 调用 ISCC.exe 编译
 
 #ifndef MyAppVersion
-  #define MyAppVersion "6.7.0"
+  #define MyAppVersion "6.8.0"
 #endif
 
 #ifndef StageDir
-  #define StageDir "..\dist\XzIsland-v6.7.0-x64"
+  #define StageDir "..\dist\XzIsland-v6.8.0-x64"
 #endif
 
 #ifndef OutputDir
@@ -14,7 +14,7 @@
 #endif
 
 #ifndef OutputBaseName
-  #define OutputBaseName "XzIsland-Setup-v6.7.0-x64"
+  #define OutputBaseName "XzIsland-Setup-v6.8.0-x64"
 #endif
 
 #define MyAppName "XzIsland Native"
@@ -45,7 +45,6 @@ UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-AppMutex=Local\XzIsland.Main.SingleInstance,Local\XzIsland.Settings.SingleInstance
 CloseApplications=yes
 RestartApplications=no
 AllowNoIcons=yes
@@ -63,12 +62,14 @@ Name: "{app}\data"
 Name: "{app}\data\lyrics"
 Name: "{app}\ai"
 Name: "{app}\docs"
+Name: "{app}\browser-companion"
 
 [Files]
 ; 主程序始终覆盖更新
 Source: "{#StageDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-; AI 引导包与发行文档随版本同步更新
+; AI 引导包、浏览器字幕伴侣扩展与发行文档随版本同步更新
 Source: "{#StageDir}\ai\*"; DestDir: "{app}\ai"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\browser-companion\*"; DestDir: "{app}\browser-companion"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#StageDir}\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; 插件目录：仅补充缺失示例与说明，绝不覆盖或删除用户已有插件！
 Source: "{#StageDir}\plugins\README.md"; DestDir: "{app}\plugins"; Flags: ignoreversion
@@ -107,6 +108,8 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   ProfileDir: String;
+  LegacyLocalDir: String;
+  HasAnyData: Boolean;
 begin
   if CurUninstallStep <> usPostUninstall then
     Exit;
@@ -115,16 +118,23 @@ begin
   RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\App Paths\xz-island.exe');
   RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\XzIsland');
   ProfileDir := ExpandConstant('{userappdata}\XzIsland');
-  if UninstallSilent or (not DirExists(ProfileDir)) then
+  LegacyLocalDir := ExpandConstant('{localappdata}\XzIsland');
+  HasAnyData := DirExists(ProfileDir) or DirExists(LegacyLocalDir);
+  if UninstallSilent or (not HasAnyData) then
     Exit;
 
-  if MsgBox('是否永久删除 XzIsland 的个人配置、邮件凭据和插件？' + #13#10 +
+  if MsgBox('是否永久删除 XzIsland 的全部个人用户数据？' + #13#10 +
+    '包含：灵动岛设置、悬浮窗开关与位置、时区/天气/速记、个性化主题、歌词偏移、邮件凭据及已安装插件。' + #13#10 +
     ProfileDir + #13#10#13#10 +
-    '选择「否」可保留配置，供日后重新安装使用。' + #13#10 +
-    'Delete the personal profile and plugins? Choose No to keep them.',
+    '选择「否」（默认）将保留所有用户数据，日后重装或更新版本时可无损继承。' + #13#10 +
+    'Delete all XzIsland user data and plugins? Choose No (default) to keep them for future installs.',
     mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-    if not DelTree(ProfileDir, True, True, True) then
+  begin
+    if DirExists(ProfileDir) and (not DelTree(ProfileDir, True, True, True)) then
       MsgBox('部分个人数据无法删除。请检查文件夹：' + #13#10 + ProfileDir, mbError, MB_OK);
+    if DirExists(LegacyLocalDir) then
+      DelTree(LegacyLocalDir, True, True, True);
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -134,8 +144,10 @@ var
 begin
   Result := '';
   AppExe := ExpandConstant('{app}\{#MyAppExeName}');
+  // First attempt graceful shutdown (also restores managed toast/DND state on recent builds).
   if FileExists(AppExe) then
-    if not Exec(AppExe, '--shutdown-for-uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or
-       (ResultCode <> 0) then
-      Result := '无法退出 XzIsland。请关闭托盘程序和悬浮窗后重试。';
+    Exec(AppExe, '--shutdown-for-uninstall', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Fallback: terminate any remaining instances (e.g. older builds lacking --shutdown-for-uninstall
+  // or portable copies running from another directory) so file replacement never blocks.
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName} /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;

@@ -143,7 +143,7 @@ fn open_widget(plugin_id: Option<&str>) -> Result<(), String> {
 
 #[cfg(windows)]
 fn run_uninstall(shutdown_only: bool) -> i32 {
-    use std::{ffi::c_void, io::ErrorKind};
+    use std::ffi::c_void;
     use xz_bridges::environment::{close_xzisland_instances, set_autostart};
 
     #[link(name = "user32")]
@@ -175,6 +175,7 @@ fn run_uninstall(shutdown_only: bool) -> i32 {
         return 0;
     }
     let cleanup = || -> Result<(), String> {
+        let _ = xz_render::dispatch_builtin_widget_command("SHUTDOWN", "");
         close_xzisland_instances()?;
         xz_bridges::toast_suppressor::restore_managed_banners();
         xz_bridges::dnd::restore_dnd_if_managed();
@@ -184,19 +185,26 @@ fn run_uninstall(shutdown_only: bool) -> i32 {
         let autostart = set_autostart(false);
         let registration = unregister_windows_app();
         autostart.and(registration)?;
-        if let Some(root) = xz_core::legacy_appdata_dir() {
-            match std::fs::symlink_metadata(&root) {
-                Ok(_) => {
-                    let prompt = format!(
-                        "是否永久删除以下文件夹中的个人配置、邮件凭据和插件？\n{}\n\n选择「否」可保留数据，供日后重新安装使用。",
-                        root.display()
-                    );
-                    if message(&prompt, YES_NO_DEFAULT_NO) == IDYES {
-                        std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+        let primary_root = xz_core::app_root_dir();
+        let legacy_local = xz_core::legacy_local_appdata_dir();
+        let has_primary = std::fs::symlink_metadata(&primary_root).is_ok();
+        let has_local = legacy_local
+            .as_ref()
+            .is_some_and(|p| *p != primary_root && std::fs::symlink_metadata(p).is_ok());
+        if has_primary || has_local {
+            let prompt = format!(
+                "是否永久删除以下文件夹中的个人配置、邮件凭据和插件？\n{}\n\n选择「否」可保留数据，供日后重新安装使用。",
+                primary_root.display()
+            );
+            if message(&prompt, YES_NO_DEFAULT_NO) == IDYES {
+                if has_primary {
+                    std::fs::remove_dir_all(&primary_root).map_err(|error| error.to_string())?;
+                }
+                if let Some(local_dir) = legacy_local.filter(|p| *p != primary_root) {
+                    if std::fs::symlink_metadata(&local_dir).is_ok() {
+                        let _ = std::fs::remove_dir_all(&local_dir);
                     }
                 }
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(error.to_string()),
             }
         }
         Ok(())
@@ -320,7 +328,7 @@ fn main() {
             .collect();
         let Some(_host_guard) = acquire_single_instance(xz_render::WIDGET_HOST_MUTEX) else {
             for id in &initial {
-                let _ = xz_render::forward_command_to_existing_host("OPEN", id, 600);
+                let _ = xz_render::forward_command_to_existing_host("OPEN", id, 2500);
             }
             return;
         };
@@ -363,6 +371,7 @@ fn main() {
         spawn_settings_subprocess();
         return;
     };
+    xz_bridges::environment::init_main_child_job();
 
     if let Ok(exe) = std::env::current_exe() {
         if std::env::var_os("XZISLAND_PORTABLE").is_none_or(|value| value.is_empty())
@@ -434,10 +443,11 @@ fn main() {
                     if !host_ids.contains(&mapped) {
                         host_ids.push(mapped);
                     }
-                } else {
-                    let _ = std::process::Command::new(&exe)
-                        .args(["--widget", widget.plugin_id.as_str()])
-                        .spawn();
+                } else if let Ok(child) = std::process::Command::new(&exe)
+                    .args(["--widget", widget.plugin_id.as_str()])
+                    .spawn()
+                {
+                    xz_bridges::environment::attach_child_to_main_job(&child);
                 }
             }
         }
@@ -450,7 +460,9 @@ fn main() {
             for id in &host_ids {
                 cmd.arg(id);
             }
-            let _ = cmd.spawn();
+            if let Ok(child) = cmd.spawn() {
+                xz_bridges::environment::attach_child_to_main_job(&child);
+            }
         }
     }
 

@@ -344,7 +344,26 @@ mod native {
                     None,
                 )?;
                 let result = (|| {
-                    let _clipboard = Clipboard::open(owner)?;
+                    let mut clipboard = None;
+                    let mut last_err = None;
+                    for attempt in 0..4u32 {
+                        match Clipboard::open(owner) {
+                            Ok(guard) => {
+                                clipboard = Some(guard);
+                                break;
+                            }
+                            Err(err) => {
+                                last_err = Some(err);
+                                if attempt < 3 {
+                                    thread::sleep(Duration::from_millis(15));
+                                }
+                            }
+                        }
+                    }
+                    let _clipboard = match clipboard {
+                        Some(guard) => guard,
+                        None => return Err(last_err.unwrap_or_else(Error::from_win32)),
+                    };
                     let memory = GlobalAlloc(GMEM_MOVEABLE, mem::size_of_val(units.as_slice()))?;
                     let buffer = GlobalLock(memory).cast::<u16>();
                     let result = if buffer.is_null() {

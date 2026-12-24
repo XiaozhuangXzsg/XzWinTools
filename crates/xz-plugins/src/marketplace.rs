@@ -292,6 +292,7 @@ pub fn install_marketplace_plugin(
     {
         return Err("插件来源目录包含安装目录".into());
     }
+    let _lock = lock_marketplace(&root)?;
     let stage = Stage::new(&root)?;
     let staged_plugin = stage.path.join(&plugin.slug);
     fs::create_dir(&staged_plugin).map_err(io_error)?;
@@ -347,7 +348,6 @@ pub fn install_marketplace_plugin(
     {
         return Err("插件清单与市场元数据不一致".into());
     }
-    let _lock = lock_marketplace(&root)?;
     recover_replacement(&root, &plugin.id)?;
     let destination = root.join(&plugin.slug);
     let existing = find_by_id(&root, &plugin.id)?;
@@ -402,11 +402,11 @@ pub fn import_local_plugin_dir(
     if root.starts_with(&source) {
         return Err("插件来源目录包含安装目录".into());
     }
+    let _lock = lock_marketplace(&root)?;
     let stage = Stage::new(&root)?;
     let staged_plugin = stage.path.join(dir_name);
     copy_plain_tree(&source, &staged_plugin)?;
     let card = validated_staging_card(&stage.path)?;
-    let _lock = lock_marketplace(&root)?;
     recover_replacement(&root, &card.manifest.id)?;
     if find_by_id(&root, &card.manifest.id)?.is_some() {
         return Err(format!("插件 {} 已安装", card.manifest.id));
@@ -606,8 +606,23 @@ fn open_marketplace_lock(root: &Path) -> Result<File, String> {
 
 fn lock_marketplace(root: &Path) -> Result<File, String> {
     let lock = open_marketplace_lock(root)?;
-    lock.lock().map_err(io_error)?;
-    Ok(lock)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut backoff_ms = 10u64;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err("插件市场正忙，请稍后重试".into());
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms).min(rem));
+                backoff_ms = (backoff_ms * 2).min(120);
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(io_error(err)),
+        }
+    }
 }
 
 pub(crate) fn lock_for_scan(root: &Path) -> Option<File> {

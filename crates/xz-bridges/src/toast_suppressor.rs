@@ -566,32 +566,44 @@ mod native {
             return;
         }
         let flags = FLAGS.load(Ordering::Relaxed);
-        if flags == 0 || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if flags == 0
+            || !unsafe { IsWindowVisible(hwnd) }.as_bool()
+            || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd
+        {
             return;
         }
+        // 高频 EVENT_OBJECT_LOCATIONCHANGE 前置尺寸初筛：跳过大窗口，避免无谓 GetClassNameW + String 堆分配
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return;
+        }
+        let raw_w = rect.right.saturating_sub(rect.left);
+        let raw_h = rect.bottom.saturating_sub(rect.top);
+        if raw_w <= 0 || raw_h <= 0 || raw_w > 1600 || raw_h > 1200 {
+            return;
+        }
+
         let class = window_class(hwnd);
         let maybe_toast =
             flags & TOASTS != 0 && class.eq_ignore_ascii_case("Windows.UI.Core.CoreWindow");
         let maybe_chat = flags & CHAT != 0
             && !is_known_main_class(&class)
             && unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_POPUP.0 != 0;
-        if (!maybe_toast && !maybe_chat) || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd {
+        if !maybe_toast && !maybe_chat {
             return;
         }
 
-        let mut rect = RECT::default();
         let mut monitor = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
-            || !unsafe {
-                GetMonitorInfoW(
-                    MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
-                    &mut monitor,
-                )
-            }
-            .as_bool()
+        if !unsafe {
+            GetMonitorInfoW(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                &mut monitor,
+            )
+        }
+        .as_bool()
         {
             return;
         }

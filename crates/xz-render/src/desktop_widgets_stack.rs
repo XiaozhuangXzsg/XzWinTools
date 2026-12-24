@@ -390,6 +390,8 @@ impl DesktopWidgetState {
             focus_search,
         ) {
             if res.changed {
+                let prev_idx = self.config.active_city_index;
+                let prev_weather = self.weather.clone();
                 self.config.saved_cities = res.saved_cities;
                 self.config.active_city_index =
                     res.active_city_index.min(self.config.saved_cities.len());
@@ -408,6 +410,28 @@ impl DesktopWidgetState {
                     provider,
                 ) {
                     self.weather = cached;
+                } else if let Some(saved) = saved_opt.as_ref() {
+                    let target_name = if !saved.display_name.trim().is_empty() {
+                        saved.display_name.clone()
+                    } else {
+                        saved.name.clone()
+                    };
+                    self.weather.city = target_name.clone();
+                    self.weather.location_detail = target_name;
+                    self.weather.condition_text = "更新中...".to_owned();
+                }
+                if self.config.active_city_index != prev_idx {
+                    let dir = if self.config.active_city_index > prev_idx {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    self.begin_weather_city_transition(
+                        prev_weather,
+                        prev_idx,
+                        self.config.active_city_index,
+                        dir,
+                    );
                 }
                 self.persist();
                 self.spawn_weather_fetch(false);

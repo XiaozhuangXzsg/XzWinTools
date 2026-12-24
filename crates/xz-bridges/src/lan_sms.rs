@@ -623,6 +623,7 @@ fn start_discovery(runtime: Weak<std::sync::Mutex<xz_core::RuntimeSnapshot>>) {
         let mut refresh_at = Instant::now();
         let mut response = String::new();
         let mut buffer = [0; 64];
+        let mut cfg_seq = crate::config_change_seq();
         while let Some(runtime) = runtime.upgrade() {
             let Ok(state) = runtime.lock() else { break };
             let cfg = &state.config.notifications;
@@ -641,7 +642,7 @@ fn start_discovery(runtime: Weak<std::sync::Mutex<xz_core::RuntimeSnapshot>>) {
                 if socket.is_none() && now >= retry_at {
                     socket = UdpSocket::bind(("0.0.0.0", port))
                         .and_then(|socket| {
-                            socket.set_nonblocking(true)?;
+                            socket.set_read_timeout(Some(Duration::from_millis(450)))?;
                             Ok(socket)
                         })
                         .ok();
@@ -662,9 +663,12 @@ fn start_discovery(runtime: Weak<std::sync::Mutex<xz_core::RuntimeSnapshot>>) {
                             let _ = socket.send_to(response.as_bytes(), source);
                         }
                     }
+                } else {
+                    cfg_seq = crate::wait_config_change(cfg_seq, Duration::from_secs(2));
                 }
+            } else {
+                cfg_seq = crate::wait_config_change(cfg_seq, Duration::from_secs(30));
             }
-            thread::sleep(Duration::from_millis(100));
         }
     });
 }
@@ -678,6 +682,7 @@ pub(crate) fn start(
         let mut active_port = None;
         let mut listener = None;
         let mut retry_at = Instant::now();
+        let mut cfg_seq = crate::config_change_seq();
         while let Some(runtime) = runtime.upgrade() {
             let desired = runtime.lock().ok().and_then(|s| {
                 let cfg = &s.config.notifications;
@@ -714,9 +719,11 @@ pub(crate) fn start(
                 }
             }
             let mut socket_error = None;
+            let mut accepted_any = false;
             for socket in listener.iter().flatten() {
                 match socket.accept() {
                     Ok((stream, peer)) => {
+                        accepted_any = true;
                         let accept = |notice| {
                             receive_notice(&runtime, &*wake, NotificationChannel::LanSms, notice)
                         };
@@ -743,7 +750,11 @@ pub(crate) fn start(
                 }
             }
             drop(runtime);
-            thread::sleep(Duration::from_millis(100));
+            if active_port.is_none() {
+                cfg_seq = crate::wait_config_change(cfg_seq, Duration::from_secs(30));
+            } else if !accepted_any {
+                cfg_seq = crate::wait_config_change(cfg_seq, Duration::from_millis(250));
+            }
         }
     });
 }

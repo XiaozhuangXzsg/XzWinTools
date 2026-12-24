@@ -278,7 +278,7 @@ impl Popup {
 
             INPUT.with(Cell::take);
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
                 CLASS,
                 w!("XzIsland Native"),
                 WS_POPUP,
@@ -332,10 +332,10 @@ impl Popup {
                     height as u32,
                     dpi,
                     config.performance.gpu_preference,
-                    1.,
-                    false,
-                    xz_core::FontPreset::SystemClassic,
-                    "",
+                    config.personalization.font_scale.clamp(0.85, 1.20),
+                    config.personalization.bold_text,
+                    config.personalization.font_preset,
+                    &config.personalization.custom_font_family,
                 )?,
                 _window: window,
                 hwnd,
@@ -439,19 +439,20 @@ impl Popup {
         let selected = color(0x3B82F6, 0.25);
         let shell = Rect::xywh(0., 0., self.size.0, self.size.1);
         self.graphics.begin();
-        let use_layer = animated && self.graphics.begin_content_layer()?;
-        let g = &self.graphics;
-        g.rounded(
+        // 卡片背景与边框始终铺满 DWM 圆角窗口，仅内部内容做淡入与轻位移，彻底消除进场缩小时四周露底缝
+        self.graphics.rounded(
             shell,
             0.,
             color(0x1C1C22, if self.acrylic { 0.72 } else { 1. }),
         );
-        g.border(
+        self.graphics.border(
             Rect::xywh(0.5, 0.5, WIDTH - 1., HEIGHT - 1.),
             9.,
             color(0xF4F6FA, 0.14),
             false,
         );
+        let use_layer = animated && self.graphics.begin_content_layer()?;
+        let g = &self.graphics;
         g.text(
             "XzIsland Native",
             Rect::xywh(19., 12., 164., 33.),
@@ -527,8 +528,16 @@ impl Popup {
                 );
             }
             if preview_theme == theme {
+                let localized = match theme {
+                    ThemeMode::Auto => xz_core::tr(self.lang, label, "Auto"),
+                    ThemeMode::PureBlack => xz_core::tr(self.lang, label, "Pure Black"),
+                    ThemeMode::PureBlackGlass => xz_core::tr(self.lang, label, "Obsidian Glass"),
+                    ThemeMode::Dark => xz_core::tr(self.lang, label, "Dark Frosted"),
+                    ThemeMode::Light => xz_core::tr(self.lang, label, "Light Frosted"),
+                    ThemeMode::LiquidGlass => xz_core::tr(self.lang, label, "Liquid Glass"),
+                };
                 g.text(
-                    label,
+                    localized,
                     Rect::xywh(17., 135., 218., 18.),
                     Font::Small,
                     secondary,

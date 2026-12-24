@@ -203,7 +203,7 @@ mod win32 {
                 multiline: false,
                 masked,
                 dark_mode,
-                accent_rgb: 0x3B82F6,
+                accent_rgb: if dark_mode { 0x0A84FF } else { 0x0071EC },
             },
         )
     }

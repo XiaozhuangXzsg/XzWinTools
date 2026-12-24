@@ -2,6 +2,29 @@
 
 本文档遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与语义化版本规范，供用户查阅与 GitHub Actions 自动生成 Release 说明使用。
 
+## [6.8.0] - 2026-12-24
+
+### macOS 活动监视器双视图、Apple HIG 设置重塑与流体弹簧、超透凸镜玻璃、零卡顿拖动与底层全面省电治理 (Added, Changed & Fixed)
+- **灵动岛 macOS 活动监视器双视图系统监控 & 真实硬件遥测（`xz-core::state`、`xz-bridges::system`、`pdh`、`xz-render::renderer`、`window`）**：
+  - 全新 macOS 风格顶栏 Segmented Control 弹簧滑块切换「**硬件概览**」与按需采样的「**进程排行**」双视图：
+    - **硬件概览**：CPU / GPU 双面积平滑历史曲线（32 点 1Hz 同拍采样）、实时动态睿频（`\Processor Information(_Total)\% Processor Performance`）、整机真实 PDH Dedicated VRAM 占比（按 LUID 关联 DXGI 主卡，不再叠加双卡或误报进程内存）、macOS 绿/琥珀/红三段 **内存压力条（Memory Pressure）**、过滤 Clash/Tailscale/WSL/Hyper-V/Loopback 的真实净网速与磁盘 I/O 微型曲线，以及经 DirectWrite 真实测宽截断的无线外设电量行（中文长名永不穿透 `2.4G`/`BT` 胶囊）；
+    - **进程排行**：仅在处于该视图且岛体展开时每 2 秒增量采集 CPU / 内存占用 Top 4 进程双栏排行与系统运行时长（`uptime`）摘要，折叠即零后台枚举开销；
+  - 切入系统监控立即通过 `Condvar` 唤醒工作线程消除 3s 首帧盲区；同步打磨胶囊紧凑态 `Battery`/`Network`/`DiskIo` 槽位与主页窄态 2×2 `SystemRings` 卡片。
+- **设置中心 Apple HIG 视觉重塑、流体弹簧全家桶与纯净右栏缓存（`xz-settings::native_ui`、`window`）**：
+  - 右侧工作区采用高锐度不透明三层阶梯、居中最大可读列宽（`max 700dp`）、WCAG AA 分层 Apple 语义蓝、动态滚动浮现发丝分割线、自适应宽胶囊滚动条及全套键盘导航；
+  - 全面接入 Apple 物理流体弹簧（Segmented 连续滑动药丸、方向感知切页入场、画廊展开抽屉、滑块拖拽拇指微放大 + 光环 + 悬浮等宽数值微胶囊、状态横幅滑入/收起、缩略图按压微缩），统一受 `enable_liquid_motion`（减少动态效果）控制；
+  - 严格拆分 `right_dirty` 与 `backdrop_dirty`，左栏壁纸刷新、窗口平移拖动、左栏悬停与 `nav_pill_y` 动效绝不失效右栏离屏位图缓存，失焦静止 CPU 占用趋近 `0%`。
+- **可开关「超透凸镜折射玻璃 (`AquaCapsule`)」实验模式（`xz-core::config`、`xz-render::liquid_shader`、`xz-settings`）**：
+  - 在「外观与主题 → 光学质感与折射」新增一键开关（`personalization.ultra_clear_lens_glass`，默认关闭，关闭即恢复原选光学引擎）；
+  - 全新 `CompositeAquaCapsule` HLSL 着色器提供零雾度全分辨率清晰核心、宽厚球面凸透镜弧边强折射包裹、零彩虹色散膜、纯黑底零发白保护与 ~0.92dp 锐利银白镜面细边，全端实时联动灵动岛、桌面悬浮窗、Mac 程序坞与设置左栏。
+- **桌面悬浮窗零卡顿拖动 & 灵动岛模块删除/添加动画（`xz-render::desktop_widgets`、`floating_widget`、`gpu_backdrop`、`renderer`、`window`）**：
+  - **悬浮窗拖动丝滑度彻底优化**：消除拖动期每像素同步调用 `EnumDisplaySettingsW`、真正排空并合并高回报率鼠标 `WM_MOUSEMOVE`、将 `move_window_pos_only()` 与 GPU 折射绘制锁在同一帧原子提交、纯平移拖动启用 UI 离屏位图缓存 (`content_layer`) 跳过 D2D 重排，并降低拖动期冗余整屏纹理拷贝频率；
+  - **灵动岛编辑模式增删动画**：长按编辑态删除刘海/胶囊微模块或展开态主页模块时，被删模块中心弹性微缩 + 上浮微旋淡出消散，邻居模块经 `SlotMotion` 弹簧平滑重排补位；重新添加模块同步弹性浮入。
+- **媒体体验、歌词校准、统一数据目录与底层省电深度优化**：
+  - **媒体与歌词升级**：新增歌词时间偏移微调与手动调节、媒体中枢歌词自动换行、随音乐律动的柔和无矩形光圈及光圈大小滑块（`fluid_glow_scale`）、优先显示 QQ 音乐等原生音乐源、Bilibili / YouTube 官方矢量图标、媒体悬浮窗标题与进度条防重叠及进度条可拖拽；天气预报地点切换支持平滑动画；
+  - **统一持久化数据目录 & 安装包规范**：所有版本与副本统一读写 `%APPDATA%\XzIsland\`（自动无损迁移与升级格式，卸载向导默认保留用户数据并可选清理）；每版正式发版标配 Inno Setup 安装包（`.exe`）与绿色便携包（`.zip`）；
+  - **独显底层深度省电与全量 Bug 清零**：修复偶发主岛后台消失、左侧 `MiniMedia` 音频模块偶发消失、GPU 动态帧率/休眠回收与显存治理；`dcomp.rs` 文本布局缓存扩至 512 槽半量淘汰、`glow_clip_geom` 扩至 4 槽；修复天气搜索非 ASCII 语言码 panic 并加 180ms 防抖；Mac Dock 隐藏态释放 WGC + 回收站移后台线程 + 唤出提速至 60ms；桌面歌词锁定配对拦截 `WM_MBUTTONUP` 且非透明动效遵循颜色预设；媒体波纹按真实 `dt` 推进且音频设备枚举异步化；相框读图加 24 MB 上限且空图清封面；浏览器字幕桥接瞬态容错 + 收紧 CORS 防隐私探测 + token 热轮换；通知进程检测改 `CreateToolhelp32Snapshot` + 电话通道改事件唤醒。
+
 ## [6.7.0] - 2026-12-20
 
 ### 灵动岛与桌面歌词 9+1 动效引擎、iOS 天气城市列表、规范网格比例与极速跟手拖动 (Added & Fixed)

@@ -1366,23 +1366,31 @@ mod native {
             if ResetEvent(event).is_err() {
                 return false;
             }
-            let mut ov = OVERLAPPED {
+            // Heap-allocate OVERLAPPED + buffer copy so if a buggy HID driver ignores CancelIo,
+            // we can bound the wait without risking stack UAF or deadlocking PROBE_INFLIGHT.
+            let mut ov = Box::new(OVERLAPPED {
                 hEvent: event,
                 ..Default::default()
-            };
-            if let Err(error) = WriteFile(handle, Some(buf), None, Some(&mut ov)) {
+            });
+            let data = buf.to_vec().into_boxed_slice();
+            if let Err(error) = WriteFile(handle, Some(&data), None, Some(&mut *ov)) {
                 if error.code() != ERROR_IO_PENDING.to_hresult() {
                     return false;
                 }
                 if WaitForSingleObject(event, timeout_ms) != WAIT_OBJECT_0 {
                     let _ = CancelIo(handle);
+                    if WaitForSingleObject(event, 350) != WAIT_OBJECT_0 {
+                        std::mem::forget(ov);
+                        std::mem::forget(data);
+                        return false;
+                    }
                     let mut ignored = 0u32;
-                    let _ = GetOverlappedResult(handle, &ov, &mut ignored, true);
+                    let _ = GetOverlappedResult(handle, &*ov, &mut ignored, false);
                     return false;
                 }
             }
             let mut written = 0u32;
-            GetOverlappedResult(handle, &ov, &mut written, false).is_ok() && written > 0
+            GetOverlappedResult(handle, &*ov, &mut written, false).is_ok() && written > 0
         }
     }
 
@@ -1391,24 +1399,32 @@ mod native {
             if ResetEvent(event).is_err() {
                 return 0;
             }
-            let mut ov = OVERLAPPED {
+            let mut ov = Box::new(OVERLAPPED {
                 hEvent: event,
                 ..Default::default()
-            };
-            if let Err(error) = ReadFile(handle, Some(buf), None, Some(&mut ov)) {
+            });
+            let mut staging = vec![0u8; buf.len()].into_boxed_slice();
+            if let Err(error) = ReadFile(handle, Some(&mut staging), None, Some(&mut *ov)) {
                 if error.code() != ERROR_IO_PENDING.to_hresult() {
                     return 0;
                 }
                 if WaitForSingleObject(event, timeout_ms) != WAIT_OBJECT_0 {
                     let _ = CancelIo(handle);
+                    if WaitForSingleObject(event, 350) != WAIT_OBJECT_0 {
+                        std::mem::forget(ov);
+                        std::mem::forget(staging);
+                        return 0;
+                    }
                     let mut ignored = 0u32;
-                    let _ = GetOverlappedResult(handle, &ov, &mut ignored, true);
+                    let _ = GetOverlappedResult(handle, &*ov, &mut ignored, false);
                     return 0;
                 }
             }
             let mut read = 0u32;
-            if GetOverlappedResult(handle, &ov, &mut read, false).is_ok() {
-                read
+            if GetOverlappedResult(handle, &*ov, &mut read, false).is_ok() {
+                let n = (read as usize).min(buf.len());
+                buf[..n].copy_from_slice(&staging[..n]);
+                n as u32
             } else {
                 0
             }

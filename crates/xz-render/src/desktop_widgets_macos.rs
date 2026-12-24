@@ -166,6 +166,7 @@ impl DesktopWidgetState {
         // Existing per-widget message-loop drain point, including when weather is idle.
         let mut changed = self.drain_notification_launches();
         changed |= self.drain_photo_read();
+        changed |= self.drain_media_outputs();
         if let Some(snap) = self.weather_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
             self.weather = snap;
             self.weather_rx = None;
@@ -190,8 +191,14 @@ impl DesktopWidgetState {
                 if paths.is_empty() {
                     paths = scan_photo_files(folder.as_deref());
                 }
+                const MAX_PHOTO_BYTES: u64 = 24 * 1024 * 1024;
                 let bytes = paths
                     .get(index % paths.len().max(1))
+                    .filter(|path| {
+                        std::fs::metadata(path)
+                            .map(|m| m.len() <= MAX_PHOTO_BYTES)
+                            .unwrap_or(false)
+                    })
                     .and_then(|path| std::fs::read(path).ok());
                 if tx
                     .send(PhotoRead {
@@ -235,6 +242,9 @@ impl DesktopWidgetState {
             if self.graphics.artwork_changed(&bytes) {
                 self.graphics.update_artwork(&bytes);
             }
+        } else {
+            // 智能堆叠从媒体卡切到空相框时必须清空共享 artwork，防止误显上一次的音乐封面
+            self.graphics.update_artwork(&[]);
         }
         true
     }
@@ -513,10 +523,126 @@ impl DesktopWidgetState {
         }
     }
 
+    /// Starts an interruptible, critically-damped iOS-style cross-slide + cross-fade
+    /// transition between the previous and newly selected weather cities.
+    pub(crate) fn begin_weather_city_transition(
+        &mut self,
+        prev_weather: WeatherSnapshot,
+        prev_idx: usize,
+        new_idx: usize,
+        dir_hint: f32,
+    ) {
+        let dir = if dir_hint.abs() > 0.01 {
+            dir_hint.signum()
+        } else if new_idx >= prev_idx {
+            1.0
+        } else {
+            -1.0
+        };
+        if self.app_cfg.personalization.enable_liquid_motion {
+            self.weather_prev = Some(prev_weather);
+            self.weather_prev_city_idx = prev_idx;
+            self.weather_transition_dir = dir;
+            self.weather_transition_spring.value = 0.0;
+            self.weather_transition_spring.target = 1.0;
+            self.weather_transition_spring.velocity = 1.6;
+            self.weather_dot_spring.target = new_idx as f32;
+        } else {
+            self.weather_prev = None;
+            self.weather_prev_city_idx = new_idx;
+            self.weather_transition_spring = SpringChannel::new(1.0);
+            self.weather_dot_spring = SpringChannel::new(new_idx as f32);
+        }
+    }
+
     /// macOS 26/27 Weather Forecast Widget:
     /// Mode 1 = 4x4 Large 5-Day Card, Mode 2 = 4x2 Horizontal Hourly Strip, Mode 3 = 2x2 Square Details Card.
     fn draw_weather(&mut self, w: f32, h: f32, p: Palette, hover_t: f32) {
-        let wx = self.weather.clone();
+        let total_cities = 1 + self.config.saved_cities.len();
+        let cur_idx = self.config.active_city_index;
+        let cur_wx = self.weather.clone();
+        let t = self.weather_transition_spring.value.clamp(0.0, 1.0);
+
+        if let Some(prev_wx) = self.weather_prev.clone().filter(|_| t < 0.995) {
+            let prev_idx = self.weather_prev_city_idx;
+            let dir = self.weather_transition_dir;
+            let slide_dist = (w * 0.24).clamp(32.0, 74.0);
+            let bottom_keep = if total_cities > 1 { 16.0 } else { 2.0 };
+            let clip = Rect::xywh(
+                2.0,
+                2.0,
+                (w - 4.0).max(16.0),
+                (h - bottom_keep - 2.0).max(16.0),
+            );
+
+            let dx_out = -dir * slide_dist * t;
+            let scale_out = 1.0 - 0.032 * t;
+            let alpha_out = (1.0 - t * 1.18).clamp(0.0, 1.0);
+            if let Some(prior) =
+                self.graphics
+                    .begin_slide_fade_layer(clip, dx_out, 0.0, scale_out, alpha_out)
+            {
+                self.draw_weather_card_body(
+                    &prev_wx,
+                    prev_idx,
+                    total_cities,
+                    w,
+                    h,
+                    p,
+                    hover_t,
+                    false,
+                );
+                self.graphics.end_slide_fade_layer(prior);
+            }
+
+            let dx_in = dir * slide_dist * (1.0 - t);
+            let scale_in = 0.968 + 0.032 * t;
+            let alpha_in = t.powf(0.72).clamp(0.0, 1.0);
+            if let Some(prior) =
+                self.graphics
+                    .begin_slide_fade_layer(clip, dx_in, 0.0, scale_in, alpha_in)
+            {
+                self.draw_weather_card_body(
+                    &cur_wx,
+                    cur_idx,
+                    total_cities,
+                    w,
+                    h,
+                    p,
+                    hover_t,
+                    true,
+                );
+                self.graphics.end_slide_fade_layer(prior);
+            }
+        } else {
+            self.draw_weather_card_body(
+                &cur_wx,
+                cur_idx,
+                total_cities,
+                w,
+                h,
+                p,
+                hover_t,
+                true,
+            );
+        }
+
+        self.draw_weather_city_dots(w, h, p, total_cities);
+        self.draw_hover_corner_controls(w, p, hover_t);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_weather_card_body(
+        &mut self,
+        wx: &WeatherSnapshot,
+        city_idx: usize,
+        total_cities: usize,
+        w: f32,
+        h: f32,
+        p: Palette,
+        hover_t: f32,
+        push_hits: bool,
+    ) {
         let pad = 16.0;
         let mode = self.resolve_weather_mode(w, h);
         let loc_label = if !wx.location_detail.trim().is_empty() {
@@ -524,7 +650,6 @@ impl DesktopWidgetState {
         } else {
             wx.city.clone()
         };
-        let total_cities = 1 + self.config.saved_cities.len();
         let source_tag = if !wx.provider_label.trim().is_empty() {
             wx.provider_label.clone()
         } else {
@@ -536,14 +661,16 @@ impl DesktopWidgetState {
             let city_rect = Rect::xywh(pad, pad - 2.0, w - pad * 2.0 - 46.0, 18.0);
             self.graphics
                 .text_crisp(&loc_label, city_rect, Font::Small, p.ink, false, p.light);
-            self.hits.push(HitZone {
-                rect: city_rect,
-                action: if total_cities > 1 {
-                    HitAction::WeatherCycleCity(1)
-                } else {
-                    HitAction::WeatherOpenCities
-                },
-            });
+            if push_hits {
+                self.hits.push(HitZone {
+                    rect: city_rect,
+                    action: if total_cities > 1 {
+                        HitAction::WeatherCycleCity(1)
+                    } else {
+                        HitAction::WeatherOpenCities
+                    },
+                });
+            }
             let list_r = Rect::xywh(w - pad - 44.0, pad - 2.0, 20.0, 18.0);
             if hover_t > 0.05 {
                 self.graphics.rounded(
@@ -565,10 +692,12 @@ impl DesktopWidgetState {
                         },
                     );
                 }
-                self.hits.push(HitZone {
-                    rect: list_r,
-                    action: HitAction::WeatherOpenCities,
-                });
+                if push_hits {
+                    self.hits.push(HitZone {
+                        rect: list_r,
+                        action: HitAction::WeatherOpenCities,
+                    });
+                }
             }
             self.draw_weather_glyph(
                 w - pad - 12.0,
@@ -645,8 +774,6 @@ impl DesktopWidgetState {
                     *val_col,
                 );
             }
-            self.draw_weather_city_dots(w, h, p, total_cities);
-            self.draw_hover_corner_controls(w, p, hover_t);
             return;
         }
 
@@ -654,7 +781,7 @@ impl DesktopWidgetState {
         let header_loc_w = (w * 0.54).max(112.0);
         let loc_rect = Rect::xywh(pad, pad - 2.0, header_loc_w, 18.0);
         let suffix = if total_cities > 1 {
-            format!(" ({}/{total_cities})", self.config.active_city_index + 1)
+            format!(" ({}/{total_cities})", city_idx + 1)
         } else {
             String::new()
         };
@@ -666,14 +793,16 @@ impl DesktopWidgetState {
             false,
             p.light,
         );
-        self.hits.push(HitZone {
-            rect: loc_rect,
-            action: if total_cities > 1 {
-                HitAction::WeatherCycleCity(1)
-            } else {
-                HitAction::WeatherOpenCities
-            },
-        });
+        if push_hits {
+            self.hits.push(HitZone {
+                rect: loc_rect,
+                action: if total_cities > 1 {
+                    HitAction::WeatherCycleCity(1)
+                } else {
+                    HitAction::WeatherOpenCities
+                },
+            });
+        }
         // iOS-style city list manager button (3 crisp horizontal vector bars)
         let list_btn = Rect::xywh(loc_rect.right + 4.0, pad - 2.0, 22.0, 18.0);
         self.graphics.rounded(
@@ -693,10 +822,12 @@ impl DesktopWidgetState {
                 p.ink,
             );
         }
-        self.hits.push(HitZone {
-            rect: list_btn,
-            action: HitAction::WeatherOpenCities,
-        });
+        if push_hits {
+            self.hits.push(HitZone {
+                rect: list_btn,
+                action: HitAction::WeatherOpenCities,
+            });
+        }
         let add_btn = Rect::xywh(list_btn.right + 4.0, pad - 2.0, 20.0, 18.0);
         self.graphics.rounded(
             add_btn,
@@ -708,10 +839,12 @@ impl DesktopWidgetState {
         );
         self.graphics
             .text_crisp("+", add_btn, Font::Small, p.ink, true, p.light);
-        self.hits.push(HitZone {
-            rect: add_btn,
-            action: HitAction::WeatherSearchCity,
-        });
+        if push_hits {
+            self.hits.push(HitZone {
+                rect: add_btn,
+                action: HitAction::WeatherSearchCity,
+            });
+        }
         self.graphics.text_crisp(
             &format!("{:.0}°", wx.temp_c),
             Rect::xywh(pad - 2.0, pad + 18.0, 118.0, 46.0),
@@ -777,8 +910,6 @@ impl DesktopWidgetState {
         }
 
         if mode == 2 || h < 216.0 {
-            self.draw_weather_city_dots(w, h, p, total_cities);
-            self.draw_hover_corner_controls(w, p, hover_t);
             return;
         }
 
@@ -860,35 +991,34 @@ impl DesktopWidgetState {
                 p.ink,
             );
         }
-        self.draw_weather_city_dots(w, h, p, total_cities);
-        self.draw_hover_corner_controls(w, p, hover_t);
     }
 
-    /// Subtle iOS Weather pagination dots at the bottom center when multiple cities are saved.
+    /// Subtle iOS Weather pagination dots at the bottom center with a smoothly gliding
+    /// active capsule synced to `weather_dot_spring`.
     fn draw_weather_city_dots(&mut self, w: f32, h: f32, p: Palette, total_cities: usize) {
         if total_cities <= 1 {
             return;
         }
         let shown = total_cities.min(8);
-        let active = self.config.active_city_index.min(shown - 1);
+        let max_idx = (shown - 1) as f32;
+        let dot_pos = self.weather_dot_spring.value.clamp(0.0, max_idx);
+        let stretch = (self.weather_dot_spring.velocity.abs() * 0.28).clamp(0.0, 4.5);
         let spacing = 9.0_f32;
-        let total_w = (shown.saturating_sub(1) as f32) * spacing + 10.0;
+        let total_w = max_idx * spacing + 10.0;
         let start_x = (w - total_w) * 0.5 + 5.0;
         let cy = h - 7.5;
+        let base_col = D2D1_COLOR_F { a: 0.30, ..p.ink };
         for i in 0..shown {
             let cx = start_x + i as f32 * spacing;
-            let is_cur = i == active;
-            let col = D2D1_COLOR_F {
-                a: if is_cur { 0.92 } else { 0.30 },
-                ..p.ink
-            };
-            if is_cur {
-                self.graphics
-                    .rounded(Rect::xywh(cx - 4.0, cy - 2.0, 8.0, 4.0), 2.0, col);
-            } else {
-                self.graphics.fill_circle(cx, cy, 2.0, col);
-            }
+            self.graphics.fill_circle(cx, cy, 2.0, base_col);
         }
+        let pill_w = 8.0 + stretch;
+        let active_cx = start_x + dot_pos * spacing;
+        self.graphics.rounded(
+            Rect::xywh(active_cx - pill_w * 0.5, cy - 2.0, pill_w, 4.0),
+            2.0,
+            D2D1_COLOR_F { a: 0.92, ..p.ink },
+        );
         self.hits.push(HitZone {
             rect: Rect::xywh((start_x - 10.0).max(8.0), h - 16.0, total_w + 20.0, 16.0),
             action: HitAction::WeatherOpenCities,

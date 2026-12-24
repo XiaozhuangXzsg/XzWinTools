@@ -445,6 +445,7 @@ pub fn map_sound_preset(preset: xz_core::NotificationSoundPreset) -> crate::soun
 fn start_phone_channel_monitor(runtime: RuntimeRef, wake: Wake) {
     thread::spawn(move || {
         let mut next_probe = Instant::now();
+        let mut cfg_seq = crate::config_change_seq();
         while let Some(shared) = runtime.upgrade() {
             let (
                 interval_secs,
@@ -511,7 +512,14 @@ fn start_phone_channel_monitor(runtime: RuntimeRef, wake: Wake) {
                 next_probe = Instant::now() + Duration::from_secs(u64::from(interval_secs));
             }
             drop(shared);
-            thread::sleep(Duration::from_millis(800));
+            let wait = next_probe
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(10));
+            let next_seq = crate::wait_config_change(cfg_seq, wait.max(Duration::from_millis(50)));
+            if next_seq != cfg_seq {
+                cfg_seq = next_seq;
+                next_probe = Instant::now();
+            }
         }
     });
 }
@@ -590,62 +598,40 @@ fn probe_phone_link_health(enabled: bool) -> (bool, Option<u32>) {
 
 #[cfg(windows)]
 fn is_process_running(target_exe: &str) -> bool {
-    use windows::{
-        core::PWSTR,
-        Win32::{
-            Foundation::CloseHandle,
-            System::{
-                ProcessStatus::EnumProcesses,
-                Threading::{
-                    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-                    PROCESS_QUERY_LIMITED_INFORMATION,
-                },
-            },
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
         },
     };
-    let mut pids = vec![0u32; 2048];
-    let mut bytes_returned = 0u32;
-    let ok = unsafe {
-        EnumProcesses(
-            pids.as_mut_ptr(),
-            (pids.len() * std::mem::size_of::<u32>()) as u32,
-            &mut bytes_returned,
-        )
-    }
-    .is_ok();
-    if !ok {
+    let Ok(snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return false;
-    }
-    let count = (bytes_returned as usize) / std::mem::size_of::<u32>();
-    let mut buf = [0u16; 512];
-    for &pid in &pids[..count.min(pids.len())] {
-        if pid == 0 {
-            continue;
-        }
-        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-        else {
-            continue;
-        };
-        let mut len = buf.len() as u32;
-        let queried = unsafe {
-            QueryFullProcessImageNameW(
-                handle,
-                PROCESS_NAME_WIN32,
-                PWSTR(buf.as_mut_ptr()),
-                &mut len,
-            )
-        }
-        .is_ok();
-        let _ = unsafe { CloseHandle(handle) };
-        if queried {
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            let exe = full.rsplit('\\').next().unwrap_or(&full);
+    };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = false;
+    if unsafe { Process32FirstW(snap, &mut entry) }.is_ok() {
+        loop {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..end]);
             if exe.eq_ignore_ascii_case(target_exe) {
-                return true;
+                found = true;
+                break;
+            }
+            if unsafe { Process32NextW(snap, &mut entry) }.is_err() {
+                break;
             }
         }
     }
-    false
+    let _ = unsafe { CloseHandle(snap) };
+    found
 }
 
 #[cfg(windows)]
@@ -902,8 +888,9 @@ fn start_imap(runtime: RuntimeRef, wake: Wake) {
                     }
                 }
             }
+            let sleep_ms = if current.is_some() { 1500 } else { 3000 };
             drop(runtime);
-            thread::sleep(Duration::from_millis(600));
+            thread::sleep(Duration::from_millis(sleep_ms));
         }
     });
 }

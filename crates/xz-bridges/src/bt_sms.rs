@@ -309,6 +309,8 @@ mod native {
         thread::spawn(move || {
             let mut server = None;
             let mut retry_at = Instant::now();
+            let mut cfg_seq = crate::config_change_seq();
+            let mut prev_enabled: Option<bool> = None;
             while let Some(shared) = runtime.upgrade() {
                 let Ok(state) = shared.lock() else { break };
                 let enabled = state.config.notifications.bt_sms_enabled;
@@ -317,7 +319,9 @@ mod native {
                 if !enabled {
                     server = None;
                     retry_at = Instant::now();
-                    update = Some((false, None));
+                    if prev_enabled != Some(false) {
+                        update = Some((false, None));
+                    }
                 } else if server.is_none() && Instant::now() >= retry_at {
                     match Server::open() {
                         Ok(listener) => {
@@ -330,20 +334,25 @@ mod native {
                         }
                     }
                 }
+                prev_enabled = Some(enabled);
+                let mut accepted_any = false;
                 if let Some(listener) = &server {
                     match listener.accept() {
-                        Ok(Some(client)) => serve(
-                            client,
-                            crate::secrets::load_or_create_lan_sms_token,
-                            |notice| {
-                                crate::lan_sms::receive_notice(
-                                    &shared,
-                                    &*wake,
-                                    NotificationChannel::BtSms,
-                                    notice,
-                                )
-                            },
-                        ),
+                        Ok(Some(client)) => {
+                            accepted_any = true;
+                            serve(
+                                client,
+                                crate::secrets::load_or_create_lan_sms_token,
+                                |notice| {
+                                    crate::lan_sms::receive_notice(
+                                        &shared,
+                                        &*wake,
+                                        NotificationChannel::BtSms,
+                                        notice,
+                                    )
+                                },
+                            );
+                        }
                         Ok(None) => {}
                         Err(error) => {
                             server = None;
@@ -365,7 +374,16 @@ mod native {
                     }
                 }
                 drop(shared);
-                thread::sleep(Duration::from_millis(100));
+                if !enabled {
+                    cfg_seq = crate::wait_config_change(cfg_seq, Duration::from_secs(30));
+                } else if server.is_none() {
+                    let wait = retry_at
+                        .saturating_duration_since(Instant::now())
+                        .clamp(Duration::from_millis(250), Duration::from_secs(5));
+                    cfg_seq = crate::wait_config_change(cfg_seq, wait);
+                } else if !accepted_any {
+                    cfg_seq = crate::wait_config_change(cfg_seq, Duration::from_millis(250));
+                }
             }
         });
     }

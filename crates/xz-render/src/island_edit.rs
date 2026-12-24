@@ -51,9 +51,12 @@ pub struct ResizeDrag {
 pub struct EditState {
     pub active: bool,
     pub layer: Option<EditLayer>,
+    pub entered_at: Option<std::time::Instant>,
     pub jiggle_phase: f32,
     pub selected: Option<EditTarget>,
     pub add_drawer_open: bool,
+    pub add_scroll: f32,
+    pub add_max_scroll: f32,
     pub settings_open: bool,
     pub divider_drag: Option<DividerDrag>,
     pub resize_drag: Option<ResizeDrag>,
@@ -173,17 +176,40 @@ pub fn solve_peek_slots(
     };
 
     let avail = available_width.max(0.);
-    let left_span = group_span(&left_group);
-    let center_span = group_span(&center_group);
-    let right_span = group_span(&right_group);
+    let mut left_span = group_span(&left_group);
+    let mut center_span = group_span(&center_group);
+    let mut right_span = group_span(&right_group);
+
+    let non_empty_groups = usize::from(!left_group.is_empty())
+        + usize::from(!center_group.is_empty())
+        + usize::from(!right_group.is_empty());
+    let inter_gaps = gap * non_empty_groups.saturating_sub(1) as f32;
+    let total_groups = left_span + center_span + right_span + inter_gaps;
+    if total_groups > avail && (left_span + center_span + right_span) > 0. {
+        let usable = (avail - inter_gaps).max(0.);
+        let shrink = usable / (left_span + center_span + right_span);
+        for g in [&mut left_group, &mut center_group, &mut right_group] {
+            for slot in g.iter_mut() {
+                slot.3 *= shrink;
+            }
+        }
+        left_span = group_span(&left_group);
+        center_span = group_span(&center_group);
+        right_span = group_span(&right_group);
+    }
 
     let left_start = 0.0_f32;
-    let right_start = (avail - right_span).max(0.0);
     let min_center = if left_group.is_empty() {
         0.0
     } else {
-        left_start + left_span + gap
+        (left_start + left_span + gap).min(avail)
     };
+    let min_right = if !center_group.is_empty() {
+        (min_center + center_span + gap).min(avail)
+    } else {
+        min_center
+    };
+    let right_start = (avail - right_span).max(min_right);
     let max_center_right = if right_group.is_empty() {
         avail
     } else {
@@ -197,34 +223,43 @@ pub fn solve_peek_slots(
     };
 
     let mut out = Vec::with_capacity(left_group.len() + center_group.len() + right_group.len());
-    let mut push_group = |group: Vec<(usize, &PeekModuleItem, f32, f32)>, mut x: f32| {
-        for (config_index, item, weight, width) in group {
-            let right = (x + width).min(avail);
-            let actual_w = (right - x).max(0.);
-            let (narrow, standard, wide) = peek_sizes(item.kind);
-            let auto = if actual_w + 0.001 >= wide {
-                ResolvedTier::Wide
-            } else if actual_w < narrow.midpoint(standard) {
-                ResolvedTier::Narrow
-            } else {
-                ResolvedTier::Standard
-            };
-            let tier = resolve_tier(item.size_tier, auto, actual_w, narrow, wide);
-            let mut rect = Rect::xywh(x, y, actual_w, height.max(0.));
-            rect.right = right;
-            x = rect.right + gap;
-            out.push(AdaptiveSlot {
-                config_index,
-                kind: item.kind,
-                rect,
-                tier,
-                weight,
-            });
-        }
+    let mut push_group =
+        |group: Vec<(usize, &PeekModuleItem, f32, f32)>, mut x: f32, limit_r: f32| {
+            let bound = limit_r.min(avail);
+            for (config_index, item, weight, width) in group {
+                let right = (x + width).min(bound);
+                let actual_w = (right - x).max(0.);
+                let (narrow, standard, wide) = peek_sizes(item.kind);
+                let auto = if actual_w + 0.001 >= wide {
+                    ResolvedTier::Wide
+                } else if actual_w < narrow.midpoint(standard) {
+                    ResolvedTier::Narrow
+                } else {
+                    ResolvedTier::Standard
+                };
+                let tier = resolve_tier(item.size_tier, auto, actual_w, narrow, wide);
+                let mut rect = Rect::xywh(x, y, actual_w, height.max(0.));
+                rect.right = right;
+                x = rect.right + gap;
+                out.push(AdaptiveSlot {
+                    config_index,
+                    kind: item.kind,
+                    rect,
+                    tier,
+                    weight,
+                });
+            }
+        };
+    let left_limit = if !center_group.is_empty() {
+        (center_start - gap).max(left_start)
+    } else if !right_group.is_empty() {
+        (right_start - gap).max(left_start)
+    } else {
+        avail
     };
-    push_group(left_group, left_start);
-    push_group(center_group, center_start);
-    push_group(right_group, right_start);
+    push_group(left_group, left_start, left_limit);
+    push_group(center_group, center_start, max_center_right);
+    push_group(right_group, right_start, avail);
     out
 }
 
@@ -239,11 +274,11 @@ pub fn resolve_drag_peek_zone(
     let w = bar_width.max(1.0);
     let rel = ((drop_x - bar_left) / w).clamp(0.0, 1.0);
     let dx = drop_x - origin_x;
-    // Strong directional drag trend biases the zone boundary smoothly.
-    let trend_bias = if dx > 28.0 {
-        0.10
-    } else if dx < -28.0 {
-        -0.10
+    // 仅在明显跨区拖动（>48dp）时施加轻微方向偏置，防止微晃把左侧 MiniMedia 误吸离左区
+    let trend_bias = if dx > 48.0 {
+        0.06
+    } else if dx < -48.0 {
+        -0.06
     } else {
         0.0
     };
@@ -567,5 +602,32 @@ mod tests {
             resolve_drag_peek_zone(310., 120., 0., 500.),
             PeekZone::Right
         );
+    }
+
+    #[test]
+    fn solve_peek_slots_never_overlaps_in_narrow_or_edit_mode() {
+        let cfg = xz_core::PeekBarConfig::default();
+        let toolbox = ToolboxConfig::default();
+        for (width, edit) in [(220.0, true), (280.0, true), (320.0, false), (420.0, false)] {
+            let mut slots = solve_peek_slots(
+                &cfg.items, width, 4., 34., 6., &toolbox, true, true, true, edit,
+            );
+            slots.sort_by(|a, b| a.rect.left.total_cmp(&b.rect.left));
+            for pair in slots.windows(2) {
+                assert!(
+                    pair[0].rect.right <= pair[1].rect.left + 0.01,
+                    "overlap at width={width} edit={edit}: {:?} vs {:?}",
+                    pair[0].rect,
+                    pair[1].rect
+                );
+            }
+            if let Some(last) = slots.last() {
+                assert!(
+                    last.rect.right <= width + 0.01,
+                    "overflow at width={width}: {}",
+                    last.rect.right
+                );
+            }
+        }
     }
 }

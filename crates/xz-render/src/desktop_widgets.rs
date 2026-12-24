@@ -843,6 +843,7 @@ struct DesktopLyricsFrameSnap {
     main_line: String,
     next_line: String,
     playing: bool,
+    dedicated_music_playing: bool,
     line_progress: f32,
     has_synced: bool,
     active_lyric_line: Option<xz_core::LyricLine>,
@@ -955,6 +956,11 @@ struct DesktopWidgetState {
     adaptive_luma_light: bool,
     clock_digital: bool,
     weather: WeatherSnapshot,
+    weather_prev: Option<WeatherSnapshot>,
+    weather_prev_city_idx: usize,
+    weather_transition_spring: SpringChannel,
+    weather_transition_dir: f32,
+    weather_dot_spring: SpringChannel,
     weather_rx: Option<mpsc::Receiver<WeatherSnapshot>>,
     last_weather_fetch: Instant,
     photo_paths: Vec<PathBuf>,
@@ -989,10 +995,13 @@ struct DesktopWidgetState {
     // macOS 27 Media & QQ Lyrics & 6 new widgets state
     media_audio_menu_open: bool,
     media_outputs: Vec<xz_core::AudioOutputDevice>,
+    media_outputs_rx: Option<mpsc::Receiver<Vec<xz_core::AudioOutputDevice>>>,
     media_phase: f32,
+    last_media_phase_at: Instant,
     pressed_hit: Option<HitAction>,
     media_scrub_rect: Option<Rect>,
     media_scrub_frac: Option<f32>,
+    media_seek_optimistic: Option<(f32, Instant)>,
     media_vol_rect: Option<Rect>,
     media_vol_dragging: bool,
     media_vol_hud: Option<(u8, bool, Instant)>,
@@ -1019,6 +1028,20 @@ struct DesktopWidgetState {
     occluded_by_app: bool,
     occluded_cleared_at: Option<Instant>,
     clean_since: Option<Instant>,
+    // Full-coverage occlusion sleep for desktop-locked widgets (pauses WGC & GPU draws at 0 FPS
+    // when 100% hidden behind an opaque upper window or fullscreen app).
+    fully_covered: bool,
+    last_cover_check: Instant,
+    gpu_telemetry_held: bool,
+    spectrum_consumer_held: bool,
+    last_clock_minute: u32,
+    last_calendar_day: (i32, u8, u8),
+    last_artwork_hash: u64,
+    // Monotonic epoch bumped whenever foreground UI state/data changes, enabling 1:1 offscreen
+    // Direct2D UI layer caching (`content_layer`) so dynamic wallpaper frames skip D2D redraws.
+    ui_dirty_epoch: u64,
+    last_ui_cache_sig: Option<u64>,
+    ui_cache_stable_frames: u8,
     // Pre-captured per-frame snapshot from `runtime` populated strictly BEFORE `lock_gpu_frame()`
     // so rendering code inside `_gpu_frame` never acquires `runtime.lock()` (eliminating AB-BA deadlocks).
     frame_rt: FrameRuntimeSnapshot,
@@ -1028,6 +1051,14 @@ struct DesktopWidgetState {
 
 impl Drop for DesktopWidgetState {
     fn drop(&mut self) {
+        if self.gpu_telemetry_held {
+            self.gpu_telemetry_held = false;
+            xz_bridges::system::release_host_gpu_telemetry();
+        }
+        if self.spectrum_consumer_held {
+            self.spectrum_consumer_held = false;
+            xz_bridges::audio_spectrum::release_widget_spectrum_consumer();
+        }
         self.cancel_ai_stream();
         self.unregister_lyrics_hotkey();
     }
@@ -1035,6 +1066,10 @@ impl Drop for DesktopWidgetState {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+
+pub(crate) fn monitor_handle_at(pt: POINT) -> isize {
+    unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST).0 as isize }
 }
 
 pub(crate) fn monitor_refresh_hz(pt: POINT) -> u32 {
@@ -1066,8 +1101,9 @@ pub(crate) fn widget_frame_interval_hz(hz: u32) -> Duration {
     Duration::from_nanos(1_000_000_000 / u64::from(hz.clamp(60, 240)))
 }
 
-pub(crate) fn backdrop_frame_interval_hz(hz: u32) -> Duration {
-    Duration::from_nanos(1_000_000_000 / u64::from(hz.clamp(30, 60)))
+pub(crate) fn backdrop_frame_interval_hz(hz: u32, max_fps: u32) -> Duration {
+    let cap = max_fps.clamp(20, 120);
+    Duration::from_nanos(1_000_000_000 / u64::from(hz.clamp(20, cap)))
 }
 
 #[allow(dead_code)]
@@ -1634,6 +1670,7 @@ fn run_native(
         xz_core::SharedAiChatStore::default()
     };
     let initial_cfg_stamp = config_file_stamp();
+    let initial_weather_city_idx = config.active_city_index;
     let mut state = DesktopWidgetState {
         kind,
         hwnd,
@@ -1700,6 +1737,11 @@ fn run_native(
         adaptive_luma_light: initial_light,
         clock_digital: false,
         weather: load_cached_weather().unwrap_or_default(),
+        weather_prev: None,
+        weather_prev_city_idx: initial_weather_city_idx,
+        weather_transition_spring: SpringChannel::new(1.0),
+        weather_transition_dir: 1.0,
+        weather_dot_spring: SpringChannel::new(initial_weather_city_idx as f32),
         weather_rx: None,
         last_weather_fetch: Instant::now(),
         photo_paths: Vec::new(),
@@ -1732,10 +1774,13 @@ fn run_native(
         size_spring_h: SpringChannel::new(size_dp.1),
         media_audio_menu_open: false,
         media_outputs: Vec::new(),
+        media_outputs_rx: None,
         media_phase: 0.0,
+        last_media_phase_at: Instant::now(),
         pressed_hit: None,
         media_scrub_rect: None,
         media_scrub_frac: None,
+        media_seek_optimistic: None,
         media_vol_rect: None,
         media_vol_dragging: false,
         media_vol_hud: None,
@@ -1759,6 +1804,16 @@ fn run_native(
         occluded_by_app: false,
         occluded_cleared_at: None,
         clean_since: None,
+        fully_covered: false,
+        last_cover_check: Instant::now() - Duration::from_secs(1),
+        gpu_telemetry_held: false,
+        spectrum_consumer_held: false,
+        last_clock_minute: u32::MAX,
+        last_calendar_day: (0, 0, 0),
+        last_artwork_hash: 0,
+        ui_dirty_epoch: 1,
+        last_ui_cache_sig: None,
+        ui_cache_stable_frames: 0,
         frame_rt: FrameRuntimeSnapshot::Empty,
         last_applied_pos: pos,
     };
@@ -1814,7 +1869,8 @@ fn run_native(
     let mut last_frame = Instant::now();
     let mut cached_hz = monitor_refresh_hz(state.pos);
     let mut last_hz_check = last_frame;
-    let mut last_hz_pos = state.pos;
+    let mut last_hz_monitor = monitor_handle_at(state.pos);
+    let mut last_drag_occlusion_check = last_frame - Duration::from_secs(1);
     let base_tick = Duration::from_millis(u64::from(kind.tick_ms()));
     let mut next_tick = last_frame + base_tick;
     let mut dirty = false;
@@ -1823,19 +1879,22 @@ fn run_native(
     let mut idle_trimmed = false;
     loop {
         let mut msg = MSG::default();
-        loop {
-            let got = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool();
-            if got {
-                if msg.message == WM_QUIT {
-                    return Ok(());
-                }
-                unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+        // 先彻底排空当前队列中积压的 Win32 消息，再统一合并连续鼠标移动，
+        // 避免 1000Hz 高回报率鼠标在一帧内反复触发多次磁吸与 SetWindowPos 造成拖动卡顿。
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_QUIT {
+                return Ok(());
             }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        loop {
             let raw_events = DW_EVENTS.with_borrow_mut(std::mem::take);
-            let had = !raw_events.is_empty();
+            if raw_events.is_empty() {
+                break;
+            }
             // Coalesce consecutive mouse moves so high-polling-rate mice never stutter drag frames.
             let mut events = Vec::with_capacity(raw_events.len());
             for ev in raw_events {
@@ -1846,8 +1905,18 @@ fn run_native(
                 }
             }
             for ev in events {
+                let is_move_ev = matches!(ev, Event::Move(_));
+                let was_translating = state.drag.as_ref().is_some_and(|d| d.moved && !d.resizing);
                 match state.handle_event(ev) {
-                    Ok(true) => dirty = true,
+                    Ok(true) => {
+                        dirty = true;
+                        let now_translating =
+                            state.drag.as_ref().is_some_and(|d| d.moved && !d.resizing);
+                        // 纯平移拖动期间窗口内容未变化，不失效 UI 离屏缓存（可 120-240Hz 零 D2D 重绘直贴）
+                        if !(is_move_ev && was_translating && now_translating) {
+                            state.ui_dirty_epoch = state.ui_dirty_epoch.wrapping_add(1);
+                        }
+                    }
                     Ok(false) => {
                         state.persist();
                         return Ok(());
@@ -1857,15 +1926,15 @@ fn run_native(
                     }
                 }
             }
-            if !got && !had {
-                break;
-            }
         }
         let now = Instant::now();
         let active_tick = state.effective_tick_interval(base_tick);
-        if now >= next_tick {
+        if now >= next_tick && !state.fully_covered {
             next_tick = now + active_tick;
-            dirty |= state.refresh_data();
+            if state.refresh_data() {
+                dirty = true;
+                state.ui_dirty_epoch = state.ui_dirty_epoch.wrapping_add(1);
+            }
             if state
                 .status
                 .as_ref()
@@ -1873,6 +1942,7 @@ fn run_native(
             {
                 state.status = None;
                 dirty = true;
+                state.ui_dirty_epoch = state.ui_dirty_epoch.wrapping_add(1);
             }
             if state
                 .media_vol_hud
@@ -1881,10 +1951,20 @@ fn run_native(
             {
                 state.media_vol_hud = None;
                 dirty = true;
+                state.ui_dirty_epoch = state.ui_dirty_epoch.wrapping_add(1);
+            }
+            if state
+                .media_seek_optimistic
+                .is_some_and(|(_, until)| now >= until)
+            {
+                state.media_seek_optimistic = None;
+                dirty = true;
+                state.ui_dirty_epoch = state.ui_dirty_epoch.wrapping_add(1);
             }
         }
         if state.drain_icons() || state.drain_weather() || state.drain_ai_stream() {
             dirty = true;
+            state.ui_dirty_epoch = state.ui_dirty_epoch.wrapping_add(1);
         }
         state.check_auto_dock();
         let latest_seq = state
@@ -1903,12 +1983,92 @@ fn run_native(
         }
         let now = Instant::now();
         let desktop_locked = state.is_desktop_locked();
+        let backdrop_max_fps = state.app_cfg.performance.backdrop_max_fps;
+        state.graphics.set_passive_backdrop_fps(backdrop_max_fps);
         state.graphics.set_backdrop_source_mode(if desktop_locked {
             crate::gpu_backdrop::BackdropSourceMode::DesktopWallpaperOnly
         } else {
             crate::gpu_backdrop::BackdropSourceMode::CompositedScreen
         });
         let pure_wallpaper = desktop_locked && state.graphics.is_pure_wallpaper_active();
+        // Full-coverage occlusion sleep: even in borderless WGC wallpaper mode, pause GPU draws
+        // and suspend WGC capture whenever an opaque upper window or fullscreen app completely
+        // hides this desktop widget (0 FPS / ~0% dGPU cost, instant <50ms resume when revealed).
+        if desktop_locked
+            && state.app_cfg.performance.pause_occluded_widgets
+            && state.drag.is_none()
+            && !state.closing
+        {
+            if now.saturating_duration_since(state.last_cover_check) >= Duration::from_millis(250) {
+                state.last_cover_check = now;
+                let (w_dp, h_dp) = state.visible_dp();
+                let sc = state.scale();
+                let phys = ((w_dp * sc).ceil() as i32, (h_dp * sc).ceil() as i32);
+                let win_pos = state.effective_window_pos(phys);
+                let widget_rect = state.actual_physical_rect(win_pos, phys);
+                let covered_now = xz_bridges::environment::is_desktop_rect_fully_covered(
+                    state.hwnd.0 as isize,
+                    widget_rect,
+                );
+                if covered_now != state.fully_covered {
+                    state.fully_covered = covered_now;
+                    if !covered_now {
+                        let _ = state.refresh_data();
+                        dirty = true;
+                        state.ui_dirty_epoch = state.ui_dirty_epoch.wrapping_add(1);
+                        state.active_backdrop_until = Some(now + Duration::from_millis(450));
+                    }
+                }
+            }
+        } else if state.fully_covered {
+            state.fully_covered = false;
+            let _ = state.refresh_data();
+            dirty = true;
+            state.ui_dirty_epoch = state.ui_dirty_epoch.wrapping_add(1);
+        }
+        state.graphics.set_wallpaper_suspended(state.fully_covered);
+        let needs_gpu_telemetry = !state.fully_covered
+            && matches!(
+                state.effective_kind(),
+                BuiltinWidgetKind::SysMonitor | BuiltinWidgetKind::CompactStats
+            );
+        if needs_gpu_telemetry != state.gpu_telemetry_held {
+            state.gpu_telemetry_held = needs_gpu_telemetry;
+            if needs_gpu_telemetry {
+                xz_bridges::system::acquire_host_gpu_telemetry();
+            } else {
+                xz_bridges::system::release_host_gpu_telemetry();
+            }
+        }
+        let needs_spectrum = !state.fully_covered
+            && matches!(
+                state.effective_kind(),
+                BuiltinWidgetKind::MiniMedia | BuiltinWidgetKind::DesktopLyrics
+            );
+        if needs_spectrum != state.spectrum_consumer_held {
+            state.spectrum_consumer_held = needs_spectrum;
+            if needs_spectrum {
+                xz_bridges::audio_spectrum::acquire_widget_spectrum_consumer();
+            } else {
+                xz_bridges::audio_spectrum::release_widget_spectrum_consumer();
+            }
+        }
+        if state.fully_covered && !state.closing {
+            state.active_backdrop_until = None;
+            timer_resolution.set_active(false);
+            // 被全屏游戏或最大化窗口完全遮挡超过 15s 时主动释放显存与轻量缓存，避免常驻泄漏
+            if !idle_trimmed && idle_since.elapsed() >= Duration::from_secs(15) {
+                state.graphics.trim_gpu_memory();
+                state.graphics.trim_idle_light();
+                if shared_gpu.is_none() {
+                    xz_bridges::environment::trim_working_set();
+                }
+                idle_trimmed = true;
+            }
+            let wait = Duration::from_millis(350);
+            timer.wait(wait, false)?;
+            continue;
+        }
         let was_frozen = desktop_locked
             && !pure_wallpaper
             && should_freeze_desktop_backdrop(
@@ -1916,20 +2076,29 @@ fn run_native(
                 state.occluded_cleared_at,
                 now,
             );
+        let drag_translating = state.drag.as_ref().is_some_and(|d| d.moved && !d.resizing);
         let desktop_frozen = if desktop_locked && !pure_wallpaper {
-            let (w_dp, h_dp) = state.visible_dp();
-            let sc = state.scale();
-            let phys = ((w_dp * sc).ceil() as i32, (h_dp * sc).ceil() as i32);
-            let win_pos = state.effective_window_pos(phys);
-            let widget_rect = state.actual_physical_rect(win_pos, phys);
-            let frozen_now = state.refresh_desktop_occlusion(widget_rect, now);
-            if frozen_now != was_frozen {
-                dirty = true;
-                if !frozen_now {
-                    state.active_backdrop_until = Some(now + Duration::from_millis(450));
+            if drag_translating
+                && now.saturating_duration_since(last_drag_occlusion_check)
+                    < Duration::from_millis(120)
+            {
+                was_frozen
+            } else {
+                last_drag_occlusion_check = now;
+                let (w_dp, h_dp) = state.visible_dp();
+                let sc = state.scale();
+                let phys = ((w_dp * sc).ceil() as i32, (h_dp * sc).ceil() as i32);
+                let win_pos = state.effective_window_pos(phys);
+                let widget_rect = state.actual_physical_rect(win_pos, phys);
+                let frozen_now = state.refresh_desktop_occlusion(widget_rect, now);
+                if frozen_now != was_frozen {
+                    dirty = true;
+                    if !frozen_now {
+                        state.active_backdrop_until = Some(now + Duration::from_millis(450));
+                    }
                 }
+                frozen_now
             }
-            frozen_now
         } else {
             state.occluded_by_app = false;
             state.occluded_cleared_at = None;
@@ -1946,23 +2115,26 @@ fn run_native(
         }
         let backdrop_active =
             live_backdrop_eligible && state.active_backdrop_until.is_some_and(|until| now < until);
-        if state.pos != last_hz_pos
-            || now.saturating_duration_since(last_hz_check) >= Duration::from_secs(2)
+        // 仅在跨显示器切换（MonitorFromPoint 句柄变化）或静止超过 2s 时查询刷新率，
+        // 彻底根除拖动期间每像素调用 EnumDisplaySettingsW 触发显示驱动卡顿。
+        let cur_monitor = monitor_handle_at(state.pos);
+        if cur_monitor != last_hz_monitor
+            || (!drag_translating
+                && now.saturating_duration_since(last_hz_check) >= Duration::from_secs(2))
         {
             cached_hz = monitor_refresh_hz(state.pos);
             last_hz_check = now;
-            last_hz_pos = state.pos;
+            last_hz_monitor = cur_monitor;
         }
         let motion_active = state.animated() || state.drag.is_some() || state.gpu_crossfading;
         let was_active = motion_active || backdrop_active;
         let frame_interval = if motion_active {
             widget_frame_interval_hz(cached_hz)
         } else if backdrop_active {
-            backdrop_frame_interval_hz(cached_hz)
+            backdrop_frame_interval_hz(cached_hz, backdrop_max_fps)
         } else {
             Duration::ZERO
         };
-        let drag_translating = state.drag.as_ref().is_some_and(|d| d.moved && !d.resizing);
         let idle_poll_ms = if state.pointer.is_some() { 65 } else { 180 };
         let poll_due = backdrop_active
             || state.last_live_poll.elapsed() >= Duration::from_millis(idle_poll_ms);
@@ -2008,6 +2180,11 @@ fn run_native(
                 }
             }
             if dirty || state.gpu_crossfading {
+                // 拖动平移期间将 SetWindowPos 与紧随其后的 GPU 折射渲染锁定在同一帧原子执行，
+                // 彻底消除“窗口先挪过去、折射背景慢一帧”的视觉撕裂与一卡一顿感。
+                if drag_translating {
+                    let _ = state.move_window_pos_only();
+                }
                 match state.draw() {
                     Ok(()) => {
                         device_recovery_attempts = 0;
@@ -2087,7 +2264,8 @@ fn run_native(
         let wait = if motion_now {
             widget_frame_interval_hz(cached_hz).saturating_sub(last_frame.elapsed())
         } else if backdrop_now {
-            backdrop_frame_interval_hz(cached_hz).saturating_sub(last_frame.elapsed())
+            backdrop_frame_interval_hz(cached_hz, backdrop_max_fps)
+                .saturating_sub(last_frame.elapsed())
         } else if state.leave_since.is_some() {
             Duration::from_millis(60)
         } else if live_backdrop_eligible {
@@ -2216,6 +2394,8 @@ impl DesktopWidgetState {
             || self.scroll_spring.is_moving()
             || self.stack_slide_spring.is_moving()
             || self.calendar_slide_spring.is_moving()
+            || self.weather_transition_spring.is_moving()
+            || self.weather_dot_spring.is_moving()
             || self.size_spring_w.is_moving()
             || self.size_spring_h.is_moving()
             || self.lyric_fx_animating
@@ -2280,6 +2460,13 @@ impl DesktopWidgetState {
             self.scroll_spring.step_tuned(dt, 320.0, 0.92);
             self.stack_slide_spring.step_tuned(dt, 380.0, 0.88);
             self.calendar_slide_spring.step_tuned(dt, 340.0, 0.86);
+            self.weather_transition_spring.step_tuned(dt, 340.0, 0.90);
+            self.weather_dot_spring.step_tuned(dt, 360.0, 0.88);
+            if !self.weather_transition_spring.is_moving()
+                && self.weather_transition_spring.value >= 0.995
+            {
+                self.weather_prev = None;
+            }
             self.size_spring_w.step_tuned(dt, 360.0, 0.90);
             self.size_spring_h.step_tuned(dt, 360.0, 0.90);
             let _ = self.step_notification_animations(dt);
@@ -2294,6 +2481,9 @@ impl DesktopWidgetState {
             self.scroll_spring = SpringChannel::new(self.scroll_spring.target);
             self.stack_slide_spring = SpringChannel::new(0.0);
             self.calendar_slide_spring = SpringChannel::new(0.0);
+            self.weather_transition_spring = SpringChannel::new(1.0);
+            self.weather_dot_spring = SpringChannel::new(self.config.active_city_index as f32);
+            self.weather_prev = None;
             self.size_spring_w = SpringChannel::new(self.size_spring_w.target);
             self.size_spring_h = SpringChannel::new(self.size_spring_h.target);
             let _ = self.step_notification_animations(1.0);
@@ -2640,7 +2830,7 @@ impl DesktopWidgetState {
         };
         match self.kind {
             BuiltinWidgetKind::DesktopLyrics => {
-                if media_idle(&self.runtime) && !self.browser_cc.active {
+                if media_idle(&self.runtime) && !self.is_browser_cc_live() {
                     Duration::from_millis(450)
                 } else {
                     base_tick
@@ -2656,16 +2846,34 @@ impl DesktopWidgetState {
             BuiltinWidgetKind::FocusTimer if !self.focus_running => Duration::from_millis(1200),
             BuiltinWidgetKind::WidgetStack => {
                 let child = self.active_stack_child();
-                if matches!(child, BuiltinWidgetKind::MiniMedia) && media_idle(&self.runtime) {
-                    Duration::from_millis(500)
-                } else if matches!(child, BuiltinWidgetKind::FocusTimer) && !self.focus_running {
-                    Duration::from_millis(1200)
-                } else {
-                    base_tick
+                match child {
+                    BuiltinWidgetKind::MiniMedia => {
+                        if media_idle(&self.runtime) {
+                            Duration::from_millis(500)
+                        } else {
+                            Duration::from_millis(50)
+                        }
+                    }
+                    BuiltinWidgetKind::FocusTimer => {
+                        if self.focus_running {
+                            Duration::from_millis(250)
+                        } else {
+                            Duration::from_millis(1200)
+                        }
+                    }
+                    BuiltinWidgetKind::ClockCalendar => Duration::from_millis(250),
+                    _ => base_tick,
                 }
             }
             _ => base_tick,
         }
+    }
+
+    pub(crate) fn is_browser_cc_live(&self) -> bool {
+        self.app_cfg.browser_cc.enabled
+            && self.browser_cc.active
+            && !self.browser_cc.text.trim().is_empty()
+            && unix_time_ms().saturating_sub(self.browser_cc.updated_ms) <= 15_000
     }
 
     fn compute_media_signature(&self) -> (bool, u64) {
@@ -2684,7 +2892,13 @@ impl DesktopWidgetState {
         ((s.media.position_sec * 10.0) as i64).hash(&mut h);
         ((s.media.duration_sec * 10.0) as i64).hash(&mut h);
         s.media.thumbnail_bytes.len().hash(&mut h);
+        s.media.artwork_hash.hash(&mut h);
         s.lyrics.lines.len().hash(&mut h);
+        (s.lyrics.status as u8).hash(&mut h);
+        s.lyrics.track_key.hash(&mut h);
+        s.lyrics.applied_offset_ms.hash(&mut h);
+        s.config.personalization.lyric_offset_ms.hash(&mut h);
+        s.audio_spectrum_active.hash(&mut h);
         s.system.volume_percent.hash(&mut h);
         s.system.muted.hash(&mut h);
         s.sleep_timer_remaining_sec.hash(&mut h);
@@ -2704,7 +2918,22 @@ impl DesktopWidgetState {
                 self.config_file_stamp = next_cfg_stamp;
                 let config = load_config();
                 if self.app_cfg != config {
-                    self.app_cfg = config;
+                    let prev_weather_prov = self.active_weather_provider();
+                    self.app_cfg = config.clone();
+                    // Keep shared `--widgets-host` runtime config in sync so lyric_offset_ms,
+                    // online lyrics, simplified Chinese, and browser_cc settings take effect live.
+                    if let Some(rt) = &self.runtime {
+                        if let Ok(mut s) = rt.lock() {
+                            s.config = config;
+                        }
+                    }
+                    if matches!(
+                        self.effective_kind(),
+                        BuiltinWidgetKind::Weather | BuiltinWidgetKind::SunArc
+                    ) && self.active_weather_provider() != prev_weather_prov
+                    {
+                        self.spawn_weather_fetch(true);
+                    }
                     changed = true;
                 }
             }
@@ -2752,7 +2981,7 @@ impl DesktopWidgetState {
             }
             BuiltinWidgetKind::DesktopLyrics => {
                 let (playing, sig) = self.compute_media_signature();
-                if playing || self.browser_cc.active || sig != self.last_media_sig {
+                if playing || self.is_browser_cc_live() || sig != self.last_media_sig {
                     self.last_media_sig = sig;
                     changed = true;
                 }
@@ -2809,6 +3038,12 @@ impl DesktopWidgetState {
                 }
             }
             BuiltinWidgetKind::Countdown => {
+                let now_date = current_clock_datetime(&self.app_cfg.personalization.clock);
+                let today = (now_date.year, now_date.month, now_date.day);
+                if today != self.last_calendar_day {
+                    self.last_calendar_day = today;
+                    changed = true;
+                }
                 let cds = xz_core::load_countdowns();
                 if self.countdowns != cds {
                     self.countdowns = cds;
@@ -2834,6 +3069,14 @@ impl DesktopWidgetState {
                 }
             }
             BuiltinWidgetKind::Weather | BuiltinWidgetKind::SunArc => {
+                if self.kind == BuiltinWidgetKind::SunArc {
+                    let clk = current_clock_datetime(&self.app_cfg.personalization.clock);
+                    let minute_of_day = u32::from(clk.hour24) * 60 + u32::from(clk.minute);
+                    if minute_of_day != self.last_clock_minute {
+                        self.last_clock_minute = minute_of_day;
+                        changed = true;
+                    }
+                }
                 if self.last_weather_fetch.elapsed() >= Duration::from_secs(30 * 60) {
                     self.spawn_weather_fetch(false);
                 }
@@ -2936,7 +3179,10 @@ impl DesktopWidgetState {
                     }
                     BuiltinWidgetKind::Clipboard => {
                         let store = xz_core::load_shared_clipboard();
-                        if store.revision != self.shared_clipboard.revision {
+                        if store.revision != self.shared_clipboard.revision
+                            || store.entries.len() != self.shared_clipboard.entries.len()
+                            || store.pinned.len() != self.shared_clipboard.pinned.len()
+                        {
                             self.shared_clipboard = store;
                             changed = true;
                         }
@@ -2961,6 +3207,14 @@ impl DesktopWidgetState {
                         changed = true;
                     }
                     BuiltinWidgetKind::Weather | BuiltinWidgetKind::SunArc => {
+                        if child == BuiltinWidgetKind::SunArc {
+                            let clk = current_clock_datetime(&self.app_cfg.personalization.clock);
+                            let minute_of_day = u32::from(clk.hour24) * 60 + u32::from(clk.minute);
+                            if minute_of_day != self.last_clock_minute {
+                                self.last_clock_minute = minute_of_day;
+                                changed = true;
+                            }
+                        }
                         if self.last_weather_fetch.elapsed() >= Duration::from_secs(30 * 60) {
                             self.spawn_weather_fetch(false);
                         }
@@ -3270,7 +3524,8 @@ impl DesktopWidgetState {
                                     x: self.pos_spring_x.value.round() as i32,
                                     y: self.pos_spring_y.value.round() as i32,
                                 };
-                                self.move_window_pos_only()?;
+                                // 推迟至本帧呈现点与 `draw()` 原子同帧执行 `move_window_pos_only()`，
+                                // 避免高频 WM_MOUSEMOVE 抢跑位移与 GPU 折射帧相位失步。
                             }
                             if resizing {
                                 self.sync_window_rect()?;
@@ -3294,8 +3549,10 @@ impl DesktopWidgetState {
                 let local = (pt.x as f32 / sc, pt.y as f32 / sc);
                 self.pointer = Some(local);
                 self.hover_spring.target = 1.0;
-                let resizing = self.in_resize_corner(local);
                 let alt_held = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } < 0;
+                let hit_scrub_first =
+                    !alt_held && matches!(self.hit_at(local), Some(HitAction::MediaSeek(_)));
+                let resizing = !hit_scrub_first && self.in_resize_corner(local);
                 let hit_now = if !resizing && !alt_held {
                     self.hit_at(local)
                 } else {
@@ -3307,6 +3564,7 @@ impl DesktopWidgetState {
                         .media_scrub_rect
                         .map(|bar| media_scrub_fraction(local.0, bar))
                         .unwrap_or(frac);
+                    self.media_seek_optimistic = None;
                     self.media_scrub_frac = Some(exact.clamp(0.0, 1.0));
                     unsafe { SetCapture(self.hwnd) };
                     return Ok(true);
@@ -3374,12 +3632,15 @@ impl DesktopWidgetState {
             Event::Up(pt) => {
                 self.pressed_hit = None;
                 if let Some(frac) = self.media_scrub_frac.take() {
+                    let clamped = frac.clamp(0.0, 1.0);
+                    self.media_seek_optimistic =
+                        Some((clamped, Instant::now() + Duration::from_millis(1200)));
                     unsafe {
                         if GetCapture() == self.hwnd {
                             let _ = ReleaseCapture();
                         }
                     }
-                    let _ = self.handle_click_action(HitAction::MediaSeek(frac));
+                    let _ = self.handle_click_action(HitAction::MediaSeek(clamped));
                     return Ok(true);
                 }
                 if self.media_vol_dragging {
@@ -3439,6 +3700,8 @@ impl DesktopWidgetState {
                             self.pos_spring_y = SpringChannel::new(sy as f32);
                             self.pos = POINT { x: sx, y: sy };
                             let _ = self.sync_window_rect();
+                        } else {
+                            let _ = self.move_window_pos_only();
                         }
                         self.dock_edge = detect_dock_edge(POINT { x: sx, y: sy }, phys, work);
                         self.last_step = Instant::now();
@@ -3918,10 +4181,18 @@ impl DesktopWidgetState {
             }
             HitAction::LyricsOffsetStep(delta_ms) => {
                 self.mutate_lyrics_pref(|p| {
-                    p.lyric_offset_ms = (p.lyric_offset_ms + delta_ms).clamp(-5000, 5000);
+                    p.lyric_offset_ms = if delta_ms == 0 {
+                        0
+                    } else {
+                        (p.lyric_offset_ms + delta_ms).clamp(-5000, 5000)
+                    };
                 });
                 let ms = self.app_cfg.personalization.lyric_offset_ms;
-                self.set_status(format!("歌词偏移 {:+.1}s", ms as f32 / 1000.0));
+                self.set_status(if ms == 0 {
+                    "歌词偏移 0 ms（默认同步）".to_owned()
+                } else {
+                    format!("歌词偏移 {ms:+} ms")
+                });
             }
             HitAction::LyricsToggleDual => {
                 self.mutate_lyrics_pref(|p| {
@@ -4225,6 +4496,8 @@ impl DesktopWidgetState {
             HitAction::WeatherCycleCity(delta) => {
                 let total = 1 + self.config.saved_cities.len();
                 if total > 1 {
+                    let prev_idx = self.config.active_city_index;
+                    let prev_weather = self.weather.clone();
                     self.config.active_city_index = (self.config.active_city_index as isize + delta)
                         .rem_euclid(total as isize)
                         as usize;
@@ -4246,7 +4519,27 @@ impl DesktopWidgetState {
                         self.active_weather_provider(),
                     ) {
                         self.weather = cached;
+                    } else {
+                        let target_name = saved_opt
+                            .as_ref()
+                            .map(|c| {
+                                if !c.display_name.trim().is_empty() {
+                                    c.display_name.clone()
+                                } else {
+                                    c.name.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| "我的位置".to_owned());
+                        self.weather.city = target_name.clone();
+                        self.weather.location_detail = target_name;
+                        self.weather.condition_text = "更新中...".to_owned();
                     }
+                    self.begin_weather_city_transition(
+                        prev_weather,
+                        prev_idx,
+                        self.config.active_city_index,
+                        delta as f32,
+                    );
                     self.persist();
                     self.spawn_weather_fetch(false);
                 }
@@ -4479,6 +4772,18 @@ impl DesktopWidgetState {
                     self.app_cfg.personalization.desktop_lyrics_locked,
                 ));
                 items.push(MenuItem::Separator);
+                items.push(MenuItem::section(format!(
+                    "歌词同步微调（当前 {:+} ms）",
+                    self.app_cfg.personalization.lyric_offset_ms
+                )));
+                items.push(MenuItem::action(67, "歌词提前 50 ms（-50ms）", false));
+                items.push(MenuItem::action(68, "歌词延后 50 ms（+50ms）", false));
+                items.push(MenuItem::action(
+                    69,
+                    "恢复默认同步（0 ms）",
+                    self.app_cfg.personalization.lyric_offset_ms == 0,
+                ));
+                items.push(MenuItem::Separator);
             }
             if self.kind == BuiltinWidgetKind::WorldClock {
                 items.push(MenuItem::section("世界时钟城市组"));
@@ -4696,6 +5001,15 @@ impl DesktopWidgetState {
                 66 if self.kind == BuiltinWidgetKind::DesktopLyrics => {
                     self.handle_click_action(HitAction::LyricsToggleLock)?;
                 }
+                67 if self.kind == BuiltinWidgetKind::DesktopLyrics => {
+                    self.handle_click_action(HitAction::LyricsOffsetStep(-50))?;
+                }
+                68 if self.kind == BuiltinWidgetKind::DesktopLyrics => {
+                    self.handle_click_action(HitAction::LyricsOffsetStep(50))?;
+                }
+                69 if self.kind == BuiltinWidgetKind::DesktopLyrics => {
+                    self.handle_click_action(HitAction::LyricsOffsetStep(0))?;
+                }
                 70..=72 if self.effective_kind() == BuiltinWidgetKind::Weather => {
                     self.apply_weather_mode((cmd - 69) as u8)?;
                 }
@@ -4813,12 +5127,61 @@ impl DesktopWidgetState {
         }
     }
 
+    fn uses_continuous_live_ui(&self) -> bool {
+        let eff = self.effective_kind();
+        match eff {
+            BuiltinWidgetKind::MiniMedia => matches!(
+                &self.frame_rt,
+                FrameRuntimeSnapshot::MiniMedia(snap) if snap.playing
+            ),
+            BuiltinWidgetKind::DesktopLyrics => {
+                self.lyric_fx_animating
+                    || matches!(
+                        &self.frame_rt,
+                        FrameRuntimeSnapshot::DesktopLyrics(snap) if snap.playing && snap.has_synced
+                    )
+            }
+            BuiltinWidgetKind::FocusTimer => self.focus_running,
+            _ => false,
+        }
+    }
+
+    fn compute_ui_cache_sig(
+        &self,
+        phys: (i32, i32),
+        light: bool,
+        is_pure_black: bool,
+        is_liquid_theme: bool,
+        drag_translating: bool,
+    ) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325_u64;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(self.ui_dirty_epoch);
+        mix(phys.0 as u64);
+        mix(phys.1 as u64);
+        mix(u64::from(self.dpi));
+        mix(u64::from(light));
+        mix(u64::from(self.adaptive_luma_light));
+        mix(u64::from(is_pure_black));
+        mix(self.config.opacity.to_bits() as u64);
+        mix(self.config.active_city_index as u64);
+        mix(u64::from(drag_translating));
+        if is_liquid_theme && self.luma_grid_ready && !drag_translating {
+            // Coarsely quantize perceptual backdrop luminance into 8 buckets (avoiding per-frame
+            // RGB hash misses on live video wallpapers that would otherwise force slower 2-pass
+            // offscreen recording every single frame).
+            mix((self.smoothed_luma.clamp(0.0, 1.0) * 7.0).round() as u64);
+            for &g in &self.smoothed_luma_grid {
+                mix((g.clamp(0.0, 1.0) * 7.0).round() as u64);
+            }
+        }
+        h
+    }
+
     fn draw(&mut self) -> Result<()> {
-        self.hits.clear();
-        self.media_scrub_rect = None;
-        self.media_vol_rect = None;
-        self.quick_brightness_rect = None;
-        DW_AI_INPUT_RECT_PX.set([0; 4]);
         self.sync_dpi_from_hwnd();
         let (w, h) = self.visible_dp();
         let sc = self.scale();
@@ -4999,8 +5362,9 @@ impl DesktopWidgetState {
         let gp = &self.app_cfg.personalization;
         let mut applied_tint_rgba = [0.0f32; 4];
         let gpu_drawn = if !transparent_lyrics {
+            let eff_engine = gp.effective_liquid_glass_engine();
             let optics = crate::liquid_shader::resolve_liquid_optics(
-                gp.liquid_glass_engine,
+                eff_engine,
                 gp.liuli_blur_strength,
                 gp.glass_refraction,
             );
@@ -5128,7 +5492,7 @@ impl DesktopWidgetState {
                 pointer_px: ptr_px,
                 glint_strength: if self.pointer.is_some() { 0.22 } else { 0.0 },
                 live_blend: 1.0,
-                engine: gp.liquid_glass_engine,
+                engine: eff_engine,
                 freeze_blur,
                 commit_clean_blur,
                 ..LiquidGlassParams::default()
@@ -5174,7 +5538,7 @@ impl DesktopWidgetState {
                     pointer_px: ptr_px,
                     glint_strength: if self.pointer.is_some() { 0.22 } else { 0.0 },
                     live_blend: 1.0,
-                    engine: gp.liquid_glass_engine,
+                    engine: eff_engine,
                     freeze_blur: fallback_freeze,
                     commit_clean_blur: false,
                     ..LiquidGlassParams::default()
@@ -5236,6 +5600,45 @@ impl DesktopWidgetState {
                         a: if p.light { 0.12 } else { 0.09 },
                         ..p.well
                     };
+                    // 极性翻转同帧同步重算底膜与描边并复绘玻璃（命中模糊缓存 dt=0），消除 1 帧反相与对比度错配
+                    let mut next_r = if p.light { 0.96 } else { 0.07 };
+                    let mut next_g = if p.light { 0.97 } else { 0.09 };
+                    let mut next_b = if p.light { 0.99 } else { 0.13 };
+                    let mut next_a = crate::liquid_shader::liquid_glass_tint_alpha(
+                        gp.liquid_glass_opacity,
+                        p.light,
+                    );
+                    if !p.light && self.smoothed_luma > 0.44 {
+                        let boost = ((self.smoothed_luma - 0.44) / 0.48).clamp(0.0, 1.0);
+                        let mix = boost * 0.55;
+                        next_r = next_r * (1.0 - mix) + 0.055 * mix;
+                        next_g = next_g * (1.0 - mix) + 0.075 * mix;
+                        next_b = next_b * (1.0 - mix) + 0.118 * mix;
+                        next_a = (next_a + boost * 0.12).clamp(next_a, 0.85);
+                    } else if p.light && self.smoothed_luma < 0.62 {
+                        let bright_factor = ((self.smoothed_luma - 0.34) / 0.28).clamp(0.0, 1.0);
+                        next_a = (next_a * bright_factor).clamp(0.0, 0.68);
+                    }
+                    applied_tint_rgba = [next_r, next_g, next_b, next_a];
+                    let next_rim_atten = if !p.light {
+                        0.34 + ((self.smoothed_luma - 0.08) / 0.40).clamp(0.0, 1.0) * 0.66
+                    } else {
+                        1.0
+                    };
+                    let mut updated_params = params;
+                    updated_params.tint_rgba = applied_tint_rgba;
+                    updated_params.rim_top_rgba[3] =
+                        (rim_top.a * 0.56 * next_rim_atten).clamp(0.0, 0.42);
+                    updated_params.rim_bottom_rgba[3] =
+                        (liuli.rim_bottom.a * 0.48 * next_rim_atten).clamp(0.0, 0.28);
+                    updated_params.freeze_blur = true;
+                    updated_params.commit_clean_blur = false;
+                    let _ = self.graphics.render_gpu_liquid_glass(
+                        widget_rect,
+                        false,
+                        0.0,
+                        updated_params,
+                    );
                 }
                 true
             } else {
@@ -5248,6 +5651,7 @@ impl DesktopWidgetState {
         };
 
         // Keep CPU fallback worker unspawned/asleep whenever GPU HLSL liquid glass is active or lyrics are fully transparent.
+        let mut recording_ui_cache_sig: Option<u64> = None;
         if transparent_lyrics {
             if let Some(worker) = self.backdrop.as_ref() {
                 worker.configure_liuli(
@@ -5269,7 +5673,64 @@ impl DesktopWidgetState {
                     true,
                 );
             }
-            self.graphics.begin_over_gpu();
+            let can_cache_ui = dock_t <= 0.72
+                && !self.uses_continuous_live_ui()
+                && !self.ai_input_focused
+                && self.status.is_none()
+                && self.media_vol_hud.is_none()
+                && ((drag_translating
+                    && !self.fold_spring.is_moving()
+                    && !self.size_spring_w.is_moving()
+                    && !self.size_spring_h.is_moving())
+                    || (!self.animated()
+                        && !is_dragging
+                        && self.drag.is_none()
+                        && self.pointer.is_none()));
+            if can_cache_ui {
+                let sig = self.compute_ui_cache_sig(
+                    phys,
+                    p.light,
+                    is_pure_black,
+                    is_liquid_theme,
+                    drag_translating,
+                );
+                if self.graphics.composite_cached_ui_layer(sig) {
+                    let life = self.lifecycle_spring.value.clamp(0.0, 1.0);
+                    let vis_alpha = life;
+                    let vis_scale = (0.90 + 0.10 * life) * press_scale.min(1.0);
+                    let max_slide = ((1.0 - vis_scale) * phys.1 as f32 * 0.45).max(0.0);
+                    let vis_slide = ((1.0 - vis_alpha) * 14.0 * sc).min(max_slide)
+                        + self.stack_slide_spring.value * sc;
+                    self.graphics.set_visual_presence_offset(
+                        vis_alpha,
+                        vis_scale,
+                        vis_slide,
+                        (phys.0 as f32 * 0.5, phys.1 as f32 * 0.5),
+                    );
+                    self.graphics.set_adaptive_text_context(None);
+                    return self.graphics.present();
+                }
+                // 纯平移拖动首帧即录制 UI 位图缓存，后续 120-240Hz 拖动全部免 D2D 排版直贴；
+                // 非拖动静态场景沿用 2 帧稳定门限防止动态数据跳变导致双遍开销。
+                let min_stable = if drag_translating { 1 } else { 2 };
+                if self.last_ui_cache_sig == Some(sig) {
+                    self.ui_cache_stable_frames = self.ui_cache_stable_frames.saturating_add(1);
+                } else {
+                    self.last_ui_cache_sig = Some(sig);
+                    self.ui_cache_stable_frames = 1;
+                }
+                if self.ui_cache_stable_frames >= min_stable
+                    && self.graphics.begin_ui_cache_record()?
+                {
+                    recording_ui_cache_sig = Some(sig);
+                } else {
+                    self.graphics.begin_over_gpu();
+                }
+            } else {
+                self.last_ui_cache_sig = None;
+                self.ui_cache_stable_frames = 0;
+                self.graphics.begin_over_gpu();
+            }
             if is_liquid_theme && self.luma_grid_ready {
                 self.graphics.set_adaptive_text_context(Some(
                     crate::dcomp::AdaptiveTextContext::new(
@@ -5323,7 +5784,16 @@ impl DesktopWidgetState {
                 0.0,
             );
         }
+        self.hits.clear();
+        self.media_scrub_rect = None;
+        self.media_vol_rect = None;
+        self.quick_brightness_rect = None;
+        DW_AI_INPUT_RECT_PX.set([0; 4]);
         if dock_t > 0.72 {
+            // Invalidate UI cache when docked so undocking always rebuilds fresh `self.hits`.
+            self.graphics.invalidate_ui_cache();
+            self.last_ui_cache_sig = None;
+            self.ui_cache_stable_frames = 0;
             // Sleek docked edge pill indicator (DeskBox edge auto-hide).
             let bar = if w < h {
                 Rect::xywh(
@@ -5533,6 +6003,9 @@ impl DesktopWidgetState {
         );
 
         self.graphics.set_adaptive_text_context(None);
+        if let Some(sig) = recording_ui_cache_sig {
+            self.graphics.finish_ui_cache_record_and_composite(sig)?;
+        }
         self.graphics.present()
     }
 
@@ -6249,7 +6722,7 @@ impl DesktopWidgetState {
 
         let lang = xz_core::UiLang::from_code(&self.app_cfg.general.language);
         let now = Instant::now();
-        let mut pending_artwork: Option<(String, u64, Vec<u8>)> = None;
+        let mut pending_artwork: Option<(String, u64, std::sync::Arc<[u8]>)> = None;
 
         let snap = if let Some(s) = self.lock_runtime() {
             if matches!(
@@ -6284,10 +6757,7 @@ impl DesktopWidgetState {
                     let mut cur_trans: Option<String> = None;
                     let mut window_lines: Vec<(String, Option<String>, bool)> = Vec::new();
                     if s.lyrics.status == LyricsStatus::Synced && s.lyrics.track_key == key {
-                        let ms = s.interpolated_position_ms(
-                            now,
-                            s.config.personalization.lyric_offset_ms,
-                        );
+                        let ms = s.lyric_position_ms(now);
                         if let Some(idx) = active_lyric_index(&s.lyrics.lines, ms) {
                             cur_line = Some(s.lyrics.lines[idx].text.clone());
                             if s.config.personalization.show_lyric_translation {
@@ -6353,14 +6823,13 @@ impl DesktopWidgetState {
                         &s.media.source_app,
                     );
                     let key = track_key(&t, &a);
+                    let dedicated_music_playing = s.media.is_playing
+                        && xz_core::is_dedicated_music_source(&s.media.source_app);
                     let peak = s.audio_spectrum.iter().copied().fold(0.0_f32, f32::max);
                     let mut fx_step_payload = None;
                     let snap =
                         if s.lyrics.status == LyricsStatus::Synced && s.lyrics.track_key == key {
-                            let ms = s.interpolated_position_ms(
-                                now,
-                                s.config.personalization.lyric_offset_ms,
-                            );
+                            let ms = s.lyric_position_ms(now);
                             let active_idx = active_lyric_index(&s.lyrics.lines, ms);
                             fx_step_payload = Some(LyricFxStepPayload {
                                 track_key: key,
@@ -6390,6 +6859,7 @@ impl DesktopWidgetState {
                                     main_line: cur,
                                     next_line: sub,
                                     playing: s.media.is_playing,
+                                    dedicated_music_playing,
                                     line_progress: prog,
                                     has_synced: true,
                                     active_lyric_line: Some(cur_line),
@@ -6420,6 +6890,7 @@ impl DesktopWidgetState {
                             main_line: fallback,
                             next_line: String::new(),
                             playing: s.media.is_playing,
+                            dedicated_music_playing,
                             line_progress: 1.0,
                             has_synced: false,
                             active_lyric_line: None,
@@ -6476,6 +6947,10 @@ impl DesktopWidgetState {
         self.frame_rt = snap;
         // `runtime` lock is already dropped above; now safe to decode/upload cover art via `GpuLock`.
         if let Some((sig, hash, bytes)) = pending_artwork {
+            if hash != self.last_artwork_hash {
+                self.last_artwork_hash = hash;
+                self.ui_dirty_epoch = self.ui_dirty_epoch.wrapping_add(1);
+            }
             self.graphics.update_artwork_for_track(&sig, hash, &bytes);
         }
     }
@@ -7845,6 +8320,62 @@ mod tests {
                     "{kind:?} preset {span:?} ({pw}x{ph}) outside min_max ({min_w}x{min_h}..{max_w}x{max_h})"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn media_widget_layouts_never_overlap_title_and_scrub_bar() {
+        for (w, h) in [(144.0_f32, 144.0_f32), (176.0, 176.0), (196.0, 196.0)] {
+            let lay = media_square_2x2_layout(w, h);
+            let scrub_hit_top = lay.bar_rect.top - lay.bar_hit_pad_y;
+            let scrub_hit_bottom = lay.bar_rect.bottom + lay.bar_hit_pad_y;
+            let btn_top = lay.transport_cy - lay.transport_h * 0.5;
+            assert!(
+                lay.art_rect.bottom <= lay.title_rect.top,
+                "2x2 ({w}x{h}): artwork overlaps title"
+            );
+            assert!(
+                lay.title_rect.bottom <= lay.subtitle_rect.top + 0.5,
+                "2x2 ({w}x{h}): title overlaps subtitle"
+            );
+            assert!(
+                lay.subtitle_rect.bottom <= scrub_hit_top,
+                "2x2 ({w}x{h}): subtitle bottom {} overlaps scrub hit top {}",
+                lay.subtitle_rect.bottom,
+                scrub_hit_top
+            );
+            assert!(
+                scrub_hit_bottom <= btn_top,
+                "2x2 ({w}x{h}): scrub hit bottom {} overlaps transport top {}",
+                scrub_hit_bottom,
+                btn_top
+            );
+        }
+
+        for (w, h) in [(304.0_f32, 64.0_f32), (304.0, 144.0), (372.0, 116.0)] {
+            let lay = media_wide_4x2_layout(w, h, 240.0, 2);
+            let scrub_hit_top = lay.bar_rect.top - lay.bar_hit_pad_y;
+            let btn_bottom = lay.transport_cy + lay.transport_btn_h * 0.5;
+            assert!(
+                lay.title_rect.bottom <= lay.subtitle_rect.top + 0.5,
+                "wide ({w}x{h}): title overlaps subtitle"
+            );
+            assert!(
+                lay.subtitle_rect.bottom <= scrub_hit_top,
+                "wide ({w}x{h}): subtitle bottom {} overlaps scrub hit top {}",
+                lay.subtitle_rect.bottom,
+                scrub_hit_top
+            );
+            assert!(
+                btn_bottom <= scrub_hit_top,
+                "wide ({w}x{h}): transport bottom {} overlaps scrub hit top {}",
+                btn_bottom,
+                scrub_hit_top
+            );
+            assert!(
+                lay.bar_rect.right - lay.bar_rect.left >= 40.0,
+                "wide ({w}x{h}): scrub bar width too narrow"
+            );
         }
     }
 }

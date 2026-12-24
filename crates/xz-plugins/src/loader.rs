@@ -280,7 +280,14 @@ fn plugin_snapshot(
                 }
             }
             "stdio" => {
-                if mcp.command.as_deref().unwrap_or("").trim().is_empty() {
+                let cmd = mcp.command.as_deref().unwrap_or("").trim();
+                let invalid = cmd.is_empty()
+                    || cmd.contains("..")
+                    || cmd.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c, '&' | '|' | ';' | '<' | '>' | '`' | '$' | '"' | '\'')
+                    });
+                if invalid {
                     return None;
                 }
             }

@@ -61,6 +61,8 @@ pub enum Font {
     BoldMono,
     LyricPeek,
     LyricHero,
+    PageTitle,
+    Section,
 }
 
 pub(crate) const SHELL_FEATHER_MARGIN: f32 = 9.;
@@ -792,6 +794,18 @@ impl SharedGpuCore {
     }
 }
 
+struct TextLayoutCacheEntry {
+    font: u8,
+    align: i32,
+    w_q: i32,
+    h_q: i32,
+    tick: u64,
+    text: String,
+    layout: IDWriteTextLayout,
+}
+
+type GlowClipCache = Vec<([u32; 5], ID2D1RoundedRectangleGeometry)>;
+
 pub struct Graphics {
     pub active_gpu_name: String,
     pub ctx: ID2D1DeviceContext,
@@ -819,10 +833,13 @@ pub struct Graphics {
     ambient: Option<ID2D1RadialGradientBrush>,
     media_contour: std::cell::RefCell<Option<(u32, ID2D1RadialGradientBrush)>>,
     fluid_glow: std::cell::RefCell<FluidGlowCache>,
+    glow_clip_geom: std::cell::RefCell<GlowClipCache>,
     sakura_unit_petal: std::cell::RefCell<Option<ID2D1PathGeometry>>,
     lyric_metrics_cache: std::cell::RefCell<Vec<(u64, LyricLineMetrics)>>,
-    text_layout_cache: std::cell::RefCell<Vec<(u64, IDWriteTextLayout)>>,
-    formats: [IDWriteTextFormat; 9],
+    text_layout_cache: std::cell::RefCell<std::collections::HashMap<u64, TextLayoutCacheEntry>>,
+    text_layout_tick: std::cell::Cell<u64>,
+    text_width_cache: std::cell::RefCell<std::collections::HashMap<(u8, usize, u64), f32>>,
+    formats: [IDWriteTextFormat; 11],
     write: IDWriteFactory,
     font_scale: f32,
     bold_text: bool,
@@ -841,6 +858,7 @@ pub struct Graphics {
     surface_size: D2D_SIZE_U,
     surface_dpi: f32,
     content_layer: Option<ID2D1Bitmap1>,
+    content_layer_sig: Option<u64>,
     adaptive_text: std::cell::Cell<Option<AdaptiveTextContext>>,
     opaque_occluders: std::cell::RefCell<Vec<(Rect, f32, f32)>>,
     swap: IDXGISwapChain1,
@@ -860,6 +878,7 @@ impl Drop for Graphics {
         self.gpu_backdrop.release_idle_resources();
         self.liquid_pipeline = None;
         self.content_layer = None;
+        self.content_layer_sig = None;
         self.icon_cache.clear();
         self.artwork = None;
         self.backdrop = None;
@@ -868,6 +887,7 @@ impl Drop for Graphics {
         self.lyric_metrics_cache.borrow_mut().clear();
         self.text_layout_cache.borrow_mut().clear();
         self._target = None;
+        let _ = unsafe { self._composition.Commit() };
     }
 }
 
@@ -877,19 +897,171 @@ struct ShellPaths {
     rim: ID2D1PathGeometry,
 }
 
+/// Scores a hardware DXGI adapter for integrated / low-power preference on hybrid-GPU laptops
+/// (e.g. AMD Radeon 610M / 680M / 780M or Intel UHD / Iris alongside an NVIDIA/AMD dGPU).
+/// Returns `0` for discrete GPUs so dual-GPU systems reliably keep XzIsland off the dGPU even
+/// when an external monitor is wired directly to the dGPU.
+pub(crate) fn integrated_gpu_score(vendor_id: u32, dedicated_vram_bytes: u64, name: &str) -> u32 {
+    const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+    const EIGHT_GIB: u64 = 8 * 1024 * 1024 * 1024;
+    let lower = name.trim().to_ascii_lowercase();
+    // Never treat NVIDIA discrete cards or obvious high-VRAM discrete GPUs as integrated.
+    if vendor_id == 0x10DE
+        || lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("rtx")
+        || lower.contains("gtx")
+    {
+        return 0;
+    }
+    if lower.contains("virtual")
+        || lower.contains("basic render")
+        || lower.contains("gameviewer")
+        || lower.contains("parsec")
+    {
+        return 0;
+    }
+    let known_igpu_model = lower.contains("uhd")
+        || lower.contains("iris")
+        || lower.contains("arc(tm) graphics")
+        || lower.contains("arc graphics")
+        || lower.contains("610m")
+        || lower.contains("660m")
+        || lower.contains("680m")
+        || lower.contains("740m")
+        || lower.contains("760m")
+        || lower.contains("780m")
+        || lower.contains("880m")
+        || lower.contains("890m")
+        || lower.contains("vega")
+        || lower.contains("radeon(tm) graphics");
+    match vendor_id {
+        // Intel iGPU (supports modern >2GiB UMA carved Arc Graphics while excluding discrete Arc A/B series)
+        0x8086
+            if dedicated_vram_bytes < TWO_GIB
+                || (known_igpu_model && dedicated_vram_bytes <= EIGHT_GIB) =>
+        {
+            100
+        }
+        // AMD APU / iGPU (supports BIOS 4-8GiB UMA carving on 780M/890M while excluding discrete RX)
+        0x1002
+            if !lower.contains(" rx ")
+                && (dedicated_vram_bytes < TWO_GIB
+                    || (known_igpu_model && dedicated_vram_bytes <= EIGHT_GIB)) =>
+        {
+            100
+        }
+        // Qualcomm Adreno integrated GPU
+        0x5143 if dedicated_vram_bytes < TWO_GIB => 90,
+        _ if dedicated_vram_bytes < TWO_GIB / 2 => 50,
+        _ => 0,
+    }
+}
+
+fn adapter_owns_primary_output(adapter: &IDXGIAdapter1) -> bool {
+    unsafe {
+        for out_idx in 0.. {
+            let Ok(output) = adapter.EnumOutputs(out_idx) else {
+                break;
+            };
+            if let Ok(desc) = output.GetDesc() {
+                if desc.AttachedToDesktop.as_bool() {
+                    let r = desc.DesktopCoordinates;
+                    // Primary monitor desktop rect always contains origin (0, 0).
+                    if r.left <= 0 && r.right > 0 && r.top <= 0 && r.bottom > 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+fn select_integrated_adapter(require_primary_output: bool) -> Option<IDXGIAdapter1> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut hw_count = 0usize;
+        let mut best: Option<(u32, u64, IDXGIAdapter1)> = None;
+        for index in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                continue;
+            }
+            let name = String::from_utf16_lossy(
+                desc.Description
+                    .split(|&unit| unit == 0)
+                    .next()
+                    .unwrap_or_default(),
+            );
+            let score =
+                integrated_gpu_score(desc.VendorId, desc.DedicatedVideoMemory as u64, &name);
+            // Ignore virtual display adapters when counting real GPUs.
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("virtual")
+                || lower.contains("gameviewer")
+                || lower.contains("basic render")
+                || lower.contains("parsec")
+            {
+                continue;
+            }
+            hw_count += 1;
+            if score > 0 && (!require_primary_output || adapter_owns_primary_output(&adapter)) {
+                let vram = desc.DedicatedVideoMemory as u64;
+                if best
+                    .as_ref()
+                    .is_none_or(|(bs, bv, _)| score > *bs || (score == *bs && vram < *bv))
+                {
+                    best = Some((score, vram, adapter));
+                }
+            }
+        }
+        // Only force-pin the integrated GPU on multi-GPU systems (and in Auto mode only when
+        // the iGPU actually drives a display output — never force cross-GPU PCIe copies + GDI
+        // BitBlt fallback on MUX-Direct laptops where all monitors are wired to the dGPU).
+        if hw_count >= 2 {
+            best.map(|(_, _, a)| a)
+        } else {
+            None
+        }
+    }
+}
+
 fn preferred_adapter(preference: GpuPreference) -> Option<IDXGIAdapter> {
     unsafe {
         let adapter = match preference {
-            GpuPreference::Auto => return None,
-            GpuPreference::LowPower | GpuPreference::HighPerformance => {
-                let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
-                let hint = if preference == GpuPreference::LowPower {
-                    DXGI_GPU_PREFERENCE_MINIMUM_POWER
+            GpuPreference::Auto => {
+                // On Optimus/hybrid laptops where displays hang off the iGPU, pin the iGPU so
+                // dGPU stays asleep. On MUX-Direct laptops (iGPU has 0 outputs), fall back to
+                // the primary display-owning adapter (None -> Adapter 0) for zero cross-GPU copy
+                // and native DXGI Output Duplication at 60-240Hz.
+                select_integrated_adapter(true)?
+            }
+            GpuPreference::LowPower => {
+                if let Some(igpu) = select_integrated_adapter(false) {
+                    igpu
                 } else {
-                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE
-                };
+                    let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
+                    factory
+                        .EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                            0,
+                            DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                        )
+                        .ok()?
+                }
+            }
+            GpuPreference::HighPerformance => {
+                let factory: IDXGIFactory6 = CreateDXGIFactory1().ok()?;
                 factory
-                    .EnumAdapterByGpuPreference::<IDXGIAdapter1>(0, hint)
+                    .EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                        0,
+                        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                    )
                     .ok()?
             }
             GpuPreference::AdapterLuid(target) => {
@@ -1108,9 +1280,16 @@ impl Graphics {
                 ambient: None,
                 media_contour: Default::default(),
                 fluid_glow: Default::default(),
+                glow_clip_geom: Default::default(),
                 sakura_unit_petal: std::cell::RefCell::new(None),
                 lyric_metrics_cache: std::cell::RefCell::new(Vec::with_capacity(8)),
-                text_layout_cache: std::cell::RefCell::new(Vec::with_capacity(8)),
+                text_layout_cache: std::cell::RefCell::new(
+                    std::collections::HashMap::with_capacity(128),
+                ),
+                text_layout_tick: std::cell::Cell::new(0),
+                text_width_cache: std::cell::RefCell::new(
+                    std::collections::HashMap::with_capacity(128),
+                ),
                 formats,
                 write,
                 font_scale,
@@ -1140,6 +1319,7 @@ impl Graphics {
                 },
                 surface_dpi: dpi as f32,
                 content_layer: None,
+                content_layer_sig: None,
                 adaptive_text: std::cell::Cell::new(None),
                 opaque_occluders: std::cell::RefCell::new(Vec::with_capacity(64)),
             })
@@ -1191,9 +1371,43 @@ impl Graphics {
         }
         let _gpu = self.gpu_lock.lock();
         unsafe {
+            // Fast path: when physical swapchain size is unchanged and only DPI changed,
+            // rebuild the D2D target bitmap without flushing or calling ResizeBuffers.
+            if self.surface_size.width == width && self.surface_size.height == height {
+                self.ctx.SetTarget(None);
+                self.content_layer = None;
+                self.content_layer_sig = None;
+                let backbuffer: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+                let surface: IDXGISurface = backbuffer.cast()?;
+                let bitmap = self.ctx.CreateBitmapFromDxgiSurface(
+                    &surface,
+                    Some(&D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: COLOR_FORMAT,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: dpi_f,
+                        dpiY: dpi_f,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                        ..Default::default()
+                    }),
+                )?;
+                self.ctx.SetTarget(&bitmap);
+                self.ctx.SetDpi(dpi_f, dpi_f);
+                self.target_bitmap = bitmap;
+                self.surface_dpi = dpi_f;
+                return Ok(());
+            }
             self.ctx.SetTarget(None);
             self.content_layer = None;
+            self.content_layer_sig = None;
             self.d3d_ctx.OMSetRenderTargets(None, None);
+            // Invalidate surface_size up front so any mid-resize failure never leaves callers
+            // believing the 1x1 dummy target is a valid swapchain.
+            self.surface_size = D2D_SIZE_U {
+                width: 0,
+                height: 0,
+            };
             // Temporarily replace target_rtv & target_bitmap before ResizeBuffers drops backbuffer ref.
             let dummy_desc = windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC {
                 Width: 1,
@@ -1518,6 +1732,8 @@ impl Graphics {
         self.custom_font_family = custom_font_family.to_owned();
         self.lyric_metrics_cache.borrow_mut().clear();
         self.text_layout_cache.borrow_mut().clear();
+        self.text_width_cache.borrow_mut().clear();
+        self.content_layer_sig = None;
         Ok(())
     }
 
@@ -1527,7 +1743,7 @@ impl Graphics {
         bold_text: bool,
         preset: FontPreset,
         custom: &str,
-    ) -> Result<[IDWriteTextFormat; 9]> {
+    ) -> Result<[IDWriteTextFormat; 11]> {
         unsafe {
             let mut collection: Option<IDWriteFontCollection> = None;
             let _ = write.GetSystemFontCollection(&mut collection, false);
@@ -1678,6 +1894,8 @@ impl Graphics {
                 format(mono, 16.5, DWRITE_FONT_WEIGHT_BOLD, mono_fallback.as_ref())?,
                 format(ui, 15.5, lyric_peek_weight, ui_fallback.as_ref())?,
                 format(ui, 19.5, DWRITE_FONT_WEIGHT_BOLD, ui_fallback.as_ref())?,
+                format(ui, 21.0, DWRITE_FONT_WEIGHT_BOLD, ui_fallback.as_ref())?,
+                format(ui, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, ui_fallback.as_ref())?,
             ])
         }
     }
@@ -1743,6 +1961,7 @@ impl Graphics {
         self.gpu_backdrop.release_idle_resources();
         self.liquid_pipeline = None;
         self.content_layer = None;
+        self.content_layer_sig = None;
         self._target = None;
         unsafe {
             let _ = self._composition.Commit();
@@ -1817,6 +2036,10 @@ impl Graphics {
         if self.liquid_pipeline.is_none() {
             return false;
         }
+        // 多桌面组件共享纯壁纸捕获时先做无锁序列号+周期短路，避免兄弟组件争抢 gpu_lock
+        if self.gpu_backdrop.can_skip_locked_poll() {
+            return false;
+        }
         let _gpu = self.gpu_lock.lock();
         self.gpu_backdrop
             .poll_live_update(&self.d3d_device, &self.d3d_ctx, widget_phys_rect)
@@ -1834,6 +2057,7 @@ impl Graphics {
         let _gpu = self.gpu_lock.lock();
         self.gpu_backdrop.release_idle_resources();
         self.content_layer = None;
+        self.content_layer_sig = None;
         if let Some(pipeline) = self.liquid_pipeline.as_mut() {
             pipeline.release_blur_targets();
         }
@@ -1849,6 +2073,7 @@ impl Graphics {
     pub fn trim_idle_light(&mut self) {
         let _gpu = self.gpu_lock.lock();
         self.content_layer = None;
+        self.content_layer_sig = None;
         if !self.is_shared_gpu {
             if let Ok(dxgi3) = self.d3d_device.cast::<IDXGIDevice3>() {
                 unsafe { dxgi3.Trim() };
@@ -1878,6 +2103,168 @@ impl Graphics {
         self.gpu_backdrop.set_drag_fast_path(active);
     }
 
+    pub fn set_passive_backdrop_fps(&mut self, fps: u32) {
+        self.gpu_backdrop.set_passive_backdrop_fps(fps);
+    }
+
+    pub fn set_wallpaper_suspended(&mut self, suspended: bool) {
+        self.gpu_backdrop.set_wallpaper_suspended(suspended);
+    }
+
+    pub fn invalidate_ui_cache(&mut self) {
+        self.content_layer_sig = None;
+    }
+
+    pub fn has_cached_ui_layer(&self, sig: u64) -> bool {
+        self.content_layer.is_some() && self.content_layer_sig == Some(sig)
+    }
+
+    /// Starts recording crisp 1:1 foreground UI directly into `content_layer` without an extra
+    /// `target_bitmap` BeginDraw/EndDraw round trip. Caller finishes with
+    /// `finish_ui_cache_record_and_composite(sig)` followed by `present()`.
+    pub fn begin_ui_cache_record(&mut self) -> Result<bool> {
+        if self.surface_size.width == 0 || self.surface_size.height == 0 {
+            return Ok(false);
+        }
+        self.content_layer_sig = None;
+        unsafe {
+            if self.content_layer.is_none() {
+                let _gpu = self.gpu_lock.lock();
+                let Ok(layer) = self.ctx.CreateBitmap(
+                    self.surface_size,
+                    None,
+                    0,
+                    &D2D1_BITMAP_PROPERTIES1 {
+                        pixelFormat: D2D1_PIXEL_FORMAT {
+                            format: COLOR_FORMAT,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                        },
+                        dpiX: self.surface_dpi,
+                        dpiY: self.surface_dpi,
+                        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                        ..Default::default()
+                    },
+                ) else {
+                    return Ok(false);
+                };
+                self.content_layer = Some(layer);
+            }
+            let Some(layer) = self.content_layer.as_ref() else {
+                return Ok(false);
+            };
+            self.adaptive_text.set(None);
+            self.opaque_occluders.borrow_mut().clear();
+            self.ctx.SetTarget(layer);
+            self.ctx.BeginDraw();
+            self.ctx.SetTransform(&identity());
+            self.ctx.Clear(None);
+        }
+        Ok(true)
+    }
+
+    /// Finishes recording `content_layer`, restores the swapchain target bitmap, and stores `sig`
+    /// WITHOUT starting a draw pass on the swapchain (allows caller to render GPU backdrop first
+    /// and then blit cached subrects via `draw_cached_ui_subrect`).
+    pub fn end_ui_cache_record(&mut self, sig: u64) -> Result<()> {
+        unsafe {
+            self.ctx.SetTransform(&identity());
+            let end_res = {
+                let _gpu = self.gpu_lock.lock();
+                self.ctx.EndDraw(None, None)
+            };
+            self.ctx.SetTarget(&self.target_bitmap);
+            end_res?;
+            self.content_layer_sig = Some(sig);
+        }
+        Ok(())
+    }
+
+    /// Blits a 1:1 sub-rectangle (in logical dp) from the cached `content_layer` onto the active
+    /// swapchain draw pass.
+    pub fn draw_cached_ui_subrect(&self, rect: Rect) -> bool {
+        let Some(layer) = self.content_layer.as_ref() else {
+            return false;
+        };
+        let r = d2rect(rect);
+        unsafe {
+            self.ctx.DrawBitmap(
+                layer,
+                Some(&r),
+                1.0,
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                Some(&r),
+                None,
+            );
+        }
+        true
+    }
+
+    /// Commits the recorded `content_layer`, caches it under `sig`, and composites it 1:1 over
+    /// the swapchain backbuffer (caller calls `present()` afterwards).
+    pub fn finish_ui_cache_record_and_composite(&mut self, sig: u64) -> Result<()> {
+        unsafe {
+            self.ctx.SetTransform(&identity());
+            let end_res = {
+                let _gpu = self.gpu_lock.lock();
+                self.ctx.EndDraw(None, None)
+            };
+            // Always restore the swapchain target bitmap even if EndDraw returned an error.
+            self.ctx.SetTarget(&self.target_bitmap);
+            end_res?;
+            self.content_layer_sig = Some(sig);
+            self.ctx.BeginDraw();
+            self.ctx.SetTransform(&identity());
+            if let Some(layer) = self.content_layer.as_ref() {
+                let size = layer.GetSize();
+                let dest = D2D_RECT_F {
+                    left: 0.,
+                    top: 0.,
+                    right: size.width,
+                    bottom: size.height,
+                };
+                self.ctx.DrawBitmap(
+                    layer,
+                    Some(&dest),
+                    1.0,
+                    windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                    None,
+                    None,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Fast-path composition of an unchanged foreground UI layer over freshly rendered GPU
+    /// liquid glass (`begin_over_gpu()` + 1× GPU `DrawBitmap`, zero DirectWrite/D2D re-raster).
+    pub fn composite_cached_ui_layer(&self, sig: u64) -> bool {
+        if self.content_layer_sig != Some(sig) {
+            return false;
+        }
+        let Some(layer) = self.content_layer.as_ref() else {
+            return false;
+        };
+        self.begin_over_gpu();
+        unsafe {
+            let size = layer.GetSize();
+            let dest = D2D_RECT_F {
+                left: 0.,
+                top: 0.,
+                right: size.width,
+                bottom: size.height,
+            };
+            self.ctx.DrawBitmap(
+                layer,
+                Some(&dest),
+                1.0,
+                windows::Win32::Graphics::Direct2D::D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+        }
+        true
+    }
+
     pub fn set_backdrop_source_mode(&mut self, mode: crate::gpu_backdrop::BackdropSourceMode) {
         if self.gpu_backdrop.source_mode() == mode {
             return;
@@ -1896,6 +2283,7 @@ impl Graphics {
         if self.surface_size.width == 0 || self.surface_size.height == 0 {
             return Ok(false);
         }
+        self.content_layer_sig = None;
         unsafe {
             if self.content_layer.is_none() {
                 let _gpu = self.gpu_lock.lock();
@@ -2300,6 +2688,59 @@ impl Graphics {
             );
             self.border(inset, (radius - 1.).max(0.), rim_top, false);
             self.ctx.PopAxisAlignedClip();
+        }
+    }
+
+    /// Begins a hardware opacity + translation/scale layer clipped to `clip`.
+    /// Returns the previous D2D transform to pass back to `end_slide_fade_layer`,
+    /// or `None` when fully transparent (caller should skip drawing).
+    pub fn begin_slide_fade_layer(
+        &self,
+        clip: Rect,
+        dx: f32,
+        dy: f32,
+        scale: f32,
+        opacity: f32,
+    ) -> Option<Matrix3x2> {
+        let op = opacity.clamp(0.0, 1.0);
+        if op <= 0.005 {
+            return None;
+        }
+        let sc = scale.clamp(0.5, 1.5);
+        let cx = (clip.left + clip.right) * 0.5;
+        let cy = (clip.top + clip.bottom) * 0.5;
+        unsafe {
+            let layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: d2rect(clip),
+                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                maskTransform: identity(),
+                opacity: op,
+                ..Default::default()
+            };
+            self.ctx.PushLayer(&layer, None);
+            let mut prior = Matrix3x2::default();
+            self.ctx.GetTransform(&mut prior);
+            let moved = Matrix3x2 {
+                M11: prior.M11 * sc,
+                M12: prior.M12 * sc,
+                M21: prior.M21 * sc,
+                M22: prior.M22 * sc,
+                M31: prior.M31
+                    + prior.M11 * (dx + cx * (1.0 - sc))
+                    + prior.M21 * (dy + cy * (1.0 - sc)),
+                M32: prior.M32
+                    + prior.M12 * (dx + cx * (1.0 - sc))
+                    + prior.M22 * (dy + cy * (1.0 - sc)),
+            };
+            self.ctx.SetTransform(&moved);
+            Some(prior)
+        }
+    }
+
+    pub fn end_slide_fade_layer(&self, prior: Matrix3x2) {
+        unsafe {
+            self.ctx.SetTransform(&prior);
+            self.ctx.PopLayer();
         }
     }
 
@@ -2945,45 +3386,229 @@ impl Graphics {
         }
     }
 
-    pub fn media_contour_glow(&self, bounds: Rect, rgb: u32, peak: f32, beat: f32, light: bool) {
-        let width = bounds.right - bounds.left;
-        let height = bounds.bottom - bounds.top;
-        if width <= 4. || height <= 4. {
+    /// 极轻两层圆角环境微影（用于 Apple 卡片抬升、开关圆钮与分段选中滑块）。
+    pub fn soft_shadow_rounded(&self, rect: Rect, radius: f32, offset_y: f32, alpha: f32) {
+        if rect.left >= rect.right || rect.top >= rect.bottom || alpha <= 0.002 {
             return;
         }
-        let strength = (0.14 + 0.18 * peak.clamp(0., 1.) * beat.clamp(0., 3.)).min(0.42);
+        let outer = Rect {
+            left: rect.left - 0.8,
+            top: rect.top + offset_y * 0.65,
+            right: rect.right + 0.8,
+            bottom: rect.bottom + offset_y * 1.45 + 0.8,
+        };
+        let inner = Rect {
+            left: rect.left,
+            top: rect.top + offset_y * 0.5,
+            right: rect.right,
+            bottom: rect.bottom + offset_y,
+        };
+        unsafe {
+            self.brush.SetColor(&color(0x000000, alpha * 0.45));
+            self.ctx
+                .FillRoundedRectangle(&rounded(outer, radius + 0.8), &self.brush);
+            self.brush.SetColor(&color(0x000000, alpha * 0.65));
+            self.ctx
+                .FillRoundedRectangle(&rounded(inner, radius), &self.brush);
+        }
+    }
+
+    /// 裁剪至圆角矩形顶缘的极细内高光，营造 Apple 分组卡片的柔和受光边缘。
+    pub fn rounded_top_highlight(&self, rect: Rect, radius: f32, fill: D2D1_COLOR_F) {
+        if rect.left >= rect.right || rect.top >= rect.bottom || fill.a <= 0.004 {
+            return;
+        }
+        let inset = Rect {
+            left: rect.left + 0.5,
+            top: rect.top + 0.5,
+            right: (rect.right - 0.5).max(rect.left + 1.0),
+            bottom: (rect.bottom - 0.5).max(rect.top + 1.0),
+        };
+        let clip_bottom = (rect.top + radius.max(4.0) + 1.5).min(rect.bottom);
+        unsafe {
+            self.ctx.PushAxisAlignedClip(
+                &d2rect(Rect {
+                    bottom: clip_bottom,
+                    ..rect
+                }),
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            );
+            self.brush.SetColor(&fill);
+            self.ctx.DrawRoundedRectangle(
+                &rounded(inset, (radius - 0.5).max(0.0)),
+                &self.brush,
+                1.0,
+                None,
+            );
+            self.ctx.PopAxisAlignedClip();
+        }
+    }
+
+    /// 基于真实 DirectWrite `IDWriteTextLayout` 精确测量单行文本逻辑宽度（零分配哈希缓存，字体切换自动失效）。
+    pub fn measure_text_width(&self, text: &str, font: Font) -> f32 {
+        if text.is_empty() {
+            return 0.0;
+        }
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in text.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let key = (font as u8, text.len(), h);
+        if let Some(&cached) = self.text_width_cache.borrow().get(&key) {
+            return cached;
+        }
+        let mut stack_units = [0u16; 256];
+        let mut heap_units: Vec<u16> = Vec::new();
+        let slice: &[u16] = {
+            let mut len = 0usize;
+            let mut overflowed = false;
+            for unit in text.encode_utf16() {
+                if len < stack_units.len() {
+                    stack_units[len] = unit;
+                    len += 1;
+                } else {
+                    overflowed = true;
+                    break;
+                }
+            }
+            if overflowed {
+                heap_units.extend(text.encode_utf16());
+                &heap_units
+            } else {
+                &stack_units[..len]
+            }
+        };
+        let measured = unsafe {
+            let format = &self.formats[font as usize];
+            if let Ok(layout) = self.write.CreateTextLayout(slice, format, 4096.0, 64.0) {
+                let mut metrics =
+                    windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+                if layout.GetMetrics(&mut metrics).is_ok() {
+                    metrics.widthIncludingTrailingWhitespace.max(metrics.width)
+                } else {
+                    text.chars()
+                        .map(|c| if c.is_ascii() { 7.5 } else { 13.5 })
+                        .sum::<f32>()
+                        * self.font_scale
+                }
+            } else {
+                text.chars()
+                    .map(|c| if c.is_ascii() { 7.5 } else { 13.5 })
+                    .sum::<f32>()
+                    * self.font_scale
+            }
+        };
+        let mut cache = self.text_width_cache.borrow_mut();
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, measured);
+        measured
+    }
+
+    fn cached_glow_clip_geom(
+        &self,
+        bounds: Rect,
+        radius: f32,
+    ) -> Option<ID2D1RoundedRectangleGeometry> {
+        let key = [
+            bounds.left.to_bits(),
+            bounds.top.to_bits(),
+            bounds.right.to_bits(),
+            bounds.bottom.to_bits(),
+            radius.to_bits(),
+        ];
+        let mut cache = self.glow_clip_geom.borrow_mut();
+        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
+            let entry = cache.remove(pos);
+            let geom = entry.1.clone();
+            cache.push(entry);
+            return Some(geom);
+        }
+        let geom = unsafe {
+            self.factory
+                .CreateRoundedRectangleGeometry(&D2D1_ROUNDED_RECT {
+                    rect: d2rect(bounds),
+                    radiusX: radius,
+                    radiusY: radius,
+                })
+                .ok()
+        }?;
+        if cache.len() >= 4 {
+            cache.remove(0);
+        }
+        cache.push((key, geom.clone()));
+        Some(geom)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn media_contour_glow(
+        &self,
+        bounds: Rect,
+        rgb: u32,
+        peak: f32,
+        beat: f32,
+        glow_scale: f32,
+        light: bool,
+    ) {
+        let width = bounds.right - bounds.left;
+        let height = bounds.bottom - bounds.top;
+        if width <= 8. || height <= 8. {
+            return;
+        }
+        let energy = (peak.clamp(0., 1.) * beat.clamp(0., 3.)).clamp(0., 1.8);
+        let strength = (0.13 + 0.16 * energy).min(if light { 0.26 } else { 0.36 });
         let mut cached = self.media_contour.borrow_mut();
         if cached.as_ref().is_none_or(|(accent, _)| *accent != rgb) {
             let brush = unsafe {
-                stops(&self.ctx, color(rgb, 1.), color(rgb, 0.))
-                    .ok()
-                    .and_then(|s| {
-                        self.ctx
-                            .CreateRadialGradientBrush(
-                                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
-                                    radiusX: 180.,
-                                    radiusY: 130.,
-                                    ..Default::default()
-                                },
-                                None,
-                                &s,
-                            )
-                            .ok()
-                    })
+                gaussian_radial_stops(&self.ctx, rgb).ok().and_then(|s| {
+                    self.ctx
+                        .CreateRadialGradientBrush(
+                            &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                                radiusX: 180.,
+                                radiusY: 130.,
+                                ..Default::default()
+                            },
+                            None,
+                            &s,
+                        )
+                        .ok()
+                })
             };
             *cached = brush.map(|b| (rgb, b));
         }
         if let Some((_, brush)) = &*cached {
-            let cx = bounds.left + width * 0.30;
-            let cy = bounds.top + height * 0.46;
-            let rx = width * 0.62;
-            let ry = height * 0.88;
+            let sc = glow_scale.clamp(0.35, 2.0);
+            let pulse = (1.0 + 0.08 * energy.min(1.2)) * sc;
+            let cx = bounds.left + width * 0.32;
+            let cy = bounds.top + height * 0.48;
+            let rx = (width * 0.30 * pulse).max(16.0);
+            let ry = (height * 0.38 * pulse).max(12.0);
+            let r = (width.min(height) * 0.16).clamp(12.0, 22.0);
+            let clip_geom = self.cached_glow_clip_geom(bounds, r);
             unsafe {
+                let pushed_layer = if let Some(geom) = clip_geom.as_ref() {
+                    let mut params = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: d2rect(bounds),
+                        geometricMask: std::mem::ManuallyDrop::new(geom.cast().ok()),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: identity(),
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    self.ctx.PushLayer(&params, None);
+                    std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+                    true
+                } else {
+                    false
+                };
                 brush.SetCenter(point(cx, cy));
-                brush.SetGradientOriginOffset(point(0., -ry * 0.12));
+                brush.SetGradientOriginOffset(point(0., -ry * 0.08));
                 brush.SetRadiusX(rx);
                 brush.SetRadiusY(ry);
-                brush.SetOpacity(if light { strength * 0.55 } else { strength });
+                brush.SetOpacity(if light { strength * 0.65 } else { strength });
                 self.ctx.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: point(cx, cy),
@@ -2992,6 +3617,9 @@ impl Graphics {
                     },
                     brush,
                 );
+                if pushed_layer {
+                    self.ctx.PopLayer();
+                }
             }
         }
     }
@@ -3182,7 +3810,8 @@ impl Graphics {
     }
 
     /// Renders a soft, dual-orb flowing Fluid Ambient Glow inside `bounds` derived from
-    /// album artwork colors without washing out dark glass regions.
+    /// album artwork colors with Gaussian radial falloff and self-contained orb bounds
+    /// (zero hard rectangular clipping seams).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_fluid_ambient_glow(
         &self,
@@ -3192,6 +3821,7 @@ impl Graphics {
         phase: f32,
         peak: f32,
         beat: f32,
+        glow_scale: f32,
         light: bool,
     ) {
         let width = bounds.right - bounds.left;
@@ -3206,7 +3836,7 @@ impl Graphics {
         {
             let make_brush = |rgb: u32| -> Option<ID2D1RadialGradientBrush> {
                 unsafe {
-                    let s = stops(&self.ctx, color(rgb, 1.0), color(rgb, 0.0)).ok()?;
+                    let s = gaussian_radial_stops(&self.ctx, rgb).ok()?;
                     self.ctx
                         .CreateRadialGradientBrush(
                             &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
@@ -3227,50 +3857,76 @@ impl Graphics {
         }
         if let Some((_, _, b1, b2)) = &*cached {
             let energy = (peak.clamp(0.0, 1.0) * beat.clamp(0.0, 2.5)).clamp(0.0, 1.5);
-            let base_alpha = if light { 0.13 } else { 0.19 } + 0.09 * energy;
-            let op1 = base_alpha.clamp(0.08, if light { 0.24 } else { 0.32 });
-            let op2 = (base_alpha * 0.82).clamp(0.06, if light { 0.20 } else { 0.26 });
+            let base_alpha = if light { 0.14 } else { 0.21 } + 0.11 * energy;
+            let op1 = base_alpha.clamp(0.09, if light { 0.28 } else { 0.36 });
+            let op2 = (base_alpha * 0.84).clamp(0.07, if light { 0.22 } else { 0.30 });
+            let sc = glow_scale.clamp(0.35, 2.0);
+            let breath = (1.0 + 0.08 * energy.min(1.2)) * sc;
 
             let t1 = phase * 0.55;
             let t2 = phase * 0.43 + 1.9;
-            let cx1 = bounds.left + width * (0.34 + 0.18 * t1.sin());
-            let cy1 = bounds.top + height * (0.46 + 0.16 * (t1 * 0.77).cos());
-            let rx1 = (width * 0.48).max(48.0);
-            let ry1 = (height * 0.85).max(26.0);
+            // Allow orbs to grow smoothly across the full 0.35..=2.0 scale range while keeping
+            // continuous fluid drift motion; soft rounded-rect mask prevents any hard rectangular cut.
+            let cx1 = bounds.left + width * (0.36 + 0.11 * t1.sin());
+            let cy1 = bounds.top + height * (0.48 + 0.10 * (t1 * 0.77).cos());
+            let rx1 = (width * 0.28 * breath).max(16.0);
+            let ry1 = (height * 0.36 * breath).max(10.0);
 
-            let cx2 = bounds.left + width * (0.68 + 0.17 * t2.cos());
-            let cy2 = bounds.top + height * (0.54 + 0.16 * (t2 * 0.83).sin());
-            let rx2 = (width * 0.44).max(44.0);
-            let ry2 = (height * 0.80).max(24.0);
+            let cx2 = bounds.left + width * (0.66 + 0.11 * t2.cos());
+            let cy2 = bounds.top + height * (0.52 + 0.10 * (t2 * 0.83).sin());
+            let rx2 = (width * 0.26 * breath).max(14.0);
+            let ry2 = (height * 0.34 * breath).max(9.0);
 
+            let mask_r = (width.min(height) * 0.16).clamp(12.0, 22.0);
+            let clip_geom = self.cached_glow_clip_geom(bounds, mask_r);
             unsafe {
-                self.ctx
-                    .PushAxisAlignedClip(&d2rect(bounds), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-                b1.SetCenter(point(cx1, cy1));
-                b1.SetRadiusX(rx1);
-                b1.SetRadiusY(ry1);
-                b1.SetOpacity(op1);
-                self.ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: point(cx1, cy1),
-                        radiusX: rx1,
-                        radiusY: ry1,
-                    },
-                    b1,
-                );
-                b2.SetCenter(point(cx2, cy2));
-                b2.SetRadiusX(rx2);
-                b2.SetRadiusY(ry2);
-                b2.SetOpacity(op2);
-                self.ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: point(cx2, cy2),
-                        radiusX: rx2,
-                        radiusY: ry2,
-                    },
-                    b2,
-                );
-                self.ctx.PopAxisAlignedClip();
+                let pushed_layer = if let Some(geom) = clip_geom.as_ref() {
+                    let mut params = D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: d2rect(bounds),
+                        geometricMask: std::mem::ManuallyDrop::new(geom.cast().ok()),
+                        maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: identity(),
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    self.ctx.PushLayer(&params, None);
+                    std::mem::ManuallyDrop::drop(&mut params.geometricMask);
+                    true
+                } else {
+                    false
+                };
+                if rx1 > 2.0 && ry1 > 2.0 {
+                    b1.SetCenter(point(cx1, cy1));
+                    b1.SetRadiusX(rx1);
+                    b1.SetRadiusY(ry1);
+                    b1.SetOpacity(op1);
+                    self.ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: point(cx1, cy1),
+                            radiusX: rx1,
+                            radiusY: ry1,
+                        },
+                        b1,
+                    );
+                }
+                if rx2 > 2.0 && ry2 > 2.0 {
+                    b2.SetCenter(point(cx2, cy2));
+                    b2.SetRadiusX(rx2);
+                    b2.SetRadiusY(ry2);
+                    b2.SetOpacity(op2);
+                    self.ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: point(cx2, cy2),
+                            radiusX: rx2,
+                            radiusY: ry2,
+                        },
+                        b2,
+                    );
+                }
+                if pushed_layer {
+                    self.ctx.PopLayer();
+                }
             }
         }
     }
@@ -3553,7 +4209,7 @@ impl Graphics {
         };
 
         let mut cache = self.lyric_metrics_cache.borrow_mut();
-        if cache.len() >= 8 {
+        if cache.len() >= 48 {
             cache.remove(0);
         }
         cache.push((h, result.clone()));
@@ -3660,8 +4316,11 @@ impl Graphics {
             0xFFFFFF
         };
 
-        // Reuse a cached IDWriteTextLayout (8-slot LRU) across all word-clip passes, karaoke
-        // outlines, and multi-pass glass halos — eliminating redundant DirectWrite shaping.
+        // O(1) HashMap 缓存 + 精确文本/字体/对齐/尺寸校验，消除 O(N) 搬移与 64-bit 哈希碰撞串字风险
+        let w_q = (max_w * 4.0).round() as i32;
+        let h_q = (max_h * 4.0).round() as i32;
+        let font_id = font as u8;
+        let align_id = align.0;
         let layout_key = {
             let mut h = 0xcbf2_9ce4_8422_2325_u64;
             let mix = |acc: &mut u64, v: u64| {
@@ -3671,22 +4330,29 @@ impl Graphics {
             for b in text.as_bytes() {
                 mix(&mut h, u64::from(*b));
             }
-            mix(&mut h, font as u64);
-            mix(&mut h, align.0 as u64);
-            mix(&mut h, (max_w * 4.0).round() as i32 as u64);
-            mix(&mut h, (max_h * 4.0).round() as i32 as u64);
+            mix(&mut h, u64::from(font_id));
+            mix(&mut h, align_id as u64);
+            mix(&mut h, w_q as u64);
+            mix(&mut h, h_q as u64);
             h
         };
+        let tick = self.text_layout_tick.get().wrapping_add(1);
+        self.text_layout_tick.set(tick);
         let cached_layout: Option<IDWriteTextLayout> = {
             let mut cache = self.text_layout_cache.borrow_mut();
-            if let Some(pos) = cache.iter().position(|(k, _)| *k == layout_key) {
-                let entry = cache.remove(pos);
-                let out = entry.1.clone();
-                cache.push(entry);
-                Some(out)
-            } else {
-                None
-            }
+            cache.get_mut(&layout_key).and_then(|entry| {
+                if entry.font == font_id
+                    && entry.align == align_id
+                    && entry.w_q == w_q
+                    && entry.h_q == h_q
+                    && entry.text == text
+                {
+                    entry.tick = tick;
+                    Some(entry.layout.clone())
+                } else {
+                    None
+                }
+            })
         };
         unsafe {
             let layout = if let Some(hit) = cached_layout {
@@ -3723,10 +4389,28 @@ impl Graphics {
                     return;
                 };
                 let mut cache = self.text_layout_cache.borrow_mut();
-                if cache.len() >= 8 {
-                    cache.remove(0);
+                if cache.len() >= 512 {
+                    let mut ticks: Vec<u64> = cache.values().map(|e| e.tick).collect();
+                    let mid = ticks.len() / 2;
+                    let (_, cutoff, _) = ticks.select_nth_unstable(mid);
+                    let keep_ge = *cutoff;
+                    cache.retain(|_, e| e.tick >= keep_ge);
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
                 }
-                cache.push((layout_key, built.clone()));
+                cache.insert(
+                    layout_key,
+                    TextLayoutCacheEntry {
+                        font: font_id,
+                        align: align_id,
+                        w_q,
+                        h_q,
+                        tick,
+                        text: text.to_owned(),
+                        layout: built.clone(),
+                    },
+                );
                 built
             };
             let mut mat = Matrix3x2::default();
@@ -4339,6 +5023,7 @@ impl Graphics {
     }
 
     pub fn update_artwork(&mut self, bytes: &[u8]) {
+        self.artwork_track_sig.clear();
         let hash = if bytes.is_empty() {
             0
         } else {
@@ -5008,6 +5693,63 @@ fn font_presets_create_dwrite_formats_and_fallbacks() -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn gaussian_radial_stops(
+    ctx: &ID2D1DeviceContext,
+    rgb: u32,
+) -> Result<ID2D1GradientStopCollection> {
+    unsafe {
+        ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &[
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: color(rgb, 1.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.26,
+                    color: color(rgb, 0.62),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.54,
+                    color: color(rgb, 0.22),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.80,
+                    color: color(rgb, 0.04),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: color(rgb, 0.0),
+                },
+            ],
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        )
+    }
+}
+
+/// Fits a radial glow ellipse strictly inside `bounds` so its outer perimeter reaches
+/// `alpha = 0` before touching any edge, eliminating harsh rectangular clipping lines.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fit_soft_orb(
+    bounds: Rect,
+    desired_cx: f32,
+    desired_cy: f32,
+    desired_rx: f32,
+    desired_ry: f32,
+) -> (f32, f32, f32, f32) {
+    let w = (bounds.right - bounds.left).max(0.0);
+    let h = (bounds.bottom - bounds.top).max(0.0);
+    if w <= 2.0 || h <= 2.0 {
+        return (bounds.left, bounds.top, 0.0, 0.0);
+    }
+    let rx = desired_rx.clamp(0.0, w * 0.5);
+    let ry = desired_ry.clamp(0.0, h * 0.5);
+    let cx = desired_cx.clamp(bounds.left + rx, bounds.right - rx);
+    let cy = desired_cy.clamp(bounds.top + ry, bounds.bottom - ry);
+    (cx, cy, rx, ry)
 }
 
 pub(crate) fn stops(
@@ -5851,4 +6593,39 @@ fn gpu_lock_and_runtime_disjoint_snapshot_never_deadlocks_under_contention() {
         h.join().expect("worker thread must finish cleanly");
     }
     assert!(!current_thread_holds_gpu_lock());
+}
+
+#[test]
+fn fit_soft_orb_stays_strictly_inside_bounds_without_clipping() {
+    let bounds = Rect::xywh(6.0, 8.0, 520.0, 260.0);
+    for (dcx, dcy, drx, dry) in [
+        (50.0, 30.0, 300.0, 200.0),
+        (510.0, 250.0, 240.0, 180.0),
+        (266.0, 138.0, 180.0, 110.0),
+    ] {
+        let (cx, cy, rx, ry) = fit_soft_orb(bounds, dcx, dcy, drx, dry);
+        assert!(cx - rx >= bounds.left - 1e-3);
+        assert!(cx + rx <= bounds.right + 1e-3);
+        assert!(cy - ry >= bounds.top - 1e-3);
+        assert!(cy + ry <= bounds.bottom + 1e-3);
+        assert!(rx > 0.0 && ry > 0.0);
+    }
+}
+
+#[test]
+fn integrated_gpu_score_prefers_igpu_over_discrete_and_virtual_adapters() {
+    let amd_610m = integrated_gpu_score(0x1002, 512 * 1024 * 1024, "AMD Radeon(TM) 610M");
+    let intel_uhd = integrated_gpu_score(0x8086, 128 * 1024 * 1024, "Intel(R) UHD Graphics");
+    let rtx_5070 = integrated_gpu_score(
+        0x10DE,
+        8 * 1024 * 1024 * 1024,
+        "NVIDIA GeForce RTX 5070 Laptop GPU",
+    );
+    let amd_rx = integrated_gpu_score(0x1002, 8 * 1024 * 1024 * 1024, "AMD Radeon RX 7700S");
+    let virtual_disp = integrated_gpu_score(0x0000, 0, "GameViewer Virtual Display Adapter");
+    assert!(amd_610m >= 100);
+    assert!(intel_uhd >= 100);
+    assert_eq!(rtx_5070, 0);
+    assert_eq!(amd_rx, 0);
+    assert_eq!(virtual_disp, 0);
 }

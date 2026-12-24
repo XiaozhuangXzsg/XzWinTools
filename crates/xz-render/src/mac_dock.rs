@@ -287,6 +287,9 @@ struct MacDockState {
     icon_res_rx: mpsc::Receiver<(String, Option<IconPixels>)>,
     icon_inflight: HashSet<String>,
     failed_icons: HashSet<String>,
+    trash_req_tx: mpsc::Sender<()>,
+    trash_res_rx: mpsc::Receiver<RecycleBinInfo>,
+    trash_inflight: bool,
     pointer: Option<(f32, f32)>,
     hovered_slot: Option<usize>,
     tracking: bool,
@@ -527,12 +530,19 @@ impl MacDockState {
             let shrink = ((max_host_w - 24.0) / raw_total).clamp(0.45, 1.0);
             base = (base * shrink).max(24.0);
         }
+        let mut total_w = measure_total(base, &self.slots);
+        let max_shelf_w = (max_host_w - 24.0).max(96.0);
+        if total_w > max_shelf_w && total_w > 1.0 {
+            // Proportionally shrink icon base size so rightmost icons and Trash never clip.
+            let ratio = (max_shelf_w / total_w).clamp(0.45, 1.0);
+            base = (base * ratio).max(20.0);
+            total_w = measure_total(base, &self.slots);
+        }
         let max_icon = base * max_mag;
         let shelf_h = base + SHELF_PAD_TOP + SHELF_PAD_BOTTOM;
         let host_h = (max_icon + TOOLTIP_BAND_DP + SHELF_PAD_BOTTOM + 18.0).ceil();
 
-        let total_w = measure_total(base, &self.slots);
-        let shelf_w = total_w.max(96.0).min(max_host_w - 24.0);
+        let shelf_w = total_w.max(96.0).min(max_shelf_w);
         let host_w = (shelf_w + 24.0).ceil();
         let shelf_left = (host_w - shelf_w) * 0.5;
         let shelf_top = host_h - shelf_h;
@@ -724,16 +734,17 @@ impl MacDockState {
     fn poll_system(&mut self) -> bool {
         self.last_system_poll = Instant::now();
         let next_running = enumerate_running_apps();
-        let next_trash = query_recycle_bin();
         let fs = self.dock_cfg.hide_in_fullscreen && is_foreground_fullscreen();
         let mut changed = false;
 
+        if self.dock_cfg.show_recycle_bin
+            && !self.trash_inflight
+            && self.trash_req_tx.send(()).is_ok()
+        {
+            self.trash_inflight = true;
+        }
         if next_running != self.running_apps {
             self.running_apps = next_running;
-            changed = true;
-        }
-        if next_trash != self.recycle_bin {
-            self.recycle_bin = next_trash;
             changed = true;
         }
         if fs != self.hidden_by_fullscreen {
@@ -745,6 +756,22 @@ impl MacDockState {
         }
         self.update_hide_target();
         changed
+    }
+
+    fn drain_trash(&mut self) -> bool {
+        let mut latest = None;
+        while let Ok(info) = self.trash_res_rx.try_recv() {
+            self.trash_inflight = false;
+            latest = Some(info);
+        }
+        if let Some(next_trash) = latest {
+            if next_trash != self.recycle_bin {
+                self.recycle_bin = next_trash;
+                self.rebuild_slots();
+                return true;
+            }
+        }
+        false
     }
 
     fn update_hide_target(&mut self) {
@@ -1174,8 +1201,9 @@ impl MacDockState {
 
         let shelf_radius = ((shelf_rect.bottom - shelf_rect.top) * 0.34).clamp(18.0, 24.0);
         let gpu_drawn = if !is_pure_black {
+            let eff_engine = gp.effective_liquid_glass_engine();
             let optics = crate::liquid_shader::resolve_liquid_optics(
-                gp.liquid_glass_engine,
+                eff_engine,
                 gp.liuli_blur_strength,
                 gp.glass_refraction,
             );
@@ -1260,7 +1288,7 @@ impl MacDockState {
                     0.0
                 },
                 live_blend: 1.0,
-                engine: gp.liquid_glass_engine,
+                engine: eff_engine,
                 ..LiquidGlassParams::default()
             };
             if let Some(fb) =
@@ -1396,9 +1424,12 @@ impl MacDockState {
         if let Some(hov_idx) = self.hovered_slot {
             if let Some(slot) = self.slots.get(hov_idx) {
                 if !slot.label.is_empty() {
-                    let char_w = 8.4;
-                    let pill_w =
-                        ((slot.label.chars().count() as f32 * char_w) + 22.0).clamp(62.0, 210.0);
+                    let text_w: f32 = slot
+                        .label
+                        .chars()
+                        .map(|c| if c.is_ascii() { 7.6 } else { 13.5 })
+                        .sum();
+                    let pill_w = (text_w + 24.0).clamp(62.0, 260.0);
                     let pill_h = 24.0;
                     let pill_x =
                         (slot.center_x - pill_w * 0.5).clamp(4.0, (host_w - pill_w - 4.0).max(4.0));
@@ -1623,6 +1654,21 @@ fn run_native(
             }
         });
 
+    let (trash_req_tx, trash_req_rx) = mpsc::channel::<()>();
+    let (trash_res_tx, trash_res_rx) = mpsc::channel::<RecycleBinInfo>();
+    let _ = std::thread::Builder::new()
+        .name("xz-dock-trash".into())
+        .spawn(move || {
+            while trash_req_rx.recv().is_ok() {
+                // 合并积压请求，仅执行一次 Shell 回收站查询
+                while trash_req_rx.try_recv().is_ok() {}
+                let info = query_recycle_bin();
+                if trash_res_tx.send(info).is_err() {
+                    break;
+                }
+            }
+        });
+
     let mut taskbar_guard = TaskbarVisibilityGuard::new();
     taskbar_guard.set_hidden(dock_cfg.hide_windows_taskbar);
 
@@ -1645,6 +1691,9 @@ fn run_native(
         icon_res_rx,
         icon_inflight: HashSet::new(),
         failed_icons: HashSet::new(),
+        trash_req_tx,
+        trash_res_rx,
+        trash_inflight: false,
         pointer: None,
         hovered_slot: None,
         tracking: false,
@@ -1710,6 +1759,9 @@ fn run_native(
         if state.drain_icons() {
             dirty = true;
         }
+        if state.drain_trash() {
+            dirty = true;
+        }
 
         let now = Instant::now();
         if state.last_system_poll.elapsed() >= Duration::from_millis(650) {
@@ -1732,18 +1784,24 @@ fn run_native(
             last_hz_check = now;
             last_hz_pos = state.win_pos;
         }
+        let backdrop_max_fps = state.app_cfg.performance.backdrop_max_fps;
+        state.graphics.set_passive_backdrop_fps(backdrop_max_fps);
         let motion_active = state.is_animating() || state.gpu_crossfading;
         let frame_interval = if motion_active {
             widget_frame_interval_hz(cached_hz)
         } else if backdrop_active {
-            backdrop_frame_interval_hz(cached_hz)
+            backdrop_frame_interval_hz(cached_hz, backdrop_max_fps)
         } else {
             Duration::ZERO
         };
 
         let poll_due =
             backdrop_active || state.last_live_poll.elapsed() >= Duration::from_millis(65);
-        if !dirty && live_backdrop_eligible && poll_due && now - last_frame >= frame_interval {
+        if !live_backdrop_eligible {
+            // 自动隐藏/全屏隐藏/纯黑主题下主动释放 WGC 背景采集，避免后台持续占用 GPU
+            state.graphics.release_gpu_backdrop();
+            state.active_backdrop_until = None;
+        } else if !dirty && poll_due && now - last_frame >= frame_interval {
             state.last_live_poll = now;
             let rect = state.actual_physical_rect();
             if state.graphics.poll_gpu_backdrop(rect) {
@@ -1830,13 +1888,16 @@ fn run_native(
         let wait = if motion_now {
             widget_frame_interval_hz(cached_hz).saturating_sub(last_frame.elapsed())
         } else if backdrop_now {
-            backdrop_frame_interval_hz(cached_hz).saturating_sub(last_frame.elapsed())
-        } else if (state.dock_cfg.auto_hide && state.auto_hidden) || live_backdrop_eligible {
-            Duration::from_millis(65)
+            backdrop_frame_interval_hz(cached_hz, backdrop_max_fps)
+                .saturating_sub(last_frame.elapsed())
+        } else if state.dock_cfg.auto_hide && state.auto_hidden {
+            Duration::from_millis(60)
+        } else if live_backdrop_eligible {
+            Duration::from_millis(180)
         } else {
             Duration::from_millis(650)
         };
-        timer_resolution.set_active(high_rate);
+        timer_resolution.set_active(!timer.is_high_res() && high_rate);
         timer.wait(wait, high_rate)?;
     }
 }

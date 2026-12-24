@@ -23,6 +23,257 @@ pub(crate) fn media_scrub_fraction(pointer_x: f32, bar: Rect) -> f32 {
     ((pointer_x - bar.left) / (bar.right - bar.left).max(1.0)).clamp(0.0, 1.0)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MediaSquareLayout {
+    pub pad: f32,
+    pub art_rect: Rect,
+    pub badge_rect: Rect,
+    pub title_rect: Rect,
+    pub subtitle_rect: Rect,
+    pub bar_rect: Rect,
+    pub bar_hit_pad_y: f32,
+    pub transport_cy: f32,
+    pub transport_h: f32,
+    pub compact: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MediaWideLayout {
+    pub slim_bar: bool,
+    pub pad: f32,
+    pub art_rect: Rect,
+    pub out_rect: Rect,
+    pub sess_rect: Option<Rect>,
+    pub title_rect: Rect,
+    pub subtitle_rect: Rect,
+    pub bar_rect: Rect,
+    pub bar_hit_pad_y: f32,
+    pub transport_x: f32,
+    pub transport_cy: f32,
+    pub transport_btn_w: f32,
+    pub transport_play_w: f32,
+    pub transport_btn_h: f32,
+    pub has_time: bool,
+    pub time_w: f32,
+    pub text_x: f32,
+    pub sub_w: f32,
+    pub spectrum_base_y: Option<f32>,
+}
+
+pub(crate) fn media_square_2x2_layout(w: f32, h: f32) -> MediaSquareLayout {
+    let compact = h < 176.0;
+    if compact {
+        let pad = 10.0;
+        let transport_h = 26.0;
+        let transport_cy = (h - 21.0).max(pad + 96.0);
+        let bar_hit_pad_y = 7.5;
+        let bar_h = 3.4;
+        // Place scrub bar strictly above transport buttons with clean breathing room.
+        let bar_y = (transport_cy - transport_h * 0.5 - bar_hit_pad_y - bar_h - 3.0).max(86.0);
+        let sub_h = 15.0;
+        let title_h = 18.0;
+        // Reserve non-overlapping title + subtitle rows above the scrub hit box.
+        let text_bottom_limit = bar_y - bar_hit_pad_y - 2.0;
+        let art_max_h = (text_bottom_limit - pad - 4.0 - title_h - sub_h).max(28.0);
+        let art_s = (w * 0.27).clamp(32.0, 44.0).min(art_max_h);
+        let art_rect = Rect::xywh(pad, pad, art_s, art_s);
+        let badge_s = 24.0;
+        let badge_rect = Rect::xywh(w - pad - badge_s, pad, badge_s, badge_s);
+        let title_y = art_rect.bottom + 4.0;
+        let title_rect = Rect::xywh(pad, title_y, (w - pad * 2.0).max(40.0), title_h);
+        let subtitle_rect = Rect::xywh(
+            pad,
+            title_rect.bottom,
+            (w - pad * 2.0).max(40.0),
+            sub_h,
+        );
+        let bar_rect = Rect::xywh(pad, bar_y, (w - pad * 2.0).max(40.0), bar_h);
+        MediaSquareLayout {
+            pad,
+            art_rect,
+            badge_rect,
+            title_rect,
+            subtitle_rect,
+            bar_rect,
+            bar_hit_pad_y,
+            transport_cy,
+            transport_h,
+            compact,
+        }
+    } else {
+        let pad = 14.0;
+        let transport_h = 30.0;
+        let transport_cy = h - 24.0;
+        let bar_hit_pad_y = 8.0;
+        let bar_h = 3.4;
+        let bar_y = transport_cy - transport_h * 0.5 - bar_hit_pad_y - bar_h - 4.0;
+        let title_h = 21.0;
+        let sub_h = 17.0;
+        let text_bottom_limit = bar_y - bar_hit_pad_y - 3.0;
+        let max_art = (text_bottom_limit - pad - 8.0 - title_h - sub_h).max(38.0);
+        let art_s = (w * 0.34).clamp(42.0, 68.0).min(max_art);
+        let art_rect = Rect::xywh(pad, pad, art_s, art_s);
+        let badge_rect = Rect::xywh(w - pad - 28.0, pad, 28.0, 28.0);
+        let title_y = art_rect.bottom + 8.0;
+        let title_rect = Rect::xywh(pad, title_y, (w - pad * 2.0).max(40.0), title_h);
+        let subtitle_rect = Rect::xywh(
+            pad,
+            title_rect.bottom,
+            (w - pad * 2.0).max(40.0),
+            sub_h,
+        );
+        let bar_rect = Rect::xywh(pad, bar_y, (w - pad * 2.0).max(40.0), bar_h);
+        MediaSquareLayout {
+            pad,
+            art_rect,
+            badge_rect,
+            title_rect,
+            subtitle_rect,
+            bar_rect,
+            bar_hit_pad_y,
+            transport_cy,
+            transport_h,
+            compact,
+        }
+    }
+}
+
+pub(crate) fn media_wide_4x2_layout(
+    w: f32,
+    h: f32,
+    dur_sec: f64,
+    sessions_len: usize,
+) -> MediaWideLayout {
+    let slim_bar = h <= 96.0;
+    if slim_bar {
+        let pad = 8.0;
+        let bar_h = 3.0;
+        let bar_hit_pad_y = 6.0;
+        let bar_y = h - 9.0;
+        let top_zone_bottom = (bar_y - bar_hit_pad_y - 1.5).max(36.0);
+        let art_size = (top_zone_bottom - 6.0).clamp(32.0, 44.0);
+        let art_y = ((top_zone_bottom - art_size) * 0.5).max(4.0);
+        let art_rect = Rect::xywh(pad, art_y, art_size, art_size);
+        let text_x = art_rect.right + 9.0;
+
+        let btn_w = 24.0;
+        let play_w = 28.0;
+        let btn_h = 26.0;
+        let ctrl_w = btn_w + 3.0 + play_w + 3.0 + btn_w;
+        let transport_x = w - pad - ctrl_w;
+        let transport_cy = (top_zone_bottom * 0.5).clamp(btn_h * 0.5 + 2.0, top_zone_bottom - btn_h * 0.5);
+
+        let out_s = 22.0;
+        let out_rect = Rect::xywh(transport_x - out_s - 4.0, transport_cy - out_s * 0.5, out_s, out_s);
+        let sess_rect = if sessions_len > 1 && w >= 310.0 {
+            Some(Rect::xywh(
+                out_rect.left - out_s - 4.0,
+                transport_cy - out_s * 0.5,
+                out_s,
+                out_s,
+            ))
+        } else {
+            None
+        };
+        let text_right = sess_rect.map_or(out_rect.left, |r| r.left) - 6.0;
+        let text_w = (text_right - text_x).max(24.0);
+        let title_h = 18.0;
+        let sub_h = 15.0;
+        let title_y = ((top_zone_bottom - (title_h + sub_h)) * 0.5).max(4.0);
+        let title_rect = Rect::xywh(text_x, title_y, text_w, title_h);
+        let subtitle_rect = Rect::xywh(text_x, title_rect.bottom, text_w, sub_h);
+
+        // Keep scrub bar right edge clear of bottom-right resize corner while spanning full text+ctrl width.
+        let bar_right = (w - 14.0).max(text_x + 48.0);
+        let bar_rect = Rect::xywh(text_x, bar_y, (bar_right - text_x).max(40.0), bar_h);
+        MediaWideLayout {
+            slim_bar,
+            pad,
+            art_rect,
+            out_rect,
+            sess_rect,
+            title_rect,
+            subtitle_rect,
+            bar_rect,
+            bar_hit_pad_y,
+            transport_x,
+            transport_cy,
+            transport_btn_w: btn_w,
+            transport_play_w: play_w,
+            transport_btn_h: btn_h,
+            has_time: false,
+            time_w: 0.0,
+            text_x,
+            sub_w: text_w,
+            spectrum_base_y: None,
+        }
+    } else {
+        let pad = 14.0;
+        let bar_h = 3.4;
+        let bar_hit_pad_y = 8.0;
+        let bar_y = h - 18.0;
+        let art_size = (h - pad * 2.0).clamp(52.0, 96.0);
+        let art_rect = Rect::xywh(pad, (h - art_size) * 0.5, art_size, art_size);
+        let text_x = pad + art_size + 13.0;
+
+        let mut top_right = w - pad;
+        let out_rect = Rect::xywh(top_right - 26.0, 11.0, 26.0, 26.0);
+        top_right -= 32.0;
+        let sess_rect = if sessions_len > 1 {
+            let r = Rect::xywh(top_right - 26.0, 11.0, 26.0, 26.0);
+            top_right -= 32.0;
+            Some(r)
+        } else {
+            None
+        };
+
+        let btn_w = 28.0;
+        let play_w = 34.0;
+        let btn_h = 30.0;
+        let ctrl_w = 98.0;
+        let transport_x = w - ctrl_w - pad;
+        let bar_hit_top = bar_y - bar_hit_pad_y;
+        let transport_cy = (h * 0.56).min(bar_hit_top - btn_h * 0.5 - 4.0);
+
+        let title_w = (top_right - text_x - 8.0).max(24.0);
+        let title_rect = Rect::xywh(text_x, 14.0, title_w, 22.0);
+        let sub_w = (transport_x - text_x - 8.0).max(24.0);
+        let subtitle_rect = Rect::xywh(text_x, 36.0, sub_w, 18.0);
+
+        let has_time = dur_sec > 1.0 && w >= 296.0;
+        let time_w = if has_time { 36.0 } else { 0.0 };
+        let bar_left = text_x + if has_time { time_w + 5.0 } else { 0.0 };
+        let bar_right = w - pad - if has_time { time_w + 5.0 } else { 0.0 };
+        let bar_rect = Rect::xywh(bar_left, bar_y, (bar_right - bar_left).max(40.0), bar_h);
+        let spectrum_base_y = if bar_hit_top - subtitle_rect.bottom >= 22.0 {
+            Some((bar_hit_top - 8.0).max(subtitle_rect.bottom + 15.0))
+        } else {
+            None
+        };
+        MediaWideLayout {
+            slim_bar,
+            pad,
+            art_rect,
+            out_rect,
+            sess_rect,
+            title_rect,
+            subtitle_rect,
+            bar_rect,
+            bar_hit_pad_y,
+            transport_x,
+            transport_cy,
+            transport_btn_w: btn_w,
+            transport_play_w: play_w,
+            transport_btn_h: btn_h,
+            has_time,
+            time_w,
+            text_x,
+            sub_w,
+            spectrum_base_y,
+        }
+    }
+}
+
 impl DesktopWidgetState {
     fn resolve_media_tier(&self, w: f32, h: f32) -> u8 {
         match self.config.media_layout_tier {
@@ -59,8 +310,43 @@ impl DesktopWidgetState {
     }
 
     fn refresh_media_outputs(&mut self) {
-        if let Ok(list) = xz_bridges::audio_devices::enumerate_audio_outputs() {
-            self.media_outputs = list;
+        if self.media_outputs_rx.is_some() {
+            return;
+        }
+        let hwnd = self.hwnd.0 as isize;
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("xz-media-outputs".into())
+            .spawn(move || {
+                if let Ok(list) = xz_bridges::audio_devices::enumerate_audio_outputs() {
+                    if tx.send(list).is_ok() {
+                        unsafe {
+                            let _ = PostMessageW(HWND(hwnd as _), WM_NULL, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }
+            });
+        if spawned.is_ok() {
+            self.media_outputs_rx = Some(rx);
+        }
+    }
+
+    fn drain_media_outputs(&mut self) -> bool {
+        let Some(rx) = self.media_outputs_rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(list) => {
+                self.media_outputs_rx = None;
+                let changed = self.media_outputs != list;
+                self.media_outputs = list;
+                changed
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.media_outputs_rx = None;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
         }
     }
 
@@ -384,16 +670,33 @@ impl DesktopWidgetState {
             )
         };
 
-        let pos_frac = if dur_sec > 0.5 {
+        let mut pos_frac = if dur_sec > 0.5 {
             (pos_sec / dur_sec).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
+        let mut display_pos_sec = pos_sec;
+        if let Some((opt_frac, until)) = self.media_seek_optimistic {
+            if Instant::now() < until && (pos_frac - opt_frac).abs() > 0.035 {
+                pos_frac = opt_frac.clamp(0.0, 1.0);
+                if dur_sec > 0.5 {
+                    display_pos_sec = f64::from(pos_frac) * dur_sec;
+                }
+            } else {
+                self.media_seek_optimistic = None;
+            }
+        }
         let subtitle = active_lyric.clone().unwrap_or_else(|| artist.clone());
         let album_rgb = self.graphics.active_media_rgb();
         let album_accent = color(album_rgb, 0.96);
+        let now_phase = Instant::now();
+        let phase_dt = now_phase
+            .duration_since(self.last_media_phase_at)
+            .as_secs_f32()
+            .clamp(0.0, 0.05);
+        self.last_media_phase_at = now_phase;
         if playing {
-            self.media_phase = (self.media_phase + 0.08) % std::f32::consts::TAU;
+            self.media_phase = (self.media_phase + phase_dt * 4.8) % std::f32::consts::TAU;
         }
 
         let tier = self.resolve_media_tier(w, h);
@@ -432,7 +735,7 @@ impl DesktopWidgetState {
                 active_trans.as_deref(),
                 &lyrics_window,
                 playing,
-                pos_sec,
+                display_pos_sec,
                 dur_sec,
                 pos_frac,
                 sessions_len,
@@ -455,7 +758,7 @@ impl DesktopWidgetState {
                 &subtitle,
                 &source_app,
                 playing,
-                pos_sec,
+                display_pos_sec,
                 dur_sec,
                 pos_frac,
                 sessions_len,
@@ -486,14 +789,15 @@ impl DesktopWidgetState {
         spectrum: [f32; 6],
         spectrum_active: bool,
     ) {
-        let pad = 14.0;
+        let lay = media_square_2x2_layout(w, h);
+        let pad = lay.pad;
         let art_r_corner = media_concentric_radius(MEDIA_CARD_OUTER_RADIUS, pad);
-        let art_s = (w * 0.34).clamp(56.0, 68.0);
-        let art_r = Rect::xywh(pad, pad, art_s, art_s);
+        let art_r = lay.art_rect;
         self.draw_media_artwork_slot(art_r, art_r_corner, has_media, p, album_accent);
 
-        // Single clean top-right 28x28 Audio Output route button (completely clear of top-center pill)
-        let badge_r = Rect::xywh(w - pad - 28.0, pad, 28.0, 28.0);
+        // Single clean top-right Audio Output route button (completely clear of top-center pill)
+        let badge_r = lay.badge_rect;
+        let badge_s = badge_r.right - badge_r.left;
         let badge_alpha = self.button_surface_alpha(
             badge_r,
             &HitAction::MediaToggleOutputs,
@@ -503,7 +807,7 @@ impl DesktopWidgetState {
         );
         self.graphics.rounded(
             badge_r,
-            14.0,
+            badge_s * 0.5,
             D2D1_COLOR_F {
                 a: badge_alpha,
                 ..p.ink
@@ -511,9 +815,12 @@ impl DesktopWidgetState {
         );
         self.graphics.symbol(
             Icon::AudioRoute,
-            badge_r.left + 14.0,
-            badge_r.top + 14.0,
-            self.button_icon_scale(&HitAction::MediaToggleOutputs, 0.74),
+            badge_r.left + badge_s * 0.5,
+            badge_r.top + badge_s * 0.5,
+            self.button_icon_scale(
+                &HitAction::MediaToggleOutputs,
+                if lay.compact { 0.66 } else { 0.74 },
+            ),
             p.ink,
         );
         self.hits.push(HitZone {
@@ -521,27 +828,32 @@ impl DesktopWidgetState {
             action: HitAction::MediaToggleOutputs,
         });
 
-        // Subtle 3-bar live spectrum tucked neatly beneath the top-right badge (no crowding)
+        // Subtle 3-bar live spectrum tucked neatly beside/beneath the top-right badge (no crowding)
         if playing {
-            let sx = badge_r.left + 6.0;
-            let base_y = art_r.bottom - 2.0;
-            for (i, &band) in spectrum.iter().enumerate().take(3) {
-                let amp = if spectrum_active {
-                    band.clamp(0.14, 1.0)
-                } else {
-                    (0.30 + 0.56 * (self.media_phase * 2.1 + i as f32 * 1.1).sin().abs())
-                        .clamp(0.15, 1.0)
-                };
-                let bh = (3.5 + amp * 11.5).clamp(3.5, 15.0);
-                self.graphics.rounded(
-                    Rect::xywh(sx + i as f32 * 6.0, base_y - bh, 3.2, bh),
-                    1.6,
-                    album_accent,
-                );
+            let (sx, base_y, max_bh) = if lay.compact {
+                (badge_r.left - 22.0, badge_r.bottom - 3.0, 12.0_f32)
+            } else {
+                (badge_r.left + 6.0, art_r.bottom - 2.0, 15.0_f32)
+            };
+            if sx > art_r.right + 4.0 {
+                for (i, &band) in spectrum.iter().enumerate().take(3) {
+                    let amp = if spectrum_active {
+                        band.clamp(0.14, 1.0)
+                    } else {
+                        (0.30 + 0.56 * (self.media_phase * 2.1 + i as f32 * 1.1).sin().abs())
+                            .clamp(0.15, 1.0)
+                    };
+                    let bh = (3.0 + amp * (max_bh - 3.0)).clamp(3.0, max_bh);
+                    self.graphics.rounded(
+                        Rect::xywh(sx + i as f32 * 5.8, base_y - bh, 3.0, bh),
+                        1.5,
+                        album_accent,
+                    );
+                }
             }
         }
 
-        let title_r = Rect::xywh(pad, pad + art_s + 10.0, w - pad * 2.0, 21.0);
+        let title_r = lay.title_rect;
         self.graphics
             .text_crisp(title, title_r, Font::Ui, p.ink, false, p.light);
         self.hits.push(HitZone {
@@ -550,20 +862,27 @@ impl DesktopWidgetState {
         });
         self.graphics.text_crisp(
             subtitle,
-            Rect::xywh(pad, pad + art_s + 31.0, w - pad * 2.0, 17.0),
+            lay.subtitle_rect,
             Font::Small,
             p.muted,
             false,
             p.light,
         );
 
-        // Interactive scrub bar with hover thumb & timestamp preview
-        let bar = Rect::xywh(pad, h - 49.0, w - pad * 2.0, 3.4);
-        let _ = self.draw_media_scrub_bar(bar, 6.0, pos_frac, dur_sec, p, album_accent, true);
+        // Interactive scrub bar with generous hit box, hover thumb & timestamp preview
+        let _ = self.draw_media_scrub_bar(
+            lay.bar_rect,
+            lay.bar_hit_pad_y,
+            pos_frac,
+            dur_sec,
+            p,
+            album_accent,
+            true,
+        );
 
-        // Bottom 3 transport buttons (>=28dp targets, emphasized center Play/Pause capsule)
-        let cy = h - 23.0;
-        let span = (w - pad * 2.0).max(108.0);
+        // Bottom 3 transport buttons (strictly below scrub bar hit box)
+        let cy = lay.transport_cy;
+        let span = (w - pad * 2.0).max(102.0);
         let step = span / 3.0;
         for (i, action) in [
             HitAction::MediaPrev,
@@ -574,8 +893,14 @@ impl DesktopWidgetState {
         .enumerate()
         {
             let cx = pad + step * (i as f32 + 0.5);
-            let bw = if i == 1 { 38.0 } else { 30.0 };
-            let bh = 30.0;
+            let bw = if lay.compact {
+                if i == 1 { 34.0 } else { 26.0 }
+            } else if i == 1 {
+                38.0
+            } else {
+                30.0
+            };
+            let bh = lay.transport_h;
             let r = Rect::xywh(cx - bw * 0.5, cy - bh * 0.5, bw, bh);
             let alpha = self.button_surface_alpha(
                 r,
@@ -594,7 +919,16 @@ impl DesktopWidgetState {
                     },
                 );
             }
-            let sc = self.button_icon_scale(&action, if i == 1 { 0.94 } else { 0.84 });
+            let sc = self.button_icon_scale(
+                &action,
+                if lay.compact {
+                    if i == 1 { 0.84 } else { 0.74 }
+                } else if i == 1 {
+                    0.94
+                } else {
+                    0.84
+                },
+            );
             self.graphics.playback_icon(i, playing, cx, cy, sc, p.ink);
             self.hits.push(HitZone { rect: r, action });
         }
@@ -620,17 +954,13 @@ impl DesktopWidgetState {
         spectrum: [f32; 6],
         spectrum_active: bool,
     ) {
-        let slim_bar = h <= 92.0;
-        let pad = if slim_bar { 10.0 } else { 14.0 };
-        let art_r_corner = media_concentric_radius(MEDIA_CARD_OUTER_RADIUS, pad);
-        let art_size = (h - pad * 2.0).clamp(48.0, 96.0);
-        let art_rect = Rect::xywh(pad, (h - art_size) * 0.5, art_size, art_size);
-        self.draw_media_artwork_slot(art_rect, art_r_corner, has_media, p, album_accent);
+        let lay = media_wide_4x2_layout(w, h, dur_sec, sessions_len);
+        let art_r_corner = media_concentric_radius(MEDIA_CARD_OUTER_RADIUS, lay.pad);
+        self.draw_media_artwork_slot(lay.art_rect, art_r_corner, has_media, p, album_accent);
 
-        let text_x = pad + art_size + if slim_bar { 10.0 } else { 13.0 };
-        // Streamlined top-right utility buttons (max 2 pure vector >=26dp pills: Audio Route + Swap Source)
-        let mut top_right = w - pad;
-        let out_r = Rect::xywh(top_right - 26.0, 11.0, 26.0, 26.0);
+        // Audio Route + optional Swap Source buttons
+        let out_r = lay.out_rect;
+        let out_s = out_r.right - out_r.left;
         let out_alpha = self.button_surface_alpha(
             out_r,
             &HitAction::MediaToggleOutputs,
@@ -640,7 +970,7 @@ impl DesktopWidgetState {
         );
         self.graphics.rounded(
             out_r,
-            13.0,
+            out_s * 0.5,
             D2D1_COLOR_F {
                 a: out_alpha,
                 ..p.ink
@@ -648,19 +978,21 @@ impl DesktopWidgetState {
         );
         self.graphics.symbol(
             Icon::AudioRoute,
-            out_r.left + 13.0,
-            out_r.top + 13.0,
-            self.button_icon_scale(&HitAction::MediaToggleOutputs, 0.70),
+            out_r.left + out_s * 0.5,
+            out_r.top + out_s * 0.5,
+            self.button_icon_scale(
+                &HitAction::MediaToggleOutputs,
+                if lay.slim_bar { 0.62 } else { 0.70 },
+            ),
             p.ink,
         );
         self.hits.push(HitZone {
             rect: out_r,
             action: HitAction::MediaToggleOutputs,
         });
-        top_right -= 32.0;
 
-        if sessions_len > 1 {
-            let sess_r = Rect::xywh(top_right - 26.0, 11.0, 26.0, 26.0);
+        if let Some(sess_r) = lay.sess_rect {
+            let sess_s = sess_r.right - sess_r.left;
             let sess_alpha = self.button_surface_alpha(
                 sess_r,
                 &HitAction::MediaCycleSession,
@@ -670,7 +1002,7 @@ impl DesktopWidgetState {
             );
             self.graphics.rounded(
                 sess_r,
-                13.0,
+                sess_s * 0.5,
                 D2D1_COLOR_F {
                     a: sess_alpha,
                     ..p.ink
@@ -678,22 +1010,21 @@ impl DesktopWidgetState {
             );
             self.graphics.symbol(
                 Icon::SwapSource,
-                sess_r.left + 13.0,
-                sess_r.top + 13.0,
-                self.button_icon_scale(&HitAction::MediaCycleSession, 0.66),
+                sess_r.left + sess_s * 0.5,
+                sess_r.top + sess_s * 0.5,
+                self.button_icon_scale(
+                    &HitAction::MediaCycleSession,
+                    if lay.slim_bar { 0.58 } else { 0.66 },
+                ),
                 p.ink,
             );
             self.hits.push(HitZone {
                 rect: sess_r,
                 action: HitAction::MediaCycleSession,
             });
-            top_right -= 32.0;
         }
 
-        let ctrl_w = 98.0;
-        let title_w = (top_right - text_x - 8.0).max(24.0);
-        let title_y = if slim_bar { 10.0 } else { 14.0 };
-        let title_r = Rect::xywh(text_x, title_y, title_w, 22.0);
+        let title_r = lay.title_rect;
         self.graphics
             .text_crisp(title, title_r, Font::Ui, p.ink, false, p.light);
         self.hits.push(HitZone {
@@ -701,52 +1032,68 @@ impl DesktopWidgetState {
             action: HitAction::MediaActivateSource,
         });
 
-        let sub_w = (w - text_x - ctrl_w - pad - 8.0).max(24.0);
         self.graphics.text_crisp(
             subtitle,
-            Rect::xywh(text_x, title_y + if slim_bar { 19.0 } else { 22.0 }, sub_w, 18.0),
+            lay.subtitle_rect,
             Font::Small,
             p.muted,
             false,
             p.light,
         );
 
-        // Clean 4-bar live spectrum + compact source tag on middle-left row
-        if playing && sub_w >= 76.0 {
-            let sx = text_x;
-            let base_y = h - 32.0;
-            for (i, &band) in spectrum.iter().enumerate().take(4) {
-                let amp = if spectrum_active {
-                    band.clamp(0.12, 1.0)
-                } else {
-                    (0.28 + 0.56 * (self.media_phase * 2.2 + i as f32 * 0.85).sin().abs())
-                        .clamp(0.14, 1.0)
-                };
-                let bh = (3.0 + amp * 9.0).clamp(3.0, 12.0);
-                self.graphics.rounded(
-                    Rect::xywh(sx + i as f32 * 5.0, base_y - bh, 2.8, bh),
-                    1.4,
-                    album_accent,
-                );
-            }
-            if !source_app.is_empty() && sub_w >= 112.0 {
-                self.graphics.text(
-                    &truncate_label(source_app, 12),
-                    Rect::xywh(sx + 25.0, base_y - 13.0, sub_w - 26.0, 14.0),
-                    Font::MicroMono,
-                    p.muted,
-                    false,
-                );
+        // Clean 4-bar live spectrum + compact source tag on middle-left row (only when room exists)
+        if let Some(base_y) = lay.spectrum_base_y {
+            if playing && lay.sub_w >= 76.0 {
+                let sx = lay.text_x;
+                for (i, &band) in spectrum.iter().enumerate().take(4) {
+                    let amp = if spectrum_active {
+                        band.clamp(0.12, 1.0)
+                    } else {
+                        (0.28 + 0.56 * (self.media_phase * 2.2 + i as f32 * 0.85).sin().abs())
+                            .clamp(0.14, 1.0)
+                    };
+                    let bh = (3.0 + amp * 9.0).clamp(3.0, 12.0);
+                    self.graphics.rounded(
+                        Rect::xywh(sx + i as f32 * 5.0, base_y - bh, 2.8, bh),
+                        1.4,
+                        album_accent,
+                    );
+                }
+                if !source_app.is_empty() && lay.sub_w >= 112.0 {
+                    self.graphics.text(
+                        &truncate_label(source_app, 12),
+                        Rect::xywh(sx + 25.0, base_y - 13.0, lay.sub_w - 26.0, 14.0),
+                        Font::MicroMono,
+                        p.muted,
+                        false,
+                    );
+                }
             }
         }
 
-        // Right-aligned transport cluster (28 / 34 / 28dp)
-        let ctrl_x = w - ctrl_w - pad;
-        let cy = h * 0.55;
+        // Right-aligned transport cluster (strictly above scrub bar hit box)
+        let ctrl_x = lay.transport_x;
+        let cy = lay.transport_cy;
+        let gap = if lay.slim_bar { 3.0 } else { 4.0 };
         let specs = [
-            (0.0_f32, 28.0_f32, 28.0_f32, HitAction::MediaPrev),
-            (32.0, 34.0, 30.0, HitAction::MediaPlayPause),
-            (70.0, 28.0, 28.0, HitAction::MediaNext),
+            (
+                0.0_f32,
+                lay.transport_btn_w,
+                lay.transport_btn_h.min(28.0),
+                HitAction::MediaPrev,
+            ),
+            (
+                lay.transport_btn_w + gap,
+                lay.transport_play_w,
+                lay.transport_btn_h,
+                HitAction::MediaPlayPause,
+            ),
+            (
+                lay.transport_btn_w + gap + lay.transport_play_w + gap,
+                lay.transport_btn_w,
+                lay.transport_btn_h.min(28.0),
+                HitAction::MediaNext,
+            ),
         ];
         for (i, (dx, bw, bh, action)) in specs.into_iter().enumerate() {
             let r = Rect::xywh(ctrl_x + dx, cy - bh * 0.5, bw, bh);
@@ -771,33 +1118,44 @@ impl DesktopWidgetState {
                     },
                 );
             }
-            let sc = self.button_icon_scale(&action, if i == 1 { 0.88 } else { 0.80 });
+            let sc = self.button_icon_scale(
+                &action,
+                if lay.slim_bar {
+                    if i == 1 { 0.78 } else { 0.70 }
+                } else if i == 1 {
+                    0.88
+                } else {
+                    0.80
+                },
+            );
             self.graphics
                 .playback_icon(i, playing, r.left + bw * 0.5, cy, sc, p.ink);
             self.hits.push(HitZone { rect: r, action });
         }
 
         // Bottom scrub bar + tabular timestamps (left time updates live on hover/scrub)
-        let has_time = dur_sec > 1.0 && w >= 310.0;
-        let time_w = if has_time { 38.0 } else { 0.0 };
-        let bar_left = text_x + if has_time { time_w + 5.0 } else { 0.0 };
-        let bar_right = w - pad - if has_time { time_w + 5.0 } else { 0.0 };
-        let bar_y = h - 17.5;
-        let bar = Rect::xywh(bar_left, bar_y, (bar_right - bar_left).max(40.0), 3.4);
-        let preview_sec =
-            self.draw_media_scrub_bar(bar, 7.0, pos_frac, dur_sec, p, album_accent, false);
-        if has_time {
+        let bar = lay.bar_rect;
+        let preview_sec = self.draw_media_scrub_bar(
+            bar,
+            lay.bar_hit_pad_y,
+            pos_frac,
+            dur_sec,
+            p,
+            album_accent,
+            lay.slim_bar,
+        );
+        if lay.has_time {
             let shown_pos = preview_sec.unwrap_or(pos_sec);
             self.graphics.text(
                 &format_mm_ss(shown_pos),
-                Rect::xywh(text_x, bar_y - 6.0, time_w, 15.0),
+                Rect::xywh(lay.text_x, bar.top - 6.0, lay.time_w, 15.0),
                 Font::MicroMono,
                 if preview_sec.is_some() { p.ink } else { p.muted },
                 false,
             );
             self.graphics.text_right(
                 &format_mm_ss(dur_sec),
-                Rect::xywh(bar_right + 5.0, bar_y - 6.0, time_w, 15.0),
+                Rect::xywh(bar.right + 5.0, bar.top - 6.0, lay.time_w, 15.0),
                 Font::MicroMono,
                 p.muted,
             );

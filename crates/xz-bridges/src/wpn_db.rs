@@ -212,6 +212,7 @@ pub(crate) struct WpnObserver {
     api: Sqlite,
     path: PathBuf,
     cursor: Cursor,
+    last_snapshot_stamp: Option<[Option<FileStamp>; 2]>,
 }
 
 impl WpnObserver {
@@ -223,6 +224,7 @@ impl WpnObserver {
             api: Sqlite::load()?,
             path,
             cursor: startup_cursor(xz_core::unix_time_ms()),
+            last_snapshot_stamp: None,
         })
     }
 
@@ -238,9 +240,9 @@ impl WpnObserver {
         Ok(rows)
     }
 
-    fn poll_snapshot(&self) -> Result<(Cursor, Vec<ToastRow>), String> {
+    fn poll_snapshot(&mut self) -> Result<(Cursor, Vec<ToastRow>), String> {
         let stamp = file_stamps(&self.path)?;
-        if stamp[0].is_none() {
+        if stamp[0].is_none() || self.last_snapshot_stamp == Some(stamp) {
             return Ok((self.cursor, Vec::new()));
         }
         let snapshot = TempSnapshot::new()?;
@@ -255,9 +257,12 @@ impl WpnObserver {
         }
         // Open the private temp-dir snapshot read-write (SQLITE_OPEN_READWRITE = 2) so SQLite
         // can rebuild the WAL-index (-shm) and recover committed frames from the copied -wal.
-        self.api
+        let res = self
+            .api
             .open(&snapshot.0.join(DB_NAME), 2)?
-            .newer(self.cursor)
+            .newer(self.cursor)?;
+        self.last_snapshot_stamp = Some(stamp);
+        Ok(res)
     }
 }
 
@@ -493,6 +498,7 @@ mod tests {
             api: Sqlite::load().unwrap(),
             path: temp.0.clone(),
             cursor: Cursor(100, i64::MIN, i64::MIN),
+            last_snapshot_stamp: None,
         };
         let (_, copied_rows) = observer.poll_snapshot().unwrap();
         assert_eq!(copied_rows.len(), 1);

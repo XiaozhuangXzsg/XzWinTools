@@ -15,10 +15,19 @@ const WM_LYRICS_MIDDLE_UNLOCK: u32 = WM_APP + 61;
 
 static LYRICS_LOCKED_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static LYRICS_HOOK_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LYRICS_SWALLOW_MBUTTON_UP: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static LYRICS_LAST_UNLOCK_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static LYRICS_HOOK: Mutex<Option<(u32, std::thread::JoinHandle<()>)>> = Mutex::new(None);
 
 unsafe extern "system" fn lyrics_mbutton_hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0
+        && wp.0 as u32 == WM_MBUTTONUP
+        && LYRICS_SWALLOW_MBUTTON_UP.swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        // 配对吞掉与解锁中键按下对应的 WM_MBUTTONUP，避免底层应用收到孤立抬起事件
+        return LRESULT(1);
+    }
     if code >= 0 && wp.0 as u32 == WM_MBUTTONDOWN {
         let raw_hwnd = LYRICS_LOCKED_HWND.load(std::sync::atomic::Ordering::Relaxed);
         if raw_hwnd != 0 && !lp.0.eq(&0) {
@@ -37,6 +46,7 @@ unsafe extern "system" fn lyrics_mbutton_hook_proc(code: i32, wp: WPARAM, lp: LP
                     LYRICS_LAST_UNLOCK_MS.store(now_ms, std::sync::atomic::Ordering::Relaxed);
                     let _ = PostMessageW(target, WM_LYRICS_MIDDLE_UNLOCK, WPARAM(0), LPARAM(0));
                 }
+                LYRICS_SWALLOW_MBUTTON_UP.store(true, std::sync::atomic::Ordering::Release);
                 // Swallow only this middle-click so underlying apps don't trigger auto-scroll.
                 return LRESULT(1);
             }
@@ -230,8 +240,14 @@ impl DesktopWidgetState {
         if let Ok(latest) = xz_core::update_config(|cfg| {
             mutate(&mut cfg.personalization);
         }) {
-            self.app_cfg = latest;
+            self.app_cfg = latest.clone();
+            if let Some(rt) = &self.runtime {
+                if let Ok(mut s) = rt.lock() {
+                    s.config = latest;
+                }
+            }
         }
+        xz_bridges::environment::broadcast_reload_config();
         let _ = crate::RenderWakeup::ReloadConfig.post();
         self.sync_lyrics_click_through();
     }
@@ -298,12 +314,13 @@ impl DesktopWidgetState {
         let preset_idx = usize::from(gp.desktop_lyrics_color_preset) % LYRIC_COLOR_PRESETS.len();
         let (active_rgb, base_rgb, _, _) = LYRIC_COLOR_PRESETS[preset_idx];
 
-        // Check live Bilibili / YouTube CC subtitles first (expires after 8.5s of inactivity).
-        let now_ms = unix_time_ms();
-        let cc_active = self.app_cfg.browser_cc.enabled
-            && self.browser_cc.active
-            && !self.browser_cc.text.trim().is_empty()
-            && now_ms.saturating_sub(self.browser_cc.updated_ms) <= 8_500;
+        // Dedicated music players (QQ Music, NetEase, Apple Music, Spotify, etc.) take priority
+        // over browser CC subtitles when actively playing.
+        let dedicated_music_playing = matches!(
+            &self.frame_rt,
+            FrameRuntimeSnapshot::DesktopLyrics(snap) if snap.dedicated_music_playing
+        );
+        let cc_active = !dedicated_music_playing && self.is_browser_cc_live();
 
         let (
             main_line,
@@ -311,16 +328,11 @@ impl DesktopWidgetState {
             playing,
             line_progress,
             has_synced,
-            cc_badge,
+            cc_source,
             active_lyric_line,
             lyric_pos_ms,
             audio_peak,
         ) = if cc_active {
-            let badge = if self.browser_cc.source.is_empty() {
-                "CC".to_owned()
-            } else {
-                format!("CC · {}", self.browser_cc.source)
-            };
             self.lyric_fx_animating = false;
             (
                 self.browser_cc.text.clone(),
@@ -332,7 +344,7 @@ impl DesktopWidgetState {
                 true,
                 1.0_f32,
                 false,
-                Some(badge),
+                Some(self.browser_cc.source.clone()),
                 None,
                 0u64,
                 0.0_f32,
@@ -414,6 +426,7 @@ impl DesktopWidgetState {
                 self.lyric_fx.phase,
                 audio_peak,
                 self.app_cfg.personalization.media_beat_intensity,
+                self.app_cfg.personalization.fluid_glow_scale,
                 p.light,
             );
         }
@@ -435,7 +448,7 @@ impl DesktopWidgetState {
             );
         }
 
-        // Hover-revealed QQ Music floating mini control bar + optional CC source badge
+        // Hover-revealed QQ Music floating mini control bar + official brand vector badge
         if show_toolbar {
             self.draw_lyrics_hover_toolbar(
                 w,
@@ -445,8 +458,11 @@ impl DesktopWidgetState {
                 show_trans,
                 transparent_bg,
                 active_rgb,
-                cc_badge.as_deref(),
+                cc_source.as_deref(),
             );
+        } else if let Some(src) = cc_source.as_deref() {
+            self.graphics
+                .draw_video_source_badge(src, Rect::xywh(10.0, 8.0, 22.0, 16.0), 0.90);
         }
 
         let content_top = if show_toolbar { toolbar_h + 2.0 } else { 4.0 };
@@ -467,11 +483,8 @@ impl DesktopWidgetState {
         if has_synced && fx_enable {
             if let Some(cur_line) = active_lyric_line.as_ref() {
                 let fx_light = if transparent_bg { false } else { p.light };
-                let fx_ink = if transparent_bg {
-                    active_col
-                } else {
-                    p.ink
-                };
+                // 无论透明模式还是玻璃模式，动效均遵循用户选择的 5 套桌面歌词颜色预设
+                let fx_ink = active_col;
                 // Full 9+1 Dynamic Island lyric transitions, word-progress sweep / per-word
                 // playback, and Fluid Ambient Glow vs Grayscale palette on Desktop Lyrics too.
                 crate::lyrics_fx::render_active_lyric(
@@ -605,20 +618,12 @@ impl DesktopWidgetState {
         show_trans: bool,
         transparent_bg: bool,
         active_rgb: u32,
-        cc_badge: Option<&str>,
+        cc_source: Option<&str>,
     ) {
-        if let Some(badge) = cc_badge {
-            let bw = (badge.chars().count() as f32 * 7.2 + 14.0).clamp(42.0, 108.0);
-            let br = Rect::xywh(8.0, 6.0, bw, 20.0);
+        if let Some(src) = cc_source {
+            let br = Rect::xywh(8.0, 7.0, 24.0, 18.0);
             self.graphics
-                .rounded(br, 10.0, color(0x2563EB, (0.78 * hover_t).clamp(0.0, 0.85)));
-            self.graphics.text(
-                badge,
-                br,
-                Font::MicroMono,
-                color(0xFFFFFF, hover_t.clamp(0.0, 1.0)),
-                true,
-            );
+                .draw_video_source_badge(src, br, hover_t.clamp(0.0, 1.0));
         }
         let buttons: Vec<(&str, f32, HitAction, bool)> = vec![
             ("⏮", 24.0, HitAction::MediaPrev, false),
@@ -631,8 +636,8 @@ impl DesktopWidgetState {
             ("⏭", 24.0, HitAction::MediaNext, false),
             ("A-", 26.0, HitAction::LyricsFontStep(-2.0), false),
             ("A+", 26.0, HitAction::LyricsFontStep(2.0), false),
-            ("-0.5s", 38.0, HitAction::LyricsOffsetStep(-500), false),
-            ("+0.5s", 38.0, HitAction::LyricsOffsetStep(500), false),
+            ("-50ms", 40.0, HitAction::LyricsOffsetStep(-50), false),
+            ("+50ms", 40.0, HitAction::LyricsOffsetStep(50), false),
             (
                 if dual_line { "双" } else { "单" },
                 24.0,

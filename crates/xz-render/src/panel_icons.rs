@@ -768,6 +768,102 @@ impl Graphics {
             self.ctx.SetTransform(&prev);
         }
     }
+
+    /// Draws crisp pure-Direct2D official-style brand badges for video subtitle sources:
+    /// - Bilibili: iconic `#FB7299` TV silhouette with dual 45° antennas and cute angled eyes;
+    /// - YouTube: iconic `#FF0000` rounded play badge with centered white play triangle;
+    /// - Other live caption channels: clean blue `CC` badge.
+    pub(crate) fn draw_video_source_badge(&self, source: &str, rect: Rect, alpha: f32) {
+        let lower = source.trim().to_ascii_lowercase();
+        let a = alpha.clamp(0.0, 1.0);
+        let w = (rect.right - rect.left).max(12.0);
+        let h = (rect.bottom - rect.top).max(10.0);
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+
+        if lower.contains("bilibili") || lower.contains("哔哩") {
+            let pink = color(0xFB7299, a);
+            let white = color(0xFFFFFF, 0.98 * a);
+            let body_h = (h * 0.76).clamp(9.0, 16.0);
+            let body_w = (body_h * 1.28).min(w - 1.0);
+            let body_top = cy - body_h * 0.5 + body_h * 0.12;
+            let body = Rect::xywh(cx - body_w * 0.5, body_top, body_w, body_h);
+            let ant_len = (body_h * 0.28).clamp(2.4, 4.2);
+            let stroke_w = (body_h * 0.12).clamp(1.2, 1.8);
+
+            // Dual 45-degree antennas rising from top edge of the TV body
+            self.line(
+                (cx - body_w * 0.22, body.top + 0.4),
+                (cx - body_w * 0.22 - ant_len * 0.78, body.top - ant_len),
+                stroke_w,
+                pink,
+            );
+            self.line(
+                (cx + body_w * 0.22, body.top + 0.4),
+                (cx + body_w * 0.22 + ant_len * 0.78, body.top - ant_len),
+                stroke_w,
+                pink,
+            );
+
+            // Rounded pink TV body
+            self.rounded(body, (body_h * 0.26).clamp(2.5, 4.2), pink);
+
+            // Inner iconic playful slanted eyes
+            let eye_y = body.top + body_h * 0.50;
+            let eye_dx = body_w * 0.19;
+            let eye_w = (body_w * 0.13).clamp(1.8, 2.8);
+            let eye_tilt = (body_h * 0.08).clamp(0.7, 1.3);
+            let eye_stroke = (body_h * 0.13).clamp(1.3, 1.9);
+            self.line(
+                (cx - eye_dx - eye_w * 0.5, eye_y - eye_tilt),
+                (cx - eye_dx + eye_w * 0.5, eye_y + eye_tilt),
+                eye_stroke,
+                white,
+            );
+            self.line(
+                (cx + eye_dx - eye_w * 0.5, eye_y + eye_tilt),
+                (cx + eye_dx + eye_w * 0.5, eye_y - eye_tilt),
+                eye_stroke,
+                white,
+            );
+            return;
+        }
+
+        if lower.contains("youtube") {
+            let red = color(0xFF0000, a);
+            let white = color(0xFFFFFF, 0.98 * a);
+            let body_h = (h * 0.84).clamp(10.0, 17.0);
+            let body_w = (body_h * 1.42).min(w);
+            let body = Rect::xywh(cx - body_w * 0.5, cy - body_h * 0.5, body_w, body_h);
+            self.rounded(body, (body_h * 0.28).clamp(3.0, 5.0), red);
+
+            // Crisp filled white play triangle optically centered (+5% right bias)
+            let tri_h = body_h * 0.44;
+            let tri_w = tri_h * 0.88;
+            let left_x = cx - tri_w * 0.42;
+            let right_x = cx + tri_w * 0.58;
+            if let Ok(path) = unsafe { self.factory.CreatePathGeometry() } {
+                if let Ok(sink) = unsafe { path.Open() } {
+                    unsafe {
+                        sink.BeginFigure(point(left_x, cy - tri_h * 0.5), D2D1_FIGURE_BEGIN_FILLED);
+                        sink.AddLine(point(right_x, cy));
+                        sink.AddLine(point(left_x, cy + tri_h * 0.5));
+                        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                        let _ = sink.Close();
+                        self.brush.SetColor(&white);
+                        self.ctx.FillGeometry(&path, &self.brush, None);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Generic live captions fallback pill
+        let blue = color(0x3B82F6, 0.24 * a);
+        self.rounded(rect, 6.0, blue);
+        self.border(rect, 6.0, color(0x3B82F6, 0.52 * a), false);
+        self.text("CC", rect, Font::MicroMono, color(0xF8FAFC, 0.96 * a), true);
+    }
 }
 
 #[cfg(test)]

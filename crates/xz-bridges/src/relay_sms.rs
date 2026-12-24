@@ -110,6 +110,7 @@ pub(crate) fn start(runtime: Weak<Mutex<RuntimeSnapshot>>, wake: Arc<dyn Fn() + 
     thread::spawn(move || {
         let mut current = None;
         let mut next_poll = Instant::now();
+        let mut cfg_seq = crate::config_change_seq();
         while let Some(shared) = runtime.upgrade() {
             let Ok(state) = shared.lock() else { break };
             let cfg = &state.config.notifications;
@@ -155,7 +156,14 @@ pub(crate) fn start(runtime: Weak<Mutex<RuntimeSnapshot>>, wake: Arc<dyn Fn() + 
                 }
             }
             drop(shared);
-            thread::sleep(Duration::from_millis(250));
+            let wait = if current.is_some() {
+                next_poll
+                    .saturating_duration_since(Instant::now())
+                    .clamp(Duration::from_millis(250), Duration::from_secs(5))
+            } else {
+                Duration::from_secs(30)
+            };
+            cfg_seq = crate::wait_config_change(cfg_seq, wait);
         }
     });
 }

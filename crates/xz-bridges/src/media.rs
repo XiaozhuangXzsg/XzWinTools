@@ -51,6 +51,61 @@ fn timeline_position(position: f64, duration: f64, sample_age: f64, playback_rat
     }
 }
 
+/// Picks the best currently playing SMTC session when the user hasn't manually pinned one:
+/// dedicated music players (QQ Music, NetEase, Spotify, Apple Music...) outrank browser video tabs
+/// (Bilibili / YouTube), while preserving the previous active session on ties.
+#[cfg(any(test, windows))]
+fn select_preferred_playing_session<T>(
+    sessions: &[T],
+    previous_index: Option<usize>,
+    inspect: impl Fn(&T) -> (bool, &str),
+) -> Option<usize> {
+    let mut best: Option<(usize, xz_core::MediaSourceTier, bool)> = None;
+    for (idx, row) in sessions.iter().enumerate() {
+        let (playing, source) = inspect(row);
+        if !playing {
+            continue;
+        }
+        let tier = xz_core::classify_media_source(source);
+        let is_prev = previous_index == Some(idx);
+        let better = match best {
+            None => true,
+            Some((_, best_tier, best_prev)) => {
+                tier > best_tier || (tier == best_tier && is_prev && !best_prev)
+            }
+        };
+        if better {
+            best = Some((idx, tier, is_prev));
+        }
+    }
+    best.map(|(idx, _, _)| idx)
+}
+
+#[cfg(test)]
+#[test]
+fn preferred_playing_session_prioritizes_qq_music_over_browser_video() {
+    let sessions = [
+        (true, "msedge.exe"),
+        (true, "QQMusic.exe"),
+        (false, "cloudmusic.exe"),
+    ];
+    // Even if Edge was previously active, playing QQ Music wins priority.
+    assert_eq!(
+        select_preferred_playing_session(&sessions, Some(0), |s| *s),
+        Some(1)
+    );
+    // When QQ Music pauses, active Edge video takes over seamlessly.
+    let paused_music = [
+        (true, "msedge.exe"),
+        (false, "QQMusic.exe"),
+        (false, "cloudmusic.exe"),
+    ];
+    assert_eq!(
+        select_preferred_playing_session(&paused_music, Some(1), |s| *s),
+        Some(0)
+    );
+}
+
 #[cfg(windows)]
 mod native {
     use super::*;
@@ -101,6 +156,33 @@ mod native {
         identity: Option<IUnknown>,
         summary: MediaSessionSummary,
         deadline: Option<Instant>,
+        last_props_at: Option<Instant>,
+        last_playing: bool,
+    }
+
+    fn resolve_active_session_index(
+        selected: Option<usize>,
+        selected_is_playing: bool,
+        preferred_playing: Option<usize>,
+        current_session: Option<usize>,
+        previous_index: Option<usize>,
+    ) -> (usize, bool) {
+        // 手动点选的会话一旦暂停且存在其他正在播放的高优会话（如 QQ 音乐起播），自动释放手选锁死
+        if let Some(sel) = selected {
+            if !selected_is_playing {
+                if let Some(pref) = preferred_playing {
+                    if pref != sel {
+                        return (pref, true);
+                    }
+                }
+            }
+            return (sel, false);
+        }
+        let idx = preferred_playing
+            .or(current_session)
+            .or(previous_index)
+            .unwrap_or(0);
+        (idx, false)
     }
 
     type GetObject = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
@@ -180,6 +262,8 @@ mod native {
                     ..Default::default()
                 },
                 deadline: None,
+                last_props_at: None,
+                last_playing: false,
             });
         }
     }
@@ -197,6 +281,7 @@ mod native {
         let mut next_id = 1;
         let mut active_index = 0;
         let mut manually_selected = None;
+        let mut seek_hold: Option<(Instant, f64)> = None;
         let mut command = None;
         loop {
             match command {
@@ -225,6 +310,25 @@ mod native {
                             MediaCommand::ActivateSourceApp => {
                                 activate_source_app(&row.summary.source_app)
                             }
+                            MediaCommand::Seek(seconds) if seconds.is_finite() => {
+                                let clamped = seconds.max(0.0);
+                                let ok = apply(&row.session, MediaCommand::Seek(clamped))
+                                    .unwrap_or(false);
+                                if ok {
+                                    let now_seek = Instant::now();
+                                    let dur = previous.0.duration_sec;
+                                    let target = if dur > 0.0 { clamped.min(dur) } else { clamped };
+                                    previous.0.position_sec = target;
+                                    previous.1.position_sampled_at = Some(now_seek);
+                                    seek_hold =
+                                        Some((now_seek + Duration::from_millis(1200), target));
+                                    if let Ok(mut snapshot) = runtime.lock() {
+                                        snapshot.media.position_sec = target;
+                                        snapshot.system.media_position.position_sampled_at =
+                                            Some(now_seek);
+                                    }
+                                }
+                            }
                             _ => {
                                 let _ = apply(&row.session, command);
                             }
@@ -249,6 +353,9 @@ mod native {
                         if enum_failures >= 3 {
                             manager = None;
                             enum_failures = 0;
+                            // SMTC 异常重置时清空旧会话，防止持续发布陈旧曲目
+                            sessions.clear();
+                            manually_selected = None;
                         }
                     }
                 }
@@ -263,37 +370,29 @@ mod native {
                     let paused = row
                         .session
                         .TryPauseAsync()
-                        .and_then(|op| op.get())
+                        .ok()
+                        .and_then(|op| await_op_timeout(op, Duration::from_millis(800)))
                         .unwrap_or(false);
                     if !paused && is_playing(&row.session) {
                         let _ = row
                             .session
                             .TryTogglePlayPauseAsync()
-                            .and_then(|op| op.get());
+                            .ok()
+                            .and_then(|op| await_op_timeout(op, Duration::from_millis(800)));
                     }
                 }
             }
-            let properties: Vec<_> = sessions
-                .iter_mut()
-                .map(|row| {
-                    let session = &row.session;
-                    row.summary.is_playing = is_playing(session);
+            // 第一遍：仅轻量读取全部会话的播放态与来源应用，避免后台挂起会话阻塞主循环
+            let poll_now = Instant::now();
+            for row in &mut sessions {
+                let session = &row.session;
+                row.summary.is_playing = is_playing(session);
+                if row.summary.source_app.is_empty() || row.summary.is_playing != row.last_playing {
                     if let Ok(source) = session.SourceAppUserModelId() {
                         row.summary.source_app = source.to_string_lossy();
                     }
-                    let properties = session
-                        .TryGetMediaPropertiesAsync()
-                        .ok()
-                        .and_then(|op| await_op_timeout(op, Duration::from_millis(600)));
-                    if let Some(properties) = &properties {
-                        row.summary.title =
-                            properties.Title().unwrap_or_default().to_string_lossy();
-                        row.summary.artist =
-                            properties.Artist().unwrap_or_default().to_string_lossy();
-                    }
-                    properties
-                })
-                .collect();
+                }
+            }
 
             let selected = manually_selected
                 .as_ref()
@@ -301,34 +400,81 @@ mod native {
             if selected.is_none() {
                 manually_selected = None;
             }
+            let selected_is_playing = selected
+                .and_then(|idx| sessions.get(idx))
+                .is_some_and(|row| row.summary.is_playing);
             let previous_index = sessions
                 .iter()
                 .position(|row| row.summary.id == previous_id);
-            active_index = selected
-                .or(previous_index.filter(|&index| sessions[index].summary.is_playing))
-                .or_else(|| sessions.iter().position(|row| row.summary.is_playing))
-                .or_else(|| {
-                    let current = manager
-                        .as_ref()?
-                        .GetCurrentSession()
-                        .ok()?
-                        .cast::<IUnknown>()
-                        .ok()?;
+            let preferred_playing =
+                select_preferred_playing_session(&sessions, previous_index, |row| {
+                    (row.summary.is_playing, row.summary.source_app.as_str())
+                });
+            let current_session = manager
+                .as_ref()
+                .and_then(|m| m.GetCurrentSession().ok())
+                .and_then(|cur| cur.cast::<IUnknown>().ok())
+                .and_then(|cur| {
                     sessions.iter().position(|row| {
                         row.identity
                             .as_ref()
-                            .is_some_and(|id| id.as_raw() == current.as_raw())
+                            .is_some_and(|id| id.as_raw() == cur.as_raw())
                     })
-                })
-                .or(previous_index)
-                .unwrap_or(0);
+                });
+            let (resolved_idx, release_manual) = resolve_active_session_index(
+                selected,
+                selected_is_playing,
+                preferred_playing,
+                current_session,
+                previous_index,
+            );
+            if release_manual {
+                manually_selected = None;
+            }
+            active_index = resolved_idx;
+
+            // 第二遍：活跃会话每轮实时读取属性；非活跃静态会话降频至每 5s 刷新（且缩短超时防阻塞）
+            let mut active_properties: Option<Properties> = None;
+            for (idx, row) in sessions.iter_mut().enumerate() {
+                let is_active = idx == active_index;
+                let state_flipped = row.summary.is_playing != row.last_playing;
+                row.last_playing = row.summary.is_playing;
+                let bg_due = row.last_props_at.is_none_or(|t| {
+                    poll_now.saturating_duration_since(t) >= Duration::from_secs(5)
+                });
+                if is_active || state_flipped || bg_due {
+                    let timeout = if is_active {
+                        Duration::from_millis(600)
+                    } else {
+                        Duration::from_millis(200)
+                    };
+                    let props = row
+                        .session
+                        .TryGetMediaPropertiesAsync()
+                        .ok()
+                        .and_then(|op| await_op_timeout(op, timeout));
+                    // 仅当成功拿到属性或此前已有标题时才进入 5s 冷却，首次超时不惩罚 5 秒空白
+                    if props.is_some() || !row.summary.title.is_empty() {
+                        row.last_props_at = Some(poll_now);
+                    }
+                    if let Some(properties) = &props {
+                        row.summary.title =
+                            properties.Title().unwrap_or_default().to_string_lossy();
+                        row.summary.artist =
+                            properties.Artist().unwrap_or_default().to_string_lossy();
+                    }
+                    if is_active {
+                        active_properties = props;
+                    }
+                }
+            }
             let active = sessions.get(active_index);
-            let (next, position_sample) = match active {
+            let (mut next, mut position_sample) = match active {
                 Some(row) => {
                     let previous = (row.summary.id == previous_id).then_some(&previous);
                     read_session(
                         row,
-                        properties[active_index].as_ref(),
+                        active_properties.as_ref(),
                         previous,
                         &mut thumb_retries,
                     )
@@ -339,6 +485,18 @@ mod native {
                 }
             };
             let now = Instant::now();
+            if let Some((until, target)) = seek_hold {
+                if now < until && active.is_some_and(|row| row.summary.id == previous_id) {
+                    if (next.position_sec - target).abs() > 1.5 {
+                        next.position_sec = target;
+                        position_sample.position_sampled_at = Some(now);
+                    } else {
+                        seek_hold = None;
+                    }
+                } else {
+                    seek_hold = None;
+                }
+            }
             let remaining = active
                 .and_then(|row| row.deadline)
                 .map(|deadline| remaining_seconds(deadline, now));
@@ -376,18 +534,27 @@ mod native {
     }
 
     fn apply(session: &Session, cmd: MediaCommand) -> Result<bool> {
+        let timeout = Duration::from_millis(800);
         match cmd {
-            MediaCommand::TogglePlayPause => session.TryTogglePlayPauseAsync()?.get(),
-            MediaCommand::Next => session.TrySkipNextAsync()?.get(),
-            MediaCommand::Previous => session.TrySkipPreviousAsync()?.get(),
+            MediaCommand::TogglePlayPause => {
+                Ok(await_op_timeout(session.TryTogglePlayPauseAsync()?, timeout).unwrap_or(false))
+            }
+            MediaCommand::Next => {
+                Ok(await_op_timeout(session.TrySkipNextAsync()?, timeout).unwrap_or(false))
+            }
+            MediaCommand::Previous => {
+                Ok(await_op_timeout(session.TrySkipPreviousAsync()?, timeout).unwrap_or(false))
+            }
             MediaCommand::Seek(seconds) if seconds.is_finite() => {
                 let timeline = session.GetTimelineProperties()?;
                 let start = timeline.StartTime()?.Duration;
                 let end = timeline.EndTime()?.Duration.max(start);
                 let position = start.saturating_add((seconds.max(0.0) * TICKS).round() as i64);
-                session
-                    .TryChangePlaybackPositionAsync(position.clamp(start, end))?
-                    .get()
+                Ok(await_op_timeout(
+                    session.TryChangePlaybackPositionAsync(position.clamp(start, end))?,
+                    timeout,
+                )
+                .unwrap_or(false))
             }
             MediaCommand::Seek(_)
             | MediaCommand::SelectSession(_)
@@ -507,7 +674,7 @@ mod native {
         same_track: Option<&MediaSnapshot>,
         retries: &mut u8,
         read: impl FnOnce() -> Vec<u8>,
-    ) -> (Vec<u8>, u64) {
+    ) -> (std::sync::Arc<[u8]>, u64) {
         if let Some(old) = same_track.filter(|old| !old.thumbnail_bytes.is_empty()) {
             *retries = 0;
             let hash = if old.artwork_hash == 0 {
@@ -515,22 +682,22 @@ mod native {
             } else {
                 old.artwork_hash
             };
-            return (old.thumbnail_bytes.clone(), hash);
+            return (std::sync::Arc::clone(&old.thumbnail_bytes), hash);
         }
         if same_track.is_none() {
             *retries = 0;
         } else if *retries >= 12 {
-            return (Vec::new(), 0);
+            return (std::sync::Arc::from([]), 0);
         } else {
             *retries += 1;
         }
         let bytes = read();
         if bytes.is_empty() {
-            (bytes, 0)
+            (std::sync::Arc::from([]), 0)
         } else {
             *retries = 0;
             let hash = xz_core::fnv1a_64(&bytes);
-            (bytes, hash)
+            (std::sync::Arc::from(bytes), hash)
         }
     }
 
@@ -538,23 +705,47 @@ mod native {
     #[test]
     fn artwork_resets_for_new_sessions_and_recovers_on_the_twelfth_retry() {
         let mut retries = 12;
-        assert_eq!(read_artwork(None, &mut retries, Vec::new), (vec![], 0));
+        assert_eq!(
+            read_artwork(None, &mut retries, Vec::new),
+            (std::sync::Arc::from([]), 0)
+        );
         assert_eq!(retries, 0);
         let old = MediaSnapshot::default();
         retries = 11;
-        let bytes = vec![1, 2, 3];
+        let bytes = vec![1u8, 2, 3];
         let hash = xz_core::fnv1a_64(&bytes);
+        let arc_bytes: std::sync::Arc<[u8]> = std::sync::Arc::from(bytes.clone());
         assert_eq!(
             read_artwork(Some(&old), &mut retries, || bytes.clone()),
-            (bytes.clone(), hash)
+            (std::sync::Arc::clone(&arc_bytes), hash)
         );
         let old = MediaSnapshot {
-            thumbnail_bytes: bytes.clone(),
+            thumbnail_bytes: std::sync::Arc::clone(&arc_bytes),
             ..old
         };
         assert_eq!(
             read_artwork(Some(&old), &mut retries, || panic!()),
-            (bytes, hash)
+            (arc_bytes, hash)
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn manual_selection_releases_when_paused_and_another_source_plays() {
+        // 手选会话 0 已暂停，而高优会话 1（如 QQ 音乐）正在播放 -> 自动释放手选锁死并切到 1
+        assert_eq!(
+            resolve_active_session_index(Some(0), false, Some(1), Some(0), Some(0)),
+            (1, true)
+        );
+        // 手选会话 0 仍在播放 -> 尊重用户手选
+        assert_eq!(
+            resolve_active_session_index(Some(0), true, Some(1), Some(0), Some(0)),
+            (0, false)
+        );
+        // 手选会话 0 已暂停且无其他播放源 -> 保持展示该暂停会话
+        assert_eq!(
+            resolve_active_session_index(Some(0), false, None, Some(0), Some(0)),
+            (0, false)
         );
     }
 
@@ -572,22 +763,36 @@ mod native {
             is_playing: row.summary.is_playing,
             ..Default::default()
         };
-        snapshot.album = properties
-            .and_then(|props| props.AlbumTitle().ok())
-            .map_or_else(
-                || previous.map_or_else(String::new, |(old, _)| old.album.clone()),
-                |album| album.to_string_lossy(),
-            );
-        let same_track = previous.filter(|(old, _)| {
+        // 仅在 TryGetMediaPropertiesAsync 超时(None) 且曲目核心标识未变时沿用旧专辑名；切歌后不再串旧专辑名
+        let same_core = previous.filter(|(old, _)| {
             old.title == snapshot.title
                 && old.artist == snapshot.artist
-                && old.album == snapshot.album
                 && old.source_app == snapshot.source_app
         });
-        (snapshot.thumbnail_bytes, snapshot.artwork_hash) =
+        snapshot.album = match properties {
+            Some(props) => props
+                .AlbumTitle()
+                .ok()
+                .map(|album| album.to_string_lossy())
+                .unwrap_or_default(),
+            None => same_core.map_or_else(String::new, |(old, _)| old.album.clone()),
+        };
+        let same_track = same_core.filter(|(old, _)| old.album == snapshot.album);
+        // 若 TryGetMediaPropertiesAsync 超时返回 None，保留旧封面且绝不消耗 thumb_retries
+        (snapshot.thumbnail_bytes, snapshot.artwork_hash) = if let Some(props) = properties {
             read_artwork(same_track.map(|(old, _)| old), thumb_retries, || {
-                properties.and_then(read_thumbnail).unwrap_or_default()
-            });
+                read_thumbnail(props).unwrap_or_default()
+            })
+        } else if let Some((old, _)) = same_track {
+            let hash = if old.artwork_hash == 0 && !old.thumbnail_bytes.is_empty() {
+                xz_core::fnv1a_64(&old.thumbnail_bytes)
+            } else {
+                old.artwork_hash
+            };
+            (std::sync::Arc::clone(&old.thumbnail_bytes), hash)
+        } else {
+            (std::sync::Arc::from([]), 0)
+        };
         let position_sample = match read_timeline(session, snapshot.is_playing) {
             Ok((position, duration, sample)) => {
                 snapshot.position_sec = position;
@@ -637,7 +842,17 @@ mod native {
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs_f64();
-            (now + 11_644_473_600.0 - updated as f64 / TICKS).max(0.0)
+            let raw_age = (now + 11_644_473_600.0 - updated as f64 / TICKS).max(0.0);
+            let max_plausible_age = if duration_sec > 0.0 {
+                (duration_sec + 30.0).min(3600.0)
+            } else {
+                3600.0
+            };
+            if raw_age <= max_plausible_age {
+                raw_age
+            } else {
+                0.0
+            }
         } else {
             0.0
         };

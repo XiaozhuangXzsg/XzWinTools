@@ -3,6 +3,33 @@ use crate::SharedRuntime;
 const FREQUENCIES_HZ: [f64; 6] = [70.0, 180.0, 450.0, 1100.0, 2800.0, 6800.0];
 const TREBLE_WEIGHTS: [f64; 6] = [1.0, 1.03, 1.09, 1.17, 1.26, 1.36];
 
+static WIDGET_SPECTRUM_CONSUMERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub fn acquire_widget_spectrum_consumer() {
+    WIDGET_SPECTRUM_CONSUMERS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+pub fn release_widget_spectrum_consumer() {
+    let mut cur = WIDGET_SPECTRUM_CONSUMERS.load(std::sync::atomic::Ordering::Acquire);
+    while cur > 0 {
+        match WIDGET_SPECTRUM_CONSUMERS.compare_exchange_weak(
+            cur,
+            cur - 1,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn widget_spectrum_active() -> bool {
+    WIDGET_SPECTRUM_CONSUMERS.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
 pub fn start_spectrum_worker(runtime: SharedRuntime) {
     #[cfg(windows)]
     {
@@ -87,7 +114,7 @@ mod native {
     use xz_core::RuntimeSnapshot;
 
     const WINDOW_SAMPLES: usize = 512;
-    const IDLE_INTERVAL: Duration = Duration::from_millis(180);
+    const IDLE_INTERVAL: Duration = Duration::from_millis(320);
     const CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
     const PACKET_TIMEOUT: Duration = Duration::from_millis(50);
     const ENDPOINT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
@@ -95,9 +122,20 @@ mod native {
 
     type Runtime = Weak<Mutex<RuntimeSnapshot>>;
 
+    fn spectrum_needed(snapshot: &RuntimeSnapshot) -> bool {
+        if !snapshot.media.is_playing {
+            return false;
+        }
+        let p = &snapshot.config.personalization;
+        let island_visible_spectrum = snapshot.state != xz_core::NotchState::Dormant
+            || p.island_style == xz_core::IslandStyle::Capsule
+            || p.peek_pinned;
+        island_visible_spectrum || super::widget_spectrum_active()
+    }
+
     pub(super) fn run(runtime: &Runtime) {
-        while let Some(playing) = with_runtime(runtime, |snapshot| snapshot.media.is_playing) {
-            if playing {
+        while let Some(active) = with_runtime(runtime, |snapshot| spectrum_needed(snapshot)) {
+            if active {
                 let _ = capture(runtime);
                 if with_runtime(runtime, |snapshot| {
                     snapshot.audio_spectrum = [0.0; 6];
@@ -133,7 +171,7 @@ mod native {
         let mut last_packet = Instant::now();
         let mut endpoint_check = last_packet + ENDPOINT_CHECK_INTERVAL;
 
-        while with_runtime(runtime, |snapshot| snapshot.media.is_playing) == Some(true) {
+        while with_runtime(runtime, |snapshot| spectrum_needed(snapshot)) == Some(true) {
             let now = Instant::now();
             if now >= endpoint_check {
                 let current = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole)? };
@@ -155,7 +193,7 @@ mod native {
             };
             let levels = envelope.update(bands);
             if with_runtime(runtime, |snapshot| {
-                if snapshot.media.is_playing {
+                if spectrum_needed(snapshot) {
                     snapshot.audio_spectrum = levels;
                     snapshot.audio_spectrum_active = true;
                     true

@@ -87,11 +87,16 @@ const RETRY_START: Duration = Duration::from_millis(250);
 const RETRY_LIMIT: Duration = Duration::from_secs(4);
 const WALLPAPER_CACHE_SIZE: usize = 2;
 const REGIONAL_PAD_PX: i32 = 24;
-const LIVE_LUMA_SAMPLE_INTERVAL: Duration = Duration::from_millis(85);
-const LIVE_LUMA_DRAG_INTERVAL: Duration = Duration::from_millis(40);
-const REGIONAL_POLL_INTERVAL: Duration = Duration::from_millis(65);
-const REGIONAL_ACQUIRE_INTERVAL: Duration = Duration::from_millis(33);
-const SHARED_POLL_MIN_INTERVAL: Duration = Duration::from_millis(8);
+const LIVE_LUMA_SAMPLE_INTERVAL: Duration = Duration::from_millis(140);
+const LIVE_LUMA_DRAG_INTERVAL: Duration = Duration::from_millis(85);
+const REGIONAL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const REGIONAL_ACQUIRE_INTERVAL: Duration = Duration::from_millis(32);
+// 拖动期间全屏壁纸/桌面纹理已在 GPU 显存中，液态玻璃折射以原生 120-240Hz 切 UV 重绘；
+// 仅每 33ms(30Hz) 同步一次底层桌面变更，避免每 8ms 拷整张 4K 纹理造成带宽与锁卡顿。
+const SHARED_POLL_DRAG_INTERVAL: Duration = Duration::from_millis(33);
+const SHARED_POLL_DEFAULT_PASSIVE_INTERVAL: Duration = Duration::from_millis(16);
+const WGC_IDLE_STOP_DELAY: Duration = Duration::from_millis(1200);
+const ROI_COPY_PAD_PX: i32 = 160;
 const SHARED_DIRTY_HISTORY_CAP: usize = 16;
 const SHARED_MONITOR_IDLE_TTL: Duration = Duration::from_secs(15);
 const WGC_HOST_RECHECK_INTERVAL: Duration = Duration::from_millis(2000);
@@ -119,6 +124,8 @@ pub enum BackdropSourceMode {
 #[derive(Clone, Default)]
 pub struct SharedDesktopCapture {
     inner: Arc<Mutex<SharedCaptureHub>>,
+    wallpaper_seq: Arc<std::sync::atomic::AtomicU64>,
+    wallpaper_last_poll_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 // Safety: `SharedCaptureHub` is only accessed while holding `SharedDesktopCapture::inner`
@@ -168,11 +175,14 @@ enum WgcActorReply {
 /// apartments, while D3D11 immediate-context copies remain strictly under caller's `gpu_lock`.
 struct WgcWallpaperActor {
     tx: mpsc::SyncSender<WgcActorCmd>,
+    reset_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WgcWallpaperActor {
     fn spawn() -> Option<Self> {
         let (tx, rx) = mpsc::sync_channel::<WgcActorCmd>(4);
+        let reset_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reset_flag = Arc::clone(&reset_pending);
         std::thread::Builder::new()
             .name("xz-wgc-wallpaper-mta".into())
             .spawn(move || {
@@ -193,6 +203,10 @@ impl WgcWallpaperActor {
                 let mut session: Option<WgcWallpaperSession> = None;
                 let mut session_dev: Option<ID3D11Device> = None;
                 while let Ok(cmd) = rx.recv() {
+                    if reset_flag.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                        session = None;
+                        session_dev = None;
+                    }
                     match cmd {
                         WgcActorCmd::Reset => {
                             session = None;
@@ -258,10 +272,12 @@ impl WgcWallpaperActor {
                 drop(session);
             })
             .ok()?;
-        Some(Self { tx })
+        Some(Self { tx, reset_pending })
     }
 
     fn reset(&self) {
+        self.reset_pending
+            .store(true, std::sync::atomic::Ordering::Release);
         let _ = self.tx.try_send(WgcActorCmd::Reset);
     }
 
@@ -276,14 +292,14 @@ impl WgcWallpaperActor {
             .is_err()
         {
             return WgcActorReply::NoNewFrame {
-                ready: true,
+                ready: false,
                 desktop_rect: [0; 4],
             };
         }
         reply_rx
             .recv_timeout(wait_timeout)
             .unwrap_or(WgcActorReply::NoNewFrame {
-                ready: true,
+                ready: false,
                 desktop_rect: [0; 4],
             })
     }
@@ -299,6 +315,9 @@ struct SharedWallpaperCapture {
     retry_delay: Option<Duration>,
     last_poll: Option<Instant>,
     subscribers: usize,
+    active_consumers: usize,
+    idle_since: Option<Instant>,
+    session_paused: bool,
     seq: u64,
     borderless_unsupported: bool,
 }
@@ -309,11 +328,26 @@ impl SharedWallpaperCapture {
             actor.reset();
         }
         self.ready = false;
+        self.session_paused = false;
         let delay = self
             .retry_delay
             .map_or(RETRY_START, |d| (d * 2).min(RETRY_LIMIT));
         self.retry_at = Some(now + delay);
         self.retry_delay = Some(delay);
+    }
+
+    /// Stops the DWM `GraphicsCaptureSession` ONCE so zero GPU/Copy work occurs while all
+    /// desktop widgets are occluded, while retaining the last `live` texture in VRAM so
+    /// uncovering the desktop shows an instant, flicker-free glass surface.
+    fn pause_capture_keep_live(&mut self) {
+        if self.session_paused {
+            return;
+        }
+        self.session_paused = true;
+        if let Some(actor) = &self.actor {
+            actor.reset();
+        }
+        self.last_poll = None;
     }
 
     fn reset(&mut self) {
@@ -326,6 +360,8 @@ impl SharedWallpaperCapture {
         self.retry_at = None;
         self.retry_delay = None;
         self.last_poll = None;
+        self.idle_since = None;
+        self.session_paused = false;
         self.seq = 0;
     }
 }
@@ -477,17 +513,63 @@ impl SharedDesktopCapture {
         }
     }
 
-    pub(crate) fn subscribe_wallpaper(&self) {
+    pub(crate) fn subscribe_wallpaper(&self, active: bool) {
         if let Ok(mut hub) = self.inner.lock() {
             hub.wallpaper.subscribers = hub.wallpaper.subscribers.saturating_add(1);
+            if active {
+                hub.wallpaper.active_consumers = hub.wallpaper.active_consumers.saturating_add(1);
+                hub.wallpaper.idle_since = None;
+            }
         }
     }
 
-    pub(crate) fn unsubscribe_wallpaper(&self) {
+    pub(crate) fn unsubscribe_wallpaper(&self, was_active: bool) {
         if let Ok(mut hub) = self.inner.lock() {
             hub.wallpaper.subscribers = hub.wallpaper.subscribers.saturating_sub(1);
+            if was_active {
+                hub.wallpaper.active_consumers = hub.wallpaper.active_consumers.saturating_sub(1);
+            }
             if hub.wallpaper.subscribers == 0 {
+                hub.wallpaper.active_consumers = 0;
                 hub.wallpaper.reset();
+            } else if hub.wallpaper.active_consumers == 0 {
+                hub.wallpaper.idle_since.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
+    pub(crate) fn set_wallpaper_consumer_active(&self, active: bool) {
+        if let Ok(mut hub) = self.inner.lock() {
+            if active {
+                hub.wallpaper.active_consumers = hub
+                    .wallpaper
+                    .active_consumers
+                    .saturating_add(1)
+                    .min(hub.wallpaper.subscribers.max(1));
+                hub.wallpaper.idle_since = None;
+            } else {
+                hub.wallpaper.active_consumers = hub.wallpaper.active_consumers.saturating_sub(1);
+                if hub.wallpaper.active_consumers == 0 {
+                    let now = Instant::now();
+                    let since = *hub.wallpaper.idle_since.get_or_insert(now);
+                    if now.saturating_duration_since(since) >= WGC_IDLE_STOP_DELAY {
+                        hub.wallpaper.pause_capture_keep_live();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Invoked periodically by occluded widgets so once all wallpaper consumers have been
+    /// hidden for `WGC_IDLE_STOP_DELAY`, the underlying DWM WGC session is cleanly closed.
+    pub(crate) fn tick_wallpaper_idle(&self) {
+        if let Ok(mut hub) = self.inner.lock() {
+            if hub.wallpaper.active_consumers == 0 {
+                let now = Instant::now();
+                let since = *hub.wallpaper.idle_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= WGC_IDLE_STOP_DELAY {
+                    hub.wallpaper.pause_capture_keep_live();
+                }
             }
         }
     }
@@ -504,6 +586,7 @@ impl SharedDesktopCapture {
         ctx: &ID3D11DeviceContext,
         last_seen_seq: u64,
         allow_blocking_poll: bool,
+        min_interval: Duration,
     ) -> SharedWallpaperPollOutcome {
         let Ok(mut hub) = self.inner.lock() else {
             return SharedWallpaperPollOutcome {
@@ -555,16 +638,25 @@ impl SharedDesktopCapture {
             let should_poll = wp.live.is_none()
                 || wp
                     .last_poll
-                    .is_none_or(|t| now.saturating_duration_since(t) >= SHARED_POLL_MIN_INTERVAL);
+                    .is_none_or(|t| now.saturating_duration_since(t) >= min_interval);
             if should_poll {
                 wp.last_poll = Some(now);
+                self.wallpaper_last_poll_ms.store(
+                    xz_core::unix_time_ms(),
+                    std::sync::atomic::Ordering::Release,
+                );
                 if wp.actor.is_none() {
                     wp.actor = WgcWallpaperActor::spawn();
                 }
                 if let Some(actor) = &wp.actor {
-                    // When a live wallpaper texture is already cached, never stall sibling widgets
-                    // holding `gpu_lock` for 250ms — use a brief 10ms budget and reuse the latest frame.
-                    let timeout = if wp.ready && wp.live.is_some() {
+                    // When resuming from a paused session, allow enough time (120ms) for WGC
+                    // session reopen without dropping the first frame; otherwise keep warm polls
+                    // to a brief 10ms budget so sibling widgets never stall on `gpu_lock`.
+                    let resuming = wp.session_paused;
+                    wp.session_paused = false;
+                    let timeout = if resuming {
+                        Duration::from_millis(120)
+                    } else if wp.ready && wp.live.is_some() {
                         Duration::from_millis(10)
                     } else {
                         Duration::from_millis(180)
@@ -592,6 +684,8 @@ impl SharedDesktopCapture {
                                 wp.ready = true;
                                 wp.desktop_rect = desktop_rect;
                                 wp.seq = wp.seq.wrapping_add(1).max(1);
+                                self.wallpaper_seq
+                                    .store(wp.seq, std::sync::atomic::Ordering::Release);
                                 wp.retry_at = None;
                                 wp.retry_delay = None;
                             } else {
@@ -602,7 +696,14 @@ impl SharedDesktopCapture {
                             ready,
                             desktop_rect,
                         } => {
-                            wp.ready = ready;
+                            // Never overwrite an already-valid VRAM texture (`wp.ready = true`)
+                            // back to `false` while WGC is reopening after occlusion sleep —
+                            // doing so caused an immediate flash to static wallpaper / black.
+                            if wp.live.is_some() {
+                                wp.ready = wp.ready || ready;
+                            } else {
+                                wp.ready = ready;
+                            }
                             if desktop_rect[2] > desktop_rect[0]
                                 && desktop_rect[3] > desktop_rect[1]
                             {
@@ -651,6 +752,7 @@ impl SharedDesktopCapture {
         monitor: Monitor,
         widget_phys_rect: [i32; 4],
         last_seen_seq: u64,
+        min_interval: Duration,
     ) -> SharedPollOutcome {
         let Ok(mut hub) = self.inner.lock() else {
             return SharedPollOutcome {
@@ -690,7 +792,7 @@ impl SharedDesktopCapture {
         let should_poll = entry.capture.is_some()
             && entry
                 .last_poll
-                .is_none_or(|t| now.saturating_duration_since(t) >= SHARED_POLL_MIN_INTERVAL);
+                .is_none_or(|t| now.saturating_duration_since(t) >= min_interval);
         if should_poll {
             entry.last_poll = Some(now);
             let poll_res = entry.capture.as_mut().map(|cap| {
@@ -785,6 +887,8 @@ pub(crate) struct GpuBackdrop {
     shared_capture: Option<SharedDesktopCapture>,
     subscribed_monitor: Option<isize>,
     subscribed_wallpaper: bool,
+    wallpaper_suspended: bool,
+    passive_poll_interval: Duration,
     last_shared_seq: u64,
     last_wallpaper_seq: u64,
     live_generation: u64,
@@ -824,13 +928,52 @@ pub(crate) struct GpuBackdrop {
 
 impl GpuBackdrop {
     pub(crate) fn new() -> Self {
-        Self::default()
+        let mut this = Self::default();
+        this.passive_poll_interval = SHARED_POLL_DEFAULT_PASSIVE_INTERVAL;
+        this
     }
 
     pub(crate) fn new_shared(shared: SharedDesktopCapture) -> Self {
-        let mut this = Self::default();
+        let mut this = Self::new();
         this.shared_capture = Some(shared);
         this
+    }
+
+    pub(crate) fn set_passive_backdrop_fps(&mut self, fps: u32) {
+        let clamped = fps.clamp(20, 120);
+        self.passive_poll_interval = Duration::from_nanos(1_000_000_000 / u64::from(clamped));
+    }
+
+    fn effective_shared_poll_interval(&self) -> Duration {
+        if self.drag_fast_path {
+            SHARED_POLL_DRAG_INTERVAL
+        } else if self.passive_poll_interval.is_zero() {
+            SHARED_POLL_DEFAULT_PASSIVE_INTERVAL
+        } else {
+            self.passive_poll_interval
+        }
+    }
+
+    /// Suspends or resumes background WGC wallpaper capture for this consumer when a
+    /// desktop-locked widget is 100% occluded by upper application windows.
+    pub(crate) fn set_wallpaper_suspended(&mut self, suspended: bool) {
+        if self.wallpaper_suspended == suspended {
+            if suspended {
+                if let Some(shared) = &self.shared_capture {
+                    shared.tick_wallpaper_idle();
+                }
+            }
+            return;
+        }
+        self.wallpaper_suspended = suspended;
+        if self.subscribed_wallpaper {
+            if let Some(shared) = &self.shared_capture {
+                shared.set_wallpaper_consumer_active(!suspended);
+            }
+        } else if suspended {
+            // Standalone (non-shared) widget: drop WGC session immediately, retaining `self.live`.
+            self.wgc_session = None;
+        }
     }
 
     pub(crate) fn set_allow_wallpaper_fallback(&mut self, allow: bool) {
@@ -878,7 +1021,7 @@ impl GpuBackdrop {
             return;
         }
         if let Some(shared) = &self.shared_capture {
-            shared.subscribe_wallpaper();
+            shared.subscribe_wallpaper(!self.wallpaper_suspended);
             self.subscribed_wallpaper = true;
         }
     }
@@ -962,13 +1105,15 @@ impl GpuBackdrop {
             let allow_wp = self.allow_wallpaper_fallback;
             let source_mode = self.source_mode;
             let wgc_unsupported = self.wgc_borderless_unsupported;
+            let passive_iv = self.passive_poll_interval;
             let shared = self.shared_capture.clone();
-            let mut fresh = Self::default();
+            let mut fresh = Self::new();
             fresh.device = Some(device.clone());
             fresh.shared_capture = shared;
             fresh.allow_wallpaper_fallback = allow_wp;
             fresh.source_mode = source_mode;
             fresh.wgc_borderless_unsupported = wgc_unsupported;
+            fresh.passive_poll_interval = passive_iv;
             *self = fresh;
         }
         let monitor = Monitor::nearest(widget_phys_rect);
@@ -1014,12 +1159,14 @@ impl GpuBackdrop {
         if want_live && use_pure_wallpaper {
             if self.shared_capture.is_some() {
                 self.ensure_wallpaper_subscription();
+                let min_iv = self.effective_shared_poll_interval();
                 let shared = self.shared_capture.as_ref().unwrap();
                 let outcome = shared.poll_wallpaper(
                     device,
                     ctx,
                     self.last_wallpaper_seq,
                     !self.drag_fast_path,
+                    min_iv,
                 );
                 if outcome.borderless_unsupported {
                     self.wgc_borderless_unsupported = true;
@@ -1094,6 +1241,7 @@ impl GpuBackdrop {
             if let Some(monitor) = self.monitor {
                 if self.shared_capture.is_some() {
                     self.ensure_shared_subscription(monitor);
+                    let min_iv = self.effective_shared_poll_interval();
                     let shared = self.shared_capture.as_ref().unwrap();
                     let outcome = shared.poll_monitor(
                         device,
@@ -1101,6 +1249,7 @@ impl GpuBackdrop {
                         monitor,
                         widget_phys_rect,
                         self.last_shared_seq,
+                        min_iv,
                     );
                     live_ready = outcome.live_ready;
                     has_new_frame = outcome.has_new_frame_for_widget;
@@ -1441,6 +1590,33 @@ impl GpuBackdrop {
         }
     }
 
+    /// 无锁快速短路：当同进程兄弟桌面组件刚在轮询周期内完成一次纯壁纸捕获且无新帧时，
+    /// 避免重复争抢 `gpu_lock` 与执行 `Monitor::nearest`。
+    pub(crate) fn can_skip_locked_poll(&self) -> bool {
+        if !self.is_pure_wallpaper_active()
+            || self.live.is_none()
+            || self.pending_live_frame
+            || (self.fade > 0.0 && self.fade < 1.0)
+            || self.last_wallpaper_seq == 0
+        {
+            return false;
+        }
+        let Some(shared) = self.shared_capture.as_ref() else {
+            return false;
+        };
+        let cur_seq = shared
+            .wallpaper_seq
+            .load(std::sync::atomic::Ordering::Acquire);
+        if cur_seq == 0 || cur_seq != self.last_wallpaper_seq {
+            return false;
+        }
+        let last_ms = shared
+            .wallpaper_last_poll_ms
+            .load(std::sync::atomic::Ordering::Acquire);
+        let min_ms = self.effective_shared_poll_interval().as_millis() as u64;
+        last_ms != 0 && xz_core::unix_time_ms().saturating_sub(last_ms) < min_ms
+    }
+
     /// Lightweight zero-copy check for unfocused/idle visible surfaces.
     /// Returns `true` only when the desktop behind the widget actually produced a new frame,
     /// switched monitors, or is mid-crossfade — letting static desktops skip full rendering.
@@ -1470,12 +1646,14 @@ impl GpuBackdrop {
         if self.is_pure_wallpaper_active() {
             if self.shared_capture.is_some() {
                 self.ensure_wallpaper_subscription();
+                let min_iv = self.effective_shared_poll_interval();
                 let shared = self.shared_capture.as_ref().unwrap();
                 let outcome = shared.poll_wallpaper(
                     device,
                     ctx,
                     self.last_wallpaper_seq,
                     !self.drag_fast_path,
+                    min_iv,
                 );
                 if outcome.borderless_unsupported {
                     self.wgc_borderless_unsupported = true;
@@ -1546,9 +1724,16 @@ impl GpuBackdrop {
         if self.shared_capture.is_some() {
             self.ensure_shared_subscription(monitor);
         }
+        let min_iv = self.effective_shared_poll_interval();
         if let Some(shared) = &self.shared_capture {
-            let outcome =
-                shared.poll_monitor(device, ctx, monitor, widget_phys_rect, self.last_shared_seq);
+            let outcome = shared.poll_monitor(
+                device,
+                ctx,
+                monitor,
+                widget_phys_rect,
+                self.last_shared_seq,
+                min_iv,
+            );
             if outcome.live_ready {
                 if let Some(tex) = outcome.live_texture {
                     self.live = Some(tex);
@@ -1658,9 +1843,13 @@ impl GpuBackdrop {
         }
         if self.subscribed_wallpaper {
             self.subscribed_wallpaper = false;
+            let was_active = !self.wallpaper_suspended;
+            self.wallpaper_suspended = false;
             if let Some(shared) = &self.shared_capture {
-                shared.unsubscribe_wallpaper();
+                shared.unsubscribe_wallpaper(was_active);
             }
+        } else {
+            self.wallpaper_suspended = false;
         }
         self.capture = None;
         self.wgc_session = None;
@@ -1759,6 +1948,10 @@ struct LiveCapture {
     rotation: DXGI_MODE_ROTATION,
     desktop_rect: [i32; 4],
     ready: bool,
+    /// Bounding rectangle (in desktop pixels) currently guaranteed up-to-date inside `live.texture`.
+    /// Whenever a window expands or moves outside `valid_rect`, the next copy automatically promotes
+    /// to a full `CopyResource` so no stale pixels can ever bleed into glass refraction.
+    valid_rect: Option<[i32; 4]>,
 }
 
 struct LiveTexture {
@@ -2125,6 +2318,7 @@ impl LiveCapture {
                             rotation,
                             desktop_rect: [r.left, r.top, r.right, r.bottom],
                             ready: false,
+                            valid_rect: None,
                         });
                     }
                 }
@@ -2141,7 +2335,23 @@ impl LiveCapture {
         watch_rect: Option<[i32; 4]>,
     ) -> Result<bool> {
         let mut latest_copied = false;
-        let padded_watch = watch_rect.map(|r| expand_rect(r, REGIONAL_PAD_PX + 8));
+        let padded_watch = watch_rect.map(|r| expand_rect(r, ROI_COPY_PAD_PX));
+        let needs_full_refresh = match (self.valid_rect, padded_watch) {
+            (Some(valid), Some(req)) => {
+                let req_clamped = [
+                    req[0].max(self.desktop_rect[0]),
+                    req[1].max(self.desktop_rect[1]),
+                    req[2].min(self.desktop_rect[2]),
+                    req[3].min(self.desktop_rect[3]),
+                ];
+                !(valid[0] <= req_clamped[0]
+                    && valid[1] <= req_clamped[1]
+                    && valid[2] >= req_clamped[2]
+                    && valid[3] >= req_clamped[3])
+            }
+            (None, _) => true,
+            (Some(_), None) => self.valid_rect != Some(self.desktop_rect),
+        };
         // Drain up to 3 queued DXGI desktop frames so fast window drags or high-Hz videos
         // always refract the newest compositor frame without 1-2 frame lag.
         for _ in 0..3 {
@@ -2157,7 +2367,7 @@ impl LiveCapture {
             }
 
             let overlaps_widget = match padded_watch {
-                _ if !self.ready => true,
+                _ if !self.ready || needs_full_refresh => true,
                 None => true,
                 Some(_) if info.LastPresentTime == 0 => false,
                 Some(watch) if info.TotalMetadataBufferSize > 0 => {
@@ -2166,11 +2376,34 @@ impl LiveCapture {
                 Some(_) => true,
             };
 
-            let copied = if self.ready && (info.LastPresentTime == 0 || !overlaps_widget) {
-                // Skip full-screen GPU texture copy & HLSL blur when only unrelated screen regions changed.
+            let copied = if self.ready
+                && !needs_full_refresh
+                && (info.LastPresentTime == 0 || !overlaps_widget)
+            {
+                // Screen changed outside our watch region; shrink `valid_rect` so any later
+                // expansion/drag immediately promotes to a full copy with zero stale ghosting.
+                if info.LastPresentTime != 0 {
+                    self.valid_rect = padded_watch;
+                }
                 Ok(false)
             } else {
-                self.copy(device, ctx, desktop_resource.as_ref(), live)
+                // Promote to full `CopyResource` whenever the requested area exceeds `valid_rect`
+                // (e.g. island expanding from HoverPeek to ExpandedPanel or widget dragged).
+                let roi_rect = if self.ready && !needs_full_refresh {
+                    watch_rect
+                } else {
+                    None
+                };
+                let res = self.copy(device, ctx, desktop_resource.as_ref(), live, roi_rect);
+                if res.is_ok() {
+                    self.valid_rect = match roi_rect {
+                        Some(r) if self.rotation == DXGI_MODE_ROTATION_IDENTITY => {
+                            Some(expand_rect(r, ROI_COPY_PAD_PX))
+                        }
+                        _ => Some(self.desktop_rect),
+                    };
+                }
+                res
             };
             // Release on both successful and failed copies, before reporting an error.
             let released = unsafe { self.duplication.ReleaseFrame() };
@@ -2227,7 +2460,7 @@ impl LiveCapture {
                         _ => dirty_full = true,
                     }
                 }
-                self.copy(device, ctx, desktop_resource.as_ref(), live)
+                self.copy(device, ctx, desktop_resource.as_ref(), live, None)
             };
             let released = unsafe { self.duplication.ReleaseFrame() };
             if let Ok(c) = copy_res {
@@ -2249,6 +2482,12 @@ impl LiveCapture {
     }
 
     fn collect_dirty_rects(&self, metadata_bytes: u32) -> Option<Vec<[i32; 4]>> {
+        // On rotated displays (90/180/270 deg), DXGI dirty/move rects are in unrotated output
+        // coordinates rather than upright desktop coordinates; fall back conservatively to full
+        // dirty updates so portrait monitors never suffer frozen glass regions.
+        if self.rotation != DXGI_MODE_ROTATION_IDENTITY {
+            return None;
+        }
         let [ox, oy, _, _] = self.desktop_rect;
         let mut combined: Vec<[i32; 4]> = Vec::new();
         let max_rects = (metadata_bytes as usize / size_of::<RECT>()).clamp(1, 128);
@@ -2320,6 +2559,7 @@ impl LiveCapture {
         ctx: &ID3D11DeviceContext,
         resource: Option<&IDXGIResource>,
         live: &mut Option<LiveTexture>,
+        roi_watch_rect: Option<[i32; 4]>,
     ) -> Result<bool> {
         let source = resource.ok_or(E_FAIL)?.cast::<ID3D11Texture2D>()?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -2330,6 +2570,7 @@ impl LiveCapture {
             return Err(E_FAIL.into());
         }
         let size = [desc.Width, desc.Height];
+        let mut created_fresh = false;
         if live
             .as_ref()
             .is_none_or(|live| live.size != size || live.rotation != self.rotation)
@@ -2341,8 +2582,45 @@ impl LiveCapture {
                 size,
                 rotation: self.rotation,
             });
+            created_fresh = true;
         }
         let live = live.as_ref().ok_or(E_FAIL)?;
+        if !created_fresh && self.rotation == DXGI_MODE_ROTATION_IDENTITY {
+            if let Some(roi) = roi_watch_rect {
+                let [ox, oy, _, _] = self.desktop_rect;
+                let left = (roi[0] - ox - ROI_COPY_PAD_PX).clamp(0, size[0] as i32) as u32;
+                let top = (roi[1] - oy - ROI_COPY_PAD_PX).clamp(0, size[1] as i32) as u32;
+                let right = (roi[2] - ox + ROI_COPY_PAD_PX).clamp(0, size[0] as i32) as u32;
+                let bottom = (roi[3] - oy + ROI_COPY_PAD_PX).clamp(0, size[1] as i32) as u32;
+                if right > left && bottom > top {
+                    let roi_area = u64::from(right - left) * u64::from(bottom - top);
+                    let full_area = u64::from(size[0]) * u64::from(size[1]);
+                    if roi_area * 4 < full_area * 3 {
+                        let region = D3D11_BOX {
+                            left,
+                            top,
+                            front: 0,
+                            right,
+                            bottom,
+                            back: 1,
+                        };
+                        unsafe {
+                            ctx.CopySubresourceRegion(
+                                &live.texture,
+                                0,
+                                left,
+                                top,
+                                0,
+                                &source,
+                                0,
+                                Some(&region),
+                            );
+                        }
+                        return Ok(true);
+                    }
+                }
+            }
+        }
         unsafe { ctx.CopyResource(&live.texture, &source) };
         Ok(true)
     }

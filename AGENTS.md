@@ -31,13 +31,13 @@
 
 ---
 
-## 3. 自包含运行目录约定
+## 3. 统一用户数据目录约定
 
-软件安装/解压运行后，默认以程序所在可写目录作为根目录（支持环境变量 `XZISLAND_HOME` 与 `XZISLAND_PLUGINS_DIR` 覆盖，若运行于只读系统目录则自动回退到 `%LOCALAPPDATA%\XzIsland`）：
+默认无论更新版本、便携解压或并存安装多份副本，均统一读写 `%APPDATA%\XzIsland\` 作为唯一用户数据根目录（支持 `XZISLAND_HOME`、`XZISLAND_PLUGINS_DIR`、`XZISLAND_PORTABLE=1` 或同目录 `portable.flag` 显式覆写；升级时自动保留并无损升级配置格式，卸载向导提供「是否删除个人用户数据」选项且默认保留）：
 
-- `<root>/plugins/`：独立外部插件目录（彻底脱离 `%APPDATA%`）
-- `<root>/data/`：`config.toml`、`shelf.toml`、`notes.toml`、`lyrics/`（首次运行自动无损迁移旧 `%APPDATA%\XzIsland`）
-- `<root>/ai/`：给人类与 AI Agent 随包携带的 `AI_QUICKSTART.md`、`*.schema.json` 与 Prompt 模板
+- `%APPDATA%\XzIsland\plugins\`：统一外部插件与插件状态目录
+- `%APPDATA%\XzIsland\data\`：全部用户自定义配置、悬浮窗状态与位置、时区、天气、速记、文件架、剪贴板、通知、音频/隐藏应用/歌词缓存等（启动时自动从历史目录无损补迁）
+- `<install_dir>\ai\`：随包携带的 `AI_QUICKSTART.md`、`*.schema.json` 与 Prompt 模板
 
 ---
 
@@ -62,6 +62,7 @@ cargo build --release -p xz-app
 .\target\release\xz-island.exe --print-prompt repo
 
 # 本地一键构建安装包 (.exe) + 便携包 (.zip) + SHA256SUMS.txt
+# 强制约定：此后每个正式版本更新发布必须包含 Inno Setup 安装包 (XzIsland-Setup-vX.Y.Z-x64.exe)
 .\scripts\build-release.ps1
 ```
 

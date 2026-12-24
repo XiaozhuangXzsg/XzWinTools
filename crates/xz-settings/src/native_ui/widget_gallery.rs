@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use xz_bridges::weather::WeatherSnapshot;
 use xz_core::{current_clock_datetime, ClockModuleConfig, ClockTimezone, WidgetTheme};
 use xz_render::{
@@ -9,8 +11,8 @@ use super::{
     pages::PageCtx,
     theme::{NativeTheme, Rgba},
     widgets::{
-        draw_action_row, draw_card_frame, draw_compact_button, draw_slider_row, draw_toggle_row,
-        Action, HitBox, SliderId,
+        draw_action_row, draw_card_frame, draw_compact_button_ex, draw_section_label,
+        draw_segmented_control_anim, draw_toggle_row_ex, Action, HitBox,
     },
 };
 
@@ -1266,6 +1268,18 @@ pub fn draw_widget_live_preview(
 }
 
 /// Draws the redesigned Stitch macOS Widget Gallery page inside Settings -> Desktop Widgets.
+pub fn builtin_gallery_items_cached() -> &'static [GalleryItem] {
+    static CACHE: OnceLock<Vec<GalleryItem>> = OnceLock::new();
+    CACHE.get_or_init(builtin_gallery_items)
+}
+
+pub fn widget_display_title(id: &str) -> Option<&'static str> {
+    builtin_gallery_items_cached()
+        .iter()
+        .find(|it| it.id == id)
+        .map(|it| it.title.as_str())
+}
+
 pub fn draw_widgets_gallery_page(
     g: &Graphics,
     t: &NativeTheme,
@@ -1275,86 +1289,58 @@ pub fn draw_widgets_gallery_page(
     w: f32,
     hits: &mut Vec<HitBox>,
 ) {
-    // 1. Top Filter Bar (All / macOS Widgets / Utilities / Plugins)
-    let filter = GalleryCategory::from_index(ctx.widget_filter);
-    let cats = [
-        GalleryCategory::All,
-        GalleryCategory::MacOs,
-        GalleryCategory::Utilities,
-        GalleryCategory::Plugins,
-    ];
-    let mut px = x;
     let lang = xz_core::UiLang::from_code(&ctx.config.general.language);
-    for cat in cats {
-        let label = cat.label_for(lang);
-        let pill_w = (label.chars().count() as f32 * 13.0 + 24.0).clamp(64.0, 132.0);
-        let r = Rect::xywh(px, *y, pill_w, 30.0);
-        let act = Action::SetWidgetFilter(cat as usize);
-        let selected = filter == cat;
-        let hov = ctx.is_hov(&act);
-        let fill = if selected {
-            t.accent
-        } else if hov {
-            t.control_hover_bg
-        } else {
-            t.control_bg
-        };
-        g.rounded(r, 15.0, fill.d2d());
-        if !selected {
-            g.border_width(r, 15.0, 1.0, t.control_border.d2d());
-        }
-        g.text(
-            label,
-            r,
-            Font::Small,
-            if selected {
-                color(0xFFFFFF, 1.0)
-            } else {
-                t.text_primary.d2d()
-            },
-            true,
-        );
-        hits.push(HitBox {
-            rect: r,
-            action: act,
-            overlay: false,
-        });
-        px += pill_w + 8.0;
-    }
-    *y += 42.0;
-
-    // 2. macOS 27 Continuous Liquid Glass Clarity Slider Card
-    let clarity_card = Rect::xywh(x, *y, w, 58.0);
-    draw_card_frame(g, t, clarity_card);
-    let clarity = ctx.config.personalization.liquid_glass_clarity;
-    let clarity_tag = if clarity < 0.30 {
-        format!("清透 {:.0}%", clarity * 100.0)
-    } else if clarity > 0.72 {
-        format!("柔雾 {:.0}%", clarity * 100.0)
-    } else {
-        format!("均衡 {:.0}%", clarity * 100.0)
-    };
-    draw_slider_row(
+    draw_section_label(
         g,
         t,
-        clarity_card,
-        "macOS 27 液态玻璃通透度",
-        &clarity_tag,
-        clarity,
-        SliderId::LiquidGlassClarity,
-        false,
+        x,
+        *y,
+        w,
+        xz_core::tr(lang, "桌面小组件画廊", "Desktop Widget Gallery"),
+    );
+    *y += 28.0;
+
+    // 1. Top Filter Bar (Apple Segmented Control: All / macOS Widgets / Utilities / Plugins)
+    let filter = GalleryCategory::from_index(ctx.widget_filter);
+    let seg_opts = [
+        (
+            GalleryCategory::All.label_for(lang),
+            Action::SetWidgetFilter(0),
+        ),
+        (
+            GalleryCategory::MacOs.label_for(lang),
+            Action::SetWidgetFilter(1),
+        ),
+        (
+            GalleryCategory::Utilities.label_for(lang),
+            Action::SetWidgetFilter(2),
+        ),
+        (
+            GalleryCategory::Plugins.label_for(lang),
+            Action::SetWidgetFilter(3),
+        ),
+    ];
+    let seg_w = w.min(440.0);
+    draw_segmented_control_anim(
+        g,
+        t,
+        Rect::xywh(x, *y, seg_w, 32.0),
+        &seg_opts,
+        filter as usize,
+        ctx.seg("widget_filter", filter as usize),
+        ctx.hovered,
+        ctx.pressed,
         hits,
     );
-    *y += 72.0;
+    *y += 46.0;
 
-    // 3. Build filtered gallery item list
-    let mut items = builtin_gallery_items();
-    if !ctx.config.ai.enabled {
-        items.retain(|it| it.id != "builtin.gemini_chat");
-    }
+    let clarity = ctx.config.personalization.liquid_glass_clarity;
+
+    // 2. Build filtered gallery item slice (zero per-frame heap allocation for builtins)
+    let mut plugin_items: Vec<GalleryItem> = Vec::new();
     for pl in ctx.plugins {
         if pl.enabled && pl.manifest.surfaces.floating_widget.enabled {
-            items.push(GalleryItem {
+            plugin_items.push(GalleryItem {
                 id: pl.manifest.id.clone(),
                 title: pl.manifest.name.clone(),
                 subtitle: pl.manifest.description.clone(),
@@ -1366,10 +1352,19 @@ pub fn draw_widgets_gallery_page(
             });
         }
     }
-    items.retain(|it| filter == GalleryCategory::All || it.category == filter);
+    let mut items: Vec<&GalleryItem> = builtin_gallery_items_cached()
+        .iter()
+        .filter(|it| ctx.config.ai.enabled || it.id != "builtin.gemini_chat")
+        .filter(|it| filter == GalleryCategory::All || it.category == filter)
+        .collect();
+    for pl_item in &plugin_items {
+        if filter == GalleryCategory::All || pl_item.category == filter {
+            items.push(pl_item);
+        }
+    }
 
     if items.is_empty() {
-        let empty_r = Rect::xywh(x, *y, w, 72.0);
+        let empty_r = Rect::xywh(x, *y, w, 76.0);
         draw_card_frame(g, t, empty_r);
         g.text(
             "当前分类下暂无悬浮窗，请切换分类或在插件生态中启用插件悬浮窗",
@@ -1378,293 +1373,345 @@ pub fn draw_widgets_gallery_page(
             t.text_secondary.d2d(),
             true,
         );
-        *y += 86.0;
+        *y += 90.0;
         return;
     }
 
-    // 4. Dual-Column macOS Widget Gallery Grid (with full-width inline expanded settings below the active row)
+    // 3. Dual-Column macOS Widget Gallery Grid (with viewport culling & inline expanded drawer)
     let gap = 14.0;
-    let cols = if w >= 560.0 { 2 } else { 1 };
+    let cols = if w >= 620.0 { 2 } else { 1 };
     let card_w = if cols == 2 { (w - gap) * 0.5 } else { w };
     let preview_h = 104.0;
-    let footer_h = 68.0;
+    let footer_h = 66.0;
     let card_h = preview_h + footer_h + 18.0;
+    let view_top = ctx.view_rect.top - 40.0;
+    let view_bottom = ctx.view_rect.bottom + 40.0;
 
     for row_items in items.chunks(cols) {
         let mut expanded_in_row: Option<&GalleryItem> = None;
-        for (col_idx, item) in row_items.iter().enumerate() {
-            let cx = x + col_idx as f32 * (card_w + gap);
-            let card = Rect::xywh(cx, *y, card_w, card_h);
-            draw_card_frame(g, t, card);
-
-            let wcfg = ctx.widget_config(&item.id);
-            let is_open = ctx.is_widget_open(&item.id);
-            let is_expanded = ctx.expanded_widget_id == Some(item.id.as_str());
-            if is_expanded {
+        for &item in row_items {
+            if ctx.expanded_widget_id == Some(item.id.as_str()) {
                 expanded_in_row = Some(item);
             }
+        }
+        let row_visible = *y + card_h >= view_top && *y <= view_bottom;
+        if row_visible {
+            for (col_idx, &item) in row_items.iter().enumerate() {
+                let cx = x + col_idx as f32 * (card_w + gap);
+                let card = Rect::xywh(cx, *y, card_w, card_h);
+                draw_card_frame(g, t, card);
 
-            // Upper Direct Live Miniature Preview Stage (click toggles show/hide!)
-            let stage = Rect::xywh(cx + 10.0, *y + 10.0, card_w - 20.0, preview_h);
-            draw_widget_live_preview(g, item, stage, wcfg.theme, clarity, ctx.cached_weather, t);
-            let toggle_act = Action::ToggleWidgetWindow(item.id.clone());
-            hits.push(HitBox {
-                rect: stage,
-                action: toggle_act.clone(),
-                overlay: false,
-            });
+                let wcfg = ctx.widget_config(&item.id);
+                let is_open = ctx.is_widget_open(&item.id);
+                let is_expanded = ctx.expanded_widget_id == Some(item.id.as_str());
 
-            // Status pill in top-right corner of preview stage
-            let badge_r = Rect::xywh(stage.right - 56.0, stage.top + 8.0, 48.0, 18.0);
-            g.rounded(
-                badge_r,
-                9.0,
-                if is_open {
-                    t.success.with_alpha(0.90).d2d()
-                } else {
-                    color(0x0B101A, 0.54)
-                },
-            );
-            g.text(
-                if is_open { "已显示" } else { "预览" },
-                badge_r,
-                Font::MicroMono,
-                color(0xFFFFFF, 0.96),
-                true,
-            );
+                // Upper Direct Live Miniature Preview Stage (click toggles show/hide!)
+                let stage = Rect::xywh(cx + 10.0, *y + 10.0, card_w - 20.0, preview_h);
+                draw_widget_live_preview(
+                    g,
+                    item,
+                    stage,
+                    wcfg.theme,
+                    clarity,
+                    ctx.cached_weather,
+                    t,
+                );
+                let toggle_act = Action::ToggleWidgetWindow(item.id.clone());
+                hits.push(HitBox {
+                    rect: stage,
+                    action: toggle_act.clone(),
+                    overlay: false,
+                });
 
-            // Lower Control & Identity Footer: Bespoke Icon + Title/Subtitle + Switch + Expand Chevron
-            let fy = stage.bottom + 10.0;
-            let icon_r = Rect::xywh(cx + 12.0, fy + 8.0, 32.0, 32.0);
-            draw_widget_icon(g, item.icon, icon_r, t);
+                // Status pill in top-right corner of preview stage
+                let badge_r = Rect::xywh(stage.right - 56.0, stage.top + 8.0, 48.0, 19.0);
+                g.rounded(
+                    badge_r,
+                    9.5,
+                    if is_open {
+                        t.success.with_alpha(0.92).d2d()
+                    } else {
+                        color(0x0B101A, 0.54)
+                    },
+                );
+                g.text(
+                    if is_open { "已显示" } else { "预览" },
+                    badge_r,
+                    Font::MicroMono,
+                    color(0xFFFFFF, 0.96),
+                    true,
+                );
 
-            let exp_act = Action::ToggleWidgetExpand(item.id.clone());
-            let exp_r = Rect::xywh(cx + card_w - 36.0, fy + 10.0, 26.0, 26.0);
-            let exp_hov = ctx.is_hov(&exp_act);
-            g.rounded(
-                exp_r,
-                7.0,
-                if is_expanded {
-                    t.accent_soft.d2d()
-                } else if exp_hov {
-                    t.control_hover_bg.d2d()
-                } else {
-                    t.control_bg.d2d()
-                },
-            );
-            g.text(
-                if is_expanded { "▴" } else { "▾" },
-                exp_r,
-                Font::Small,
-                if is_expanded {
-                    t.accent.d2d()
-                } else {
-                    t.text_secondary.d2d()
-                },
-                true,
-            );
-            hits.push(HitBox {
-                rect: exp_r,
-                action: exp_act,
-                overlay: false,
-            });
+                // Lower Control & Identity Footer: Bespoke Icon + Title/Subtitle + Switch + Expand Chevron
+                let fy = stage.bottom + 10.0;
+                let icon_r = Rect::xywh(cx + 12.0, fy + 8.0, 32.0, 32.0);
+                draw_widget_icon(g, item.icon, icon_r, t);
 
-            let btn_r = Rect::xywh(exp_r.left - 62.0, fy + 10.0, 56.0, 26.0);
-            draw_compact_button(
-                g,
-                t,
-                btn_r,
-                if is_open { "隐藏" } else { "开启" },
-                !is_open,
-                ctx.is_hov(&toggle_act),
-                toggle_act,
-                hits,
-            );
+                let exp_act = Action::ToggleWidgetExpand(item.id.clone());
+                let exp_r = Rect::xywh(cx + card_w - 36.0, fy + 10.0, 26.0, 26.0);
+                let exp_hov = ctx.is_hov(&exp_act);
+                g.rounded(
+                    exp_r,
+                    7.0,
+                    if is_expanded {
+                        t.accent_soft.d2d()
+                    } else if exp_hov {
+                        t.control_hover_bg.d2d()
+                    } else {
+                        t.control_bg.d2d()
+                    },
+                );
+                g.text(
+                    if is_expanded { "▴" } else { "▾" },
+                    exp_r,
+                    Font::Small,
+                    if is_expanded {
+                        t.link_blue.d2d()
+                    } else {
+                        t.text_secondary.d2d()
+                    },
+                    true,
+                );
+                hits.push(HitBox {
+                    rect: exp_r,
+                    action: exp_act,
+                    overlay: false,
+                });
 
-            let text_x = icon_r.right + 10.0;
-            let text_w = (btn_r.left - text_x - 6.0).max(52.0);
-            g.text(
-                &item.title,
-                Rect::xywh(text_x, fy + 4.0, text_w, 20.0),
-                Font::Ui,
-                t.text_primary.d2d(),
-                false,
-            );
-            g.text(
-                &item.subtitle,
-                Rect::xywh(text_x, fy + 26.0, text_w, 16.0),
-                Font::MicroMono,
-                t.text_secondary.d2d(),
-                false,
-            );
+                let btn_r = Rect::xywh(exp_r.left - 62.0, fy + 10.0, 56.0, 26.0);
+                draw_compact_button_ex(
+                    g,
+                    t,
+                    btn_r,
+                    if is_open { "隐藏" } else { "开启" },
+                    !is_open,
+                    ctx.is_hov(&toggle_act),
+                    ctx.is_pre(&toggle_act),
+                    toggle_act,
+                    hits,
+                );
+
+                let text_x = icon_r.right + 10.0;
+                let text_w = (btn_r.left - text_x - 8.0).max(52.0);
+                g.text(
+                    &item.title,
+                    Rect::xywh(text_x, fy + 4.0, text_w, 20.0),
+                    Font::Ui,
+                    t.text_primary.d2d(),
+                    false,
+                );
+                g.text(
+                    &item.subtitle,
+                    Rect::xywh(text_x, fy + 25.0, text_w, 17.0),
+                    Font::Small,
+                    t.text_muted.d2d(),
+                    false,
+                );
+            }
         }
 
-        *y += card_h + 12.0;
+        *y += card_h + 14.0;
 
-        // Inline Expanded Configuration Drawer right below the row (zero popup windows!)
+        // Inline Expanded Configuration Drawer right below the row with spring height reveal
         if let Some(exp_item) = expanded_in_row {
+            let drawer_t = ctx.widget_drawer_t.clamp(0.0, 1.0);
             let wcfg = ctx.widget_config(&exp_item.id);
             let extra_rows = usize::from(exp_item.has_folder)
                 + usize::from(exp_item.has_city)
                 + usize::from(exp_item.has_compact_toggle);
             let total_rows = 4 + extra_rows;
-            let rh = 46.0;
-            let drawer = Rect::xywh(x, *y, w, 34.0 + total_rows as f32 * rh);
-            draw_card_frame(g, t, drawer);
-            g.border_width(drawer, 12.0, 1.0, t.accent.with_alpha(0.32).d2d());
-            g.text(
-                &format!("{} · 精细设置", exp_item.title),
-                Rect::xywh(x + 16.0, *y + 6.0, w - 110.0, 22.0),
-                Font::Small,
-                t.accent.d2d(),
-                false,
-            );
-            let reset_act = Action::WidgetResetLayout(exp_item.id.clone());
-            draw_compact_button(
-                g,
-                t,
-                Rect::xywh(x + w - 88.0, *y + 6.0, 74.0, 22.0),
-                "重置位置",
-                false,
-                ctx.is_hov(&reset_act),
-                reset_act,
-                hits,
-            );
+            let rh = ctx.row_h().min(54.0);
+            let full_drawer_h = 40.0 + total_rows as f32 * rh;
+            let anim_drawer_h = (full_drawer_h * drawer_t).max(0.0);
+            let drawer_clip = Rect::xywh(x, *y, w, anim_drawer_h);
+            let drawer = Rect::xywh(x, *y, w, full_drawer_h);
+            if drawer_t > 0.02 && *y + anim_drawer_h >= view_top && *y <= view_bottom {
+                let mut drawer_hits = Vec::new();
+                g.with_clip(drawer_clip, || {
+                    if drawer_t < 0.99 {
+                        g.fade_layer(drawer_clip, drawer_t);
+                    }
+                    draw_card_frame(g, t, drawer);
+                    g.border_width(drawer, 12.0, 1.0, t.accent.with_alpha(0.36).d2d());
+                    g.text(
+                        &format!("{} · 精细设置", exp_item.title),
+                        Rect::xywh(x + 16.0, *y + 9.0, w - 120.0, 22.0),
+                        Font::Section,
+                        t.link_blue.d2d(),
+                        false,
+                    );
+                    let reset_act = Action::WidgetResetLayout(exp_item.id.clone());
+                    draw_compact_button_ex(
+                        g,
+                        t,
+                        Rect::xywh(x + w - 92.0, *y + 8.0, 76.0, 24.0),
+                        "重置位置",
+                        false,
+                        ctx.is_hov(&reset_act),
+                        ctx.is_pre(&reset_act),
+                        reset_act,
+                        &mut drawer_hits,
+                    );
+                    g.line(
+                        (x + 16.0, *y + 40.0),
+                        (x + w - 16.0, *y + 40.0),
+                        1.0,
+                        t.row_divider.d2d(),
+                    );
 
-            let mut cur = *y + 34.0;
-            let mut rem = total_rows;
-            let mut next_r = |rem: &mut usize| -> (Rect, bool) {
-                *rem -= 1;
-                let r = Rect::xywh(x, cur, w, rh);
-                cur += rh;
-                (r, *rem > 0)
-            };
+                    let mut cur = *y + 40.0;
+                    let mut rem = total_rows;
+                    let mut next_r = |rem: &mut usize| -> (Rect, bool) {
+                        *rem -= 1;
+                        let r = Rect::xywh(x, cur, w, rh);
+                        cur += rh;
+                        (r, *rem > 0)
+                    };
+                    let hits = &mut drawer_hits;
 
-            let (r, div) = next_r(&mut rem);
-            let cyc_act = Action::WidgetCycleTheme(exp_item.id.clone());
-            draw_action_row(
-                g,
-                t,
-                r,
-                "材质主题",
-                Some(&format!("当前：{}", wcfg.theme.label())),
-                "切换主题",
-                false,
-                ctx.is_hov(&cyc_act),
-                div,
-                cyc_act,
-                hits,
-            );
+                    let (r, div) = next_r(&mut rem);
+                    let cyc_act = Action::WidgetCycleTheme(exp_item.id.clone());
+                    draw_action_row(
+                        g,
+                        t,
+                        r,
+                        "材质主题",
+                        Some(&format!("当前：{}", wcfg.theme.label())),
+                        "切换主题",
+                        false,
+                        ctx.is_hov(&cyc_act),
+                        div,
+                        cyc_act,
+                        hits,
+                    );
 
-            let (r, div) = next_r(&mut rem);
-            let top_act = Action::WidgetToggleTopmost(exp_item.id.clone());
-            draw_toggle_row(
-                g,
-                t,
-                r,
-                "始终置顶于普通窗口之上",
-                Some("开启后实时折射底层打开窗口，绝不穿透显示壁纸"),
-                if wcfg.always_on_top { 1.0 } else { 0.0 },
-                ctx.is_hov(&top_act),
-                div,
-                top_act,
-                hits,
-            );
+                    let (r, div) = next_r(&mut rem);
+                    let top_act = Action::WidgetToggleTopmost(exp_item.id.clone());
+                    draw_toggle_row_ex(
+                        g,
+                        t,
+                        r,
+                        "始终置顶于普通窗口之上",
+                        Some("开启后实时折射底层打开窗口，绝不穿透显示壁纸"),
+                        if wcfg.always_on_top { 1.0 } else { 0.0 },
+                        ctx.is_hov(&top_act),
+                        ctx.is_pre(&top_act),
+                        0.0,
+                        div,
+                        top_act,
+                        hits,
+                    );
 
-            let (r, div) = next_r(&mut rem);
-            let auto_act = Action::WidgetToggleAutoStart(exp_item.id.clone());
-            draw_toggle_row(
-                g,
-                t,
-                r,
-                "随主程序启动自动展开",
-                None,
-                if wcfg.auto_start { 1.0 } else { 0.0 },
-                ctx.is_hov(&auto_act),
-                div,
-                auto_act,
-                hits,
-            );
+                    let (r, div) = next_r(&mut rem);
+                    let auto_act = Action::WidgetToggleAutoStart(exp_item.id.clone());
+                    draw_toggle_row_ex(
+                        g,
+                        t,
+                        r,
+                        "随主程序启动自动展开",
+                        None,
+                        if wcfg.auto_start { 1.0 } else { 0.0 },
+                        ctx.is_hov(&auto_act),
+                        ctx.is_pre(&auto_act),
+                        0.0,
+                        div,
+                        auto_act,
+                        hits,
+                    );
 
-            let (r, div) = next_r(&mut rem);
-            let snap_act = Action::WidgetToggleGridSnap(exp_item.id.clone());
-            draw_toggle_row(
-                g,
-                t,
-                r,
-                "16dp 桌面网格对齐与边缘磁吸",
-                None,
-                if wcfg.grid_snap { 1.0 } else { 0.0 },
-                ctx.is_hov(&snap_act),
-                div,
-                snap_act,
-                hits,
-            );
+                    let (r, div) = next_r(&mut rem);
+                    let snap_act = Action::WidgetToggleGridSnap(exp_item.id.clone());
+                    draw_toggle_row_ex(
+                        g,
+                        t,
+                        r,
+                        "16dp 桌面网格对齐与边缘磁吸",
+                        None,
+                        if wcfg.grid_snap { 1.0 } else { 0.0 },
+                        ctx.is_hov(&snap_act),
+                        ctx.is_pre(&snap_act),
+                        0.0,
+                        div,
+                        snap_act,
+                        hits,
+                    );
 
-            if exp_item.has_city {
-                let (r, div) = next_r(&mut rem);
-                let city_sub = wcfg
-                    .city
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("自动 IP 定位当前城市（点击手动指定）");
-                let city_act = Action::WidgetEditCity(exp_item.id.clone());
-                draw_action_row(
-                    g,
-                    t,
-                    r,
-                    "天气与日照城市",
-                    Some(city_sub),
-                    "修改城市",
-                    false,
-                    ctx.is_hov(&city_act),
-                    div,
-                    city_act,
-                    hits,
-                );
+                    if exp_item.has_city {
+                        let (r, div) = next_r(&mut rem);
+                        let city_sub = wcfg
+                            .city
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("自动 IP 定位当前城市（点击手动指定）");
+                        let city_act = Action::WidgetEditCity(exp_item.id.clone());
+                        draw_action_row(
+                            g,
+                            t,
+                            r,
+                            "天气与日照城市",
+                            Some(city_sub),
+                            "修改城市",
+                            false,
+                            ctx.is_hov(&city_act),
+                            div,
+                            city_act,
+                            hits,
+                        );
+                    }
+
+                    if exp_item.has_compact_toggle {
+                        let (r, div) = next_r(&mut rem);
+                        let style_act = Action::WidgetToggleCompactStyle(exp_item.id.clone());
+                        draw_toggle_row_ex(
+                            g,
+                            t,
+                            r,
+                            "紧凑方形卡片样式",
+                            Some("在经典大卡/横条与 macOS 方形微件之间一键切换"),
+                            if wcfg.compact_style { 1.0 } else { 0.0 },
+                            ctx.is_hov(&style_act),
+                            ctx.is_pre(&style_act),
+                            0.0,
+                            div,
+                            style_act,
+                            hits,
+                        );
+                    }
+
+                    if exp_item.has_folder {
+                        let (r, div) = next_r(&mut rem);
+                        let folder_sub = wcfg
+                            .folder_path
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("默认映射桌面 / 图片目录（点击选择）");
+                        let pick_act = Action::WidgetPickFolder(exp_item.id.clone());
+                        draw_action_row(
+                            g,
+                            t,
+                            r,
+                            "映射文件夹路径",
+                            Some(folder_sub),
+                            "选择目录",
+                            false,
+                            ctx.is_hov(&pick_act),
+                            div,
+                            pick_act,
+                            hits,
+                        );
+                    }
+                    if drawer_t < 0.99 {
+                        g.pop();
+                    }
+                });
+                if drawer_t > 0.7 {
+                    hits.extend(drawer_hits);
+                }
             }
 
-            if exp_item.has_compact_toggle {
-                let (r, div) = next_r(&mut rem);
-                let style_act = Action::WidgetToggleCompactStyle(exp_item.id.clone());
-                draw_toggle_row(
-                    g,
-                    t,
-                    r,
-                    "紧凑方形卡片样式",
-                    Some("在经典大卡/横条与 macOS 方形微件之间一键切换"),
-                    if wcfg.compact_style { 1.0 } else { 0.0 },
-                    ctx.is_hov(&style_act),
-                    div,
-                    style_act,
-                    hits,
-                );
+            if anim_drawer_h > 0.5 {
+                *y += anim_drawer_h + 16.0 * drawer_t;
             }
-
-            if exp_item.has_folder {
-                let (r, div) = next_r(&mut rem);
-                let folder_sub = wcfg
-                    .folder_path
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("默认映射桌面 / 图片目录（点击选择）");
-                let pick_act = Action::WidgetPickFolder(exp_item.id.clone());
-                draw_action_row(
-                    g,
-                    t,
-                    r,
-                    "映射文件夹路径",
-                    Some(folder_sub),
-                    "选择目录",
-                    false,
-                    ctx.is_hov(&pick_act),
-                    div,
-                    pick_act,
-                    hits,
-                );
-            }
-
-            *y += drawer.bottom - drawer.top + 14.0;
         }
     }
 }

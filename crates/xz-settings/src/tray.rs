@@ -4,7 +4,7 @@ use std::sync::{
 };
 
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use xz_core::{load_config, save_config, FpsMode, IslandStyle, ThemeMode};
+use xz_core::{FpsMode, IslandStyle, ThemeMode};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TrayCommand {
@@ -71,33 +71,41 @@ impl TrayController {
 }
 
 pub fn apply_tray_island_style(style: IslandStyle) {
-    let mut cfg = load_config();
-    cfg.personalization.island_style = style;
-    if save_config(&cfg).is_ok() {
+    if xz_core::update_config(|cfg| {
+        cfg.personalization.island_style = style;
+    })
+    .is_ok()
+    {
         xz_bridges::environment::broadcast_reload_config();
     }
 }
 
 pub fn apply_tray_fps_mode(mode: FpsMode) {
-    let mut cfg = load_config();
-    cfg.performance.fps_mode = mode;
-    if save_config(&cfg).is_ok() {
+    if xz_core::update_config(|cfg| {
+        cfg.performance.fps_mode = mode;
+    })
+    .is_ok()
+    {
         xz_bridges::environment::broadcast_reload_config();
     }
 }
 
 pub fn apply_tray_theme_mode(mode: ThemeMode) {
-    let mut cfg = load_config();
-    cfg.personalization.theme_mode = mode;
-    if save_config(&cfg).is_ok() {
+    if xz_core::update_config(|cfg| {
+        cfg.personalization.theme_mode = mode;
+    })
+    .is_ok()
+    {
         xz_bridges::environment::broadcast_reload_config();
     }
 }
 
 pub fn toggle_island_visibility_config() {
-    let mut cfg = load_config();
-    cfg.general.island_visible = !cfg.general.island_visible;
-    if save_config(&cfg).is_ok() {
+    if xz_core::update_config(|cfg| {
+        cfg.general.island_visible = !cfg.general.island_visible;
+    })
+    .is_ok()
+    {
         xz_bridges::environment::broadcast_reload_config();
     }
 }

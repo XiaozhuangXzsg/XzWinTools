@@ -209,7 +209,13 @@ pub fn check_and_recover_widget_host() -> bool {
         store.host_pid,
         store.open_ids.len()
     );
-    cmd.spawn().is_ok()
+    match cmd.spawn() {
+        Ok(child) => {
+            xz_bridges::environment::attach_child_to_main_job(&child);
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 pub(crate) fn verb_allows_host_spawn(verb: &str) -> bool {
@@ -263,7 +269,13 @@ pub fn dispatch_builtin_widget_command(verb: &str, widget_id: &str) -> bool {
         if !widget_id.is_empty() {
             cmd.arg(widget_id);
         }
-        return cmd.spawn().is_ok();
+        return match cmd.spawn() {
+            Ok(child) => {
+                xz_bridges::environment::attach_child_to_main_job(&child);
+                true
+            }
+            Err(_) => false,
+        };
     }
     false
 }

@@ -20,7 +20,8 @@ pub use native::{focus_settings_window_tab, run_settings_window, run_settings_wi
 mod native {
     use std::{
         cell::{Cell, RefCell},
-        collections::{HashMap, VecDeque},
+        collections::{hash_map::DefaultHasher, HashMap, VecDeque},
+        hash::{Hash, Hasher},
         mem::size_of,
         sync::mpsc,
         time::{Duration, Instant},
@@ -50,7 +51,7 @@ mod native {
                 Input::KeyboardAndMouse::{
                     GetCapture, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent,
                     TME_LEAVE, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-                    VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+                    VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_UP,
                 },
                 WindowsAndMessaging::*,
             },
@@ -58,6 +59,7 @@ mod native {
     };
     use xz_bridges::{
         clipboard::write_clipboard_text,
+        dnd::{current_dnd_status, DndStatus},
         environment::{
             broadcast_reload_config, close_window_by_suffix, ensure_lan_sms_firewall_rule,
             enumerate_gpu_adapters, get_autostart, is_app_registered, list_open_widget_window_ids,
@@ -77,16 +79,17 @@ mod native {
         weather::{load_cached_weather, WeatherSnapshot},
     };
     use xz_core::{
-        ai_dir, app_data_dir, app_root_dir, cc_pair_window_remaining_secs, config_path,
-        export_profile_bundle, import_profile_bundle, load_config, load_notes,
+        ai_dir, app_data_dir, app_root_dir, browser_companion_dir, cc_pair_window_remaining_secs,
+        config_path, export_profile_bundle, import_profile_bundle, load_config, load_notes,
         load_shared_browser_cc, load_widget_config, load_widget_configs, plugins_dir,
         qr::{encode_qr, QrMatrix},
-        save_config, save_notes, save_widget_config, unix_time_ms, validate_public_https_url,
-        AppConfig, BrowserCcSnapshot, ClockTimezone, FontPreset, FpsMode, GpuPreference,
-        GuardSensitivityPreset, IslandSizePreset, LiquidGlassEngine, MaterialClarityPreset,
-        MediaVisualEffect, MonitorStrategy, PluginCardSnapshot, QuickNote, SpringChannel,
-        WallpaperPalette, WidgetInstanceConfig, WidgetTheme, COLLAPSE_DELAY_MS_RANGE,
-        EXPANDED_HEIGHT_RANGE, GITHUB_REPO, GLASS_REFRACTION_RANGE, HOVER_HEIGHT_RANGE,
+        save_config, save_notes, save_widget_config, unix_time_ms, update_config,
+        validate_public_https_url, AppConfig, BrowserCcSnapshot, ClockTimezone, CoreThemeFamily,
+        FontPreset, FpsMode, GpuPreference, GuardSensitivityPreset, IslandSizePreset,
+        LiquidGlassEngine, MaterialClarityPreset, MediaVisualEffect, MonitorStrategy,
+        PluginCardSnapshot, QuickNote, SettingsUiTheme, SpringChannel, WallpaperPalette,
+        WidgetInstanceConfig, WidgetTheme, COLLAPSE_DELAY_MS_RANGE, EXPANDED_HEIGHT_RANGE,
+        FLUID_GLOW_SCALE_RANGE, GITHUB_REPO, GLASS_REFRACTION_RANGE, HOVER_HEIGHT_RANGE,
         LIQUID_GLASS_OPACITY_RANGE, MANUAL_FPS_PRESETS, MAX_TRIGGER_SPEED_RANGE,
         MEDIA_BEAT_INTENSITY_RANGE, NOTES_LIMIT, TIMEZONE_PRESETS,
     };
@@ -110,10 +113,11 @@ mod native {
             UpdateCheckState, IMAP_PRESETS,
         },
         theme::{NativeTheme, Rgba},
+        widget_gallery::widget_display_title,
         widgets::{
-            draw_caption_buttons, draw_dropdown_popup, draw_nav_icon, Action, DropdownId,
-            DropdownOption, HitBox, InlineEditField, InlineEditorState, OpenDropdownState,
-            SettingsTab, SliderId,
+            draw_caption_buttons, draw_dropdown_popup, draw_nav_icon, dropdown_max_scroll,
+            dropdown_viewport_height, Action, DropdownId, DropdownOption, HitBox, InlineEditField,
+            InlineEditorState, OpenDropdownState, SettingsTab, SliderId,
         },
     };
 
@@ -121,9 +125,83 @@ mod native {
     const SETTINGS_ICO_BYTES: &[u8] = include_bytes!("../../../assets/icons/settings.ico");
     const BUNDLED_MARKETPLACE_JSON: &str = include_str!("../../../marketplace/registry.json");
     const SIDEBAR_W: f32 = 208.0;
-    const TOPBAR_H: f32 = 36.0;
-    const HEADER_H: f32 = 76.0;
+    const HEADER_H: f32 = 74.0;
+    const CONTENT_MAX_W: f32 = 700.0;
     const TIMER_LIVE_SIZEMOVE: usize = 9001;
+    const WM_IME_STARTCOMPOSITION_MSG: u32 = 0x010D;
+
+    #[repr(C)]
+    struct CompositionForm {
+        dw_style: u32,
+        pt_current_pos: POINT,
+        rc_area: RECT,
+    }
+
+    #[link(name = "imm32")]
+    extern "system" {
+        fn ImmGetContext(hwnd: HWND) -> isize;
+        fn ImmSetCompositionWindow(himc: isize, lp_comp_form: *const CompositionForm) -> i32;
+        fn ImmReleaseContext(hwnd: HWND, himc: isize) -> i32;
+    }
+
+    fn anchor_ime_candidate_window(hwnd: HWND, x_px: i32, y_px: i32) {
+        unsafe {
+            let himc = ImmGetContext(hwnd);
+            if himc != 0 {
+                let form = CompositionForm {
+                    dw_style: 0x0002, // CFS_POINT
+                    pt_current_pos: POINT { x: x_px, y: y_px },
+                    rc_area: RECT::default(),
+                };
+                let _ = ImmSetCompositionWindow(himc, &form);
+                let _ = ImmReleaseContext(hwnd, himc);
+            }
+        }
+    }
+
+    /// Apple HIG 右侧可读内容列布局：居中且限制最大宽度（<= 700dp），窄窗自动收窄不溢出。
+    pub(super) fn compute_right_content_layout(win_w: f32) -> (f32, f32) {
+        let right_w = (win_w - SIDEBAR_W).max(320.0);
+        let min_margin = if right_w < 600.0 { 24.0 } else { 32.0 };
+        let content_w = (right_w - min_margin * 2.0).clamp(260.0, CONTENT_MAX_W);
+        let content_x = SIDEBAR_W + ((right_w - content_w) * 0.5).max(min_margin);
+        (content_x, content_w)
+    }
+
+    /// 左侧栏实时桌面玻璃应依据设置窗自身的 `settings_ui_theme` 判定，绝不误读灵动岛 `theme_mode`。
+    pub(super) fn settings_sidebar_uses_live_backdrop(
+        can_capture: bool,
+        ui_theme: SettingsUiTheme,
+    ) -> bool {
+        can_capture && ui_theme.core_family() != CoreThemeFamily::PureBlack
+    }
+
+    /// 仅恢复「外观与材质」推荐默认值，保留时钟/天气/微模块/歌词偏移等用户非外观配置，并维持主题同步不变量。
+    pub(super) fn reset_appearance_personalization(p: &mut xz_core::PersonalizationConfig) {
+        let def = xz_core::PersonalizationConfig::default();
+        p.liuli_blur_strength = def.liuli_blur_strength;
+        p.liuli_glass_opacity = def.liuli_glass_opacity;
+        p.liuli_saturation = def.liuli_saturation;
+        p.liuli_rim_glow = def.liuli_rim_glow;
+        p.liuli_dynamic_color = def.liuli_dynamic_color;
+        p.liquid_glass_engine = def.liquid_glass_engine;
+        p.ultra_clear_lens_glass = def.ultra_clear_lens_glass;
+        p.liquid_glass_opacity = def.liquid_glass_opacity;
+        p.liquid_glass_clarity = def.liquid_glass_clarity;
+        p.glass_opacity = def.glass_opacity;
+        p.glass_refraction = def.glass_refraction;
+        p.glass_specular_glint = def.glass_specular_glint;
+        p.blur_downscale = def.blur_downscale;
+        p.font_preset = def.font_preset;
+        p.font_scale = def.font_scale;
+        p.bold_text = def.bold_text;
+        p.settings_glass_opacity = def.settings_glass_opacity;
+        if p.sync_theme_with_island {
+            let fam = p.settings_ui_theme.core_family();
+            let tone = p.settings_liquid_tone;
+            p.apply_island_theme(fam, tone);
+        }
+    }
 
     use xz_core::BUILTIN_WIDGET_IDS;
 
@@ -205,6 +283,7 @@ mod native {
         static POINTER_PRESSED: Cell<bool> = const { Cell::new(false) };
         static IN_DPI_RESIZE: Cell<bool> = const { Cell::new(false) };
         static DRAG_GRAB_ANCHOR: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+        static INLINE_IME_ANCHOR: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
         static LIVE_SIZEMOVE_CB: RefCell<Option<*mut dyn FnMut()>> = const { RefCell::new(None) };
     }
 
@@ -525,6 +604,13 @@ mod native {
                 }
                 LRESULT(0)
             }
+            WM_IME_STARTCOMPOSITION_MSG => {
+                let (ax, ay) = INLINE_IME_ANCHOR.get();
+                if ax > 0 && ay > 0 {
+                    anchor_ime_candidate_window(hwnd, ax, ay);
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
             WM_SETTINGCHANGE => {
                 push(WinEvent::SettingChange);
                 LRESULT(0)
@@ -570,9 +656,63 @@ mod native {
         )
     }
 
+    /// 仅在窗口聚焦或主动交互/动画期间续期高频壁纸刷新；失焦静止时立即退避至低频节能巡检。
+    fn should_extend_settings_backdrop(is_foreground: bool, motion_active: bool) -> bool {
+        is_foreground || motion_active
+    }
+
+    /// 判断动作是否仅作用于左侧导航栏（其悬停/按压变化绝不应使右侧离屏内容缓存失效）。
+    fn is_sidebar_only_action(act: &Action) -> bool {
+        matches!(act, Action::SelectTab(_))
+    }
+
+    /// 仅当右侧内容脏或右侧存在活跃弹簧动画时才失效右栏离屏缓存（壁纸刷新、平移拖动、左栏悬停均保持缓存命中）。
+    fn should_invalidate_right_cache(right_dirty: bool, right_animating: bool) -> bool {
+        right_dirty || right_animating
+    }
+
+    fn sync_spring_channel(ch: &mut SpringChannel, target: f32, snap: bool) {
+        if snap {
+            ch.value = target;
+            ch.target = target;
+            ch.velocity = 0.0;
+        } else {
+            ch.target = target;
+        }
+    }
+
+    fn snap_spring_to_target(ch: &mut SpringChannel) {
+        ch.value = ch.target;
+        ch.velocity = 0.0;
+    }
+
+    /// 合并持久化防并发覆写：对于灵动岛/托盘可能在后台并发修改的字段，若设置中心相对上次快照
+    /// 未改动该字段，则保留磁盘最新值，杜绝设置窗把岛端刚编辑的布局/形态/宽窄静默回滚。
+    fn merge_concurrent_island_fields(disk: &AppConfig, base: &AppConfig, next: &mut AppConfig) {
+        let dp = &disk.personalization;
+        let bp = &base.personalization;
+        let np = &mut next.personalization;
+        if np.island_style == bp.island_style {
+            np.island_style = dp.island_style;
+        }
+        if np.peek_pinned == bp.peek_pinned {
+            np.peek_pinned = dp.peek_pinned;
+        }
+        if (np.island_width - bp.island_width).abs() < 0.01 {
+            np.island_width = dp.island_width;
+        }
+        if np.peek_bar == bp.peek_bar {
+            np.peek_bar = dp.peek_bar.clone();
+        }
+        if np.home_layout == bp.home_layout {
+            np.home_layout = dp.home_layout.clone();
+        }
+    }
+
     struct NativeSettingsApp {
         hwnd: HWND,
         config: AppConfig,
+        last_saved_config: AppConfig,
         last_font_sig: FontSignature,
         slider_dirty_at: Option<Instant>,
         active_tab: SettingsTab,
@@ -609,7 +749,13 @@ mod native {
         lan_sms_qr_cache: Option<(String, QrMatrix)>,
         widget_configs: HashMap<String, WidgetInstanceConfig>,
         last_disk_cache_refresh: Instant,
+        dnd_status: DndStatus,
+        last_dnd_probe: Instant,
+        companion_dir_text: String,
+        data_dir_text: String,
         status_banner: Option<(String, bool)>,
+        status_banner_at: Option<Instant>,
+        banner_closing: bool,
         // UI 动效与交互状态
         nav_pill_y: SpringChannel,
         scroll: SpringChannel,
@@ -619,10 +765,22 @@ mod native {
         inline_drawer_open: bool,
         dropdown_spring: SpringChannel,
         tab_enter_spring: SpringChannel,
+        tab_enter_dir: f32,
+        widget_drawer_spring: SpringChannel,
+        slider_drag_spring: SpringChannel,
+        banner_spring: SpringChannel,
         max_scroll: f32,
         toggle_springs: HashMap<&'static str, SpringChannel>,
+        segment_springs: HashMap<&'static str, SpringChannel>,
         hovered: Option<Action>,
+        pressed: Option<Action>,
+        dropdown_dismissed_on_down: bool,
         dragging_slider: Option<(SliderId, Rect)>,
+        dragging_scrollbar: Option<(f32, f32)>,
+        scrollbar_hovered: bool,
+        scrollbar_rect: Rect,
+        last_view_rect: Rect,
+        last_total_h: f32,
         dragging_window: Option<(POINT, POINT)>,
         open_dropdown: Option<OpenDropdownState>,
         inline_editor: Option<InlineEditorState>,
@@ -634,7 +792,10 @@ mod native {
         sidebar_rgb_grid: [[f32; 3]; 16],
         sidebar_luma_ready: bool,
         sidebar_dark_ink: bool,
+        cached_is_liquid: bool,
         hits: Vec<HitBox>,
+        cached_right_hits: Vec<HitBox>,
+        right_cache_epoch: u64,
         pointer: (f32, f32),
         active_backdrop_until: Option<Instant>,
         last_live_poll: Instant,
@@ -660,23 +821,29 @@ mod native {
             let cached_weather = load_cached_weather().unwrap_or_default();
             let browser_cc = load_shared_browser_cc();
             let cc_pair_remaining_secs = cc_pair_window_remaining_secs();
+            let dnd_status = current_dnd_status();
+            let companion_dir_text = browser_companion_dir().to_string_lossy().into_owned();
+            let data_dir_text = app_data_dir().to_string_lossy().into_owned();
             let widget_configs = load_widget_configs()
                 .into_iter()
                 .map(|wc| (wc.plugin_id.clone(), wc))
                 .collect();
             let last_font_sig = font_signature_of(&config);
             let memory_mb = xz_bridges::system::current_process_memory_mb();
-            let initial_dark_ink = NativeTheme::resolve(
+            let resolved_init = NativeTheme::resolve(
                 config.personalization.settings_ui_theme,
                 config.personalization.settings_liquid_tone,
                 config.personalization.settings_glass_opacity,
                 system_light,
                 None,
-            )
-            .is_light;
+            );
+            let initial_dark_ink = resolved_init.is_light;
+            let cached_is_liquid = resolved_init.is_liquid;
+            let last_saved_config = config.clone();
             let mut app = Self {
                 hwnd,
                 config,
+                last_saved_config,
                 last_font_sig,
                 slider_dirty_at: None,
                 active_tab: SettingsTab::Appearance,
@@ -713,7 +880,13 @@ mod native {
                 lan_sms_qr_cache: None,
                 widget_configs,
                 last_disk_cache_refresh: Instant::now(),
+                dnd_status,
+                last_dnd_probe: Instant::now(),
+                companion_dir_text,
+                data_dir_text,
                 status_banner: None,
+                status_banner_at: None,
+                banner_closing: false,
                 nav_pill_y: SpringChannel::new(0.0),
                 scroll: SpringChannel::new(0.0),
                 adv_material_spring: SpringChannel::new(0.0),
@@ -722,10 +895,22 @@ mod native {
                 inline_drawer_open: false,
                 dropdown_spring: SpringChannel::new(1.0),
                 tab_enter_spring: SpringChannel::new(1.0),
+                tab_enter_dir: 1.0,
+                widget_drawer_spring: SpringChannel::new(0.0),
+                slider_drag_spring: SpringChannel::new(0.0),
+                banner_spring: SpringChannel::new(0.0),
                 max_scroll: 0.0,
                 toggle_springs: HashMap::new(),
+                segment_springs: HashMap::new(),
                 hovered: None,
+                pressed: None,
+                dropdown_dismissed_on_down: false,
                 dragging_slider: None,
+                dragging_scrollbar: None,
+                scrollbar_hovered: false,
+                scrollbar_rect: Rect::xywh(0.0, 0.0, 0.0, 0.0),
+                last_view_rect: Rect::xywh(0.0, 0.0, 0.0, 0.0),
+                last_total_h: 0.0,
                 dragging_window: None,
                 open_dropdown: None,
                 inline_editor: None,
@@ -737,7 +922,10 @@ mod native {
                 sidebar_rgb_grid: [[if initial_dark_ink { 0.80 } else { 0.22 }; 3]; 16],
                 sidebar_luma_ready: false,
                 sidebar_dark_ink: initial_dark_ink,
+                cached_is_liquid,
                 hits: Vec::with_capacity(96),
+                cached_right_hits: Vec::with_capacity(96),
+                right_cache_epoch: 1,
                 pointer: (-100.0, -100.0),
                 active_backdrop_until: Some(Instant::now() + Duration::from_millis(600)),
                 last_live_poll: Instant::now(),
@@ -745,9 +933,60 @@ mod native {
                 should_close: false,
             };
             app.sync_toggles(true);
+            app.sync_segments(true);
             app.ensure_lan_sms_qr();
             app.refresh_open_widgets();
             app
+        }
+
+        fn motion_enabled(&self) -> bool {
+            self.config.personalization.enable_liquid_motion
+        }
+
+        fn set_banner(&mut self, msg: impl Into<String>, ok: bool) {
+            let was_visible = self.status_banner.is_some() && !self.banner_closing;
+            self.status_banner = Some((msg.into(), ok));
+            self.status_banner_at = Some(Instant::now());
+            self.banner_closing = false;
+            if self.motion_enabled() {
+                if !was_visible {
+                    self.banner_spring.value = 0.0;
+                    self.banner_spring.velocity = 0.0;
+                }
+                self.banner_spring.target = 1.0;
+            } else {
+                sync_spring_channel(&mut self.banner_spring, 1.0, true);
+            }
+        }
+
+        fn clear_banner(&mut self) {
+            if self.status_banner.is_none() {
+                self.banner_closing = false;
+                sync_spring_channel(&mut self.banner_spring, 0.0, true);
+                return;
+            }
+            if self.motion_enabled() {
+                self.banner_closing = true;
+                self.banner_spring.target = 0.0;
+                self.status_banner_at = None;
+            } else {
+                self.status_banner = None;
+                self.status_banner_at = None;
+                self.banner_closing = false;
+                sync_spring_channel(&mut self.banner_spring, 0.0, true);
+            }
+        }
+
+        fn expire_banner_if_due(&mut self, now: Instant) -> bool {
+            if !self.banner_closing {
+                if let (Some((_, true)), Some(at)) = (&self.status_banner, self.status_banner_at) {
+                    if now.duration_since(at) >= Duration::from_secs(4) {
+                        self.clear_banner();
+                        return true;
+                    }
+                }
+            }
+            false
         }
 
         fn ensure_lan_sms_qr(&mut self) {
@@ -969,6 +1208,9 @@ mod native {
                 reveal_password: false,
                 placeholder,
                 hint,
+                text_left_dp: Cell::new(0.0),
+                text_bottom_dp: Cell::new(0.0),
+                visible_start: Cell::new(0),
             });
             self.inline_drawer_open = true;
             self.inline_drawer_spring.value = 0.0;
@@ -1146,7 +1388,7 @@ mod native {
         }
 
         fn handle_inline_keydown(&mut self, vk: u16, graphics: &mut Graphics) -> bool {
-            if self.inline_editor.is_none() {
+            if !self.inline_drawer_open || self.inline_editor.is_none() {
                 return false;
             }
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
@@ -1234,6 +1476,7 @@ mod native {
             let tb = &self.config.toolbox;
             let n = &self.config.notifications;
             let perf = &self.config.performance;
+            let snap = snap || !self.motion_enabled();
             for (k, v) in [
                 ("autostart", self.autostart),
                 ("island_visible", g.island_visible),
@@ -1241,6 +1484,7 @@ mod native {
                 ("liuli_dynamic_color", p.liuli_dynamic_color),
                 ("bold_text", p.bold_text),
                 ("glass_glint", p.glass_specular_glint),
+                ("ultra_clear_lens_glass", p.ultra_clear_lens_glass),
                 ("browser_smart_guard", d.browser_smart_guard),
                 ("hide_fullscreen", d.hide_in_fullscreen),
                 ("click_through", d.click_through_when_dormant),
@@ -1304,6 +1548,7 @@ mod native {
                 ("zero_fps_sleep", perf.dormant_zero_fps_sleep),
                 ("battery_throttle", perf.battery_saver_throttle),
                 ("fullscreen_pause", perf.fullscreen_pause),
+                ("pause_occluded_widgets", perf.pause_occluded_widgets),
                 ("perf_overlay", perf.show_perf_overlay),
             ] {
                 let target = if v { 1.0 } else { 0.0 };
@@ -1321,6 +1566,72 @@ mod native {
             }
         }
 
+        fn sync_segments(&mut self, snap: bool) {
+            let p = &self.config.personalization;
+            let d = &self.config.display;
+            let snap = snap || !self.motion_enabled();
+            let pure_black_idx = usize::from(p.theme_mode == xz_core::ThemeMode::PureBlackGlass);
+            let unified_tone_idx = match p.settings_liquid_tone {
+                xz_core::LiquidGlassTone::Light => 0,
+                xz_core::LiquidGlassTone::Dark => 1,
+                xz_core::LiquidGlassTone::Auto => 2,
+            };
+            let clarity_idx = match p.material_clarity_preset() {
+                MaterialClarityPreset::Light => 0,
+                MaterialClarityPreset::Balanced => 1,
+                MaterialClarityPreset::Rich => 2,
+            };
+            let island_fam_idx = match p.island_core_family() {
+                CoreThemeFamily::LiuliFrosted => 0,
+                CoreThemeFamily::LiquidGlass => 1,
+                CoreThemeFamily::PureBlack => 2,
+            };
+            let island_tone_idx = match p.island_tone() {
+                xz_core::LiquidGlassTone::Light => 0,
+                xz_core::LiquidGlassTone::Dark => 1,
+                xz_core::LiquidGlassTone::Auto => 2,
+            };
+            let font_scale_idx = if p.font_scale >= 1.16 {
+                2
+            } else if p.font_scale >= 1.05 {
+                1
+            } else {
+                0
+            };
+            let island_size_idx = match p.island_size_preset() {
+                IslandSizePreset::Compact => 0,
+                IslandSizePreset::Standard => 1,
+                IslandSizePreset::Wide => 2,
+            };
+            let guard_idx = match d.guard_sensitivity_preset(p.hover_delay_ms) {
+                GuardSensitivityPreset::Gentle => 0,
+                GuardSensitivityPreset::Standard => 1,
+                GuardSensitivityPreset::Snappy => 2,
+            };
+            let mon_idx = usize::from(d.monitor_strategy == MonitorStrategy::ActiveCursor);
+
+            for (k, idx) in [
+                ("pure_black_variant", pure_black_idx),
+                ("unified_tone", unified_tone_idx),
+                ("material_clarity", clarity_idx),
+                ("island_core_family", island_fam_idx),
+                ("island_tone", island_tone_idx),
+                ("font_scale", font_scale_idx),
+                ("island_size", island_size_idx),
+                ("guard_sensitivity", guard_idx),
+                ("widget_filter", self.widget_filter.min(3)),
+                ("plugins_subtab", self.plugins_subtab.min(1)),
+                ("monitor_strategy", mon_idx),
+            ] {
+                let target = idx as f32;
+                let entry = self
+                    .segment_springs
+                    .entry(k)
+                    .or_insert_with(|| SpringChannel::new(target));
+                sync_spring_channel(entry, target, snap);
+            }
+        }
+
         fn maybe_rebuild_fonts(&mut self, graphics: &mut Graphics) {
             let sig = font_signature_of(&self.config);
             if sig != self.last_font_sig {
@@ -1335,73 +1646,176 @@ mod native {
             }
         }
 
+        fn invalidate_right_cache(&mut self) {
+            self.right_cache_epoch = self.right_cache_epoch.wrapping_add(1);
+        }
+
         fn persist(&mut self, graphics: &mut Graphics) {
             self.slider_dirty_at = None;
             self.config.sanitize();
             self.sync_toggles(false);
+            self.sync_segments(false);
             self.ensure_lan_sms_qr();
             self.maybe_rebuild_fonts(graphics);
             self.memory_mb = xz_bridges::system::current_process_memory_mb();
-            if let Err(err) = save_config(&self.config) {
-                self.status_banner = Some((format!("保存配置失败：{err}"), false));
-                return;
+            let base = self.last_saved_config.clone();
+            let mut desired = self.config.clone();
+            let res = update_config(|disk| {
+                merge_concurrent_island_fields(disk, &base, &mut desired);
+                *disk = desired.clone();
+            });
+            match res {
+                Ok(saved) => {
+                    self.config = saved.clone();
+                    self.last_saved_config = saved;
+                    self.invalidate_right_cache();
+                    broadcast_reload_config();
+                }
+                Err(err) => {
+                    if let Err(err2) = save_config(&self.config) {
+                        self.set_banner(format!("保存配置失败：{err} / {err2}"), false);
+                        return;
+                    }
+                    self.last_saved_config = self.config.clone();
+                    self.invalidate_right_cache();
+                    broadcast_reload_config();
+                }
             }
-            broadcast_reload_config();
         }
 
-        fn is_animating(&self) -> bool {
-            self.nav_pill_y.is_moving()
-                || self.scroll.is_moving()
+        fn is_right_animating(&self) -> bool {
+            self.scroll.is_moving()
                 || self.adv_material_spring.is_moving()
                 || self.adv_island_spring.is_moving()
                 || self.inline_drawer_spring.is_moving()
                 || self.dropdown_spring.is_moving()
                 || self.tab_enter_spring.is_moving()
+                || self.widget_drawer_spring.is_moving()
+                || self.slider_drag_spring.is_moving()
+                || self.banner_spring.is_moving()
                 || self.toggle_springs.values().any(|s| s.is_moving())
+                || self.segment_springs.values().any(|s| s.is_moving())
         }
 
-        fn step_springs(&mut self, dt: f32) -> bool {
-            let mut moved = false;
+        fn is_animating(&self) -> bool {
+            self.nav_pill_y.is_moving() || self.is_right_animating()
+        }
+
+        /// 步进全部物理弹簧，返回 `(right_moved, sidebar_moved)` 以便左栏药丸滑行不误杀右栏缓存。
+        fn step_springs(&mut self, dt: f32) -> (bool, bool) {
+            let mut right_moved = false;
+            let mut sidebar_moved = false;
+            let snap = !self.motion_enabled();
+
+            // 确保任意路径直接写入 status_banner 时也能自动同步展开弹簧
+            if self.status_banner.is_some()
+                && !self.banner_closing
+                && self.banner_spring.target < 0.5
+            {
+                if snap {
+                    sync_spring_channel(&mut self.banner_spring, 1.0, true);
+                } else {
+                    self.banner_spring.value = 0.0;
+                    self.banner_spring.velocity = 0.0;
+                    self.banner_spring.target = 1.0;
+                }
+            }
+
             if self.nav_pill_y.is_moving() {
-                self.nav_pill_y.step_tuned(dt, 420.0, 0.80);
-                moved = true;
+                if snap {
+                    snap_spring_to_target(&mut self.nav_pill_y);
+                } else {
+                    self.nav_pill_y.step_tuned(dt, 420.0, 0.80);
+                }
+                sidebar_moved = true;
             }
             if self.scroll.is_moving() {
                 self.scroll.step_tuned(dt, 340.0, 0.88);
-                moved = true;
+                right_moved = true;
             }
             for s in [
                 &mut self.adv_material_spring,
                 &mut self.adv_island_spring,
                 &mut self.inline_drawer_spring,
+                &mut self.widget_drawer_spring,
             ] {
                 if s.is_moving() {
-                    s.step_tuned(dt, 440.0, 0.82);
-                    moved = true;
+                    if snap {
+                        snap_spring_to_target(s);
+                    } else {
+                        s.step_tuned(dt, 440.0, 0.84);
+                    }
+                    right_moved = true;
                 }
             }
             if !self.inline_drawer_open && self.inline_drawer_spring.value <= 0.02 {
                 self.inline_drawer_spring.value = 0.0;
                 self.inline_drawer_spring.velocity = 0.0;
                 if self.inline_editor.take().is_some() {
-                    moved = true;
+                    right_moved = true;
                 }
             }
             if self.dropdown_spring.is_moving() {
-                self.dropdown_spring.step_tuned(dt, 520.0, 0.78);
-                moved = true;
+                if snap {
+                    snap_spring_to_target(&mut self.dropdown_spring);
+                } else {
+                    self.dropdown_spring.step_tuned(dt, 520.0, 0.78);
+                }
+                right_moved = true;
             }
             if self.tab_enter_spring.is_moving() {
-                self.tab_enter_spring.step_tuned(dt, 460.0, 0.84);
-                moved = true;
+                if snap {
+                    snap_spring_to_target(&mut self.tab_enter_spring);
+                } else {
+                    self.tab_enter_spring.step_tuned(dt, 460.0, 0.84);
+                }
+                right_moved = true;
+            }
+            if self.slider_drag_spring.is_moving() {
+                if snap {
+                    snap_spring_to_target(&mut self.slider_drag_spring);
+                } else {
+                    self.slider_drag_spring.step_tuned(dt, 560.0, 0.82);
+                }
+                right_moved = true;
+            }
+            if self.banner_spring.is_moving() {
+                if snap {
+                    snap_spring_to_target(&mut self.banner_spring);
+                } else {
+                    self.banner_spring.step_tuned(dt, 480.0, 0.86);
+                }
+                right_moved = true;
+            }
+            if self.banner_closing && self.banner_spring.value <= 0.02 {
+                self.banner_spring.value = 0.0;
+                self.banner_spring.velocity = 0.0;
+                self.banner_closing = false;
+                if self.status_banner.take().is_some() {
+                    right_moved = true;
+                }
             }
             for s in self.toggle_springs.values_mut() {
                 if s.is_moving() {
-                    s.step_tuned(dt, 460.0, 0.72);
-                    moved = true;
+                    if snap {
+                        snap_spring_to_target(s);
+                    } else {
+                        s.step_tuned(dt, 460.0, 0.74);
+                    }
+                    right_moved = true;
                 }
             }
-            moved
+            for s in self.segment_springs.values_mut() {
+                if s.is_moving() {
+                    if snap {
+                        snap_spring_to_target(s);
+                    } else {
+                        s.step_tuned(dt, 520.0, 0.82);
+                    }
+                    right_moved = true;
+                }
+            }
+            (right_moved, sidebar_moved)
         }
 
         fn poll_async(&mut self, graphics: &mut Graphics) -> bool {
@@ -1656,17 +2070,16 @@ mod native {
                 DropdownId::ImapPreset => {
                     let cur_host = self.config.notifications.imap_host.trim();
                     let cur_port = self.config.notifications.imap_port;
-                    let matched_any = IMAP_PRESETS
-                        .iter()
-                        .any(|(_, h, _, _)| !h.is_empty() && h.eq_ignore_ascii_case(cur_host));
+                    let matched_any = IMAP_PRESETS.iter().any(|(_, h, port, _)| {
+                        !h.is_empty() && h.eq_ignore_ascii_case(cur_host) && cur_port == *port
+                    });
                     IMAP_PRESETS
                         .iter()
                         .map(|&(name, host, port, _)| {
                             let selected = if host.is_empty() {
                                 !cur_host.is_empty() && !matched_any
                             } else {
-                                host.eq_ignore_ascii_case(cur_host)
-                                    && (cur_port == port || cur_port == 993)
+                                host.eq_ignore_ascii_case(cur_host) && cur_port == port
                             };
                             let label = if host.is_empty() {
                                 name.to_string()
@@ -1733,6 +2146,23 @@ mod native {
                     }
                     opts
                 }
+                DropdownId::BackdropMaxFps => {
+                    let cur = perf.backdrop_max_fps;
+                    vec![
+                        DropdownOption {
+                            label: "30 FPS（极致省电）".into(),
+                            selected: cur <= 40,
+                        },
+                        DropdownOption {
+                            label: "60 FPS（丝滑均衡 · 推荐）".into(),
+                            selected: (41..=80).contains(&cur),
+                        },
+                        DropdownOption {
+                            label: "120 FPS（高刷原生）".into(),
+                            selected: cur > 80,
+                        },
+                    ]
+                }
                 DropdownId::GpuPreference => {
                     let mut opts = vec![
                         DropdownOption {
@@ -1776,10 +2206,14 @@ mod native {
             let url = self.config.plugins.marketplace_url.clone();
             let (tx, rx) = mpsc::channel();
             self.marketplace_rx = Some(rx);
+            let wake_hwnd = self.hwnd.0 as usize;
             std::thread::spawn(move || {
                 let custom = (!url.trim().is_empty()).then_some(url.as_str());
                 let res = fetch_marketplace_index(custom, Some(BUNDLED_MARKETPLACE_JSON));
                 let _ = tx.send(res);
+                let _ = unsafe {
+                    PostMessageW(HWND(wake_hwnd as *mut _), WM_NULL, WPARAM(0), LPARAM(0))
+                };
             });
         }
 
@@ -1800,24 +2234,40 @@ mod native {
                 Action::Close => {
                     self.should_close = true;
                 }
+                Action::DismissStatusBanner => {
+                    self.clear_banner();
+                }
                 Action::SelectTab(tab) => {
                     if self.active_tab != tab {
+                        let prev_idx = self.active_tab.index();
+                        let next_idx = tab.index();
+                        self.tab_enter_dir = if next_idx >= prev_idx { 1.0 } else { -1.0 };
                         self.active_tab = tab;
-                        self.nav_pill_y.target = tab.index() as f32;
+                        let snap_motion = !self.motion_enabled();
+                        sync_spring_channel(&mut self.nav_pill_y, next_idx as f32, snap_motion);
                         self.scroll = SpringChannel::new(0.0);
                         self.open_dropdown = None;
                         self.inline_editor = None;
                         self.inline_drawer_open = false;
                         self.inline_drawer_spring = SpringChannel::new(0.0);
-                        self.tab_enter_spring.value = 0.0;
-                        self.tab_enter_spring.velocity = 0.0;
-                        self.tab_enter_spring.target = 1.0;
+                        if self.motion_enabled() {
+                            self.tab_enter_spring.value = 0.0;
+                            self.tab_enter_spring.velocity = 0.0;
+                            self.tab_enter_spring.target = 1.0;
+                        } else {
+                            sync_spring_channel(&mut self.tab_enter_spring, 1.0, true);
+                        }
+                        if matches!(self.status_banner, Some((_, false))) {
+                            self.clear_banner();
+                        }
                         if tab == SettingsTab::Widgets {
                             self.refresh_open_widgets();
                             self.refresh_disk_caches(false);
                         } else if tab == SettingsTab::Island {
                             self.refresh_disk_caches(false);
                         } else if tab == SettingsTab::Notifications {
+                            self.dnd_status = current_dnd_status();
+                            self.last_dnd_probe = Instant::now();
                             self.ensure_lan_sms_qr();
                         }
                         if tab == SettingsTab::Plugins
@@ -1878,11 +2328,13 @@ mod native {
                         self.open_dropdown = None;
                     } else {
                         let options = self.build_dropdown_options(id);
+                        let active_idx = options.iter().position(|o| o.selected);
                         self.open_dropdown = Some(OpenDropdownState {
                             id,
                             anchor,
                             options,
                             scroll: 0.0,
+                            active_idx,
                         });
                         self.dropdown_spring.value = 0.0;
                         self.dropdown_spring.velocity = 0.0;
@@ -2031,6 +2483,13 @@ mod native {
                                     .unwrap_or(FpsMode::Auto)
                             };
                         }
+                        DropdownId::BackdropMaxFps => {
+                            self.config.performance.backdrop_max_fps = match idx {
+                                0 => 30,
+                                2 => 120,
+                                _ => 60,
+                            };
+                        }
                         DropdownId::GpuPreference => {
                             self.config.performance.gpu_preference = match idx {
                                 0 => GpuPreference::Auto,
@@ -2079,22 +2538,28 @@ mod native {
                     }
                 }
                 Action::ResetPersonalization => {
-                    let p = &self.config.personalization;
-                    self.config.personalization = xz_core::PersonalizationConfig {
-                        settings_ui_theme: p.settings_ui_theme,
-                        settings_liquid_tone: p.settings_liquid_tone,
-                        settings_glass_opacity: p.settings_glass_opacity,
-                        sync_theme_with_island: p.sync_theme_with_island,
-                        enable_online_lyrics: p.enable_online_lyrics,
-                        ..Default::default()
-                    };
+                    reset_appearance_personalization(&mut self.config.personalization);
                     self.persist(graphics);
-                    self.status_banner = Some(("已恢复推荐外观与 560 px 尺寸参数".into(), true));
+                    self.set_banner("已恢复推荐材质与排版默认参数（保留时钟、歌词与微模块配置）", true);
                 }
                 Action::ToggleGlassGlint => {
                     self.config.personalization.glass_specular_glint =
                         !self.config.personalization.glass_specular_glint;
                     self.persist(graphics);
+                }
+                Action::ToggleUltraClearLensGlass => {
+                    let next = !self.config.personalization.ultra_clear_lens_glass;
+                    self.config.personalization.ultra_clear_lens_glass = next;
+                    self.active_backdrop_until = Some(Instant::now() + Duration::from_millis(550));
+                    self.persist(graphics);
+                    if next {
+                        self.set_banner(
+                            "已开启「超透凸镜折射玻璃」实验模式（全局即时生效，关闭即恢复原引擎）",
+                            true,
+                        );
+                    } else {
+                        self.set_banner("已关闭「超透凸镜折射玻璃」，已恢复原液态玻璃光学引擎", true);
+                    }
                 }
                 Action::SetIslandStyle(s) => {
                     self.config.personalization.island_style = s;
@@ -2178,6 +2643,19 @@ mod native {
                         if next { "SHOW" } else { "HIDE" },
                         "builtin.desktop_lyrics",
                     );
+                    if next {
+                        if !self
+                            .open_widget_ids
+                            .iter()
+                            .any(|w| w == "builtin.desktop_lyrics")
+                        {
+                            self.open_widget_ids
+                                .push("builtin.desktop_lyrics".to_owned());
+                        }
+                    } else {
+                        self.open_widget_ids
+                            .retain(|w| w != "builtin.desktop_lyrics");
+                    }
                     self.pending_widget_ops.insert(
                         "builtin.desktop_lyrics".to_owned(),
                         (next, Instant::now() + Duration::from_millis(800)),
@@ -2198,10 +2676,30 @@ mod native {
                     self.persist(graphics);
                 }
                 Action::TogglePeekModule(kind) => {
-                    // Merge latest island_style from disk before persisting so toggling a
-                    // peek module never reverts Capsule style back to Notch!
+                    // 先合并磁盘最新 peek_bar 与 island_style，防止覆盖岛内拖拽排序或把胶囊形态回滚成刘海
                     let disk = load_config();
                     self.config.personalization.island_style = disk.personalization.island_style;
+                    self.config.personalization.peek_bar = disk.personalization.peek_bar;
+                    let enabled_count = self
+                        .config
+                        .personalization
+                        .peek_bar
+                        .items
+                        .iter()
+                        .filter(|it| it.enabled && it.kind != xz_core::PeekModuleKind::Pomodoro)
+                        .count();
+                    let target_enabled = self
+                        .config
+                        .personalization
+                        .peek_bar
+                        .items
+                        .iter()
+                        .find(|it| it.kind == kind)
+                        .is_some_and(|it| it.enabled);
+                    if target_enabled && enabled_count <= 1 {
+                        self.set_banner("至少保留 1 个胶囊微模块，避免灵动岛空白", false);
+                        return;
+                    }
                     if let Some(it) = self
                         .config
                         .personalization
@@ -2428,11 +2926,24 @@ mod native {
                     } else {
                         id.clone()
                     };
+                    let friendly = widget_display_title(&mapped_id)
+                        .or_else(|| {
+                            self.plugins
+                                .iter()
+                                .find(|p| p.manifest.id == mapped_id)
+                                .map(|p| p.manifest.name.as_str())
+                        })
+                        .unwrap_or(mapped_id.as_str())
+                        .to_owned();
                     let currently_open = self.open_widget_ids.iter().any(|w| w == &mapped_id);
                     if is_builtin {
                         let ok = xz_render::dispatch_builtin_widget_command("TOGGLE", &mapped_id);
                         if ok {
                             let next_open = !currently_open;
+                            if mapped_id == "builtin.desktop_lyrics" {
+                                self.config.personalization.enable_desktop_lyrics = next_open;
+                                self.persist(graphics);
+                            }
                             self.pending_widget_ops.insert(
                                 mapped_id.clone(),
                                 (next_open, Instant::now() + Duration::from_millis(800)),
@@ -2441,16 +2952,13 @@ mod native {
                                 if !self.open_widget_ids.iter().any(|w| w == &mapped_id) {
                                     self.open_widget_ids.push(mapped_id.clone());
                                 }
-                                self.status_banner =
-                                    Some((format!("已显示悬浮窗：{mapped_id}"), true));
+                                self.set_banner(format!("已显示「{friendly}」"), true);
                             } else {
                                 self.open_widget_ids.retain(|w| w != &mapped_id);
-                                self.status_banner =
-                                    Some((format!("已隐藏悬浮窗：{mapped_id}"), true));
+                                self.set_banner(format!("已隐藏「{friendly}」"), true);
                             }
                         } else {
-                            self.status_banner =
-                                Some((format!("调度悬浮窗失败：{mapped_id}"), false));
+                            self.set_banner(format!("调度「{friendly}」失败"), false);
                         }
                     } else {
                         let suffix = format!("[{id}]");
@@ -2461,7 +2969,7 @@ mod native {
                                 (false, Instant::now() + Duration::from_millis(1250)),
                             );
                             self.open_widget_ids.retain(|w| w != &id);
-                            self.status_banner = Some((format!("已隐藏悬浮窗：{id}"), true));
+                            self.set_banner(format!("已隐藏「{friendly}」"), true);
                         } else if let Ok(exe) = std::env::current_exe() {
                             match std::process::Command::new(exe)
                                 .args(["--widget", id.as_str()])
@@ -2475,12 +2983,10 @@ mod native {
                                     if !self.open_widget_ids.iter().any(|w| w == &id) {
                                         self.open_widget_ids.push(id.clone());
                                     }
-                                    self.status_banner =
-                                        Some((format!("已显示悬浮窗：{id}"), true));
+                                    self.set_banner(format!("已显示「{friendly}」"), true);
                                 }
                                 Err(e) => {
-                                    self.status_banner =
-                                        Some((format!("启动悬浮窗失败：{e}"), false));
+                                    self.set_banner(format!("启动「{friendly}」失败：{e}"), false);
                                 }
                             }
                         }
@@ -2496,49 +3002,74 @@ mod native {
                         WidgetTheme::ObsidianMinimal => WidgetTheme::PureBlackGlass,
                         WidgetTheme::PureBlackGlass => WidgetTheme::LiquidGlassDark,
                     };
-                    let _ = save_widget_config(&wc);
-                    self.widget_configs.insert(id, wc);
-                    broadcast_reload_config();
+                    if let Err(e) = save_widget_config(&wc) {
+                        self.set_banner(format!("保存小组件配置失败：{e}"), false);
+                    } else {
+                        self.widget_configs.insert(id, wc);
+                        broadcast_reload_config();
+                    }
                 }
                 Action::WidgetToggleTopmost(id) => {
                     let mut wc = load_widget_config(&id);
                     wc.always_on_top = !wc.always_on_top;
-                    let _ = save_widget_config(&wc);
-                    self.widget_configs.insert(id, wc);
-                    broadcast_reload_config();
+                    if let Err(e) = save_widget_config(&wc) {
+                        self.set_banner(format!("保存置顶状态失败：{e}"), false);
+                    } else {
+                        self.widget_configs.insert(id, wc);
+                        broadcast_reload_config();
+                    }
                 }
                 Action::WidgetToggleAutoStart(id) => {
                     let mut wc = load_widget_config(&id);
                     wc.auto_start = !wc.auto_start;
-                    let _ = save_widget_config(&wc);
-                    self.widget_configs.insert(id, wc);
-                    broadcast_reload_config();
+                    if let Err(e) = save_widget_config(&wc) {
+                        self.set_banner(format!("保存自启状态失败：{e}"), false);
+                    } else {
+                        self.widget_configs.insert(id, wc);
+                        broadcast_reload_config();
+                    }
                 }
                 Action::WidgetToggleGridSnap(id) => {
                     let mut wc = load_widget_config(&id);
                     wc.grid_snap = !wc.grid_snap;
-                    let _ = save_widget_config(&wc);
-                    self.widget_configs.insert(id, wc);
-                    broadcast_reload_config();
+                    if let Err(e) = save_widget_config(&wc) {
+                        self.set_banner(format!("保存对齐设置失败：{e}"), false);
+                    } else {
+                        self.widget_configs.insert(id, wc);
+                        broadcast_reload_config();
+                    }
                 }
                 Action::SetWidgetFilter(idx) => {
                     self.widget_filter = idx;
                     self.expanded_widget_id = None;
+                    sync_spring_channel(&mut self.widget_drawer_spring, 0.0, true);
+                    self.sync_segments(false);
                     self.scroll.target = 0.0;
                 }
                 Action::ToggleWidgetExpand(id) => {
                     if self.expanded_widget_id.as_deref() == Some(id.as_str()) {
                         self.expanded_widget_id = None;
+                        sync_spring_channel(&mut self.widget_drawer_spring, 0.0, true);
                     } else {
                         self.expanded_widget_id = Some(id);
+                        if self.motion_enabled() {
+                            self.widget_drawer_spring.value = 0.0;
+                            self.widget_drawer_spring.velocity = 0.0;
+                            self.widget_drawer_spring.target = 1.0;
+                        } else {
+                            sync_spring_channel(&mut self.widget_drawer_spring, 1.0, true);
+                        }
                     }
                 }
                 Action::WidgetToggleCompactStyle(id) => {
                     let mut wc = load_widget_config(&id);
                     wc.compact_style = !wc.compact_style;
-                    let _ = save_widget_config(&wc);
-                    self.widget_configs.insert(id, wc);
-                    broadcast_reload_config();
+                    if let Err(e) = save_widget_config(&wc) {
+                        self.set_banner(format!("保存样式失败：{e}"), false);
+                    } else {
+                        self.widget_configs.insert(id, wc);
+                        broadcast_reload_config();
+                    }
                 }
                 Action::WidgetEditCity(id) => {
                     let mut wc = load_widget_config(&id);
@@ -2553,14 +3084,17 @@ mod native {
                     ) {
                         let trimmed = txt.trim().to_owned();
                         wc.city = (!trimmed.is_empty()).then_some(trimmed);
-                        let _ = save_widget_config(&wc);
-                        let banner = match &wc.city {
-                            Some(c) => format!("已更新城市为：{c}"),
-                            None => "已恢复自动 IP 定位".into(),
-                        };
-                        self.widget_configs.insert(id, wc);
-                        broadcast_reload_config();
-                        self.status_banner = Some((banner, true));
+                        if let Err(e) = save_widget_config(&wc) {
+                            self.set_banner(format!("保存城市配置失败：{e}"), false);
+                        } else {
+                            let banner = match &wc.city {
+                                Some(c) => format!("已更新城市为：{c}"),
+                                None => "已恢复自动 IP 定位".into(),
+                            };
+                            self.widget_configs.insert(id, wc);
+                            broadcast_reload_config();
+                            self.set_banner(banner, true);
+                        }
                     }
                 }
                 Action::WidgetResetLayout(id) => {
@@ -2569,19 +3103,26 @@ mod native {
                     wc.y = None;
                     wc.width = None;
                     wc.height = None;
-                    let _ = save_widget_config(&wc);
-                    self.widget_configs.insert(id.clone(), wc);
-                    broadcast_reload_config();
-                    self.status_banner = Some((format!("已重置悬浮窗 {id} 默认位置"), true));
+                    if let Err(e) = save_widget_config(&wc) {
+                        self.set_banner(format!("重置位置失败：{e}"), false);
+                    } else {
+                        let friendly = widget_display_title(&id).unwrap_or(&id).to_owned();
+                        self.widget_configs.insert(id, wc);
+                        broadcast_reload_config();
+                        self.set_banner(format!("已重置「{friendly}」默认位置与尺寸"), true);
+                    }
                 }
                 Action::WidgetPickFolder(id) => {
                     if let Some(dir) = pick_folder_dialog(self.hwnd, "选择文件收纳盒映射目录") {
                         let mut wc = load_widget_config(&id);
                         wc.folder_path = Some(dir.clone());
-                        let _ = save_widget_config(&wc);
-                        self.widget_configs.insert(id, wc);
-                        broadcast_reload_config();
-                        self.status_banner = Some((format!("已更新目录：{dir}"), true));
+                        if let Err(e) = save_widget_config(&wc) {
+                            self.set_banner(format!("保存映射目录失败：{e}"), false);
+                        } else {
+                            self.widget_configs.insert(id, wc);
+                            broadcast_reload_config();
+                            self.set_banner(format!("已更新目录：{dir}"), true);
+                        }
                     }
                 }
                 Action::ToggleNotifyWpnDb => {
@@ -2726,7 +3267,36 @@ mod native {
                     self.open_dropdown = None;
                     self.open_inline_editor(field);
                 }
-                Action::FocusInlineInput => {}
+                Action::FocusInlineInput => {
+                    if let Some(ed) = self.inline_editor.as_mut() {
+                        let chars: Vec<char> = ed.value.chars().collect();
+                        let display: Vec<char> = if ed.is_password && !ed.reveal_password {
+                            vec!['•'; chars.len()]
+                        } else {
+                            chars
+                        };
+                        let text_font = if ed.is_password && !ed.reveal_password {
+                            Font::Small
+                        } else {
+                            Font::Mono
+                        };
+                        let start = ed.visible_start.get().min(display.len());
+                        let rel_x = (self.pointer.0 - ed.text_left_dp.get()).max(0.0);
+                        let mut best_idx = start;
+                        let mut best_dist = rel_x;
+                        let mut prefix = String::new();
+                        for (offset, ch) in display[start..].iter().enumerate() {
+                            prefix.push(*ch);
+                            let w = graphics.measure_text_width(&prefix, text_font);
+                            let dist = (w - rel_x).abs();
+                            if dist <= best_dist {
+                                best_dist = dist;
+                                best_idx = start + offset + 1;
+                            }
+                        }
+                        ed.cursor = best_idx.min(display.len());
+                    }
+                }
                 Action::CommitInlineEdit => {
                     self.commit_inline_editor(graphics);
                 }
@@ -2814,6 +3384,7 @@ mod native {
                 }
                 Action::SetPluginsSubTab(tab) => {
                     self.plugins_subtab = tab;
+                    self.sync_segments(false);
                     self.scroll = SpringChannel::new(0.0);
                     if tab == 1 && matches!(self.marketplace_state, MarketplaceFetchState::Idle) {
                         self.trigger_marketplace_refresh();
@@ -2890,10 +3461,19 @@ mod native {
                         self.installing_plugin_id = Some(id.clone());
                         let murl = self.config.plugins.marketplace_url.clone();
                         let pdir = plugins_dir();
+                        let wake_hwnd = self.hwnd.0 as usize;
                         std::thread::spawn(move || {
                             let custom = (!murl.trim().is_empty()).then_some(murl.as_str());
                             let res = install_marketplace_plugin(&pl, custom, &pdir, None);
                             let _ = tx.send((id, res));
+                            let _ = unsafe {
+                                PostMessageW(
+                                    HWND(wake_hwnd as *mut _),
+                                    WM_NULL,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                )
+                            };
                         });
                     }
                 }
@@ -2958,6 +3538,11 @@ mod native {
                         !self.config.performance.fullscreen_pause;
                     self.persist(graphics);
                 }
+                Action::TogglePauseOccludedWidgets => {
+                    self.config.performance.pause_occluded_widgets =
+                        !self.config.performance.pause_occluded_widgets;
+                    self.persist(graphics);
+                }
                 Action::TogglePerfOverlay => {
                     self.config.performance.show_perf_overlay =
                         !self.config.performance.show_perf_overlay;
@@ -2970,11 +3555,15 @@ mod native {
                     self.update_state = UpdateCheckState::Checking;
                     let (tx, rx) = mpsc::channel();
                     self.update_rx = Some(rx);
+                    let wake_hwnd = self.hwnd.0 as usize;
                     std::thread::spawn(move || {
                         let _ = tx.send(check_github_release(
                             env!("CARGO_PKG_VERSION"),
                             GITHUB_REPO,
                         ));
+                        let _ = unsafe {
+                            PostMessageW(HWND(wake_hwnd as *mut _), WM_NULL, WPARAM(0), LPARAM(0))
+                        };
                     });
                 }
                 Action::OpenPublicUrl(raw) => match validate_public_https_url(&raw) {
@@ -3016,17 +3605,22 @@ mod native {
                         match import_profile_bundle(std::path::Path::new(&src)) {
                             Ok(count) => {
                                 self.config = load_config();
+                                self.last_saved_config = self.config.clone();
                                 self.notes = load_notes();
                                 self.plugins = load_external_plugins(&self.config.plugins);
+                                self.autostart = get_autostart();
+                                self.maybe_rebuild_fonts(graphics);
                                 self.sync_toggles(false);
+                                self.refresh_disk_caches(true);
+                                self.ensure_lan_sms_qr();
                                 broadcast_reload_config();
-                                self.status_banner = Some((
+                                self.set_banner(
                                     format!("已导入 {count} 份配置并热重载生效"),
                                     true,
-                                ));
+                                );
                             }
                             Err(e) => {
-                                self.status_banner = Some((format!("导入配置失败：{e}"), false));
+                                self.set_banner(format!("导入配置失败：{e}"), false);
                             }
                         }
                     }
@@ -3061,6 +3655,10 @@ mod native {
             dt: f32,
         ) -> windows::core::Result<()> {
             let mut t = self.theme();
+            self.cached_is_liquid = t.is_liquid;
+            if self.status_banner.is_some() && self.status_banner_at.is_none() {
+                self.status_banner_at = Some(Instant::now());
+            }
             self.hits.clear();
 
             // 1. 左侧 208px 真实 120-240Hz GPU 实时桌面磨砂 / HLSL 液态玻璃折射
@@ -3068,8 +3666,92 @@ mod native {
             unsafe {
                 let _ = GetWindowRect(self.hwnd, &mut wr);
             }
+            let phys_w = (win_w * scale).round() as i32;
             let phys_h = (win_h * scale).round() as i32;
             let sidebar_px = (SIDEBAR_W * scale).round();
+            let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+            let right_rect = Rect::xywh(SIDEBAR_W, 0.0, (win_w - SIDEBAR_W).max(1.0), win_h);
+            let right_sig = {
+                let mut h = DefaultHasher::new();
+                (
+                    phys_w,
+                    phys_h,
+                    scale.to_bits(),
+                    maximized,
+                    self.active_tab as u8,
+                    self.right_cache_epoch,
+                    self.scroll.value.to_bits(),
+                    self.is_right_animating(),
+                )
+                    .hash(&mut h);
+                let minute_bucket = if self.active_tab == SettingsTab::Widgets {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() / 60)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let cc_sig = if self.active_tab == SettingsTab::Island {
+                    (
+                        self.browser_cc.updated_ms,
+                        self.cc_pair_remaining_secs,
+                        self.browser_cc.active,
+                    )
+                } else {
+                    (0, 0, false)
+                };
+                (
+                    self.dragging_slider.is_some(),
+                    self.dragging_scrollbar.is_some(),
+                    self.scrollbar_hovered,
+                    self.open_dropdown.as_ref().map(|d| d.id as u8),
+                    self.inline_drawer_open,
+                    self.config.personalization.settings_ui_theme as u8,
+                    self.config.personalization.settings_liquid_tone as u8,
+                    self.system_light,
+                )
+                    .hash(&mut h);
+                (
+                    self.hovered
+                        .as_ref()
+                        .filter(|a| !is_sidebar_only_action(a))
+                        .map(std::mem::discriminant),
+                    self.pressed
+                        .as_ref()
+                        .filter(|a| !is_sidebar_only_action(a))
+                        .map(std::mem::discriminant),
+                    self.status_banner.as_ref().map(|(m, ok)| (m.as_str(), *ok)),
+                    self.banner_spring.value.to_bits(),
+                    self.expanded_widget_id.as_deref(),
+                    self.widget_drawer_spring.value.to_bits(),
+                    self.slider_drag_spring.value.to_bits(),
+                    minute_bucket,
+                    cc_sig,
+                )
+                    .hash(&mut h);
+                h.finish()
+            };
+            let mut right_cached_ready =
+                graphics.has_cached_ui_layer(right_sig) && !self.cached_right_hits.is_empty();
+            if !right_cached_ready {
+                if let Ok(true) = graphics.begin_ui_cache_record() {
+                    let mut right_hits = Vec::with_capacity(64);
+                    self.paint_right_pane(
+                        graphics,
+                        &t,
+                        win_w,
+                        win_h,
+                        scale,
+                        maximized,
+                        right_rect,
+                        &mut right_hits,
+                    );
+                    graphics.end_ui_cache_record(right_sig)?;
+                    self.cached_right_hits = right_hits;
+                    right_cached_ready = true;
+                }
+            }
             // 精准采集左侧栏 208px 背后真实桌面亮度，避免被右侧实体工作区背景均值稀释
             let sidebar_phys = [
                 wr.left,
@@ -3110,7 +3792,7 @@ mod native {
                     0.0
                 },
                 live_blend: 1.0,
-                engine: self.config.personalization.liquid_glass_engine,
+                engine: self.config.personalization.effective_liquid_glass_engine(),
                 ..Default::default()
             };
 
@@ -3309,8 +3991,54 @@ mod native {
             });
             graphics.set_adaptive_text_context(None);
 
-            // 3. 右侧全高无缝直切纯实体工作区
-            let right_rect = Rect::xywh(SIDEBAR_W, 0.0, (win_w - SIDEBAR_W).max(1.0), win_h);
+            // 3. 右侧全高无缝直切纯实体工作区（动态壁纸仅刷左栏时直接 1 次 GPU DrawBitmap 命中缓存，零 DirectWrite 重排）
+            if right_cached_ready && graphics.draw_cached_ui_subrect(right_rect) {
+                self.hits.extend(self.cached_right_hits.iter().cloned());
+            } else {
+                let mut right_hits = Vec::with_capacity(64);
+                self.paint_right_pane(
+                    graphics,
+                    &t,
+                    win_w,
+                    win_h,
+                    scale,
+                    maximized,
+                    right_rect,
+                    &mut right_hits,
+                );
+                self.hits.extend(right_hits);
+            }
+
+            // 5. 顶层浮动下拉菜单（不透明实体弹窗保持 ClearType 高锐度，之后再切回 Grayscale）
+            if let Some(popup) = &self.open_dropdown {
+                graphics.set_text_antialias_cleartype(true);
+                let _ = draw_dropdown_popup(
+                    graphics,
+                    &t,
+                    popup,
+                    self.dropdown_spring.value,
+                    win_h,
+                    self.hovered.as_ref(),
+                    &mut self.hits,
+                );
+                graphics.set_text_antialias_cleartype(false);
+            }
+
+            graphics.present()
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn paint_right_pane(
+            &mut self,
+            graphics: &Graphics,
+            t: &NativeTheme,
+            win_w: f32,
+            win_h: f32,
+            scale: f32,
+            maximized: bool,
+            right_rect: Rect,
+            out_hits: &mut Vec<HitBox>,
+        ) {
             graphics.fill_rect(right_rect, t.canvas_bg.d2d());
             graphics.line(
                 (SIDEBAR_W, 0.0),
@@ -3320,42 +4048,43 @@ mod native {
             );
 
             // 右上角极简三键（— □ ×）
-            let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
             draw_caption_buttons(
                 graphics,
-                &t,
+                t,
                 win_w,
                 maximized,
                 self.hovered.as_ref(),
-                &mut self.hits,
+                out_hits,
             );
 
             // 右侧为不透明纯实体区域：开启 ClearType 提升 100%-125% DPI 小字锐度，绘制后切回 Grayscale
             graphics.set_text_antialias_cleartype(true);
-            // 页面主标题 + 极简中英切换胶囊 + 极淡顶部分隔线
             let ui_lang = xz_core::UiLang::from_code(&self.config.general.language);
-            let content_pad = 32.0;
-            let content_x = SIDEBAR_W + content_pad;
-            let content_w = (win_w - SIDEBAR_W - content_pad * 2.0).max(240.0);
+            let (content_x, content_w) = compute_right_content_layout(win_w);
             graphics.text(
                 self.active_tab.title_for(ui_lang),
-                Rect::xywh(content_x, 30.0, (content_w - 110.0).max(160.0), 32.0),
-                Font::Title,
+                Rect::xywh(content_x, 26.0, (content_w - 86.0).max(160.0), 34.0),
+                Font::PageTitle,
                 t.text_primary.d2d(),
                 false,
             );
-            let lang_pill = Rect::xywh((win_w - 166.0).max(content_x + 140.0), 33.0, 62.0, 24.0);
+            let lang_w = 58.0;
+            let lang_x = (win_w - 134.0 - lang_w).max(content_x + 150.0);
+            let lang_pill = Rect::xywh(lang_x, 5.0, lang_w, 24.0);
             let lang_hov = self.hovered.as_ref() == Some(&Action::ToggleUiLanguage);
+            let lang_pre = self.pressed.as_ref() == Some(&Action::ToggleUiLanguage);
             graphics.rounded(
                 lang_pill,
                 12.0,
-                if lang_hov {
-                    t.nav_hover_fill.d2d()
+                if lang_pre {
+                    t.pressed_overlay.d2d()
+                } else if lang_hov {
+                    t.control_hover_bg.d2d()
                 } else {
-                    t.card_bg.d2d()
+                    t.control_bg.d2d()
                 },
             );
-            graphics.border_width(lang_pill, 12.0, 1.0, t.card_border.d2d());
+            graphics.border_width(lang_pill, 12.0, 1.0, t.control_border.d2d());
             graphics.text(
                 if ui_lang.is_en() { "EN/中" } else { "中/EN" },
                 lang_pill,
@@ -3363,17 +4092,22 @@ mod native {
                 t.text_primary.d2d(),
                 true,
             );
-            self.hits.push(HitBox {
+            out_hits.push(HitBox {
                 rect: lang_pill,
                 action: Action::ToggleUiLanguage,
                 overlay: false,
             });
-            graphics.line(
-                (SIDEBAR_W, HEADER_H - 4.0),
-                (win_w, HEADER_H - 4.0),
-                1.0,
-                t.row_divider.d2d(),
-            );
+            let header_line_alpha = (self.scroll.value / 14.0).clamp(0.0, 1.0);
+            if header_line_alpha > 0.01 {
+                graphics.line(
+                    (SIDEBAR_W, HEADER_H - 1.0),
+                    (win_w, HEADER_H - 1.0),
+                    1.0,
+                    t.row_divider
+                        .with_alpha(t.row_divider.a * header_line_alpha)
+                        .d2d(),
+                );
+            }
 
             // 4. 正文滚动区（带垂直边缘渐变模糊 with_vertical_fade_clip）
             let view_rect = Rect::xywh(
@@ -3382,6 +4116,7 @@ mod native {
                 win_w - SIDEBAR_W,
                 (win_h - HEADER_H).max(40.0),
             );
+            self.last_view_rect = view_rect;
             let top_fade = if self.scroll.value > 2.0 { 20.0 } else { 0.0 };
             let bot_fade = if self.max_scroll > 2.0 && self.scroll.value < self.max_scroll - 2.0 {
                 26.0
@@ -3389,11 +4124,6 @@ mod native {
                 0.0
             };
 
-            let toggle_progress: HashMap<&'static str, f32> = self
-                .toggle_springs
-                .iter()
-                .map(|(&k, s)| (k, s.value))
-                .collect();
             let page_ctx = PageCtx {
                 config: &self.config,
                 autostart: self.autostart,
@@ -3410,6 +4140,10 @@ mod native {
                 adv_island_t: self.adv_island_spring.value,
                 inline_drawer_t: self.inline_drawer_spring.value,
                 tab_enter_t: self.tab_enter_spring.value,
+                tab_enter_dir: self.tab_enter_dir,
+                widget_drawer_t: self.widget_drawer_spring.value,
+                slider_drag_t: self.slider_drag_spring.value,
+                banner_t: self.banner_spring.value,
                 plugins_subtab: self.plugins_subtab,
                 widget_filter: self.widget_filter,
                 expanded_widget_id: self.expanded_widget_id.as_deref(),
@@ -3428,8 +4162,15 @@ mod native {
                 cc_pair_remaining_secs: self.cc_pair_remaining_secs,
                 lan_sms_qr: self.lan_sms_qr_cache.as_ref().map(|(_, qr)| qr),
                 widget_configs: &self.widget_configs,
-                toggle_progress: &toggle_progress,
+                toggle_progress: &self.toggle_springs,
+                segment_progress: &self.segment_springs,
                 hovered: self.hovered.as_ref(),
+                pressed: self.pressed.as_ref(),
+                dragging_slider: self.dragging_slider.map(|(sid, _)| sid),
+                view_rect,
+                dnd_status: self.dnd_status,
+                companion_dir_text: &self.companion_dir_text,
+                data_dir_text: &self.data_dir_text,
                 open_dropdown: self.open_dropdown.as_ref(),
                 inline_editor: self.inline_editor.as_ref(),
                 open_widget_ids: &self.open_widget_ids,
@@ -3438,10 +4179,14 @@ mod native {
 
             let mut total_h = 0.0;
             let mut page_hits = Vec::with_capacity(64);
+            let enter_alpha = self.tab_enter_spring.value.clamp(0.0, 1.0);
             graphics.with_vertical_fade_clip(view_rect, top_fade, bot_fade, || {
+                if enter_alpha < 0.99 {
+                    graphics.fade_layer(view_rect, enter_alpha);
+                }
                 total_h = draw_active_page(
                     graphics,
-                    &t,
+                    t,
                     self.active_tab,
                     &page_ctx,
                     content_x,
@@ -3450,49 +4195,62 @@ mod native {
                     self.scroll.value,
                     &mut page_hits,
                 );
+                if enter_alpha < 0.99 {
+                    graphics.pop();
+                }
             });
-            // 只保留视口内可点击命中区，避免滚出顶栏的控件被误点
             for mut h in page_hits {
                 h.rect.top = h.rect.top.max(view_rect.top);
                 h.rect.bottom = h.rect.bottom.min(view_rect.bottom);
                 if h.rect.bottom > h.rect.top {
-                    self.hits.push(h);
+                    out_hits.push(h);
                 }
             }
 
+            if let Some(ed) = self
+                .inline_editor
+                .as_ref()
+                .filter(|_| self.inline_drawer_open)
+            {
+                let ax = (ed.text_left_dp.get() * scale).round() as i32;
+                let ay = (ed.text_bottom_dp.get() * scale).round() as i32;
+                INLINE_IME_ANCHOR.set((ax, ay));
+            } else {
+                INLINE_IME_ANCHOR.set((0, 0));
+            }
+
             let view_h = (view_rect.bottom - view_rect.top).max(1.0);
+            self.last_total_h = total_h;
             self.max_scroll = (total_h - view_h).max(0.0);
             self.scroll.target = self.scroll.target.clamp(0.0, self.max_scroll);
             self.scroll.value = self.scroll.value.clamp(0.0, self.max_scroll);
 
-            // 精致细滚动条
             if self.max_scroll > 1.0 {
                 let ratio = (view_h / total_h.max(view_h)).clamp(0.08, 1.0);
-                let thumb_h = (view_h * ratio).max(28.0);
+                let thumb_h = (view_h * ratio).max(32.0);
+                let track_span = (view_h - thumb_h - 12.0).max(0.0);
                 let frac = self.scroll.value / self.max_scroll;
-                let ty = view_rect.top + 6.0 + frac * (view_h - thumb_h - 12.0).max(0.0);
+                let ty = view_rect.top + 6.0 + frac * track_span;
+                let active_sb = self.scrollbar_hovered || self.dragging_scrollbar.is_some();
+                let bar_w = if active_sb { 7.0 } else { 4.0 };
+                let bar_x = win_w - bar_w - 4.0;
+                let bar_alpha = if self.dragging_scrollbar.is_some() {
+                    0.68
+                } else if self.scrollbar_hovered {
+                    0.52
+                } else {
+                    0.30
+                };
                 graphics.rounded(
-                    Rect::xywh(win_w - 8.0, ty, 4.0, thumb_h),
-                    2.0,
-                    t.text_muted.with_alpha(0.35).d2d(),
+                    Rect::xywh(bar_x, ty, bar_w, thumb_h),
+                    bar_w * 0.5,
+                    t.text_muted.with_alpha(bar_alpha).d2d(),
                 );
+                self.scrollbar_rect = Rect::xywh(win_w - 16.0, ty - 4.0, 16.0, thumb_h + 8.0);
+            } else {
+                self.scrollbar_rect = Rect::xywh(0.0, 0.0, 0.0, 0.0);
             }
-
-            // 5. 顶层浮动下拉菜单
             graphics.set_text_antialias_cleartype(false);
-            if let Some(popup) = &self.open_dropdown {
-                let _ = draw_dropdown_popup(
-                    graphics,
-                    &t,
-                    popup,
-                    self.dropdown_spring.value,
-                    win_h,
-                    self.hovered.as_ref(),
-                    &mut self.hits,
-                );
-            }
-
-            graphics.present()
         }
     }
 
@@ -3716,7 +4474,8 @@ mod native {
             let mut win_w = init_w_dp;
             let mut win_h = init_h_dp;
             let mut cur_scale = scale;
-            let mut dirty = true;
+            let mut right_dirty = true;
+            let mut backdrop_dirty = true;
             let mut last_frame = Instant::now();
             let mut last_present = last_frame - Duration::from_millis(20);
             let mut timer_guard = TimerPeriodGuard::new();
@@ -3753,12 +4512,16 @@ mod native {
                         let mut wr = RECT::default();
                         let _ = GetWindowRect(hwnd, &mut wr);
                         let moved_or_resized = wr != last_sizemove_rect;
+                        let size_changed = (wr.right - wr.left)
+                            != (last_sizemove_rect.right - last_sizemove_rect.left)
+                            || (wr.bottom - wr.top)
+                                != (last_sizemove_rect.bottom - last_sizemove_rect.top);
                         last_sizemove_rect = wr;
                         let w_px = (wr.right - wr.left).max(1) as u32;
                         let h_px = (wr.bottom - wr.top).max(1) as u32;
                         let dpi_now = GetDpiForWindow(hwnd).max(96);
                         let sc_now = dpi_now as f32 / 96.0;
-                        if moved_or_resized {
+                        if size_changed || (sc_now - cur_scale).abs() > 0.001 {
                             cur_scale = sc_now;
                             win_w = w_px as f32 / sc_now;
                             win_h = h_px as f32 / sc_now;
@@ -3766,6 +4529,7 @@ mod native {
                                 graphics_error = Some(err);
                                 return;
                             }
+                            app.invalidate_right_cache();
                         }
                         let sidebar_w_px = (SIDEBAR_W * sc_now).round() as i32;
                         let phys = [wr.left, wr.top, wr.left + sidebar_w_px, wr.bottom];
@@ -3801,41 +4565,126 @@ mod native {
                                     let ny = start_win.y + (cur_pt.y - start_cursor.y);
                                     pending_drag_pos = Some((nx, ny));
                                 }
+                            } else if let Some((grab_offset_y, track_span)) = app.dragging_scrollbar
+                            {
+                                if track_span > 1.0 && app.max_scroll > 1.0 {
+                                    let thumb_top = my - grab_offset_y;
+                                    let frac = ((thumb_top - (app.last_view_rect.top + 6.0))
+                                        / track_span)
+                                        .clamp(0.0, 1.0);
+                                    let next_scroll = frac * app.max_scroll;
+                                    app.scroll.value = next_scroll;
+                                    app.scroll.target = next_scroll;
+                                    app.scroll.velocity = 0.0;
+                                    right_dirty = true;
+                                }
                             } else if let Some((sid, rect)) = app.dragging_slider {
                                 app.apply_slider(sid, rect, mx);
-                                dirty = true;
+                                right_dirty = true;
                             } else {
+                                let sb_hov = app.max_scroll > 1.0
+                                    && app.open_dropdown.is_none()
+                                    && mx >= win_w - 16.0
+                                    && my >= app.last_view_rect.top
+                                    && my <= app.last_view_rect.bottom;
+                                if sb_hov != app.scrollbar_hovered {
+                                    app.scrollbar_hovered = sb_hov;
+                                    right_dirty = true;
+                                }
                                 let next_hov = app.hit_at(mx, my).map(|(a, _)| a);
                                 if next_hov != app.hovered {
+                                    let prev_side =
+                                        app.hovered.as_ref().is_none_or(is_sidebar_only_action);
+                                    let next_side =
+                                        next_hov.as_ref().is_none_or(is_sidebar_only_action);
                                     app.hovered = next_hov;
-                                    dirty = true;
-                                } else if app.theme().is_liquid
+                                    if prev_side && next_side {
+                                        backdrop_dirty = true;
+                                    } else {
+                                        right_dirty = true;
+                                    }
+                                } else if app.cached_is_liquid
                                     && mx <= SIDEBAR_W
                                     && app.config.personalization.glass_specular_glint
                                 {
-                                    dirty = true;
+                                    backdrop_dirty = true;
                                 }
                             }
                         }
                         WinEvent::Leave => {
-                            if app.hovered.take().is_some() {
-                                dirty = true;
+                            if let Some(prev) = app.hovered.take() {
+                                if is_sidebar_only_action(&prev) {
+                                    backdrop_dirty = true;
+                                } else {
+                                    right_dirty = true;
+                                }
+                            }
+                            if app.scrollbar_hovered {
+                                app.scrollbar_hovered = false;
+                                right_dirty = true;
                             }
                         }
                         WinEvent::Down(mx, my) => {
                             app.pointer = (mx, my);
+                            app.dropdown_dismissed_on_down = false;
+                            app.pressed = None;
+
+                            // 1) 右侧滚动条滑块拖动或点击轨道快速翻页
+                            if app.open_dropdown.is_none()
+                                && app.max_scroll > 1.0
+                                && mx >= win_w - 16.0
+                                && my >= app.last_view_rect.top
+                                && my <= app.last_view_rect.bottom
+                            {
+                                let view_h =
+                                    (app.last_view_rect.bottom - app.last_view_rect.top).max(1.0);
+                                let ratio =
+                                    (view_h / app.last_total_h.max(view_h)).clamp(0.08, 1.0);
+                                let thumb_h = (view_h * ratio).max(32.0);
+                                let track_span = (view_h - thumb_h - 12.0).max(0.0);
+                                if app.scrollbar_rect.contains(mx, my) {
+                                    let thumb_top = app.scrollbar_rect.top + 4.0;
+                                    app.dragging_scrollbar = Some((my - thumb_top, track_span));
+                                } else if track_span > 1.0 {
+                                    let frac =
+                                        ((my - (app.last_view_rect.top + 6.0) - thumb_h * 0.5)
+                                            / track_span)
+                                            .clamp(0.0, 1.0);
+                                    app.scroll.target = frac * app.max_scroll;
+                                    app.dragging_scrollbar = Some((thumb_h * 0.5, track_span));
+                                }
+                                right_dirty = true;
+                                continue;
+                            }
+
                             let hit = app.hit_at(mx, my);
                             if let Some((act, rect)) = hit {
                                 if let Action::Slider(sid) = act {
                                     app.dragging_slider = Some((sid, rect));
+                                    let snap_motion = !app.motion_enabled();
+                                    sync_spring_channel(
+                                        &mut app.slider_drag_spring,
+                                        1.0,
+                                        snap_motion,
+                                    );
                                     app.apply_slider(sid, rect, mx);
-                                    dirty = true;
+                                    right_dirty = true;
+                                } else {
+                                    let side_only = is_sidebar_only_action(&act);
+                                    app.pressed = Some(act);
+                                    if side_only {
+                                        backdrop_dirty = true;
+                                    } else {
+                                        right_dirty = true;
+                                    }
                                 }
                             } else if app.open_dropdown.is_some() {
+                                // P0 修复：点下拉菜单外部立即关闭并设置消费标记，防止随后的 Up 穿透误触底层控件或重开原下拉框
                                 app.open_dropdown = None;
-                                dirty = true;
-                            } else if my < TOPBAR_H && mx < win_w - 128.0 {
-                                // 非阻塞自绘顶栏拖动：全程不阻塞主循环，拖动时 120–240Hz 实时刷新左栏背景
+                                app.dropdown_dismissed_on_down = true;
+                                right_dirty = true;
+                            } else if my < HEADER_H && mx < win_w - 128.0 {
+                                // 全页头空白区域均可平滑非阻塞拖动（不再仅限顶部 36dp）
                                 let mut cur_pt = POINT::default();
                                 if GetCursorPos(&mut cur_pt).is_ok() {
                                     if IsZoomed(hwnd).as_bool() {
@@ -3860,7 +4709,7 @@ mod native {
                                     let mut wr = RECT::default();
                                     if GetWindowRect(hwnd, &mut wr).is_ok() {
                                         let grab_ratio_x = (mx / win_w.max(1.0)).clamp(0.05, 0.95);
-                                        let grab_y_dp = my.clamp(0.0, TOPBAR_H);
+                                        let grab_y_dp = my.clamp(0.0, HEADER_H);
                                         DRAG_GRAB_ANCHOR.set(Some((grab_ratio_x, grab_y_dp)));
                                         app.dragging_window = Some((
                                             cur_pt,
@@ -3876,52 +4725,68 @@ mod native {
                             }
                         }
                         WinEvent::DoubleClick(mx, my) => {
-                            if my < TOPBAR_H && mx < win_w - 128.0 && app.hit_at(mx, my).is_none() {
+                            if my < HEADER_H && mx < win_w - 128.0 && app.hit_at(mx, my).is_none() {
                                 app.handle_action(Action::ToggleMaximize, &mut graphics);
-                                dirty = true;
+                                right_dirty = true;
                             }
                         }
                         WinEvent::CancelDrag => {
                             pending_drag_pos = None;
                             app.dragging_window = None;
+                            app.dragging_scrollbar = None;
+                            app.pressed = None;
+                            app.dropdown_dismissed_on_down = false;
                             DRAG_GRAB_ANCHOR.set(None);
-                            if app.dragging_slider.take().is_some() && app.slider_dirty_at.is_some()
-                            {
-                                app.persist(&mut graphics);
-                            }
-                            app.active_backdrop_until = None;
-                            dirty = true;
-                        }
-                        WinEvent::Up(mx, my) => {
-                            app.pointer = (mx, my);
-                            if app.dragging_window.take().is_some() {
-                                DRAG_GRAB_ANCHOR.set(None);
-                                app.active_backdrop_until =
-                                    Some(Instant::now() + Duration::from_millis(350));
-                                dirty = true;
-                            } else if app.dragging_slider.take().is_some() {
+                            if app.dragging_slider.take().is_some() {
+                                let snap_motion = !app.motion_enabled();
+                                sync_spring_channel(&mut app.slider_drag_spring, 0.0, snap_motion);
                                 if app.slider_dirty_at.is_some() {
                                     app.persist(&mut graphics);
                                 }
-                                dirty = true;
-                            } else if let Some((act, _)) = app.hit_at(mx, my) {
-                                if !matches!(act, Action::Slider(_)) {
-                                    app.handle_action(act, &mut graphics);
-                                    dirty = true;
+                            }
+                            app.active_backdrop_until = None;
+                            right_dirty = true;
+                        }
+                        WinEvent::Up(mx, my) => {
+                            app.pointer = (mx, my);
+                            let pressed_act = app.pressed.take();
+                            if app.dropdown_dismissed_on_down {
+                                app.dropdown_dismissed_on_down = false;
+                                right_dirty = true;
+                            } else if app.dragging_scrollbar.take().is_some() {
+                                right_dirty = true;
+                            } else if app.dragging_window.take().is_some() {
+                                DRAG_GRAB_ANCHOR.set(None);
+                                app.active_backdrop_until =
+                                    Some(Instant::now() + Duration::from_millis(350));
+                                backdrop_dirty = true;
+                            } else if app.dragging_slider.take().is_some() {
+                                let snap_motion = !app.motion_enabled();
+                                sync_spring_channel(&mut app.slider_drag_spring, 0.0, snap_motion);
+                                if app.slider_dirty_at.is_some() {
+                                    app.persist(&mut graphics);
                                 }
+                                right_dirty = true;
+                            } else if let Some(down_act) = pressed_act {
+                                // P0 修复：仅当按下与抬起命中同一 Action 时才触发，移出控件松手即安全取消
+                                if let Some((up_act, _)) = app.hit_at(mx, my) {
+                                    if down_act == up_act && !matches!(up_act, Action::Slider(_)) {
+                                        app.handle_action(up_act, &mut graphics);
+                                    }
+                                }
+                                right_dirty = true;
                             }
                         }
                         WinEvent::Wheel(delta, mx, my) => {
                             let step = -(delta as f32 / 120.0) * 64.0;
                             if let Some(pop) = &mut app.open_dropdown {
-                                let max_pop =
-                                    ((pop.options.len() as f32 * 32.0 + 10.0) - 264.0).max(0.0);
+                                let max_pop = dropdown_max_scroll(pop.options.len(), win_h);
                                 pop.scroll = (pop.scroll + step * 0.6).clamp(0.0, max_pop);
-                                dirty = true;
+                                right_dirty = true;
                             } else if mx >= SIDEBAR_W && my >= HEADER_H {
                                 app.scroll.target =
                                     (app.scroll.target + step).clamp(0.0, app.max_scroll);
-                                dirty = true;
+                                right_dirty = true;
                             }
                         }
                         WinEvent::Resize(w_px, h_px, new_dpi) => {
@@ -3943,7 +4808,7 @@ mod native {
                             app.open_dropdown = None;
                             app.active_backdrop_until =
                                 Some(Instant::now() + Duration::from_millis(450));
-                            dirty = true;
+                            right_dirty = true;
                         }
                         WinEvent::DpiChanged(w_px, h_px, new_dpi) => {
                             if graphics_error.is_none() && !IsIconic(hwnd).as_bool() {
@@ -3980,31 +4845,100 @@ mod native {
                             app.open_dropdown = None;
                             app.active_backdrop_until =
                                 Some(Instant::now() + Duration::from_millis(450));
-                            dirty = true;
+                            right_dirty = true;
                         }
                         WinEvent::Moved => {
                             app.active_backdrop_until =
                                 Some(Instant::now() + Duration::from_millis(450));
-                            dirty = true;
+                            backdrop_dirty = true;
                         }
                         WinEvent::KeyDown(vk) => {
+                            let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                             if app.handle_inline_keydown(vk, &mut graphics) {
-                                dirty = true;
-                            } else if vk == VK_ESCAPE.0 {
-                                if app.open_dropdown.take().is_some() {
-                                    dirty = true;
-                                } else {
-                                    app.should_close = true;
+                                right_dirty = true;
+                            } else if app.open_dropdown.is_some() {
+                                // 下拉菜单打开时，方向键与回车操控菜单项，不再误切设置页签
+                                if vk == VK_ESCAPE.0 {
+                                    app.open_dropdown = None;
+                                    right_dirty = true;
+                                } else if vk == VK_UP.0 || vk == VK_DOWN.0 {
+                                    if let Some(pop) = &mut app.open_dropdown {
+                                        let len = pop.options.len();
+                                        if len > 0 {
+                                            let cur = pop.active_idx.unwrap_or_else(|| {
+                                                pop.options
+                                                    .iter()
+                                                    .position(|o| o.selected)
+                                                    .unwrap_or(0)
+                                            });
+                                            let next = if vk == VK_UP.0 {
+                                                (cur + len - 1) % len
+                                            } else {
+                                                (cur + 1) % len
+                                            };
+                                            pop.active_idx = Some(next);
+                                            let item_top = next as f32 * 32.0;
+                                            let max_pop = dropdown_max_scroll(len, win_h);
+                                            let view_inner =
+                                                (dropdown_viewport_height(win_h) - 12.0).max(32.0);
+                                            if item_top < pop.scroll {
+                                                pop.scroll = item_top.clamp(0.0, max_pop);
+                                            } else if item_top + 32.0 > pop.scroll + view_inner {
+                                                pop.scroll = (item_top + 32.0 - view_inner)
+                                                    .clamp(0.0, max_pop);
+                                            }
+                                        }
+                                    }
+                                    right_dirty = true;
+                                } else if vk == VK_RETURN.0 {
+                                    if let Some(pop) = app.open_dropdown.clone() {
+                                        if let Some(idx) = pop
+                                            .active_idx
+                                            .or_else(|| pop.options.iter().position(|o| o.selected))
+                                        {
+                                            app.handle_action(
+                                                Action::SelectDropdownOption(pop.id, idx),
+                                                &mut graphics,
+                                            );
+                                            right_dirty = true;
+                                        }
+                                    }
                                 }
+                            } else if vk == VK_ESCAPE.0 {
+                                app.should_close = true;
+                            } else if ctrl && (b'1' as u16..=b'6' as u16).contains(&vk) {
+                                let idx = (vk - b'1' as u16) as usize;
+                                if let Some(&tab) = SettingsTab::ALL.get(idx) {
+                                    app.handle_action(Action::SelectTab(tab), &mut graphics);
+                                    right_dirty = true;
+                                }
+                            } else if vk == VK_PRIOR.0 {
+                                let page_h =
+                                    (app.last_view_rect.bottom - app.last_view_rect.top) * 0.85;
+                                app.scroll.target = (app.scroll.target - page_h.max(200.0))
+                                    .clamp(0.0, app.max_scroll);
+                                right_dirty = true;
+                            } else if vk == VK_NEXT.0 {
+                                let page_h =
+                                    (app.last_view_rect.bottom - app.last_view_rect.top) * 0.85;
+                                app.scroll.target = (app.scroll.target + page_h.max(200.0))
+                                    .clamp(0.0, app.max_scroll);
+                                right_dirty = true;
+                            } else if vk == VK_HOME.0 {
+                                app.scroll.target = 0.0;
+                                right_dirty = true;
+                            } else if vk == VK_END.0 {
+                                app.scroll.target = app.max_scroll;
+                                right_dirty = true;
                             } else if vk == VK_UP.0 {
                                 let next = app.active_tab.step(-1);
                                 app.handle_action(Action::SelectTab(next), &mut graphics);
-                                dirty = true;
+                                right_dirty = true;
                             } else if vk == VK_DOWN.0 {
                                 let next = app.active_tab.step(1);
                                 app.handle_action(Action::SelectTab(next), &mut graphics);
-                                dirty = true;
-                            } else if vk == b'W' as u16 && GetKeyState(VK_CONTROL.0 as i32) < 0 {
+                                right_dirty = true;
+                            } else if ctrl && vk == b'W' as u16 {
                                 app.should_close = true;
                             }
                         }
@@ -4012,14 +4946,14 @@ mod native {
                             let mut buf = [0u8; 4];
                             let s = ch.encode_utf8(&mut buf);
                             if app.inline_insert_str(s) {
-                                dirty = true;
+                                right_dirty = true;
                             }
                         }
                         WinEvent::SettingChange => {
                             let light = windows_prefers_light_theme();
                             if light != app.system_light {
                                 app.system_light = light;
-                                dirty = true;
+                                right_dirty = true;
                             }
                         }
                         WinEvent::ExternalConfigReload => {
@@ -4027,32 +4961,34 @@ mod native {
                             // peek modules or notes never overwrites Capsule back to Notch!
                             let latest = load_config();
                             if latest != app.config {
-                                app.config = latest;
+                                app.config = latest.clone();
+                                app.last_saved_config = latest;
                                 app.sync_toggles(false);
+                                app.sync_segments(false);
                                 app.maybe_rebuild_fonts(&mut graphics);
-                                dirty = true;
+                                right_dirty = true;
                             }
                             let latest_notes = load_notes();
                             if latest_notes != app.notes {
                                 app.notes = latest_notes;
-                                dirty = true;
+                                right_dirty = true;
                             }
                             if app.refresh_disk_caches(true) {
-                                dirty = true;
+                                right_dirty = true;
                             }
                         }
                         WinEvent::WidgetsChanged => {
                             if app.refresh_open_widgets() {
-                                dirty = true;
+                                right_dirty = true;
                             }
                             if app.refresh_disk_caches(false) {
-                                dirty = true;
+                                right_dirty = true;
                             }
                         }
                         WinEvent::SelectTabIndex(idx) => {
                             if let Some(&tab) = SettingsTab::ALL.get(idx) {
                                 app.handle_action(Action::SelectTab(tab), &mut graphics);
-                                dirty = true;
+                                right_dirty = true;
                             }
                         }
                         WinEvent::Close => {
@@ -4085,7 +5021,7 @@ mod native {
                     continue;
                 }
                 if std::mem::take(&mut minimized) {
-                    dirty = true;
+                    right_dirty = true;
                 }
 
                 // Handle failures outside the modal callback, after draining size changes.
@@ -4110,7 +5046,7 @@ mod native {
                             Err(failure) => err = failure,
                         }
                     };
-                    dirty = true;
+                    right_dirty = true;
                 }
 
                 let now = Instant::now();
@@ -4121,7 +5057,20 @@ mod native {
                 last_frame = now;
 
                 if app.poll_async(&mut graphics) {
-                    dirty = true;
+                    right_dirty = true;
+                }
+                if app.expire_banner_if_due(now) {
+                    right_dirty = true;
+                }
+                if app.active_tab == SettingsTab::Notifications
+                    && now.duration_since(app.last_dnd_probe) >= Duration::from_secs(2)
+                {
+                    let next_dnd = current_dnd_status();
+                    app.last_dnd_probe = now;
+                    if next_dnd != app.dnd_status {
+                        app.dnd_status = next_dnd;
+                        right_dirty = true;
+                    }
                 }
                 if app.dragging_slider.is_none()
                     && app
@@ -4129,23 +5078,27 @@ mod native {
                         .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(150))
                 {
                     app.persist(&mut graphics);
-                    dirty = true;
+                    right_dirty = true;
                 }
-                if app.step_springs(dt) {
-                    dirty = true;
+                let (right_spring_moved, sidebar_spring_moved) = app.step_springs(dt);
+                if right_spring_moved {
+                    right_dirty = true;
+                }
+                if sidebar_spring_moved {
+                    backdrop_dirty = true;
                 }
                 if app.active_tab == SettingsTab::Widgets
                     && now.duration_since(app.last_widget_probe) >= Duration::from_millis(650)
                     && app.refresh_open_widgets()
                 {
-                    dirty = true;
+                    right_dirty = true;
                 }
                 if matches!(app.active_tab, SettingsTab::Widgets | SettingsTab::Island)
                     && now.duration_since(app.last_disk_cache_refresh)
                         >= Duration::from_millis(1500)
                     && app.refresh_disk_caches(false)
                 {
-                    dirty = true;
+                    right_dirty = true;
                 }
 
                 let mut surface_resized_now = false;
@@ -4176,9 +5129,10 @@ mod native {
                                 },
                             ));
                         }
+                        right_dirty = true;
                     }
                     app.active_backdrop_until = Some(Instant::now() + Duration::from_millis(450));
-                    dirty = true;
+                    backdrop_dirty = true;
                 }
 
                 // Always synchronize DirectComposition surface with the live HWND client rect & DPI
@@ -4206,32 +5160,54 @@ mod native {
                             win_w = if lw > 0.0 { lw } else { cw as f32 / live_scale };
                             win_h = if lh > 0.0 { lh } else { ch as f32 / live_scale };
                             surface_resized_now = true;
-                            dirty = true;
+                            right_dirty = true;
                         }
                     }
                 }
 
-                // 左侧实时桌面磨砂/液态玻璃追踪（拖动/动效期满刷，静态动态背景封顶 60 FPS，静止低频巡检）
+                // 仅当右栏内容确实脏或右栏存在动画时才失效右栏离屏缓存（壁纸节流/窗口平移/左栏导航均保持 100% 命中）
+                if should_invalidate_right_cache(right_dirty, app.is_right_animating()) {
+                    app.invalidate_right_cache();
+                }
+
+                // 左侧实时桌面磨砂/液态玻璃追踪（拖动/动效期满刷，静态聚焦封顶 30 FPS，失焦真正退避至 500ms）
                 let motion_active = app.is_animating()
                     || app.dragging_slider.is_some()
+                    || app.dragging_scrollbar.is_some()
                     || app.dragging_window.is_some();
-                let backdrop_active = app.active_backdrop_until.is_some_and(|u| now < u);
-                if motion_active
-                    || backdrop_active
+                let is_foreground = GetForegroundWindow() == hwnd;
+                let allow_backdrop_boost =
+                    should_extend_settings_backdrop(is_foreground, motion_active);
+                if !allow_backdrop_boost {
+                    app.active_backdrop_until = None;
+                }
+                let backdrop_active =
+                    allow_backdrop_boost && app.active_backdrop_until.is_some_and(|u| now < u);
+                // P2 修复：仅每 2 秒（或 DPI/跨屏切换后）查询一次屏幕刷新率，彻底消除 240Hz 每帧 GDI 枚举
+                if surface_resized_now
                     || now.duration_since(last_hz_check) >= Duration::from_secs(2)
                 {
                     cached_hz = monitor_refresh_hz(hwnd);
                     last_hz_check = now;
                 }
                 let hz = cached_hz;
+                let backdrop_cap = app.config.performance.backdrop_max_fps.clamp(20, 120);
+                graphics.set_passive_backdrop_fps(backdrop_cap);
+                // P0 修复：以设置窗自身主题判定左栏实时玻璃，绝不误读灵动岛独立主题
+                let live_sidebar = settings_sidebar_uses_live_backdrop(
+                    app.can_capture,
+                    app.config.personalization.settings_ui_theme,
+                );
+                let idle_poll_ms = if is_foreground { 220 } else { 500 };
+                let passive_cap = backdrop_cap.min(30);
                 let poll_interval = if motion_active {
                     Duration::from_micros((1_000_000 / hz as u64).max(3_500))
                 } else if backdrop_active {
-                    Duration::from_micros(1_000_000 / u64::from(hz.clamp(30, 60)))
+                    Duration::from_micros(1_000_000 / u64::from(hz.clamp(20, passive_cap)))
                 } else {
-                    Duration::from_millis(65)
+                    Duration::from_millis(idle_poll_ms)
                 };
-                if app.can_capture && now.duration_since(app.last_live_poll) >= poll_interval {
+                if live_sidebar && now.duration_since(app.last_live_poll) >= poll_interval {
                     let mut wr = RECT::default();
                     let _ = GetWindowRect(hwnd, &mut wr);
                     let phys_rect = [
@@ -4242,19 +5218,24 @@ mod native {
                     ];
                     app.last_live_poll = now;
                     if graphics.poll_gpu_backdrop(phys_rect) {
-                        dirty = true;
-                        app.active_backdrop_until = Some(now + Duration::from_millis(450));
+                        backdrop_dirty = true;
+                        if allow_backdrop_boost {
+                            app.active_backdrop_until = Some(now + Duration::from_millis(450));
+                        }
                     }
+                } else if !live_sidebar {
+                    graphics.release_gpu_backdrop();
                 }
 
                 let frame_interval = if motion_active {
                     Duration::from_micros((1_000_000 / hz as u64).max(3_500))
                 } else if backdrop_active {
-                    Duration::from_micros(1_000_000 / u64::from(hz.clamp(30, 60)))
+                    Duration::from_micros(1_000_000 / u64::from(hz.clamp(20, passive_cap)))
                 } else {
                     Duration::from_millis(4)
                 };
-                if dirty
+                let any_dirty = right_dirty || backdrop_dirty;
+                if any_dirty
                     && (surface_resized_now || now.duration_since(last_present) >= frame_interval)
                 {
                     if let Err(err) = app.render(&mut graphics, win_w, win_h, cur_scale, dt) {
@@ -4262,7 +5243,8 @@ mod native {
                         continue;
                     }
                     recovery_attempts = 0;
-                    dirty = false;
+                    right_dirty = false;
+                    backdrop_dirty = false;
                     last_present = now;
                     idle_since = now;
                     idle_trimmed = false;
@@ -4277,16 +5259,20 @@ mod native {
 
                 let motion_now = app.is_animating()
                     || app.dragging_slider.is_some()
+                    || app.dragging_scrollbar.is_some()
                     || app.dragging_window.is_some();
-                let backdrop_now = app
-                    .active_backdrop_until
-                    .is_some_and(|u| Instant::now() < u);
+                let backdrop_now = should_extend_settings_backdrop(is_foreground, motion_now)
+                    && app
+                        .active_backdrop_until
+                        .is_some_and(|u| Instant::now() < u);
                 let active_high_hz = motion_now || backdrop_now;
                 let has_async = app.update_rx.is_some()
                     || app.marketplace_rx.is_some()
                     || app.marketplace_op_rx.is_some()
                     || app.bg_op_rx.is_some()
                     || app.slider_dirty_at.is_some();
+                let banner_pending =
+                    matches!(app.status_banner, Some((_, true))) && app.status_banner_at.is_some();
 
                 timer_guard.set_high_res(active_high_hz);
                 let idle_limit = Duration::from_secs(10);
@@ -4298,7 +5284,7 @@ mod native {
                     trim_working_set();
                     idle_trimmed = true;
                 }
-                let wait_ms = if dirty {
+                let wait_ms = if right_dirty || backdrop_dirty {
                     frame_interval
                         .saturating_sub(last_present.elapsed())
                         .as_millis()
@@ -4306,11 +5292,21 @@ mod native {
                 } else if motion_now {
                     (1000 / hz).max(4)
                 } else if backdrop_now {
-                    (1000 / hz.clamp(30, 60)).max(16)
-                } else if has_async {
+                    (1000 / hz.clamp(20, passive_cap)).max(16)
+                } else if app.slider_dirty_at.is_some() {
                     32
-                } else if app.can_capture {
-                    65
+                } else if live_sidebar {
+                    idle_poll_ms as u32
+                } else if banner_pending {
+                    let rem = app
+                        .status_banner_at
+                        .map(|at| {
+                            Duration::from_secs(4)
+                                .saturating_sub(at.elapsed())
+                                .as_millis()
+                        })
+                        .unwrap_or(1000);
+                    (rem as u32).clamp(30, 1000)
                 } else if app.active_tab == SettingsTab::Widgets {
                     650
                 } else if !idle_trimmed {
@@ -4346,7 +5342,7 @@ mod native {
         let (left, top) = if let Some((cursor, ratio_x, grab_y_dp)) = drag_anchor {
             (
                 cursor.x - (target_w as f32 * ratio_x.clamp(0.05, 0.95)).round() as i32,
-                cursor.y - (grab_y_dp.clamp(0.0, TOPBAR_H) * new_scale).round() as i32,
+                cursor.y - (grab_y_dp.clamp(0.0, HEADER_H) * new_scale).round() as i32,
             )
         } else {
             (suggested.left, suggested.top)
@@ -4372,6 +5368,7 @@ mod native {
         let (cd_min, cd_max) = COLLAPSE_DELAY_MS_RANGE;
         let (sp_min, sp_max) = MAX_TRIGGER_SPEED_RANGE;
         let (mb_min, mb_max) = MEDIA_BEAT_INTENSITY_RANGE;
+        let (fg_min, fg_max) = FLUID_GLOW_SCALE_RANGE;
         let (op_min, op_max) = LIQUID_GLASS_OPACITY_RANGE;
         let (rf_min, rf_max) = GLASS_REFRACTION_RANGE;
         match sid {
@@ -4405,6 +5402,10 @@ mod native {
             SliderId::MediaBeatIntensity => {
                 let val = mb_min + n * (mb_max - mb_min);
                 p.media_beat_intensity = (val * 20.0).round() / 20.0;
+            }
+            SliderId::FluidGlowScale => {
+                let val = fg_min + n * (fg_max - fg_min);
+                p.fluid_glow_scale = ((val * 20.0).round() / 20.0).clamp(fg_min, fg_max);
             }
             SliderId::HoverTriggerWidth => {
                 d.hover_trigger_width_ratio = ((0.25 + n * 0.75) * 20.0).round() / 20.0
@@ -4467,6 +5468,7 @@ mod native {
                 SliderId::CollapseDelayMs,
                 SliderId::MaxTriggerSpeed,
                 SliderId::MediaBeatIntensity,
+                SliderId::FluidGlowScale,
             ] {
                 apply_slider_normalized(&mut lo, sid, 0.0);
                 apply_slider_normalized(&mut hi, sid, 1.0);
@@ -4511,6 +5513,14 @@ mod native {
             assert_eq!(
                 hi.personalization.media_beat_intensity,
                 MEDIA_BEAT_INTENSITY_RANGE.1
+            );
+            assert_eq!(
+                lo.personalization.fluid_glow_scale,
+                FLUID_GLOW_SCALE_RANGE.0
+            );
+            assert_eq!(
+                hi.personalization.fluid_glow_scale,
+                FLUID_GLOW_SCALE_RANGE.1
             );
             assert_eq!(lo, lo_before);
             assert_eq!(hi, hi_before);
@@ -4590,6 +5600,138 @@ mod native {
                 lyric_transition_from_dropdown_idx(99),
                 xz_core::LyricTransitionMode::Random
             );
+        }
+
+        #[test]
+        fn right_content_layout_centers_and_clamps_for_narrow_regular_and_ultrawide() {
+            // 最小窗宽 780dp：左栏 208，右区 572，左右边距各 24 -> 524dp 居中
+            let (x780, w780) = compute_right_content_layout(780.0);
+            assert!((w780 - 524.0).abs() < 0.5, "w780={w780}");
+            assert!((x780 - (SIDEBAR_W + 24.0)).abs() < 0.5, "x780={x780}");
+
+            // 常规 1020dp：右区 812，限幅 700dp，居中边距 56dp
+            let (x1020, w1020) = compute_right_content_layout(1020.0);
+            assert_eq!(w1020, CONTENT_MAX_W);
+            assert!(((x1020 - SIDEBAR_W) - (1020.0 - (x1020 + w1020))).abs() < 0.5);
+
+            // 宽屏最大化 1920dp：仍严格居中且上限 700dp，永不拉断
+            let (x1920, w1920) = compute_right_content_layout(1920.0);
+            assert_eq!(w1920, CONTENT_MAX_W);
+            assert!(((x1920 - SIDEBAR_W) - (1920.0 - (x1920 + w1920))).abs() < 0.5);
+        }
+
+        #[test]
+        fn reset_appearance_preserves_non_appearance_fields_and_sync_invariant() {
+            let mut p = xz_core::PersonalizationConfig::default();
+            p.apply_unified_theme(
+                CoreThemeFamily::LiquidGlass,
+                xz_core::LiquidGlassTone::Light,
+            );
+            p.sync_theme_with_island = true;
+            p.liuli_blur_strength = 33.0;
+            p.liquid_glass_opacity = 0.80;
+            p.lyric_offset_ms = -150;
+            p.enable_desktop_lyrics = true;
+            p.clock.use_24h = false;
+            p.weather_provider = xz_core::WeatherProvider::CmaChina;
+
+            reset_appearance_personalization(&mut p);
+
+            let def = xz_core::PersonalizationConfig::default();
+            assert_eq!(p.liuli_blur_strength, def.liuli_blur_strength);
+            assert_eq!(p.liquid_glass_opacity, def.liquid_glass_opacity);
+            // 保留非外观配置
+            assert_eq!(p.lyric_offset_ms, -150);
+            assert!(p.enable_desktop_lyrics);
+            assert!(!p.clock.use_24h);
+            assert_eq!(p.weather_provider, xz_core::WeatherProvider::CmaChina);
+            // 保持主题同步不变量
+            assert_eq!(p.island_core_family(), CoreThemeFamily::LiquidGlass);
+            assert_eq!(p.island_tone(), xz_core::LiquidGlassTone::Light);
+        }
+
+        #[test]
+        fn live_sidebar_follows_settings_theme_not_island_theme() {
+            assert!(settings_sidebar_uses_live_backdrop(
+                true,
+                SettingsUiTheme::LiquidGlass
+            ));
+            assert!(settings_sidebar_uses_live_backdrop(
+                true,
+                SettingsUiTheme::FrostedSplit
+            ));
+            assert!(!settings_sidebar_uses_live_backdrop(
+                true,
+                SettingsUiTheme::PureBlack
+            ));
+            assert!(!settings_sidebar_uses_live_backdrop(
+                false,
+                SettingsUiTheme::LiquidGlass
+            ));
+        }
+
+        #[test]
+        fn background_settings_window_does_not_extend_backdrop_loop() {
+            assert!(!should_extend_settings_backdrop(false, false));
+            assert!(should_extend_settings_backdrop(true, false));
+            assert!(should_extend_settings_backdrop(false, true));
+            assert!(should_extend_settings_backdrop(true, true));
+        }
+
+        #[test]
+        fn dropdown_max_scroll_adapts_to_short_windows() {
+            assert!((dropdown_max_scroll(10, 680.0) - 60.0).abs() < 0.01);
+            assert!((dropdown_max_scroll(10, 220.0) - 172.0).abs() < 0.01);
+            assert_eq!(dropdown_max_scroll(2, 680.0), 0.0);
+        }
+
+        #[test]
+        fn concurrent_island_edits_preserved_when_settings_persists() {
+            let base = AppConfig::default();
+            let mut disk = base.clone();
+            disk.personalization.island_style = xz_core::IslandStyle::Capsule;
+            disk.personalization.island_width = 480.0;
+            disk.personalization.peek_bar.items[0].enabled = false;
+
+            let mut next = base.clone();
+            next.notifications.sound_volume_percent = 50;
+            merge_concurrent_island_fields(&disk, &base, &mut next);
+
+            assert_eq!(next.notifications.sound_volume_percent, 50);
+            assert_eq!(
+                next.personalization.island_style,
+                xz_core::IslandStyle::Capsule
+            );
+            assert_eq!(next.personalization.island_width, 480.0);
+            assert!(!next.personalization.peek_bar.items[0].enabled);
+        }
+
+        #[test]
+        fn right_cache_isolation_keeps_backdrop_and_sidebar_out_of_invalidation() {
+            assert!(!should_invalidate_right_cache(false, false));
+            assert!(should_invalidate_right_cache(true, false));
+            assert!(should_invalidate_right_cache(false, true));
+            assert!(is_sidebar_only_action(&Action::SelectTab(
+                SettingsTab::Island
+            )));
+            assert!(!is_sidebar_only_action(&Action::ToggleBoldText));
+        }
+
+        #[test]
+        fn segment_and_directional_springs_converge_and_respect_reduced_motion() {
+            let mut ch = SpringChannel::new(0.0);
+            sync_spring_channel(&mut ch, 2.0, false);
+            assert_eq!(ch.target, 2.0);
+            for _ in 0..120 {
+                ch.step_tuned(1.0 / 120.0, 520.0, 0.82);
+            }
+            assert!((ch.value - 2.0).abs() < 0.02, "value={}", ch.value);
+
+            let mut reduced = SpringChannel::new(0.0);
+            sync_spring_channel(&mut reduced, 3.0, true);
+            assert_eq!(reduced.value, 3.0);
+            assert_eq!(reduced.velocity, 0.0);
+            assert!(!reduced.is_moving());
         }
     }
 }

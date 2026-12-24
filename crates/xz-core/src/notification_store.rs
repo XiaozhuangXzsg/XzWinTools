@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    app_data_dir, load_store_at, migrate_legacy_appdata_if_needed, save_store_at,
-    NotificationChannel, NotificationDetails, NotificationEntry, NotificationItem,
+    app_data_dir, load_store_at, load_store_unlocked_at, migrate_legacy_appdata_if_needed,
+    save_store_unlocked_at, NotificationChannel, NotificationDetails, NotificationEntry,
+    NotificationItem,
 };
 
 pub const SHARED_NOTIFICATIONS_LIMIT: usize = 60;
@@ -97,7 +98,7 @@ pub fn save_shared_notifications_at(
     store: &SharedNotificationStore,
 ) -> Result<(), String> {
     let _lock = crate::lock_store_file(path)?;
-    save_store_at(path, store)
+    save_store_unlocked_at(path, store)
 }
 
 pub fn mutate_shared_notifications_at(
@@ -105,13 +106,13 @@ pub fn mutate_shared_notifications_at(
     mutator: impl FnOnce(&mut SharedNotificationStore) -> bool,
 ) -> Result<SharedNotificationStore, String> {
     let _lock = crate::lock_store_file(path)?;
-    let mut store = load_shared_notifications_at(path);
+    let mut store: SharedNotificationStore = load_store_unlocked_at(path);
     if mutator(&mut store) {
         store.revision = store.revision.wrapping_add(1).max(1);
         if store.items.len() > SHARED_NOTIFICATIONS_LIMIT {
             store.items.truncate(SHARED_NOTIFICATIONS_LIMIT);
         }
-        save_store_at(path, &store)?;
+        save_store_unlocked_at(path, &store)?;
     }
     Ok(store)
 }

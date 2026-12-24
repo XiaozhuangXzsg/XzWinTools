@@ -25,6 +25,137 @@ pub fn is_desktop_rect_occluded_padded(_: isize, _: [i32; 4], _: i32) -> bool {
     false
 }
 
+#[cfg(not(windows))]
+pub fn is_desktop_rect_fully_covered(_: isize, _: [i32; 4]) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn init_main_child_job() {}
+
+#[cfg(not(windows))]
+pub fn attach_child_to_main_job(_: &std::process::Child) {}
+
+#[cfg(windows)]
+mod child_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::sync::atomic::{AtomicIsize, Ordering};
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(security_attributes: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            info_class: u32,
+            info: *const c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    static MAIN_JOB_HANDLE: AtomicIsize = AtomicIsize::new(0);
+
+    /// Initializes an anonymous Windows Job Object with `KILL_ON_JOB_CLOSE` for the main
+    /// Dynamic Island process so crashing or terminating it automatically cleans up all
+    /// attached `--widgets-host` / `--widget` child processes.
+    pub fn init_main_child_job() {
+        if MAIN_JOB_HANDLE.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(job);
+                return;
+            }
+            if MAIN_JOB_HANDLE
+                .compare_exchange(0, job as isize, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                let _ = CloseHandle(job);
+            }
+        }
+    }
+
+    pub fn attach_child_to_main_job(child: &std::process::Child) {
+        let raw_job = MAIN_JOB_HANDLE.load(Ordering::Acquire);
+        if raw_job == 0 {
+            return;
+        }
+        unsafe {
+            let _ = AssignProcessToJobObject(raw_job as *mut c_void, child.as_raw_handle());
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use child_job::{attach_child_to_main_job, init_main_child_job};
+
+#[cfg(any(windows, test))]
+pub(crate) fn rect_fully_covered_by(target: [i32; 4], occluder: [i32; 4]) -> bool {
+    if target[2] <= target[0] || target[3] <= target[1] {
+        return false;
+    }
+    occluder[0] <= target[0]
+        && occluder[1] <= target[1]
+        && occluder[2] >= target[2]
+        && occluder[3] >= target[3]
+}
+
 #[cfg(any(windows, test))]
 fn padded_rect([l, t, r, b]: [i32; 4], pad_px: i32) -> [i32; 4] {
     let pad = pad_px.max(0);
@@ -770,8 +901,31 @@ mod native {
             if Instant::now() >= deadline {
                 return Err("XzIsland 仍在运行。请退出托盘程序和悬浮窗后重试。".into());
             }
-            unsafe { EnumWindows(Some(request_close), LPARAM((&raw const pids) as isize)) }
-                .map_err(|error| error.to_string())?;
+            unsafe {
+                use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE};
+                let _ = EnumWindows(Some(request_close), LPARAM((&raw const pids) as isize));
+                // EnumWindows skips HWND_MESSAGE windows (e.g. `--widgets-host` control window);
+                // explicitly enumerate message-only host windows so they exit immediately instead
+                // of stalling on IDLE_EXIT_GRACE.
+                let host_class = windows::core::w!("XzIsland.Native.WidgetHost");
+                let mut msg_hwnd = HWND::default();
+                loop {
+                    let Ok(found) =
+                        FindWindowExW(HWND_MESSAGE, msg_hwnd, host_class, PCWSTR::null())
+                    else {
+                        break;
+                    };
+                    if found.0.is_null() {
+                        break;
+                    }
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(found, Some(&mut pid));
+                    if pids.contains(&pid) {
+                        let _ = PostMessageW(found, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    msg_hwnd = found;
+                }
+            }
             thread::sleep(Duration::from_millis(150));
         }
     }
@@ -1143,7 +1297,7 @@ mod native {
             let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
                 return false;
             };
-            let mut path = vec![0u16; 32768];
+            let mut path = [0u16; 1024];
             let mut length = path.len() as u32;
             let result = QueryFullProcessImageNameW(
                 process,
@@ -1155,6 +1309,144 @@ mod native {
             result.is_ok()
                 && is_known_browser_exe(&String::from_utf16_lossy(&path[..length as usize]))
         }
+    }
+
+    /// Returns `true` when `rect` is 100% covered by an opaque upper application window
+    /// (or an exclusive D3D fullscreen app on the SAME monitor), allowing desktop-locked widgets
+    /// to enter 0 FPS GPU sleep and stop background WGC wallpaper capture with zero visual impact.
+    pub fn is_desktop_rect_fully_covered(widget_hwnd: isize, rect: [i32; 4]) -> bool {
+        use crate::app_launcher::native::{window_class, window_exe};
+        use windows::Win32::{
+            Graphics::Dwm::DWMWA_CLOAKED,
+            UI::WindowsAndMessaging::{
+                GetLayeredWindowAttributes, GetTopWindow, GetWindow, GetWindowLongW, IsIconic,
+                GWL_EXSTYLE, GW_HWNDNEXT, LWA_ALPHA, LWA_COLORKEY, WS_EX_LAYERED,
+                WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+            },
+        };
+        if rect[2] <= rect[0] || rect[3] <= rect[1] {
+            return false;
+        }
+        // Only treat exclusive D3D fullscreen as full-coverage when the fullscreen foreground
+        // window is on the SAME monitor covering `rect` (never freeze primary-screen widgets
+        // when the user watches a fullscreen video or game on a secondary monitor).
+        unsafe {
+            if SHQueryUserNotificationState().ok() == Some(QUNS_RUNNING_D3D_FULL_SCREEN) {
+                let fg = GetForegroundWindow();
+                if !fg.0.is_null() {
+                    let monitor = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+                    let mut info = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                        let mon_rect = [
+                            info.rcMonitor.left,
+                            info.rcMonitor.top,
+                            info.rcMonitor.right,
+                            info.rcMonitor.bottom,
+                        ];
+                        if super::rect_fully_covered_by(rect, mon_rect) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut current = unsafe { GetTopWindow(None) };
+        let mut visited = std::collections::HashSet::new();
+        while let Ok(hwnd) = current {
+            if hwnd.0 as isize == widget_hwnd || !visited.insert(hwnd.0) {
+                break;
+            }
+            let covered = unsafe {
+                if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                    false
+                } else {
+                    // Fast local-rect prune first (zero DWM IPC / zero OpenProcess for >95% of windows).
+                    let mut raw_rect = RECT::default();
+                    let rough_covers = GetWindowRect(hwnd, &mut raw_rect).is_ok()
+                        && super::rect_fully_covered_by(
+                            rect,
+                            [raw_rect.left, raw_rect.top, raw_rect.right, raw_rect.bottom],
+                        );
+                    if !rough_covers {
+                        false
+                    } else {
+                        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                        let is_transparent =
+                            ex & WS_EX_TRANSPARENT.0 != 0 || ex & WS_EX_NOREDIRECTIONBITMAP.0 != 0;
+                        // Skip semi-transparent / per-pixel alpha layered windows (e.g. UpdateLayeredWindow
+                        // where GetLayeredWindowAttributes fails, or LWA_COLORKEY / alpha < 250) so
+                        // widgets visible through translucent overlays never falsely sleep.
+                        let is_translucent = if ex & WS_EX_LAYERED.0 != 0 {
+                            let mut alpha = 255u8;
+                            let mut flags = windows::Win32::UI::WindowsAndMessaging::LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                            match GetLayeredWindowAttributes(
+                                hwnd,
+                                None,
+                                Some(&mut alpha),
+                                Some(&mut flags),
+                            ) {
+                                Ok(()) => {
+                                    (flags.0 & LWA_COLORKEY.0 != 0)
+                                        || ((flags.0 & LWA_ALPHA.0 != 0) && alpha < 250)
+                                }
+                                Err(_) => true,
+                            }
+                        } else {
+                            false
+                        };
+                        if is_transparent || is_translucent {
+                            false
+                        } else {
+                            let mut cloaked = 0u32;
+                            // Conservatively treat failed DWMWA_CLOAKED queries as non-occluding.
+                            let is_cloaked = match DwmGetWindowAttribute(
+                                hwnd,
+                                DWMWA_CLOAKED,
+                                (&raw mut cloaked).cast(),
+                                size_of::<u32>() as u32,
+                            ) {
+                                Ok(()) => cloaked != 0,
+                                Err(_) => true,
+                            };
+                            if is_cloaked {
+                                false
+                            } else {
+                                let class = window_class(hwnd);
+                                if super::is_non_occluding_window_class(&class)
+                                    || window_exe(hwnd)
+                                        .is_some_and(|exe| is_wallpaper_host_exe(&exe))
+                                {
+                                    false
+                                } else {
+                                    let mut bounds = RECT::default();
+                                    // Require exact DWM extended frame bounds (avoid falling back
+                                    // to oversized GetWindowRect drop-shadow borders).
+                                    DwmGetWindowAttribute(
+                                        hwnd,
+                                        DWMWA_EXTENDED_FRAME_BOUNDS,
+                                        (&raw mut bounds).cast(),
+                                        size_of::<RECT>() as u32,
+                                    )
+                                    .is_ok()
+                                        && super::rect_fully_covered_by(
+                                            rect,
+                                            [bounds.left, bounds.top, bounds.right, bounds.bottom],
+                                        )
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            if covered {
+                return true;
+            }
+            current = unsafe { GetWindow(hwnd, GW_HWNDNEXT) };
+        }
+        false
     }
 
     pub fn is_desktop_rect_occluded_padded(
@@ -1717,5 +2009,16 @@ mod tests {
                 "expected {app_cls} to be treated as a real occluding upper window"
             );
         }
+    }
+
+    #[test]
+    fn full_coverage_geometry_detects_complete_vs_partial_overlap() {
+        let widget = [1600, 320, 1904, 464];
+        assert!(rect_fully_covered_by(widget, [0, 0, 1920, 1080]));
+        assert!(rect_fully_covered_by(widget, [1600, 320, 1904, 464]));
+        // Partial overlap must NOT mark widget fully covered
+        assert!(!rect_fully_covered_by(widget, [0, 0, 1700, 1080]));
+        assert!(!rect_fully_covered_by(widget, [1601, 320, 1920, 1080]));
+        assert!(!rect_fully_covered_by([10, 10, 10, 10], [0, 0, 100, 100]));
     }
 }

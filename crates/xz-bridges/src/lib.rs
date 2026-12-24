@@ -67,6 +67,39 @@ pub mod winhttp {
 
 pub type SharedRuntime = Arc<Mutex<RuntimeSnapshot>>;
 
+/// 全局配置变更条件变量，供禁用态后台通道零忙轮询休眠并在配置热重载时即时唤醒。
+pub fn notify_config_changed() {
+    let (lock, cv) = config_wakeup_pair();
+    if let Ok(mut seq) = lock.lock() {
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+}
+
+pub(crate) fn config_change_seq() -> u64 {
+    config_wakeup_pair().0.lock().map_or(0, |seq| *seq)
+}
+
+pub(crate) fn wait_config_change(last_seq: u64, timeout: std::time::Duration) -> u64 {
+    let (lock, cv) = config_wakeup_pair();
+    let Ok(guard) = lock.lock() else {
+        std::thread::sleep(timeout.min(std::time::Duration::from_secs(5)));
+        return last_seq;
+    };
+    if *guard != last_seq {
+        return *guard;
+    }
+    let Ok((guard, _)) = cv.wait_timeout(guard, timeout) else {
+        return last_seq;
+    };
+    *guard
+}
+
+fn config_wakeup_pair() -> &'static (Mutex<u64>, std::sync::Condvar) {
+    static PAIR: std::sync::OnceLock<(Mutex<u64>, std::sync::Condvar)> = std::sync::OnceLock::new();
+    PAIR.get_or_init(|| (Mutex::new(0), std::sync::Condvar::new()))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum MediaCommand {
     TogglePlayPause,

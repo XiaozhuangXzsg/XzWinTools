@@ -154,7 +154,7 @@ pub fn parse_yrc(raw: &str) -> Vec<LyricLine> {
                 if !word_slice.is_empty() {
                     words.push(LyricWord {
                         start_ms: w_start,
-                        duration_ms: w_dur.max(60),
+                        duration_ms: w_dur,
                         text: word_slice.to_owned(),
                     });
                 }
@@ -193,7 +193,8 @@ pub fn parse_yrc(raw: &str) -> Vec<LyricLine> {
         if words.is_empty() {
             continue;
         }
-        // Guard against missing duration on final word when line duration is provided.
+        // Guard against missing duration on final word when line duration is provided,
+        // then clamp all remaining zero/tiny word durations to a 60ms floor.
         if line_dur_ms > 0 {
             if let Some(last) = words.last_mut() {
                 if last.duration_ms == 0 {
@@ -202,6 +203,11 @@ pub fn parse_yrc(raw: &str) -> Vec<LyricLine> {
                         .saturating_sub(last.start_ms)
                         .max(120);
                 }
+            }
+        }
+        for w in &mut words {
+            if w.duration_ms < 60 {
+                w.duration_ms = 60;
             }
         }
         let reconstructed: String = words.iter().map(|w| w.text.as_str()).collect();
@@ -465,7 +471,6 @@ struct Track {
     album: String,
     online: bool,
     simplified: bool,
-    offset_ms: i32,
 }
 
 impl Track {
@@ -478,7 +483,6 @@ impl Track {
             album: s.media.album.trim().to_owned(),
             online: s.config.personalization.enable_online_lyrics,
             simplified: s.config.personalization.force_simplified_chinese_lyrics,
-            offset_ms: s.config.personalization.lyric_offset_ms,
         }
     }
 
@@ -487,15 +491,12 @@ impl Track {
     }
 
     fn display_lyrics(&self, mut lines: Vec<LyricLine>) -> Vec<LyricLine> {
-        // Shift lyric timing without changing the media position or the cached LRC.
+        // Keep raw lyric timestamps unshifted (`applied_offset_ms = 0`) so runtime
+        // `RuntimeSnapshot::lyric_position_ms()` applies `lyric_offset_ms` instantaneously with
+        // zero disk/network reload and zero 0ms clamping of opening word timings.
         // Protect Japanese kanji when the song contains hiragana/katakana.
         let song_is_japanese = lines.iter().any(|l| has_japanese_kana(&l.text));
-        let shift = -i64::from(self.offset_ms);
         for line in &mut lines {
-            line.time_ms = line.time_ms.saturating_add_signed(shift);
-            for word in &mut line.words {
-                word.start_ms = word.start_ms.saturating_add_signed(shift);
-            }
             if self.simplified {
                 if !song_is_japanese
                     && !has_japanese_kana(&line.text)
@@ -888,6 +889,7 @@ pub fn start_lyrics_worker(runtime: SharedRuntime) {
                             track_key: key.to_owned(),
                             status,
                             lines,
+                            applied_offset_ms: 0,
                         };
                         return true;
                     }
@@ -896,6 +898,7 @@ pub fn start_lyrics_worker(runtime: SharedRuntime) {
             false
         };
         let mut previous: Option<Track> = None;
+        let mut retry_unavailable_at: Option<std::time::Instant> = None;
         loop {
             thread::sleep(Duration::from_millis(350));
             let Some(shared) = runtime.upgrade() else {
@@ -905,9 +908,12 @@ pub fn start_lyrics_worker(runtime: SharedRuntime) {
                 let Ok(snapshot) = shared.lock() else {
                     break;
                 };
-                if previous
-                    .as_ref()
-                    .is_some_and(|track| track.matches(&snapshot))
+                let retry_due =
+                    retry_unavailable_at.is_some_and(|at| std::time::Instant::now() >= at);
+                if !retry_due
+                    && previous
+                        .as_ref()
+                        .is_some_and(|track| track.matches(&snapshot))
                 {
                     continue;
                 }
@@ -917,6 +923,7 @@ pub fn start_lyrics_worker(runtime: SharedRuntime) {
                 )
             };
             drop(shared);
+            retry_unavailable_at = None;
             let key = track_key(&track.title, &track.artist);
             if key.is_empty() {
                 publish(&track, &key, LyricsStatus::Idle, Vec::new());
@@ -943,6 +950,10 @@ pub fn start_lyrics_worker(runtime: SharedRuntime) {
                     });
                     if let Some(lrc) = lrc {
                         save_cache(&path, &lrc);
+                    }
+                    if status == LyricsStatus::Unavailable {
+                        retry_unavailable_at =
+                            Some(std::time::Instant::now() + Duration::from_secs(45));
                     }
                     publish(&track, &key, status, lines);
                 } else {
@@ -1309,22 +1320,27 @@ mod tests {
     }
 
     #[test]
-    fn configured_offset_updates_display_timing_and_refreshes_the_current_track() {
+    fn configured_offset_does_not_refetch_or_clamp_opening_lyric_timings() {
         let mut snapshot = RuntimeSnapshot::with_config(xz_core::AppConfig::default());
         snapshot.media.title = "Song".into();
         let original = Track::current(&snapshot);
         snapshot.config.personalization.lyric_offset_ms = 500;
-        assert!(!original.matches(&snapshot));
+        // Adjusting lyric_offset_ms must NOT invalidate Track identity (0 disk/network reload).
+        assert!(original.matches(&snapshot));
 
+        // Raw parsed timestamps stay intact (applied at runtime via lyric_position_ms without
+        // crushing opening word timestamps to 0ms).
         let lrc = "[00:00.10] A\n[00:01.50] B";
         let lines = Track::current(&snapshot).display_lyrics(parse_lrc(lrc));
-        assert_eq!(lines[0].time_ms, 0);
-        assert_eq!(lines[1].time_ms, 1000);
-        snapshot.config.personalization.lyric_offset_ms = -500;
-        let lines = Track::current(&snapshot).display_lyrics(parse_lrc(lrc));
-        assert_eq!(lines[0].time_ms, 600);
-        assert_eq!(lines[1].time_ms, 2000);
-        assert_eq!(parse_lrc(lrc)[0].time_ms, 100);
+        assert_eq!(lines[0].time_ms, 100);
+        assert_eq!(lines[1].time_ms, 1500);
+
+        // YRC trailing zero-duration word is backfilled to line end before 60ms clamping.
+        let yrc = "[1000,2000](1000,400,0)你(1400,0,0)好";
+        let parsed = parse_yrc(yrc);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].words.len(), 2);
+        assert_eq!(parsed[0].words[1].duration_ms, 1600);
     }
 
     #[test]
@@ -1400,7 +1416,6 @@ mod tests {
             album: "葉惠美".into(),
             online: true,
             simplified: true,
-            offset_ms: 0,
         }
     }
 
@@ -1511,7 +1526,6 @@ mod tests {
             album: "".into(),
             online: true,
             simplified: true,
-            offset_ms: 0,
         };
         let (status, lines, cache) = fetch_online(&jp_track, |host, path, _| {
             if host == "music.163.com" && path.starts_with("/api/search/get/web?") {
@@ -1550,7 +1564,6 @@ mod tests {
             album: "Unknown Single".into(),
             online: true,
             simplified: true,
-            offset_ms: 0,
         };
         let (status, lines, _) = fetch_online(&en_track, |host, path, _| {
             if host == "lrclib.net" && path.starts_with("/api/search?") {
@@ -1576,7 +1589,6 @@ mod tests {
             album: "".into(),
             online: true,
             simplified: true,
-            offset_ms: 200,
         };
         let (status, lines, cache) = fetch_online(&track, |host, path, _| {
             if host == "music.163.com" && path.starts_with("/api/search/get/web?") {
@@ -1597,16 +1609,16 @@ mod tests {
         });
         assert_eq!(status, LyricsStatus::Synced);
         assert_eq!(lines.len(), 1);
-        // offset_ms = 200 shifts both line.time_ms and every word.start_ms earlier by 200ms.
-        assert_eq!(lines[0].time_ms, 800);
+        // Raw YRC timings remain unshifted in LyricsSnapshot (offset_ms is applied live by lyric_position_ms).
+        assert_eq!(lines[0].time_ms, 1000);
         assert_eq!(lines[0].text, "窗外麻雀");
         assert_eq!(lines[0].translation.as_deref(), Some("Sparrows outside"));
         assert_eq!(lines[0].words.len(), 3);
-        assert_eq!(lines[0].words[0].start_ms, 800);
+        assert_eq!(lines[0].words[0].start_ms, 1000);
         assert_eq!(lines[0].words[0].duration_ms, 500);
         assert_eq!(lines[0].words[2].text, "麻雀");
         assert!(lines[0].has_word_timings());
-        assert!((lines[0].word_progress_ratio(1300).unwrap() - 0.25).abs() < 0.05);
+        assert!((lines[0].word_progress_ratio(1500).unwrap() - 0.25).abs() < 0.05);
 
         // Cache round-trip preserves YRC word timings and translation.
         let reparsed = parse_lrc(cache.as_deref().unwrap());

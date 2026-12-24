@@ -357,3 +357,32 @@
   - 统一升级 `24dp` 连续液态玻璃圆角，新增纯 Rust 零 Key HTTPS `Open-Meteo` 天气与日照桥接（自动 IP 定位 + 手动城市 + 30 分钟缓存），落地 **天气预报（大卡 6 小时/5 日温差条 + 方形详情）**、**日出日落太阳弧线**、**设备电量（本机 + 2.4G/蓝牙外设）**、**世界时钟**、**紧凑四色系统胶囊**、**快捷控制方砖**与**照片精选相框**；同步升级时钟日历圆形日期微格与音乐微件方形封面模式。
 - **设置中心 macOS Widget Gallery 双栏图标与直接实时预览画廊（`.stitch/designs/stitch-v610-settings-gallery.png`）**：
   - [widget_gallery.rs](crates/xz-settings/src/native_ui/widget_gallery.rs) 为全部 15 款内置悬浮窗与外部插件绘制专属定制几何矢量图标与高保真 Direct2D 直接实时微缩预览舞台，集成 4 类筛选胶囊、macOS 27 液态玻璃通透度连续滑块与原地向下平滑展开的内联精细配置抽屉。
+
+---
+
+## 24. 设置中心右栏 macOS Sequoia / Tahoe Apple HIG 视觉重塑（Stitch Screens `6479042d116e4ec0a65713580c9df7b2` & `6914426382e848d080683c09e2d82730`）
+
+- **双层原则与居中可读列宽（`.stitch/designs/settings-apple-dark-appearance.png` & `.stitch/designs/settings-apple-light-island.png`）**：
+  - 严格遵循 Apple HIG `liquid-glass.md`：左栏 `208px` 实时 GPU 磨砂/液态玻璃承担功能导航层，右侧工作区保持高锐度不透明纯实体三层阶梯（底板 `#14161B`/`#0F131C`/`#000000`/`#F3F4F7`/`#F1F5FB` → `12dp` 分组卡面 + 顶缘微高光 → 控件抬升），并引入居中可读最大列宽 `max 700dp`，解决 1920/2560px 宽屏下表单拉断问题；
+  - 强调色全面对齐 Apple 语义蓝并按 WCAG AA（>= `4.5:1`）分层：`accent`（暗 `#0A84FF` / 亮 `#007AFF`）、`accent_fill`（暗 `#0974DF` / 亮 `#0071EC`，主按钮白字 >= `4.5:1`）、`link_blue`（暗 `#4DA3FF` / 亮 `#0062CE`）。
+- **页头与流体交互**：
+  - `dcomp.rs` 新增 `Font::PageTitle`（`21px Bold`）、`Font::Section`（`13px SemiBold`）与真实 DirectWrite `measure_text_width`、`soft_shadow_rounded`、`rounded_top_highlight`；
+  - 页头静止无硬分割线，内容滚动滑入顶栏下方时柔和浮现发丝线；全页头空白区支持非阻塞拖拽；右侧胶囊滚动条悬停/拖动自动从 `4dp` 拓宽至 `7dp` 并支持 1:1 拖拽与点击轨道翻页；补齐按压瞬时反馈、下拉无穿透与全套桌面键盘导航（`Esc`、`Ctrl+1..6`、`PageUp/PageDown/Home/End`、下拉 `Up/Down/Enter`）。
+- **Apple 原生质感控件与信息架构降噪**：
+  - 新增 `Segmented Control` 凹槽白胶囊分段控件、带计数徽标的 `Disclosure Row` 渐进披露行与克制 Hero 摘要卡（外观实时微缩桌面预览卡 + 系统运行摘要卡）；重塑立体微影开关（按压微拉长）、同行右置滑块、自适应宽度双上下箭头 `⌃⌄` Pop-Up Button（弹窗启用 ClearType）及真实测宽 + `imm32` IME 候选框锚定的内联编辑器；长页拆匀为 3–5 项精致小卡并 100% 保留全部原有功能。
+
+---
+
+## 25. macOS 活动监视器双视图系统监控、设置中心流体弹簧与可开关超透凸镜玻璃（Stitch Screens `382bed69a8174cbb80f7090178961fcd` & `2bb9eec572044c709f74b5124573a5d7`）
+
+- **灵动岛 macOS 活动监视器双视图（`.stitch/designs/sysmon-macos-overview-dark.png` & `.stitch/designs/sysmon-macos-processes-light.png`）**：
+  - 顶栏集成 macOS Segmented Control 连续滑动药丸切换「**硬件概览**」与按需采样的「**进程排行**」双视图：
+    - **硬件概览**：CPU / GPU 双面积曲线卡片（32 点 1Hz 同拍历史 + 实时睿频 + 整机真实 PDH Dedicated VRAM 占比，不再叠加双卡或误报进程内存）、macOS 绿/琥珀/红三段 **内存压力条（Memory Pressure）**、排除虚拟/回环网卡（Clash/Tailscale/WSL/Hyper-V）的真实净网速与磁盘 I/O 微型曲线、以及经 DirectWrite 真实测宽截断的无线外设电量行（中文长名永不穿透 `2.4G`/`BT` 胶囊）；
+    - **进程排行**：仅在处于该视图且岛体展开时每 2 秒增量采集 CPU / 内存占用 Top 4 进程双栏排行与系统运行时间（`uptime`）摘要，折叠即 0 后台进程枚举开销；
+  - 同步打磨紧凑胶囊槽位（`Battery`/`Network`/`DiskIo`）与主页窄态 `SystemRings` 2×2 卡片，切入系统监控即刻 `Condvar` 唤醒采集消除 3s 首帧盲区。
+- **设置中心 Apple 流体弹簧全家桶与纯净右栏离屏缓存**：
+  - 全量 Segmented Control 滑块药丸、方向感知切页入场位移、画廊卡片展开抽屉、滑块拖拽拇指微放大+光环+悬浮等宽数值微胶囊、状态横幅滑入/收起以及缩略图按压微缩全部接入物理弹簧，并统一受 `enable_liquid_motion`（Reduced Motion）控制；
+  - 严格拆分 `right_dirty` 与 `backdrop_dirty`：左栏壁纸刷新、窗口平移拖动、左栏导航悬停与 `nav_pill_y` 动效绝不失效右栏离屏位图，同时 `dcomp.rs` 文本布局缓存扩至 `512` 槽半量淘汰、`glow_clip_geom` 扩至 `4` 槽防同帧互踢。
+- **可开关「超透凸镜折射玻璃 (`AquaCapsule`)」实验模式**：
+  - 在「外观与主题 → 光学质感与折射」新增独立开关（`personalization.ultra_clear_lens_glass`，默认关闭，关闭即无损恢复所选光学引擎）；
+  - 开启后全局切换至 `CompositeAquaCapsule` HLSL 着色器：光学核心近乎零雾度全分辨率清透、宽厚球面凸透镜弧边强折射包裹（尤在左右半圆弧端）、零彩虹色散膜、深黑底自动叠柔和中性冷银灰透底、亮底晶莹纯透并配 ~1.05dp 锐利银白镜面细边。

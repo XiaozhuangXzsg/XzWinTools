@@ -136,6 +136,21 @@ jobs:
           name: android-companion-release-apk
           path: release-dist
 
+      - name: Verify Windows installer (.exe) artifact
+        shell: bash
+        run: |
+          INSTALLER="release-dist/XzIsland-Setup-v${{ needs.build-windows.outputs.version }}-x64.exe"
+          if [ ! -f "$INSTALLER" ]; then
+            echo "ERROR: Missing mandatory Windows installer: $INSTALLER" >&2
+            exit 1
+          fi
+          SIZE=$(stat -c%s "$INSTALLER")
+          if [ "$SIZE" -lt 1048576 ]; then
+            echo "ERROR: Windows installer size too small ($SIZE bytes): $INSTALLER" >&2
+            exit 1
+          fi
+          echo "Verified mandatory Windows installer: $INSTALLER ($SIZE bytes)"
+
       - name: Append Android APK checksum to SHA256SUMS.txt
         shell: bash
         run: |

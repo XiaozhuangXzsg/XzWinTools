@@ -1785,6 +1785,14 @@ pub fn parse_geocoding_results(bytes: &[u8]) -> Vec<WeatherLocationOption> {
         .collect()
 }
 
+fn normalize_weather_api_lang(lang: &str) -> &'static str {
+    if lang.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("en")) {
+        "en"
+    } else {
+        "zh"
+    }
+}
+
 /// Searches cities, counties, and districts worldwide with:
 /// 1. 0ms session memory cache & <1ms built-in Chinese/global city index;
 /// 2. Parallel racing across Open-Meteo + OpenStreetMap Nominatim with tight interactive timeouts;
@@ -1798,11 +1806,7 @@ where
         on_batch(Vec::new(), true);
         return;
     }
-    let api_lang = if lang.len() >= 2 && lang[..2].eq_ignore_ascii_case("en") {
-        "en"
-    } else {
-        "zh"
-    };
+    let api_lang = normalize_weather_api_lang(lang);
     let cache_key = format!("{}|{}", trimmed.to_lowercase(), api_lang);
     if let Ok(cache) = search_cache().lock() {
         if let Some((ts, cached)) = cache.get(&cache_key) {
@@ -1822,6 +1826,13 @@ where
     {
         use std::sync::mpsc;
 
+        static SEARCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let my_gen = SEARCH_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        // 180ms 键入防抖：若用户在窗口期内继续输入，直接放弃旧代次远程检索，杜绝线程风暴与 429 限流
+        std::thread::sleep(Duration::from_millis(180));
+        if SEARCH_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+            return;
+        }
         let has_non_ascii = !trimmed.is_ascii();
         let q_nom = trimmed.to_owned();
         let q_om = trimmed.to_owned();
@@ -1833,6 +1844,9 @@ where
         let _ = std::thread::Builder::new()
             .name("xz-geo-om".into())
             .spawn(move || {
+                if SEARCH_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    return;
+                }
                 let query_om = |q: &str| -> Vec<WeatherLocationOption> {
                     let encoded = url_encode_query(q);
                     let url = format!(
@@ -1850,17 +1864,25 @@ where
                     .unwrap_or_default()
                 };
                 let mut hits = query_om(&q_om);
-                if hits.is_empty() && has_non_ascii {
+                if hits.is_empty()
+                    && has_non_ascii
+                    && SEARCH_GEN.load(std::sync::atomic::Ordering::Acquire) == my_gen
+                {
                     if let Some(alt) = fallback_cjk_queries(&q_om).into_iter().next() {
                         hits = query_om(&alt);
                     }
                 }
-                let _ = tx_om.send((false, hits));
+                if SEARCH_GEN.load(std::sync::atomic::Ordering::Acquire) == my_gen {
+                    let _ = tx_om.send((false, hits));
+                }
             });
 
         let _ = std::thread::Builder::new()
             .name("xz-geo-nom".into())
             .spawn(move || {
+                if SEARCH_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    return;
+                }
                 let query_nom = |q: &str| -> Vec<WeatherLocationOption> {
                     let encoded = url_encode_query(q);
                     let accept_lang = if lang_nom == "en" {
@@ -1883,12 +1905,17 @@ where
                     .unwrap_or_default()
                 };
                 let mut hits = query_nom(&q_nom);
-                if hits.is_empty() && has_non_ascii {
+                if hits.is_empty()
+                    && has_non_ascii
+                    && SEARCH_GEN.load(std::sync::atomic::Ordering::Acquire) == my_gen
+                {
                     if let Some(alt) = fallback_cjk_queries(&q_nom).into_iter().next() {
                         hits = query_nom(&alt);
                     }
                 }
-                let _ = tx.send((true, hits));
+                if SEARCH_GEN.load(std::sync::atomic::Ordering::Acquire) == my_gen {
+                    let _ = tx.send((true, hits));
+                }
             });
 
         let mut om_hits: Vec<WeatherLocationOption> = Vec::new();
@@ -2466,6 +2493,15 @@ mod tests {
         let tk = search_local_weather_locations("tokyo");
         assert!(!tk.is_empty());
         assert_eq!(tk[0].name, "东京");
+    }
+
+    #[test]
+    fn weather_api_lang_handles_non_ascii_without_panicking() {
+        assert_eq!(normalize_weather_api_lang("en-US"), "en");
+        assert_eq!(normalize_weather_api_lang("EN"), "en");
+        assert_eq!(normalize_weather_api_lang("中文"), "zh");
+        assert_eq!(normalize_weather_api_lang("日"), "zh");
+        assert_eq!(normalize_weather_api_lang(""), "zh");
     }
 
     #[test]

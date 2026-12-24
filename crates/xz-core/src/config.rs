@@ -22,8 +22,10 @@ pub const EXPANDED_HEIGHT_RANGE: (f32, f32) = (240.0, 460.0);
 pub const COLLAPSE_DELAY_MS_RANGE: (u32, u32) = (120, 2000);
 pub const MAX_TRIGGER_SPEED_RANGE: (f32, f32) = (100.0, 2000.0);
 pub const MEDIA_BEAT_INTENSITY_RANGE: (f32, f32) = (0.0, 3.0);
+pub const FLUID_GLOW_SCALE_RANGE: (f32, f32) = (0.35, 2.0);
 pub const LIQUID_GLASS_OPACITY_RANGE: (f32, f32) = (0.0, 0.85);
 pub const GLASS_REFRACTION_RANGE: (f32, f32) = (0.0, 1.0);
+pub const BACKDROP_MAX_FPS_RANGE: (u32, u32) = (20, 120);
 
 /// Single Source of Truth for all built-in desktop floating widgets (24 total).
 pub const BUILTIN_WIDGET_IDS: &[&str] = &[
@@ -385,6 +387,17 @@ impl PeekBarConfig {
                 enabled: false,
                 ..kind.default_item()
             }));
+        // 全关防呆兜底：防止因误关或旧配置缺失导致整条胶囊/刘海栏完全空白（失去左侧音频模块）
+        if self.items.iter().all(|item| !item.enabled) {
+            for item in &mut self.items {
+                if item.kind == PeekModuleKind::MiniMedia {
+                    item.enabled = true;
+                    item.zone = PeekZone::Left;
+                } else if item.kind == PeekModuleKind::Waveform {
+                    item.enabled = true;
+                }
+            }
+        }
     }
 }
 
@@ -664,6 +677,8 @@ pub struct PersonalizationConfig {
     /// Fluid ambient glow extracted from album cover dual palette; drives Flip/Typewriter/Ink/Particles colors.
     #[serde(default = "default_true")]
     pub enable_fluid_ambient_glow: bool,
+    #[serde(default = "default_fluid_glow_scale")]
+    pub fluid_glow_scale: f32,
     #[serde(default = "default_true")]
     pub wheel_resize_island: bool,
     pub dormant_width: f32,
@@ -683,6 +698,9 @@ pub struct PersonalizationConfig {
     pub glass_refraction: f32,
     #[serde(default)]
     pub liquid_glass_engine: LiquidGlassEngine,
+    /// 实验性可开关模式：开启后全局启用零雾度、强边缘凸透镜弯曲折射的超透水滴胶囊玻璃，关闭即恢复 `liquid_glass_engine`。
+    #[serde(default)]
+    pub ultra_clear_lens_glass: bool,
     #[serde(default)]
     pub liquid_engine_v656_migrated: bool,
     #[serde(default)]
@@ -783,6 +801,7 @@ impl WeatherProvider {
 pub enum LiquidGlassEngine {
     #[default]
     Crystal,
+    AquaCapsule,
     Liquid,
     Glisse,
     Lens,
@@ -879,6 +898,10 @@ fn default_media_beat_intensity() -> f32 {
     1.0
 }
 
+fn default_fluid_glow_scale() -> f32 {
+    1.0
+}
+
 fn default_liquid_glass_opacity() -> f32 {
     0.12
 }
@@ -947,6 +970,7 @@ impl Default for PersonalizationConfig {
             enable_lyric_transition: true,
             lyric_transition_mode: LyricTransitionMode::Random,
             enable_fluid_ambient_glow: true,
+            fluid_glow_scale: default_fluid_glow_scale(),
             wheel_resize_island: true,
             dormant_width: default_island_width(),
             dormant_height: 6.0,
@@ -962,6 +986,7 @@ impl Default for PersonalizationConfig {
             liquid_glass_opacity: default_liquid_glass_opacity(),
             glass_refraction: default_glass_refraction(),
             liquid_glass_engine: LiquidGlassEngine::default(),
+            ultra_clear_lens_glass: false,
             liquid_engine_v656_migrated: true,
             liquid_engine_v6514_migrated: true,
             glass_specular_glint: default_true(),
@@ -1052,6 +1077,15 @@ impl PersonalizationConfig {
         self.liuli_glass_opacity = 0.28 + v * 0.44;
         self.liuli_blur_strength = 10.0 + v * 18.0;
         self.settings_glass_opacity = 0.48 + v * 0.36;
+    }
+
+    /// 解析当前实际生效的液态玻璃 HLSL 引擎：开启「超透凸镜折射玻璃」开关时优先使用 `AquaCapsule`。
+    pub fn effective_liquid_glass_engine(&self) -> LiquidGlassEngine {
+        if self.ultra_clear_lens_glass {
+            LiquidGlassEngine::AquaCapsule
+        } else {
+            self.liquid_glass_engine
+        }
     }
 
     pub fn material_clarity_preset(&self) -> MaterialClarityPreset {
@@ -1197,6 +1231,18 @@ pub struct PerformanceConfig {
     pub battery_saver_throttle: bool,
     pub fullscreen_pause: bool,
     pub show_perf_overlay: bool,
+    /// Passive refresh ceiling (Hz) for live dynamic wallpaper/backdrop refraction while idle.
+    /// Interactive drags and spring animations always stay at full monitor refresh (60-240Hz).
+    #[serde(default = "default_backdrop_max_fps")]
+    pub backdrop_max_fps: u32,
+    /// Pause GPU rendering and background WGC wallpaper capture for desktop widgets when
+    /// 100% occluded by upper application windows or fullscreen apps.
+    #[serde(default = "default_true")]
+    pub pause_occluded_widgets: bool,
+}
+
+fn default_backdrop_max_fps() -> u32 {
+    60
 }
 
 impl Default for PerformanceConfig {
@@ -1209,6 +1255,8 @@ impl Default for PerformanceConfig {
             battery_saver_throttle: true,
             fullscreen_pause: true,
             show_perf_overlay: false,
+            backdrop_max_fps: default_backdrop_max_fps(),
+            pause_occluded_widgets: true,
         }
     }
 }
@@ -1679,9 +1727,13 @@ impl WidgetInstanceConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub const CURRENT_CONFIG_SCHEMA: u32 = 2;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub schema_version: u32,
     pub general: GeneralConfig,
     pub personalization: PersonalizationConfig,
     pub performance: PerformanceConfig,
@@ -1695,6 +1747,23 @@ pub struct AppConfig {
     pub ai: GeminiConfig,
     #[serde(default)]
     pub browser_cc: BrowserCcConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CURRENT_CONFIG_SCHEMA,
+            general: GeneralConfig::default(),
+            personalization: PersonalizationConfig::default(),
+            performance: PerformanceConfig::default(),
+            display: DisplayConfig::default(),
+            plugins: PluginsConfig::default(),
+            toolbox: ToolboxConfig::default(),
+            notifications: NotificationHubConfig::default(),
+            ai: GeminiConfig::default(),
+            browser_cc: BrowserCcConfig::default(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1944,6 +2013,12 @@ impl AppConfig {
             MEDIA_BEAT_INTENSITY_RANGE.1,
             default_media_beat_intensity(),
         );
+        p.fluid_glow_scale = clamp_or_default(
+            p.fluid_glow_scale,
+            FLUID_GLOW_SCALE_RANGE.0,
+            FLUID_GLOW_SCALE_RANGE.1,
+            default_fluid_glow_scale(),
+        );
         p.font_scale = clamp_or_default(p.font_scale, 0.90, 1.25, default_font_scale());
         let display = &mut self.display;
         display.hover_trigger_width_ratio = clamp_or_default(
@@ -1983,6 +2058,10 @@ impl AppConfig {
         p.collapse_delay_ms = p
             .collapse_delay_ms
             .clamp(COLLAPSE_DELAY_MS_RANGE.0, COLLAPSE_DELAY_MS_RANGE.1);
+        self.performance.backdrop_max_fps = self
+            .performance
+            .backdrop_max_fps
+            .clamp(BACKDROP_MAX_FPS_RANGE.0, BACKDROP_MAX_FPS_RANGE.1);
         p.glass_opacity = clamp_or_default(p.glass_opacity, 0.35, 0.98, 0.72);
         p.liquid_glass_opacity = clamp_or_default(
             p.liquid_glass_opacity,
@@ -2247,6 +2326,43 @@ fn temp_filename() -> String {
     format!(".xzisland-{}-{stamp}-{sequence}.tmp", std::process::id())
 }
 
+fn temp_path_for(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(temp_filename());
+    PathBuf::from(name)
+}
+
+fn cleanup_stale_temp_files(dir: &Path) {
+    let cutoff = std::time::Duration::from_secs(3600);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.contains(".xzisland-") || !name.ends_with(".tmp") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= cutoff);
+        if is_stale {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 pub fn app_data_dir() -> PathBuf {
     app_root_dir().join("data")
 }
@@ -2281,6 +2397,36 @@ pub fn legacy_appdata_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|dir| dir.join("XzIsland"))
 }
 
+/// Complete manifest of all user-adjustable data files & subdirectories stored under `<root>/data`.
+pub const USER_DATA_ENTRIES: &[&str] = &[
+    "shelf.toml",
+    "notes.toml",
+    "widgets.toml",
+    "open_widgets.toml",
+    "mac_dock.toml",
+    "todos.toml",
+    "notifications.toml",
+    "countdowns.toml",
+    "sticky_notes.toml",
+    "clipboard_shared.toml",
+    "ai_chat.toml",
+    "browser_cc.toml",
+    "cc_bridge_token",
+    "secrets.toml",
+    "secrets.dpapi",
+    "plugin_settings.toml",
+    "peripheral_protocols.json",
+    "weather_cache.json",
+    "weather_cities_cache.json",
+    "dnd_restore.toml",
+    "toast_banner_restore.toml",
+    "lyrics",
+];
+
+pub fn legacy_local_appdata_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|dir| dir.join("XzIsland"))
+}
+
 pub fn migrate_legacy_appdata_if_needed() {
     let exe = std::env::current_exe().ok();
     if cfg!(test)
@@ -2294,26 +2440,97 @@ pub fn migrate_legacy_appdata_if_needed() {
     }
     let exe_source = app_exe_dir(exe.as_deref()).and_then(|dir| {
         let data = dir.join("data");
-        data.join("config.toml")
-            .is_file()
-            .then(|| (data, dir.join("plugins")))
+        (data.is_dir()
+            && (data.join("config.toml").is_file() || data.join("widgets.toml").is_file()))
+        .then(|| (data, dir.join("plugins")))
+    });
+    let local_source = legacy_local_appdata_dir().and_then(|dir| {
+        let data = dir.join("data");
+        data.is_dir().then(|| (data, dir.join("plugins")))
     });
     let roaming_source = legacy_appdata_dir().map(|dir| {
         let plugins = dir.join("plugins");
         (dir, plugins)
     });
+    let root = app_root_dir();
+    let pairs: Vec<(PathBuf, PathBuf)> = [exe_source, local_source, roaming_source]
+        .into_iter()
+        .flatten()
+        .collect();
     migrate_sources(
-        [exe_source, roaming_source]
+        pairs
             .iter()
-            .flatten()
             .map(|(data, plugins)| (data.as_path(), plugins.as_path())),
-        &app_root_dir(),
+        &root,
     );
+    // One-time v2 backfill: guarded by a cross-process lock; only writes the `.migration_v2`
+    // marker when every backfill copy completes without transient I/O failure.
+    let data_dir = root.join("data");
+    cleanup_stale_temp_files(&data_dir);
+    let marker = data_dir.join(".migration_v2");
+    if data_dir.join("config.toml").is_file() && !marker.is_file() {
+        if let Ok(_lock) = lock_store_file(&marker) {
+            if !marker.is_file() {
+                let (_, complete) = backfill_missing_user_entries(
+                    pairs
+                        .iter()
+                        .map(|(data, plugins)| (data.as_path(), plugins.as_path())),
+                    &root,
+                );
+                if complete {
+                    let _ = fs::write(&marker, b"2");
+                }
+            }
+        }
+    }
 }
 
 pub fn migrate_legacy_dir(legacy_root: &Path, new_root: &Path) -> bool {
     let plugins = legacy_root.join("plugins");
     migrate_sources([(legacy_root, plugins.as_path())], new_root)
+}
+
+fn backfill_missing_user_entries<'a>(
+    sources: impl IntoIterator<Item = (&'a Path, &'a Path)>,
+    new_root: &Path,
+) -> (bool, bool) {
+    static BACKFILL: Mutex<()> = Mutex::new(());
+    let _guard = BACKFILL.lock().unwrap_or_else(|error| error.into_inner());
+    let data = new_root.join("data");
+    if data
+        .symlink_metadata()
+        .is_ok_and(|metadata| is_linked_directory(&metadata))
+    {
+        return (false, true);
+    }
+    let plugins = new_root.join("plugins");
+    let mut copied = false;
+    let mut complete = true;
+    for (source_data, source_plugins) in sources {
+        if !source_data
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir() && !is_linked_directory(&meta))
+        {
+            continue;
+        }
+        let Ok(source_data) = source_data.canonicalize() else {
+            continue;
+        };
+        if data.canonicalize().is_ok_and(|root| root == source_data) {
+            continue;
+        }
+        for name in USER_DATA_ENTRIES {
+            if copy_legacy_entry(&source_data.join(name), &data.join(name), &mut copied).is_err() {
+                complete = false;
+            }
+        }
+        if source_plugins.canonicalize().ok() != plugins.canonicalize().ok()
+            && copy_legacy_entry(source_plugins, &plugins, &mut copied).is_err()
+        {
+            complete = false;
+        }
+    }
+    (copied, complete)
 }
 
 fn migrate_sources<'a>(
@@ -2353,17 +2570,7 @@ fn migrate_sources<'a>(
         if source_config.is_none() && candidate.is_file() {
             source_config = Some(candidate);
         }
-        for name in [
-            "shelf.toml",
-            "notes.toml",
-            "widgets.toml",
-            "todos.toml",
-            "notifications.toml",
-            "secrets.toml",
-            "secrets.dpapi",
-            "plugin_settings.toml",
-            "lyrics",
-        ] {
+        for name in USER_DATA_ENTRIES {
             complete &=
                 copy_legacy_entry(&source_data.join(name), &data.join(name), &mut copied).is_ok();
         }
@@ -2658,12 +2865,12 @@ fn load_widget_configs_at(path: PathBuf) -> Vec<WidgetInstanceConfig> {
             || store.size_schema_version < CURRENT_WIDGET_SIZE_SCHEMA)
     {
         if let Ok(_lock) = lock_widget_store(&path) {
-            let mut locked: WidgetStore = load_store(path.clone());
+            let mut locked: WidgetStore = load_store_unlocked_at(&path);
             if migrate_widget_store_defaults(&mut locked) {
                 for widget in &mut locked.widgets {
                     widget.sanitize();
                 }
-                let _ = save_store(path, &locked);
+                let _ = save_store_unlocked_at(&path, &locked);
             }
             store = locked;
         } else {
@@ -2730,13 +2937,45 @@ fn validate_widget(cfg: &WidgetInstanceConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Acquires a cross-process advisory exclusive lock on `<path>.lock` so concurrent
-/// readers/writers across main island, widgets host, and settings never clobber atomic stores.
+fn store_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+fn acquire_lock_bounded(lock: &fs::File, shared: bool, timeout_ms: u64) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let mut backoff_ms = 2u64;
+    loop {
+        let attempt = if shared {
+            lock.try_lock_shared()
+        } else {
+            lock.try_lock()
+        };
+        match attempt {
+            Ok(()) => return Ok(()),
+            Err(fs::TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err("Timed out waiting for cross-process store lock".into());
+                }
+                let rem = deadline.saturating_duration_since(now);
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms).min(rem));
+                backoff_ms = (backoff_ms * 2).min(24);
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error.to_string()),
+        }
+    }
+}
+
+/// Acquires a bounded cross-process advisory exclusive lock on `<path>.lock` so concurrent
+/// readers/writers across main island, widgets host, and settings never clobber atomic stores
+/// or hang UI threads forever.
 pub fn lock_store_file(path: &Path) -> Result<fs::File, String> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let lock_path = path.with_extension("lock");
+    let lock_path = store_lock_path(path);
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -2744,8 +2983,43 @@ pub fn lock_store_file(path: &Path) -> Result<fs::File, String> {
         .truncate(false)
         .open(&lock_path)
         .map_err(|error| error.to_string())?;
-    lock.lock().map_err(|error| error.to_string())?;
+    acquire_lock_bounded(&lock, false, 800)?;
     Ok(lock)
+}
+
+fn lock_store_file_shared(path: &Path) -> Result<fs::File, String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let lock_path = store_lock_path(path);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| error.to_string())?;
+    acquire_lock_bounded(&lock, true, 500)?;
+    Ok(lock)
+}
+
+fn read_to_string_retry(path: &Path) -> io::Result<String> {
+    let mut last_err = None;
+    for attempt in 0..4u32 {
+        match fs::read_to_string(path) {
+            Ok(raw) => return Ok(raw),
+            Err(error) => {
+                let retryable = error.kind() == io::ErrorKind::PermissionDenied
+                    || matches!(error.raw_os_error(), Some(5 | 32 | 33));
+                if !retryable || attempt == 3 {
+                    return Err(error);
+                }
+                last_err = Some(error);
+                std::thread::sleep(std::time::Duration::from_millis(8u64 << attempt));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("read retry exhausted")))
 }
 
 /// Atomically writes `bytes` to `path` via a unique temp file + `sync_all` + retryable rename.
@@ -2788,7 +3062,7 @@ fn update_widget_store(path: PathBuf, cfg: &WidgetInstanceConfig) -> Result<(), 
     } else {
         store.widgets.push(cfg);
     }
-    save_store(path, &store)
+    save_store_unlocked_at(&path, &store)
 }
 
 pub fn load_shelf() -> Vec<crate::ShelfItem> {
@@ -2829,16 +3103,26 @@ pub fn save_notes(notes: &[crate::QuickNote]) -> Result<(), String> {
     )
 }
 
-pub(crate) fn load_store_at<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
-    fs::read_to_string(path)
+pub(crate) fn load_store_unlocked_at<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    read_to_string_retry(path)
         .ok()
         .and_then(|raw| toml::from_str(&raw).ok())
         .unwrap_or_default()
 }
 
-pub(crate) fn save_store_at(path: &Path, value: &impl Serialize) -> Result<(), String> {
+pub(crate) fn load_store_at<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    let _lock = lock_store_file_shared(path).ok();
+    load_store_unlocked_at(path)
+}
+
+pub(crate) fn save_store_unlocked_at(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let text = toml::to_string_pretty(value).map_err(|error| error.to_string())?;
     save_store_text(path, &text)
+}
+
+pub(crate) fn save_store_at(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let _lock = lock_store_file(path)?;
+    save_store_unlocked_at(path, value)
 }
 
 fn load_store<T: serde::de::DeserializeOwned + Default>(path: PathBuf) -> T {
@@ -2864,7 +3148,7 @@ impl StagedStore {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-        let temp = path.with_extension(temp_filename());
+        let temp = temp_path_for(path);
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -3129,6 +3413,11 @@ fn import_profile_at(src: &Path, data: &Path) -> Result<usize, String> {
         }
         files.push((path, module.map_err(|error| error.to_string())?));
     }
+    let _config_lock = bundle
+        .config
+        .as_ref()
+        .map(|_| lock_store_file(&data.join("config.toml")))
+        .transpose()?;
     let _widget_lock = bundle
         .widgets
         .as_ref()
@@ -3138,23 +3427,74 @@ fn import_profile_at(src: &Path, data: &Path) -> Result<usize, String> {
     Ok(bundle.count())
 }
 
-pub fn load_config_at(path: &Path) -> AppConfig {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return AppConfig::default();
-    };
-    let mut cfg: AppConfig = match toml::from_str(&raw) {
-        Ok(cfg) => cfg,
+fn upgrade_config_schema_losslessly(cfg: &mut AppConfig) -> bool {
+    if cfg.schema_version >= CURRENT_CONFIG_SCHEMA {
+        return false;
+    }
+    // Preserve every existing user-tuned parameter while advancing the on-disk schema version.
+    cfg.schema_version = CURRENT_CONFIG_SCHEMA;
+    true
+}
+
+fn parse_config_raw(path: &Path, raw: &str) -> (AppConfig, bool) {
+    match toml::from_str::<AppConfig>(raw) {
+        Ok(cfg) => (cfg, true),
         Err(_) => {
             if !raw.trim().is_empty() {
                 let mut bak = path.as_os_str().to_os_string();
                 bak.push(".corrupt.bak");
-                let _ = fs::write(PathBuf::from(bak), &raw);
+                let _ = fs::write(PathBuf::from(bak), raw);
             }
-            AppConfig::default()
+            (AppConfig::default(), false)
+        }
+    }
+}
+
+fn load_config_at_inner(path: &Path, persist_upgrade: bool, already_locked: bool) -> AppConfig {
+    let raw = {
+        let _shared = (!already_locked)
+            .then(|| lock_store_file_shared(path).ok())
+            .flatten();
+        match read_to_string_retry(path) {
+            Ok(raw) => raw,
+            Err(_) => return AppConfig::default(),
         }
     };
+    let (mut cfg, parsed_ok) = parse_config_raw(path, &raw);
+    let old_schema = cfg.schema_version;
+    let upgraded = parsed_ok && upgrade_config_schema_losslessly(&mut cfg);
     cfg.sanitize();
+    if upgraded && !raw.trim().is_empty() {
+        let mut bak = path.as_os_str().to_os_string();
+        bak.push(format!(".v{old_schema}.bak"));
+        let bak_path = PathBuf::from(bak);
+        if !bak_path.exists() {
+            let _ = fs::write(bak_path, &raw);
+        }
+        if persist_upgrade {
+            if let Ok(_lock) = lock_store_file(path) {
+                // Re-read under exclusive lock so concurrent writers between initial read and
+                // upgrade persist are never clobbered (eliminates TOCTOU).
+                if let Ok(latest_raw) = read_to_string_retry(path) {
+                    let (mut latest_cfg, latest_ok) = parse_config_raw(path, &latest_raw);
+                    let still_needs =
+                        latest_ok && upgrade_config_schema_losslessly(&mut latest_cfg);
+                    latest_cfg.sanitize();
+                    if still_needs {
+                        if let Ok(text) = toml::to_string_pretty(&latest_cfg) {
+                            let _ = atomic_write_bytes(path, text.as_bytes());
+                        }
+                    }
+                    return latest_cfg;
+                }
+            }
+        }
+    }
     cfg
+}
+
+pub fn load_config_at(path: &Path) -> AppConfig {
+    load_config_at_inner(path, true, false)
 }
 
 pub fn load_config() -> AppConfig {
@@ -3165,6 +3505,9 @@ pub fn load_config() -> AppConfig {
 
 pub fn save_config_at(path: &Path, cfg: &AppConfig) -> Result<(), String> {
     let mut clean = cfg.clone();
+    if clean.schema_version < CURRENT_CONFIG_SCHEMA {
+        clean.schema_version = CURRENT_CONFIG_SCHEMA;
+    }
     clean.sanitize();
     let text =
         toml::to_string_pretty(&clean).map_err(|e| format!("Failed to serialize config: {e}"))?;
@@ -3184,8 +3527,11 @@ pub fn update_config_at(
     mutate: impl FnOnce(&mut AppConfig),
 ) -> Result<AppConfig, String> {
     let _lock = lock_store_file(path)?;
-    let mut cfg = load_config_at(path);
+    let mut cfg = load_config_at_inner(path, false, true);
     mutate(&mut cfg);
+    if cfg.schema_version < CURRENT_CONFIG_SCHEMA {
+        cfg.schema_version = CURRENT_CONFIG_SCHEMA;
+    }
     cfg.sanitize();
     let text =
         toml::to_string_pretty(&cfg).map_err(|e| format!("Failed to serialize config: {e}"))?;
@@ -3347,7 +3693,7 @@ mod tests {
             .widgets
             .iter()
             .all(|widget| widget.grid_snap && widget.auto_start));
-        fs::remove_file(path.with_extension("lock")).unwrap();
+        fs::remove_file(store_lock_path(&path)).unwrap();
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
@@ -3687,6 +4033,70 @@ mod tests {
         std::fs::remove_dir_all(roots).unwrap();
     }
 
+    #[test]
+    fn v2_backfill_migrates_new_user_files_without_overwriting_existing_config() {
+        let roots = migration_test_dir("v2-backfill");
+        let legacy = roots.join("legacy");
+        let target = roots.join("target");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(target.join("data")).unwrap();
+        fs::write(target.join("data/config.toml"), "current-config").unwrap();
+        fs::write(legacy.join("config.toml"), "older-config").unwrap();
+        fs::write(legacy.join("mac_dock.toml"), "dock-items").unwrap();
+        fs::write(legacy.join("open_widgets.toml"), "open-list").unwrap();
+        fs::write(legacy.join("sticky_notes.toml"), "my-sticky").unwrap();
+        fs::write(legacy.join("weather_cities_cache.json"), "{}").unwrap();
+        assert_eq!(
+            backfill_missing_user_entries(
+                [(legacy.as_path(), legacy.join("plugins").as_path())],
+                &target
+            ),
+            (true, true)
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("data/config.toml")).unwrap(),
+            "current-config"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("data/mac_dock.toml")).unwrap(),
+            "dock-items"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("data/open_widgets.toml")).unwrap(),
+            "open-list"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("data/sticky_notes.toml")).unwrap(),
+            "my-sticky"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("data/weather_cities_cache.json")).unwrap(),
+            "{}"
+        );
+        std::fs::remove_dir_all(roots).unwrap();
+    }
+
+    #[test]
+    fn config_schema_upgrade_creates_backup_and_preserves_user_tuning() {
+        let roots = migration_test_dir("schema-upgrade");
+        fs::create_dir_all(&roots).unwrap();
+        let path = roots.join("config.toml");
+        fs::write(
+            &path,
+            "[personalization]\nlyric_offset_ms = -150\nliquid_glass_opacity = 0.25\n[general]\nlanguage = \"en-US\"\n",
+        )
+        .unwrap();
+        let loaded = load_config_at(&path);
+        assert_eq!(loaded.schema_version, CURRENT_CONFIG_SCHEMA);
+        assert_eq!(loaded.personalization.lyric_offset_ms, -150);
+        assert!((loaded.personalization.liquid_glass_opacity - 0.25).abs() < 0.001);
+        assert_eq!(loaded.general.language, "en-US");
+        assert!(roots.join("config.toml.v0.bak").is_file());
+        let persisted = fs::read_to_string(&path).unwrap();
+        assert!(persisted.contains(&format!("schema_version = {CURRENT_CONFIG_SCHEMA}")));
+        std::fs::remove_dir_all(roots).unwrap();
+    }
+
     fn migration_test_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "xz-core-migration-{name}-{}-{}",
@@ -3768,7 +4178,7 @@ mod tests {
         fs::write(&path, "[invalid").unwrap();
         assert!(load_store::<NotesStore>(path.clone()).notes.is_empty());
         fs::remove_file(path).unwrap();
-        fs::remove_dir(dir).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3879,6 +4289,32 @@ mod tests {
         assert_eq!(config.personalization.peek_bar.items, expected);
         config.sanitize();
         assert_eq!(config.personalization.peek_bar.items, expected);
+    }
+
+    #[test]
+    fn peek_bar_sanitize_recovers_mini_media_when_all_disabled() {
+        let mut config = AppConfig::default();
+        for item in &mut config.personalization.peek_bar.items {
+            item.enabled = false;
+        }
+        config.sanitize();
+        let mini = config
+            .personalization
+            .peek_bar
+            .items
+            .iter()
+            .find(|item| item.kind == PeekModuleKind::MiniMedia)
+            .expect("mini-media must exist");
+        assert!(mini.enabled);
+        assert_eq!(mini.zone, PeekZone::Left);
+        let wave = config
+            .personalization
+            .peek_bar
+            .items
+            .iter()
+            .find(|item| item.kind == PeekModuleKind::Waveform)
+            .expect("waveform must exist");
+        assert!(wave.enabled);
     }
 
     #[test]
@@ -4465,5 +4901,59 @@ liquid_glass_engine = "glisse"
             ),
             (Some(380.0), Some(190.0))
         );
+    }
+
+    #[test]
+    fn default_config_uses_current_schema_and_temp_path_has_no_double_dot() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.schema_version, CURRENT_CONFIG_SCHEMA);
+        let p = PathBuf::from("C:/tmp/config.toml");
+        let tmp = temp_path_for(&p);
+        let name = tmp.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("config.toml.xzisland-"));
+        assert!(!name.contains(".."));
+        assert!(name.ends_with(".tmp"));
+        let lock_toml = store_lock_path(Path::new("C:/tmp/secrets.toml"));
+        let lock_dpapi = store_lock_path(Path::new("C:/tmp/secrets.dpapi"));
+        assert_ne!(lock_toml, lock_dpapi);
+    }
+
+    #[test]
+    fn concurrent_update_config_preserves_independent_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "xzisland-concurrent-cfg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        save_config_at(&cfg_path, &AppConfig::default()).unwrap();
+
+        let p1 = cfg_path.clone();
+        let p2 = cfg_path.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..8 {
+                update_config_at(&p1, |c| {
+                    c.personalization.lyric_offset_ms = (i + 1) * 50;
+                })
+                .unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..8 {
+                update_config_at(&p2, |c| {
+                    c.performance.backdrop_max_fps = 120;
+                })
+                .unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+        let final_cfg = load_config_at(&cfg_path);
+        assert_eq!(final_cfg.personalization.lyric_offset_ms, 400);
+        assert_eq!(final_cfg.performance.backdrop_max_fps, 120);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

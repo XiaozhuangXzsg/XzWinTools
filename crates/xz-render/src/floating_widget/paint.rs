@@ -203,6 +203,10 @@ impl Painter {
         self.graphics.poll_gpu_backdrop(widget_phys_rect)
     }
 
+    pub(super) fn set_passive_backdrop_fps(&mut self, fps: u32) {
+        self.graphics.set_passive_backdrop_fps(fps);
+    }
+
     pub(super) fn release_gpu_backdrop(&mut self) {
         self.graphics.release_gpu_backdrop();
     }

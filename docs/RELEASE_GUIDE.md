@@ -56,5 +56,6 @@ gh release create v2.9.1 `
 
 1. `Cargo.toml` 中 `[workspace.package].version` 与 `packaging/installer.iss` 中 `#define MyAppVersion` 必须严格一致；
 2. `CHANGELOG.md` 必须存在 `## [X.Y.Z]` 段落，CI 会自动提取该段文字作为 GitHub Release 正文；
-3. 覆盖安装升级时，`packaging/installer.iss` 会自动关闭正在运行的 `xz-island.exe`，并保护用户现有的 `data/`（配置、文件架、速记、歌词）与 `plugins/` 不被覆盖丢失；
-4. 若新增了配置项或插件 Schema，请同步更新 `packaging/bundle/ai/` 下的引导文件，确保随安装包下发的新版 `ai/` 说明书与程序行为完全同步。
+3. **每次版本发布必含安装包（Hard Gate）**：`scripts/build-release.ps1` 与 `.github/workflows/release.yml` 均强制校验 `XzIsland-Setup-vX.Y.Z-x64.exe` 存在且体积大于 1 MB，绝不允许发布缺失安装包的正式版本；
+4. **统一用户数据与无损升级**：用户全部个性化配置、悬浮窗开关与位置、时区、天气、速记、歌词偏移及插件数据均统一存放于 `%APPDATA%\XzIsland\`，覆盖安装或并存安装均自动无损继承并按需备份升级配置格式；卸载向导会明确询问是否删除用户数据（默认保留）；
+5. 若新增了配置项或插件 Schema，请同步更新 `packaging/bundle/ai/` 下的引导文件，确保随安装包下发的新版 `ai/` 说明书与程序行为完全同步。

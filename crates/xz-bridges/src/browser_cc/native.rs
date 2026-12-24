@@ -28,8 +28,8 @@ type RuntimeRef = Weak<Mutex<RuntimeSnapshot>>;
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 const POLL: Duration = Duration::from_millis(280);
-const EXTENSION_GRACE: Duration = Duration::from_secs(8);
-const EXPIRY: Duration = Duration::from_secs(8);
+const EXTENSION_GRACE: Duration = Duration::from_secs(12);
+const EXPIRY: Duration = Duration::from_secs(15);
 const HEADER_LIMIT: usize = 8192;
 
 fn is_extension_channel(channel: &str) -> bool {
@@ -201,9 +201,9 @@ impl Feed {
         }
         state.browser_cc = next.clone();
         drop(state);
+        drop(activity);
         #[cfg(not(test))]
         let _ = xz_core::save_shared_browser_cc(&next);
-        drop(activity);
         (self.wake)();
         true
     }
@@ -260,12 +260,15 @@ fn run_uia(feed: &Feed) {
     let apartment = crate::Apartment::enter().ok();
     let mut automation = None;
     let mut retry_at = Instant::now();
+    let mut consecutive_misses: u32 = 0;
+    let mut last_fg_sig: (isize, String) = (0, String::new());
     while let Some(runtime) = feed.runtime.upgrade() {
         let Ok(state) = runtime.lock() else { break };
         let config = state.config.browser_cc.clone();
         drop(state);
         drop(runtime);
         let _ = feed.publish(None);
+        let mut sleep_for = POLL;
         if config.enabled
             && apartment.is_some()
             && (config.enable_uia_fallback || config.enable_live_captions_fallback)
@@ -278,17 +281,38 @@ fn run_uia(feed: &Feed) {
                 automation = uia::Automation::new();
                 retry_at = Instant::now() + Duration::from_secs(5);
             }
+            let fg = unsafe { GetForegroundWindow() };
+            let fg_sig = (fg.0 as isize, window_title(fg));
+            if fg_sig != last_fg_sig {
+                last_fg_sig = fg_sig;
+                consecutive_misses = 0;
+            }
             if let Some(api) = &automation {
                 if let Some(cc) = native_caption(
                     api,
                     config.enable_uia_fallback,
                     config.enable_live_captions_fallback,
                 ) {
+                    consecutive_misses = 0;
                     feed.publish(Some(cc));
+                } else {
+                    consecutive_misses = consecutive_misses.saturating_add(1);
+                    // Back off when no caption is found so full-document UIA fallback never
+                    // hammers browser main threads at 3.5Hz while watching uncaptioned pages.
+                    sleep_for = if consecutive_misses >= 6 {
+                        Duration::from_millis(2000)
+                    } else if consecutive_misses >= 3 {
+                        Duration::from_millis(1000)
+                    } else {
+                        POLL
+                    };
                 }
             }
+        } else {
+            consecutive_misses = 0;
+            sleep_for = Duration::from_millis(500);
         }
-        thread::sleep(POLL);
+        thread::sleep(sleep_for);
     }
 }
 
@@ -350,13 +374,15 @@ fn run_http(feed: &Feed) {
             retry_at = Instant::now();
         }
         if listener.is_none() && Instant::now() >= retry_at {
-            token = ensure_bridge_token();
+            if token.is_empty() {
+                token = ensure_bridge_token();
+            }
             if !token.is_empty() {
                 listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
                     .ok()
                     .filter(|server| server.set_nonblocking(true).is_ok());
             }
-            retry_at = Instant::now() + Duration::from_secs(1);
+            retry_at = Instant::now() + Duration::from_secs(if listener.is_some() { 1 } else { 5 });
         }
         if let Some(server) = &listener {
             match server.accept() {
@@ -364,39 +390,104 @@ fn run_http(feed: &Feed) {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-                    let (status, body) = handle_request(
+                    // 热感知 token 轮换（仅本地小文件检查），避免重建 token 后必须重启主岛
+                    let live_token = ensure_bridge_token();
+                    if !live_token.is_empty() && live_token != token {
+                        token = live_token;
+                    }
+                    let (status, body, cors_origin) = handle_request_with_cors(
                         &mut stream,
                         &token,
                         port,
                         feed,
                         xz_core::cc_pair_window_remaining_secs,
                     );
-                    let _ = write!(stream, concat!(
-                        "HTTP/1.1 {}\r\nAccess-Control-Allow-Origin: *\r\n",
-                        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
-                        "Access-Control-Allow-Headers: Content-Type, X-XzIsland-Token\r\n",
-                        "Access-Control-Allow-Private-Network: true\r\n",
-                        "Cache-Control: no-store\r\nContent-Type: application/json; charset=utf-8\r\n",
-                        "Content-Length: {}\r\nConnection: close\r\n\r\n{}"), status, body.len(), body);
+                    let cors_header = match cors_origin {
+                        Some(origin) => {
+                            format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n")
+                        }
+                        None => String::new(),
+                    };
+                    let _ = write!(
+                        stream,
+                        concat!(
+                            "HTTP/1.1 {}\r\n{}",
+                            "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+                            "Access-Control-Allow-Headers: Content-Type, X-XzIsland-Token\r\n",
+                            "Access-Control-Allow-Private-Network: true\r\n",
+                            "Cache-Control: no-store\r\nContent-Type: application/json; charset=utf-8\r\n",
+                            "Content-Length: {}\r\nConnection: close\r\n\r\n{}"
+                        ),
+                        status,
+                        cors_header,
+                        body.len(),
+                        body
+                    );
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(120));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    // 瞬态连接错误不销毁监听套接字，直接继续下一轮 accept
+                    thread::sleep(Duration::from_millis(20));
                 }
                 Err(_) => listener = None,
             }
         } else {
-            thread::sleep(POLL);
+            thread::sleep(Duration::from_millis(450));
         }
     }
 }
 
+fn is_allowed_extension_origin(origin: &str) -> bool {
+    let lower = origin.to_ascii_lowercase();
+    ["chrome-extension://", "edge-extension://"]
+        .iter()
+        .any(|prefix| {
+            lower.strip_prefix(*prefix).is_some_and(|id| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        })
+}
+
+fn is_allowed_cors_origin(origin: &str) -> bool {
+    if is_allowed_extension_origin(origin) {
+        return true;
+    }
+    let lower = origin.to_ascii_lowercase();
+    lower == "http://127.0.0.1"
+        || lower.starts_with("http://127.0.0.1:")
+        || lower == "http://localhost"
+        || lower.starts_with("http://localhost:")
+}
+
+#[cfg(test)]
 fn handle_request(
-    mut input: impl Read,
+    input: impl Read,
     token: &str,
     port: u16,
     feed: &Feed,
     remaining: impl FnOnce() -> u64,
 ) -> (&'static str, String) {
+    let (status, body, _) = handle_request_with_cors(input, token, port, feed, remaining);
+    (status, body)
+}
+
+fn handle_request_with_cors(
+    mut input: impl Read,
+    token: &str,
+    port: u16,
+    feed: &Feed,
+    remaining: impl FnOnce() -> u64,
+) -> (&'static str, String, Option<String>) {
     let start = Instant::now();
     let mut read = |buffer: &mut [u8]| {
         if start.elapsed() >= Duration::from_secs(1) {
@@ -408,21 +499,21 @@ fn handle_request(
     let mut buffer = [0; 1024];
     let header_end = loop {
         match read(&mut buffer) {
-            Ok(0) | Err(_) => return ("400 Bad Request", String::new()),
+            Ok(0) | Err(_) => return ("400 Bad Request", String::new(), None),
             Ok(size) => headers.extend_from_slice(&buffer[..size]),
         }
         if let Some(end) = headers.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
             if end > HEADER_LIMIT {
-                return ("431 Request Header Fields Too Large", String::new());
+                return ("431 Request Header Fields Too Large", String::new(), None);
             }
             break end;
         }
         if headers.len() > HEADER_LIMIT {
-            return ("431 Request Header Fields Too Large", String::new());
+            return ("431 Request Header Fields Too Large", String::new(), None);
         }
     };
     let Ok(header) = std::str::from_utf8(&headers[..header_end]) else {
-        return ("400 Bad Request", String::new());
+        return ("400 Bad Request", String::new(), None);
     };
     let mut lines = header.split("\r\n");
     let mut request = lines.next().unwrap_or_default().split_ascii_whitespace();
@@ -432,60 +523,58 @@ fn handle_request(
         request.next(),
         request.next(),
     ) else {
-        return ("400 Bad Request", String::new());
+        return ("400 Bad Request", String::new(), None);
     };
     if !matches!(path, "/cc" | "/status" | "/pair") {
-        return ("404 Not Found", String::new());
+        return ("404 Not Found", String::new(), None);
     }
-    if method == "OPTIONS" {
-        return ("204 No Content", String::new());
-    }
-    if !matches!(
-        (method, path),
-        ("POST", "/cc" | "/pair") | ("GET", "/status")
-    ) {
-        return ("405 Method Not Allowed", String::new());
-    }
-    let mut origin = None;
+    let mut origin: Option<&str> = None;
     let (mut supplied, mut length) = (None, None);
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
-            return ("400 Bad Request", String::new());
+            return ("400 Bad Request", String::new(), None);
         };
         if name.eq_ignore_ascii_case("X-XzIsland-Token") {
             if supplied.replace(value.trim()).is_some() {
-                return ("403 Forbidden", String::new());
+                return ("403 Forbidden", String::new(), None);
             }
         } else if name.eq_ignore_ascii_case("Origin") {
             if origin.replace(value.trim()).is_some() {
                 return (
                     "403 Forbidden",
                     json!({"error":"invalid_origin"}).to_string(),
+                    None,
                 );
             }
         } else if name.eq_ignore_ascii_case("Content-Length") {
             if length.replace(value.trim()).is_some() {
-                return ("400 Bad Request", String::new());
+                return ("400 Bad Request", String::new(), None);
             }
         } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
-            return ("400 Bad Request", String::new());
+            return ("400 Bad Request", String::new(), None);
         }
+    }
+    let cors_origin = origin
+        .filter(|o| is_allowed_cors_origin(o))
+        .map(str::to_owned);
+    if method == "OPTIONS" {
+        return ("204 No Content", String::new(), cors_origin);
+    }
+    if !matches!(
+        (method, path),
+        ("POST", "/cc" | "/pair") | ("GET", "/status")
+    ) {
+        return ("405 Method Not Allowed", String::new(), cors_origin);
     }
     let paired = !token.is_empty() && supplied == Some(token);
     if path != "/cc" {
         if path == "/pair" {
-            let origin = origin.unwrap_or_default().to_ascii_lowercase();
-            let valid = ["chrome-extension://", "edge-extension://"]
-                .iter()
-                .any(|prefix| {
-                    origin.strip_prefix(*prefix).is_some_and(|id| {
-                        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    })
-                });
+            let valid = origin.is_some_and(is_allowed_extension_origin);
             if !valid {
                 return (
                     "403 Forbidden",
                     json!({"error":"invalid_origin"}).to_string(),
+                    cors_origin,
                 );
             }
         }
@@ -494,55 +583,58 @@ fn handle_request(
             return (
                 "403 Forbidden",
                 json!({"error":"pairing_closed"}).to_string(),
+                cors_origin,
             );
         }
         let Some(runtime) = feed.runtime.upgrade() else {
-            return ("503 Service Unavailable", String::new());
+            return ("503 Service Unavailable", String::new(), cors_origin);
         };
         let Ok(state) = runtime.lock() else {
-            return ("503 Service Unavailable", String::new());
+            return ("503 Service Unavailable", String::new(), cors_origin);
         };
         let config = &state.config.browser_cc;
         if !config.enabled || config.bridge_port != port || token.is_empty() {
-            return ("503 Service Unavailable", String::new());
+            return ("503 Service Unavailable", String::new(), cors_origin);
         }
         let cc = &state.browser_cc;
         let body = if path == "/pair" {
             json!({"token": token, "port": port, "hide_page_captions": config.hide_page_captions})
-        } else {
-            json!({"ok": true, "paired": paired, "pairing_open": secs > 0, "pairing_remaining_sec": secs,
+        } else if paired {
+            json!({"ok": true, "paired": true, "pairing_open": secs > 0, "pairing_remaining_sec": secs,
                 "hide_page_captions": config.hide_page_captions, "active": cc.active,
                 "source": cc.source, "channel": cc.channel})
+        } else {
+            json!({"ok": true, "paired": false, "pairing_open": secs > 0, "pairing_remaining_sec": secs})
         };
-        return ("200 OK", body.to_string());
+        return ("200 OK", body.to_string(), cors_origin);
     }
     if !paired {
-        return ("403 Forbidden", String::new());
+        return ("403 Forbidden", String::new(), cors_origin);
     }
     let Some(length) = length.and_then(|value| value.parse::<usize>().ok()) else {
-        return ("411 Length Required", String::new());
+        return ("411 Length Required", String::new(), cors_origin);
     };
     if length > BODY_LIMIT {
-        return ("413 Content Too Large", String::new());
+        return ("413 Content Too Large", String::new(), cors_origin);
     }
     let mut body = headers.split_off(header_end + 4);
     if body.len() > length {
-        return ("400 Bad Request", String::new());
+        return ("400 Bad Request", String::new(), cors_origin);
     }
     while body.len() < length {
         let limit = buffer.len().min(length - body.len());
         match read(&mut buffer[..limit]) {
-            Ok(0) | Err(_) => return ("400 Bad Request", String::new()),
+            Ok(0) | Err(_) => return ("400 Bad Request", String::new(), cors_origin),
             Ok(size) => body.extend_from_slice(&buffer[..size]),
         }
     }
     let Some(cc) = parse_cc_payload(&body) else {
-        return ("400 Bad Request", String::new());
+        return ("400 Bad Request", String::new(), cors_origin);
     };
     if feed.publish(Some(cc)) {
-        ("204 No Content", String::new())
+        ("204 No Content", String::new(), cors_origin)
     } else {
-        ("503 Service Unavailable", String::new())
+        ("503 Service Unavailable", String::new(), cors_origin)
     }
 }
 
@@ -647,20 +739,44 @@ mod tests {
     fn status_never_discloses_token_or_caption_text() {
         let (_runtime, feed) = setup();
         feed.publish(Some(caption("YouTube", "private speech")));
-        for (token, secs, paired) in [("wrong", 0, false), (TOKEN, 42, true)] {
-            let (status, body) = request(
-                &feed,
-                &format!("GET /status HTTP/1.1\r\nX-XzIsland-Token: {token}\r\n\r\n"),
-                secs,
-            );
-            assert_eq!(status, "200 OK");
-            assert!(!body.contains(TOKEN));
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(&body).unwrap(),
-                json!({"ok":true,"paired":paired,"pairing_open":secs>0,"pairing_remaining_sec":secs,
-                    "hide_page_captions":false,"active":true,"source":"YouTube","channel":"extension"})
-            );
-        }
+
+        // 未配对请求绝不泄露当前观看平台/活跃通道，且公网 Origin 不会获得 CORS 放行
+        let (status, body, cors) = handle_request_with_cors(
+            "GET /status HTTP/1.1\r\nOrigin: https://evil.example\r\nX-XzIsland-Token: wrong\r\n\r\n"
+                .as_bytes(),
+            TOKEN,
+            37925,
+            &feed,
+            || 0,
+        );
+        assert_eq!(status, "200 OK");
+        assert!(cors.is_none());
+        assert!(!body.contains(TOKEN));
+        assert!(!body.contains("YouTube"));
+        assert!(!body.contains("private speech"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            json!({"ok":true,"paired":false,"pairing_open":false,"pairing_remaining_sec":0})
+        );
+
+        // 已配对扩展携带有效 token 与扩展 Origin 时返回完整运行态及精确回显 CORS
+        let (status, body, cors) = handle_request_with_cors(
+            format!("GET /status HTTP/1.1\r\nOrigin: chrome-extension://abc\r\nX-XzIsland-Token: {TOKEN}\r\n\r\n")
+                .as_bytes(),
+            TOKEN,
+            37925,
+            &feed,
+            || 42,
+        );
+        assert_eq!(status, "200 OK");
+        assert_eq!(cors.as_deref(), Some("chrome-extension://abc"));
+        assert!(!body.contains(TOKEN));
+        assert!(!body.contains("private speech"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+            json!({"ok":true,"paired":true,"pairing_open":true,"pairing_remaining_sec":42,
+                "hide_page_captions":false,"active":true,"source":"YouTube","channel":"extension"})
+        );
     }
 
     fn caption(source: &str, text: &str) -> BrowserCcSnapshot {

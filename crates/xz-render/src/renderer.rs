@@ -26,14 +26,41 @@ use xz_core::{
     WidgetInstanceConfig, WidgetTheme, WorkbenchView, TIMEZONE_PRESETS,
 };
 
+static WIDGET_CFG_LAST_STAT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn invalidate_widget_config_cache() {
+    WIDGET_CFG_LAST_STAT.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn cached_widget_config(id: &str) -> WidgetInstanceConfig {
     use std::{
         collections::HashMap,
-        sync::{Mutex, OnceLock},
+        sync::{atomic::Ordering, Mutex, OnceLock},
         time::UNIX_EPOCH,
     };
-    type CacheMap = HashMap<String, (u64, u128, WidgetInstanceConfig)>;
-    static CACHE: OnceLock<Mutex<CacheMap>> = OnceLock::new();
+    struct CacheState {
+        len: u64,
+        mtime_ns: u128,
+        entries: HashMap<String, WidgetInstanceConfig>,
+    }
+    static CACHE: OnceLock<Mutex<CacheState>> = OnceLock::new();
+    let now_ms = xz_core::unix_time_ms();
+    let last_ms = WIDGET_CFG_LAST_STAT.load(Ordering::Relaxed);
+    let map = CACHE.get_or_init(|| {
+        Mutex::new(CacheState {
+            len: u64::MAX,
+            mtime_ns: u128::MAX,
+            entries: HashMap::new(),
+        })
+    });
+    // 500ms 节流避免渲染线程每帧对每个组件发起 GetFileAttributesExW 内核态 stat
+    if last_ms != 0 && now_ms.saturating_sub(last_ms) < 500 {
+        if let Ok(guard) = map.lock() {
+            if let Some(cfg) = guard.entries.get(id) {
+                return cfg.clone();
+            }
+        }
+    }
     let (len, mtime_ns) = match std::fs::metadata(widgets_path()) {
         Ok(meta) => (
             meta.len(),
@@ -44,20 +71,24 @@ fn cached_widget_config(id: &str) -> WidgetInstanceConfig {
         ),
         Err(_) => (0, 0),
     };
-    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = map.lock() {
-        if let Some((c_len, c_mtime, cfg)) = guard.get(id) {
-            if *c_len == len && *c_mtime == mtime_ns {
+    WIDGET_CFG_LAST_STAT.store(now_ms.max(1), Ordering::Relaxed);
+    if let Ok(mut guard) = map.lock() {
+        if guard.len == len && guard.mtime_ns == mtime_ns {
+            if let Some(cfg) = guard.entries.get(id) {
                 return cfg.clone();
             }
+        } else {
+            guard.len = len;
+            guard.mtime_ns = mtime_ns;
+            guard.entries.clear();
         }
     }
     let cfg = load_widget_config(id);
     if let Ok(mut guard) = map.lock() {
-        if guard.len() > 64 {
-            guard.clear();
+        if guard.entries.len() > 64 {
+            guard.entries.clear();
         }
-        guard.insert(id.to_owned(), (len, mtime_ns, cfg.clone()));
+        guard.entries.insert(id.to_owned(), cfg.clone());
     }
     cfg
 }
@@ -70,6 +101,7 @@ pub(crate) struct DrawOutputs {
     pub gpu_liquid_light: Option<bool>,
     pub ai_max_scroll: f32,
     pub widgets_popover_max_scroll: f32,
+    pub edit_add_max_scroll: f32,
 }
 
 /// Real-time hysteresis polarity resolver for the Liquid Glass Dynamic Island.
@@ -98,13 +130,17 @@ pub(crate) fn unix_now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Returns the currently active video caption snapshot when island subtitle display is enabled
-/// and the caption is fresh (within 8.5s to absorb background-tab timer throttling).
+/// Returns the currently active video caption snapshot when island subtitle display is enabled,
+/// the caption is fresh (within 8.5s to absorb background-tab timer throttling), AND no dedicated
+/// music player (QQ Music, NetEase Cloud Music, Apple Music, Spotify, etc.) is actively playing.
 pub(crate) fn active_browser_cc(
     s: &RuntimeSnapshot,
     now_ms: u64,
 ) -> Option<&xz_core::BrowserCcSnapshot> {
     if !s.config.browser_cc.enabled || !s.config.browser_cc.show_on_island {
+        return None;
+    }
+    if s.media.is_playing && xz_core::is_dedicated_music_source(&s.media.source_app) {
         return None;
     }
     let cc = &s.browser_cc;
@@ -117,12 +153,13 @@ pub(crate) fn active_browser_cc(
     Some(cc)
 }
 
+#[cfg(test)]
 fn browser_cc_badge(source: &str) -> (&'static str, u32) {
     let lower = source.trim().to_ascii_lowercase();
     if lower.contains("youtube") {
-        ("YT", 0xEF4444)
+        ("YT", 0xFF0000)
     } else if lower.contains("bilibili") || lower.contains("哔哩") {
-        ("BILI", 0x00AEEC)
+        ("BILI", 0xFB7299)
     } else if lower.contains("live") {
         ("LIVE", 0x3B82F6)
     } else {
@@ -186,6 +223,7 @@ pub(crate) enum Action {
     Slot(Slot),
     Tab(NotchTab),
     TabScrub,
+    SelectSysSubtab(u8),
     ToggleLyrics,
     TogglePeekPin,
     CycleSession(isize),
@@ -536,6 +574,13 @@ pub(crate) struct VolumeScrubFrame {
     pub open: f32,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RemovingSlotFrame {
+    pub target: EditTarget,
+    pub rect: Rect,
+    pub progress: f32,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EditFrame {
     pub active: bool,
@@ -543,10 +588,12 @@ pub(crate) struct EditFrame {
     pub jiggle_phase: f32,
     pub selected: Option<EditTarget>,
     pub add_drawer_open: bool,
+    pub add_scroll: f32,
     pub settings_open: bool,
     pub overlay_progress: f32,
     pub overlay_anchor_x: f32,
     pub overlay_is_add: bool,
+    pub removing: [Option<RemovingSlotFrame>; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -615,6 +662,8 @@ pub(crate) struct Frame {
     pub sys_cpu_history: [f32; 32],
     pub sys_gpu_history: [f32; 32],
     pub sys_history_tick: u32,
+    pub sys_subtab: u8,
+    pub sys_subtab_slide: f32,
     pub edit: EditFrame,
 }
 
@@ -830,7 +879,7 @@ pub(crate) fn draw(
     let gpu_drawn = if frame.theme == ThemeMode::LiquidGlass && frame.state != NotchState::Dormant {
         let sc = frame.dpi_scale.max(0.5);
         let flush = crate::geometry::flush_notch(rect, geom);
-        let engine = s.config.personalization.liquid_glass_engine;
+        let engine = s.config.personalization.effective_liquid_glass_engine();
         let optics = crate::liquid_shader::resolve_liquid_optics(
             engine,
             frame.blur_strength,
@@ -1056,6 +1105,7 @@ pub(crate) fn draw(
         let mut ai_caret_local: Option<(f32, f32)> = None;
         let mut ai_max_scroll_out = outputs.ai_max_scroll;
         let mut pop_max_scroll_out = outputs.widgets_popover_max_scroll;
+        let mut edit_add_max_scroll_out = outputs.edit_add_max_scroll;
         let mut canvas = Canvas {
             g: graphics,
             p,
@@ -1105,6 +1155,7 @@ pub(crate) fn draw(
             ai_caret_out: &mut ai_caret_local,
             ai_max_scroll_out: &mut ai_max_scroll_out,
             widgets_popover_max_scroll_out: &mut pop_max_scroll_out,
+            edit_add_max_scroll_out: &mut edit_add_max_scroll_out,
         };
         if frame.file_drag_hovering {
             canvas.draw_file_drop_overlay(frame.state == NotchState::HoverPeek);
@@ -1118,6 +1169,7 @@ pub(crate) fn draw(
         }
         outputs.ai_max_scroll = ai_max_scroll_out;
         outputs.widgets_popover_max_scroll = pop_max_scroll_out;
+        outputs.edit_add_max_scroll = edit_add_max_scroll_out;
         graphics.transform(Rect::xywh(0., 0., 0., 0.), 1.);
         if use_content_layer {
             graphics.composite_content_layer(
@@ -1206,6 +1258,14 @@ pub(crate) fn max_notifications_scroll(
     s: &RuntimeSnapshot,
     notification_filter: Option<&str>,
 ) -> f32 {
+    max_notifications_scroll_with_viewport(s, notification_filter, NOTIF_VIEWPORT_H)
+}
+
+pub(crate) fn max_notifications_scroll_with_viewport(
+    s: &RuntimeSnapshot,
+    notification_filter: Option<&str>,
+    viewport_h: f32,
+) -> f32 {
     let count = match notification_filter {
         Some(app) => {
             let filtered = s
@@ -1225,7 +1285,7 @@ pub(crate) fn max_notifications_scroll(
         return 0.0;
     }
     let total_h = count as f32 * NOTIF_ROW_STRIDE - NOTIF_ROW_GAP;
-    (total_h - NOTIF_VIEWPORT_H).max(0.0)
+    (total_h - viewport_h.max(48.0)).max(0.0)
 }
 
 pub(crate) fn rubber_band_scroll(raw: f32, max_scroll: f32) -> f32 {
@@ -1257,6 +1317,7 @@ struct Canvas<'a> {
     ai_caret_out: &'a mut Option<(f32, f32)>,
     ai_max_scroll_out: &'a mut f32,
     widgets_popover_max_scroll_out: &'a mut f32,
+    edit_add_max_scroll_out: &'a mut f32,
 }
 
 const ISLAND_BUILTIN_WIDGETS: [(&str, &str, &str); 24] = [
@@ -1579,32 +1640,9 @@ impl Canvas<'_> {
                 let right_limit = self.width - if show_pin { 36. } else { 14. };
                 let area = Rect::xywh(12., 4., (right_limit - 12.).max(160.), self.height - 8.);
                 let cy = (area.top + area.bottom) * 0.5;
-                let (tag, rgb) = browser_cc_badge(&cc.source);
-                let badge_w = if tag.len() >= 4 { 38.0 } else { 30.0 };
-                let badge_r = Rect::xywh(area.left + 2.0, cy - 9.5, badge_w, 19.0);
-                let accent = color(rgb, 1.0);
-                self.g.rounded(
-                    badge_r,
-                    6.5,
-                    D2D1_COLOR_F {
-                        a: if self.p.light { 0.16 } else { 0.24 },
-                        ..accent
-                    },
-                );
-                self.g
-                    .border(badge_r, 6.5, D2D1_COLOR_F { a: 0.48, ..accent }, false);
-                self.g.text(
-                    tag,
-                    badge_r,
-                    Font::MicroMono,
-                    if self.p.light {
-                        accent
-                    } else {
-                        color(0xF8FAFC, 0.96)
-                    },
-                    true,
-                );
-                let text_left = badge_r.right + 9.0;
+                let badge_r = Rect::xywh(area.left + 2.0, cy - 9.5, 24.0, 19.0);
+                self.g.draw_video_source_badge(&cc.source, badge_r, 0.98);
+                let text_left = badge_r.right + 8.0;
                 let text_w = (area.right - text_left - 4.0).max(60.0);
                 let primary = one_line(cc.text.trim());
                 let secondary = one_line(cc.secondary.trim());
@@ -1641,7 +1679,7 @@ impl Canvas<'_> {
                 return;
             }
         }
-        if self.frame.immersive_music {
+        if !self.frame.edit.active && self.frame.immersive_music {
             let p_cfg = &s.config.personalization;
             if p_cfg.enable_fluid_ambient_glow {
                 let (c1, c2) = self.g.active_media_palette();
@@ -1658,11 +1696,27 @@ impl Canvas<'_> {
                     phase,
                     s.audio_peak,
                     p_cfg.media_beat_intensity,
+                    p_cfg.fluid_glow_scale,
                     self.p.light,
                 );
             }
-            self.g
-                .album(Rect::xywh(18., 8., 26., 26.), 7., color(0xFFFFFF, 0.08));
+            let art_r = Rect::xywh(18., 8., 26., 26.);
+            let art_fallback = if self.p.light {
+                color(0x0F172A, 0.12)
+            } else {
+                color(0xFFFFFF, 0.14)
+            };
+            self.g.album(art_r, 7., art_fallback);
+            self.g.border_width(
+                art_r,
+                7.,
+                0.75,
+                if self.p.light {
+                    color(0x0F172A, 0.16)
+                } else {
+                    color(0xFFFFFF, 0.22)
+                },
+            );
             let controls_right = self.width - if show_pin { 32. } else { 18. };
             let controls_left = controls_right - 88.;
             let commands = [
@@ -1776,6 +1830,45 @@ impl Canvas<'_> {
                 c.peek_module(s, cards, slot.kind, slot.rect, slot.tier);
             });
         }
+        // 绘制正在退场消散的 Peek 微模块（中心弹性微缩 + 轻盈上浮 + 微旋淡出，不拦截点击）
+        for rem in self.frame.edit.removing.into_iter().flatten() {
+            let EditTarget::Peek(idx) = rem.target else {
+                continue;
+            };
+            let Some(item) = s.config.personalization.peek_bar.items.get(idx) else {
+                continue;
+            };
+            let p = rem.progress.clamp(0.0, 1.0);
+            if p <= 0.01 {
+                continue;
+            }
+            let r = rem.rect;
+            let w = (r.right - r.left).max(1.0);
+            let tier = if w >= 115.0 {
+                ResolvedTier::Wide
+            } else if w < 58.0 {
+                ResolvedTier::Narrow
+            } else {
+                ResolvedTier::Standard
+            };
+            let alpha = (p * p).clamp(0.0, 1.0);
+            let scale = 0.56 + 0.44 * p;
+            let dy = (1.0 - p) * -5.0;
+            let tilt = (1.0 - p) * -0.085;
+            self.g.fade_layer(outset(r, 14.0), alpha);
+            let old = self.g.slot_transform(center(r), (0.0, dy), scale, tilt);
+            self.g.rounded(
+                outset(r, -1.0),
+                9.0,
+                D2D1_COLOR_F {
+                    a: 0.06 * p,
+                    ..self.p.ink
+                },
+            );
+            self.peek_module(s, cards, item.kind, r, tier);
+            unsafe { self.g.ctx.SetTransform(&old) };
+            self.g.pop();
+        }
         if edit_peek {
             // Re-sort by x for divider handles and right-edge resize grip first, then draw
             // remove badges LAST so every remove "-" button sits strictly above dividers in
@@ -1880,47 +1973,78 @@ impl Canvas<'_> {
                 }
             }
             MiniMedia => {
-                self.g.album(
-                    Rect::xywh(x, 8., 26., 26.),
-                    6.,
-                    self.semantic(Semantic::Home).0,
-                );
-                let (clean_title, clean_artist) = xz_core::clean_media_metadata(
-                    &s.media.title,
-                    &s.media.artist,
-                    &s.media.source_app,
-                );
-                let title = clean_title
-                    .lines()
-                    .next()
-                    .filter(|line| !line.is_empty())
-                    .unwrap_or("等待播放");
-                if tier == ResolvedTier::Wide && w >= 132. {
-                    let wave_w = 24.;
-                    let text_w = (w - 32. - wave_w).max(40.);
-                    self.text(title, Rect::xywh(x + 32., 6., text_w, 16.), Font::Ui, false);
-                    let sub = if clean_artist.is_empty() {
-                        "音频播放"
+                self.g.with_clip(r, || {
+                    let art_r = Rect::xywh(x, 8., 26., 26.);
+                    let art_fallback = if self.p.light {
+                        color(0x0F172A, 0.12)
                     } else {
-                        clean_artist.as_str()
+                        color(0xFFFFFF, 0.14)
                     };
-                    self.secondary(sub, Rect::xywh(x + 32., 21., text_w, 14.), Font::Small);
-                    for (i, level) in self.frame.waveform.iter().take(4).enumerate() {
-                        let bh = 3. + 12. * level.clamp(0., 1.);
-                        self.g.rounded(
-                            Rect::xywh(r.right - 22. + i as f32 * 5., cy - bh * 0.5, 2.4, bh),
-                            1.2,
-                            self.semantic(Semantic::Home).1,
-                        );
-                    }
-                } else {
-                    self.text(
-                        title,
-                        Rect::xywh(x + 32., 8., (r.right - x - 32.).max(12.), 26.),
-                        Font::Ui,
-                        false,
+                    self.g.album(art_r, 7., art_fallback);
+                    self.g.border_width(
+                        art_r,
+                        7.,
+                        0.75,
+                        if self.p.light {
+                            color(0x0F172A, 0.16)
+                        } else {
+                            color(0xFFFFFF, 0.22)
+                        },
                     );
-                }
+                    let (clean_title, clean_artist) = xz_core::clean_media_metadata(
+                        &s.media.title,
+                        &s.media.artist,
+                        &s.media.source_app,
+                    );
+                    let title = clean_title
+                        .lines()
+                        .next()
+                        .filter(|line| !line.is_empty())
+                        .unwrap_or("等待播放");
+                    let show_dual = (tier == ResolvedTier::Wide && w >= 118.)
+                        || (w >= 124. && !clean_artist.is_empty());
+                    if show_dual {
+                        let show_wave = w >= 134. && s.media.is_playing;
+                        let wave_w = if show_wave { 24. } else { 4. };
+                        let text_w = (r.right - x - 33. - wave_w).max(20.);
+                        self.text(
+                            title,
+                            Rect::xywh(x + 33., 5.5, text_w, 16.),
+                            Font::Ui,
+                            false,
+                        );
+                        let sub = if clean_artist.is_empty() {
+                            if s.media.is_playing {
+                                "正在播放"
+                            } else {
+                                "音频播放"
+                            }
+                        } else {
+                            clean_artist.as_str()
+                        };
+                        self.secondary(sub, Rect::xywh(x + 33., 21.5, text_w, 14.), Font::Small);
+                        if show_wave {
+                            for (i, level) in self.frame.waveform.iter().take(4).enumerate() {
+                                let bh = 3. + 12. * level.clamp(0., 1.);
+                                self.g.rounded(
+                                    Rect::xywh(
+                                        r.right - 22. + i as f32 * 5.,
+                                        cy - bh * 0.5,
+                                        2.4,
+                                        bh,
+                                    ),
+                                    1.2,
+                                    self.semantic(Semantic::Home).1,
+                                );
+                            }
+                        }
+                    } else if w >= 42. {
+                        let text_w = (r.right - x - 32.).max(0.);
+                        if text_w >= 8. {
+                            self.text(title, Rect::xywh(x + 32., 8., text_w, 26.), Font::Ui, false);
+                        }
+                    }
+                });
             }
             Waveform => {
                 for (i, level) in self.frame.waveform.into_iter().enumerate() {
@@ -1950,22 +2074,34 @@ impl Canvas<'_> {
                 self.g.symbol(icon, cx, cy, 0.9, ink);
             }
             Battery => {
-                let pct = sys.battery_percent.unwrap_or_default();
-                self.hardware_ring(
-                    (x + 14., cy),
-                    12.,
-                    Some(f32::from(pct)),
-                    &format!("{pct}%"),
-                    Semantic::Battery,
-                );
-                if sys.battery_charging {
-                    self.g.symbol(
-                        Icon::BatteryBolt,
-                        r.right - 5.,
-                        cy,
-                        0.56,
-                        self.semantic(Semantic::Battery).1,
+                if let Some(pct) = sys.battery_percent {
+                    let ink = if pct <= 20 {
+                        color(if self.p.light { 0xDC2626 } else { 0xF87171 }, 0.96)
+                    } else if sys.battery_charging {
+                        color(if self.p.light { 0x059669 } else { 0x34D399 }, 0.95)
+                    } else {
+                        self.semantic(Semantic::Battery).1
+                    };
+                    self.g.ring(
+                        (x + 9., cy),
+                        7.5,
+                        f32::from(pct) / 100.,
+                        D2D1_COLOR_F { a: 0.24, ..ink },
+                        ink,
                     );
+                    if sys.battery_charging {
+                        self.g.symbol(Icon::BatteryBolt, x + 9., cy, 0.52, ink);
+                    }
+                    self.text(
+                        &format!("{pct}%"),
+                        Rect::xywh(x + 20., cy - 9., (r.right - x - 20.).max(22.), 18.),
+                        Font::MicroMono,
+                        false,
+                    );
+                } else {
+                    // 无电池台式机不再显示 0% 空环，改显稳定外接供电状态
+                    self.g
+                        .symbol(Icon::BatteryBolt, cx, cy, 0.72, self.p.secondary);
                 }
             }
             Cpu | Gpu | Memory => {
@@ -2146,12 +2282,17 @@ impl Canvas<'_> {
                 0.62,
                 ink,
             );
+            let txt = if network {
+                format_rate_bps(second)
+            } else {
+                format!("R {}", format_rate_bps(first))
+            };
             self.text(
-                &format_rate_bps(if network { second } else { first }),
+                &txt,
                 Rect::xywh(
                     r.left + 16.,
                     cy - 9.,
-                    (r.right - r.left - 16.).max(16.),
+                    (r.right - r.left - 16.).max(18.),
                     18.,
                 ),
                 Font::MicroMono,
@@ -2160,23 +2301,23 @@ impl Canvas<'_> {
             return;
         }
         let pairs = [format_rate_bps(first), format_rate_bps(second)];
-        self.metric_pair(
-            Rect {
-                left: r.left + 18.,
-                ..r
-            },
-            [&pairs[0], &pairs[1]],
+        let pair_rect = Rect::xywh(
+            r.left + 18.,
+            (cy - 14.0).max(r.top),
+            (r.right - r.left - 18.).max(24.),
+            28.0_f32.min((r.bottom - r.top).max(24.)),
         );
+        self.metric_pair(pair_rect, [&pairs[0], &pairs[1]]);
         if network {
-            self.g.symbol(Icon::NetUp, r.left + 8., cy - 9., 0.65, ink);
+            self.g.symbol(Icon::NetUp, r.left + 8., cy - 7., 0.60, ink);
             self.g
-                .symbol(Icon::NetDown, r.left + 8., cy + 9., 0.65, ink);
+                .symbol(Icon::NetDown, r.left + 8., cy + 7., 0.60, ink);
         } else {
-            self.g.symbol(Icon::DiskDrive, r.left + 4., cy, 0.44, ink);
+            self.g.symbol(Icon::DiskDrive, r.left + 4., cy, 0.42, ink);
             for (i, label) in ["R", "W"].into_iter().enumerate() {
                 self.g.text(
                     label,
-                    Rect::xywh(r.left + 9., cy - 18. + i as f32 * 18., 9., 18.),
+                    Rect::xywh(r.left + 9., cy - 14. + i as f32 * 14., 9., 14.),
                     Font::MicroMono,
                     ink,
                     true,
@@ -2904,6 +3045,51 @@ impl Canvas<'_> {
                 );
             }
         }
+        // 绘制正在退场消散的主页模块卡片（中心弹性微缩 + 轻盈上浮 + 微旋淡出，不拦截点击）
+        for rem in self.frame.edit.removing.into_iter().flatten() {
+            let EditTarget::Home(idx) = rem.target else {
+                continue;
+            };
+            let Some(item) = modules.get(idx) else {
+                continue;
+            };
+            let p = rem.progress.clamp(0.0, 1.0);
+            if p <= 0.01 {
+                continue;
+            }
+            let r = rem.rect;
+            let w = (r.right - r.left).max(1.0);
+            let tier = if w >= 235.0 {
+                ResolvedTier::Wide
+            } else if w < 130.0 {
+                ResolvedTier::Narrow
+            } else {
+                ResolvedTier::Standard
+            };
+            let alpha = (p * p).clamp(0.0, 1.0);
+            let scale = 0.62 + 0.38 * p;
+            let dy = (1.0 - p) * -7.0;
+            let tilt = (1.0 - p) * -0.055;
+            self.g.fade_layer(outset(r, 18.0), alpha);
+            let old = self.g.slot_transform(center(r), (0.0, dy), scale, tilt);
+            self.g.rounded(
+                outset(r, -1.0),
+                15.0,
+                D2D1_COLOR_F {
+                    a: 0.055 * p,
+                    ..self.p.ink
+                },
+            );
+            match item.kind {
+                HomeModuleKind::Media => self.media(s, r, tier),
+                HomeModuleKind::ClockTelemetry => self.clock(s, r, tier),
+                HomeModuleKind::QuickTiles | HomeModuleKind::Pomodoro => {}
+                HomeModuleKind::SystemRings => self.home_system_rings(s, r, tier),
+                HomeModuleKind::Notes => self.home_notes(s, r, tier),
+            }
+            unsafe { self.g.ctx.SetTransform(&old) };
+            self.g.pop();
+        }
         if edit_home {
             self.draw_edit_toolbar(
                 Rect::xywh(self.width - 102., self.height - 32., 88., 24.),
@@ -3005,9 +3191,9 @@ impl Canvas<'_> {
         };
         let live_cc = active_browser_cc(s, unix_now_ms());
         let cc_artist_preview;
-        let artist = if let Some(cc) = live_cc.filter(|_| clean_artist.is_empty()) {
-            let (tag, _) = browser_cc_badge(&cc.source);
-            cc_artist_preview = format!("[{tag}] {}", one_line(cc.text.trim()));
+        let cc_inline_badge = live_cc.filter(|_| clean_artist.is_empty());
+        let artist = if let Some(cc) = cc_inline_badge {
+            cc_artist_preview = one_line(cc.text.trim());
             cc_artist_preview.as_str()
         } else if clean_artist.is_empty() {
             "本地或在线媒体"
@@ -3023,11 +3209,26 @@ impl Canvas<'_> {
             Font::Title,
             false,
         );
-        self.secondary(
-            artist,
-            Rect::xywh(info_left, r.top + 38., info_w, 18.),
-            Font::Small,
-        );
+        if let Some(cc) = cc_inline_badge {
+            let icon_r = Rect::xywh(info_left, r.top + 39.5, 19.0, 15.0);
+            self.g.draw_video_source_badge(&cc.source, icon_r, 0.96);
+            self.secondary(
+                artist,
+                Rect::xywh(
+                    icon_r.right + 5.0,
+                    r.top + 38.,
+                    (info_w - 24.0).max(30.0),
+                    18.,
+                ),
+                Font::Small,
+            );
+        } else {
+            self.secondary(
+                artist,
+                Rect::xywh(info_left, r.top + 38., info_w, 18.),
+                Font::Small,
+            );
+        }
         let wave_y = r.top + 40.;
         for (i, level) in self.frame.waveform.into_iter().enumerate() {
             let bh = 4. + 18. * level.clamp(0., 1.);
@@ -3335,24 +3536,34 @@ impl Canvas<'_> {
         let p = &s.config.personalization;
         let (c1, c2) = self.g.active_media_palette();
         let rgb = c1;
+        // Let the ambient glow breathe softly across the full expanded island cavity
+        // instead of clipping to the smaller inner `body` rectangle below the tab bar.
+        let glow_bounds = Rect::xywh(
+            6.,
+            8.,
+            (self.width - 12.).max(20.),
+            (self.height - 14.).max(20.),
+        );
         if p.enable_fluid_ambient_glow {
             let phase = self.lyric_fx.map_or(self.frame.aurora_phase, |fx| fx.phase);
             self.g.draw_fluid_ambient_glow(
-                body,
+                glow_bounds,
                 c1,
                 c2,
                 phase,
                 s.audio_peak,
                 p.media_beat_intensity,
+                p.fluid_glow_scale,
                 self.p.light,
             );
         }
         match p.media_visual_effect {
             MediaVisualEffect::AlbumContour => self.g.media_contour_glow(
-                body,
+                glow_bounds,
                 rgb,
                 s.audio_peak,
                 p.media_beat_intensity,
+                p.fluid_glow_scale,
                 self.p.light,
             ),
             MediaVisualEffect::AuroraWave => self.g.media_aurora_wave(
@@ -3486,31 +3697,10 @@ impl Canvas<'_> {
         };
         let lang = xz_core::UiLang::from_code(&s.config.general.language);
         if let Some(cc) = active_browser_cc(s, unix_now_ms()) {
-            let (tag, rgb) = browser_cc_badge(&cc.source);
-            let accent = color(rgb, 1.0);
             let ch_label = browser_cc_channel_label(&cc.channel, lang);
             let header_y = lyric_region.top + 4.0;
-            let badge_w = if tag.len() >= 4 { 38.0 } else { 30.0 };
-            let badge_r = Rect::xywh(lyric_region.left + 2.0, header_y, badge_w, 18.0);
-            self.g.rounded(
-                badge_r,
-                6.0,
-                D2D1_COLOR_F {
-                    a: if self.p.light { 0.16 } else { 0.24 },
-                    ..accent
-                },
-            );
-            self.g.text(
-                tag,
-                badge_r,
-                Font::MicroMono,
-                if self.p.light {
-                    accent
-                } else {
-                    color(0xF8FAFC, 0.96)
-                },
-                true,
-            );
+            let badge_r = Rect::xywh(lyric_region.left + 2.0, header_y, 24.0, 18.0);
+            self.g.draw_video_source_badge(&cc.source, badge_r, 0.98);
             let source_title = if cc.source.trim().is_empty() {
                 ch_label.to_owned()
             } else {
@@ -3627,58 +3817,189 @@ impl Canvas<'_> {
             let smooth_pos = active_slice_idx + smooth_offset;
             let show_trans = s.config.personalization.show_lyric_translation
                 && lines.iter().any(|l| l.translation.is_some());
-            let row = if show_trans { 44. } else { 36. };
+            let avail_w = (lyric_region.right - lyric_region.left - 8.0).max(60.0);
+
+            // Pre-compute wrapped sub-lines and dynamic row heights for visible lines
+            // so long lyrics wrap cleanly onto 2 balanced lines without colliding with neighbors.
+            struct PreparedLyricRow {
+                idx: usize,
+                abs_d: f32,
+                current: bool,
+                font: Font,
+                scale: f32,
+                ink: D2D1_COLOR_F,
+                segments: Vec<xz_core::LyricLine>,
+                trans_lines: Vec<String>,
+                row_h: f32,
+            }
+
+            let mut prepared: Vec<PreparedLyricRow> = Vec::with_capacity(9);
+            for (i, line) in lines.iter().enumerate() {
+                let delta = i as f32 - smooth_pos;
+                let abs_d = delta.abs();
+                if abs_d > 3.2 {
+                    continue;
+                }
+                let current = Some(i) == active;
+                let fade = (1. - (abs_d / 3.2)).clamp(0.22, 1.0).powf(1.35);
+                let ink = if current {
+                    D2D1_COLOR_F {
+                        a: 1.0,
+                        ..self.p.ink
+                    }
+                } else {
+                    let emphasis = if abs_d < 1.25 { 0.42 } else { 0.16 };
+                    let base = self.p.lyric_ink(emphasis);
+                    D2D1_COLOR_F {
+                        a: (base.a * fade).clamp(0.22, 0.72),
+                        ..base
+                    }
+                };
+                let font = if current {
+                    Font::LyricHero
+                } else if abs_d < 1.35 {
+                    Font::Ui
+                } else {
+                    Font::Small
+                };
+                let scale = if abs_d < 0.75 {
+                    1.0 + 0.095 * (1. - abs_d / 0.75) * (0.78 + 0.22 * self.frame.lyric_pop)
+                } else {
+                    (0.95 - (abs_d - 0.75) * 0.045).clamp(0.84, 0.95)
+                };
+
+                let probe_rect = Rect::xywh(lyric_region.left, 0.0, avail_w, 28.0);
+                let measured =
+                    self.g
+                        .measure_lyric_word_spans(&line.text, &[], probe_rect, font, true, scale);
+                let line_dur_ms = lines
+                    .get(i + 1)
+                    .map(|next| next.time_ms.saturating_sub(line.time_ms))
+                    .unwrap_or(3600)
+                    .clamp(900, 10_000);
+                let segments = if measured.text_width > avail_w - 2.0 {
+                    let total_units = lyric_halfwidth_units(&line.text).max(1);
+                    let fit_ratio =
+                        ((avail_w - 6.0) / measured.text_width.max(1.0)).clamp(0.25, 0.96);
+                    let max_units = ((total_units as f32 * fit_ratio).floor() as usize).max(12);
+                    split_lyric_line_for_width(line, max_units, 2, line_dur_ms)
+                } else {
+                    vec![line.clone()]
+                };
+
+                let trans_lines = if let Some(trans) =
+                    line.translation.as_deref().filter(|_| show_trans)
+                {
+                    let t_scale = if current { 1.0 } else { 0.92 };
+                    let t_m = self.g.measure_lyric_word_spans(
+                        trans,
+                        &[],
+                        Rect::xywh(lyric_region.left, 0.0, avail_w, 18.0),
+                        Font::Small,
+                        true,
+                        t_scale,
+                    );
+                    if t_m.text_width > avail_w - 2.0 {
+                        let t_units = lyric_halfwidth_units(trans).max(1);
+                        let t_ratio = ((avail_w - 6.0) / t_m.text_width.max(1.0)).clamp(0.25, 0.96);
+                        let t_max = ((t_units as f32 * t_ratio).floor() as usize).max(14);
+                        wrap_lyric_text_balanced(trans, t_max, 2)
+                    } else {
+                        vec![trans.to_owned()]
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                let main_line_h = if current { 22.0 } else { 19.0 };
+                let main_block_h = if segments.len() > 1 {
+                    segments.len() as f32 * main_line_h + 4.0
+                } else if show_trans {
+                    24.0
+                } else {
+                    34.0
+                };
+                let trans_block_h = if trans_lines.is_empty() {
+                    0.0
+                } else {
+                    trans_lines.len() as f32 * 16.5 + 3.0
+                };
+                let row_h =
+                    (main_block_h + trans_block_h + if segments.len() > 1 { 6.0 } else { 2.0 })
+                        .max(if show_trans { 42.0 } else { 34.0 });
+
+                prepared.push(PreparedLyricRow {
+                    idx: i,
+                    abs_d,
+                    current,
+                    font,
+                    scale,
+                    ink,
+                    segments,
+                    trans_lines,
+                    row_h,
+                });
+            }
+
+            // Compute smooth vertical centers anchored at `smooth_pos` using cumulative dynamic row heights.
+            let mut centers: Vec<f32> = vec![cy; prepared.len()];
+            if !prepared.is_empty() {
+                let anchor_pos = prepared
+                    .iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| a.abs_d.total_cmp(&b.abs_d))
+                    .map(|(k, _)| k)
+                    .unwrap_or(0);
+                let anchor_delta = prepared[anchor_pos].idx as f32 - smooth_pos;
+                centers[anchor_pos] = cy + anchor_delta * prepared[anchor_pos].row_h;
+                for k in (anchor_pos + 1)..prepared.len() {
+                    let step = 0.5 * (prepared[k - 1].row_h + prepared[k].row_h);
+                    centers[k] = centers[k - 1] + step;
+                }
+                for k in (0..anchor_pos).rev() {
+                    let step = 0.5 * (prepared[k + 1].row_h + prepared[k].row_h);
+                    centers[k] = centers[k + 1] - step;
+                }
+            }
+
             self.g
                 .with_vertical_fade_clip(lyric_region, 16.0, 18.0, || {
-                    for (i, line) in lines.iter().enumerate() {
-                        let delta = i as f32 - smooth_pos;
-                        let abs_d = delta.abs();
-                        if abs_d > 3.2 {
-                            continue;
-                        }
-                        let y = cy - row * 0.5 + delta * row;
-                        let current = Some(i) == active;
-                        let fade = (1. - (abs_d / 3.2)).clamp(0.22, 1.0).powf(1.35);
-                        let ink = if current {
-                            D2D1_COLOR_F {
-                                a: 1.0,
-                                ..self.p.ink
+                    for (k, item) in prepared.iter().enumerate() {
+                        let row_h = item.row_h;
+                        let y = centers[k] - row_h * 0.5;
+                        let row_rect = r(y, row_h);
+                        let line_h = if item.segments.len() > 1 {
+                            if item.current {
+                                22.0
+                            } else {
+                                19.0
                             }
+                        } else if !item.trans_lines.is_empty() {
+                            23.0
                         } else {
-                            let emphasis = if abs_d < 1.25 { 0.42 } else { 0.16 };
-                            let base = self.p.lyric_ink(emphasis);
-                            D2D1_COLOR_F {
-                                a: (base.a * fade).clamp(0.22, 0.72),
-                                ..base
-                            }
+                            row_h
                         };
-                        let row_rect = r(y, row);
-                        let font = if current {
-                            Font::LyricHero
-                        } else if abs_d < 1.35 {
-                            Font::Ui
-                        } else {
-                            Font::Small
-                        };
-                        let scale = if abs_d < 0.75 {
-                            1.0 + 0.095 * (1. - abs_d / 0.75) * (0.78 + 0.22 * self.frame.lyric_pop)
-                        } else {
-                            (0.95 - (abs_d - 0.75) * 0.045).clamp(0.84, 0.95)
-                        };
-                        if let Some(trans) = line.translation.as_deref().filter(|_| show_trans) {
-                            let main_rect = r(y + 1., 24.);
-                            let sub_rect = r(y + 24., 18.);
-                            if current {
+                        let total_content_h = item.segments.len() as f32 * line_h
+                            + if item.trans_lines.is_empty() {
+                                0.0
+                            } else {
+                                item.trans_lines.len() as f32 * 16.5 + 2.0
+                            };
+                        let mut seg_y = y + ((row_h - total_content_h) * 0.5).max(0.0);
+
+                        for seg in &item.segments {
+                            let seg_rect = r(seg_y, line_h);
+                            if item.current {
                                 if let Some(fx) = self.lyric_fx {
                                     crate::lyrics_fx::render_active_lyric(
                                         self.g,
-                                        main_rect,
-                                        font,
-                                        scale,
+                                        seg_rect,
+                                        item.font,
+                                        item.scale,
                                         true,
                                         self.p.light,
-                                        ink,
-                                        line,
+                                        item.ink,
+                                        seg,
                                         pos,
                                         fx,
                                         p.enable_lyric_transition,
@@ -3687,77 +4008,50 @@ impl Canvas<'_> {
                                     );
                                 } else {
                                     self.g.text_scaled_crisp(
-                                        &line.text,
-                                        main_rect,
-                                        font,
-                                        ink,
+                                        &seg.text,
+                                        seg_rect,
+                                        item.font,
+                                        item.ink,
                                         true,
-                                        scale,
+                                        item.scale,
                                         self.p.light,
                                     );
                                 }
                             } else {
                                 self.g.text_scaled_crisp(
-                                    &line.text,
-                                    main_rect,
-                                    font,
-                                    ink,
+                                    &seg.text,
+                                    seg_rect,
+                                    item.font,
+                                    item.ink,
                                     true,
-                                    scale,
+                                    item.scale,
                                     self.p.light,
                                 );
                             }
-                            self.g.text_scaled_crisp(
-                                trans,
-                                sub_rect,
-                                Font::Small,
-                                D2D1_COLOR_F {
-                                    a: (ink.a * 0.72).clamp(0.18, 0.82),
-                                    ..self.p.secondary
-                                },
-                                true,
-                                if current { 1.0 } else { 0.92 },
-                                self.p.light,
-                            );
-                        } else if current {
-                            if let Some(fx) = self.lyric_fx {
-                                crate::lyrics_fx::render_active_lyric(
-                                    self.g,
-                                    row_rect,
-                                    font,
-                                    scale,
-                                    true,
-                                    self.p.light,
-                                    ink,
-                                    line,
-                                    pos,
-                                    fx,
-                                    p.enable_lyric_transition,
-                                    p.enable_fluid_ambient_glow,
-                                    false,
-                                );
-                            } else {
-                                self.g.text_scaled_crisp(
-                                    &line.text,
-                                    row_rect,
-                                    font,
-                                    ink,
-                                    true,
-                                    scale,
-                                    self.p.light,
-                                );
-                            }
-                        } else {
-                            self.g.text_scaled_crisp(
-                                &line.text,
-                                row_rect,
-                                font,
-                                ink,
-                                true,
-                                scale,
-                                self.p.light,
-                            );
+                            seg_y += line_h;
                         }
+
+                        if !item.trans_lines.is_empty() {
+                            seg_y += 2.0;
+                            let trans_col = D2D1_COLOR_F {
+                                a: (item.ink.a * 0.72).clamp(0.18, 0.82),
+                                ..self.p.secondary
+                            };
+                            let trans_scale = if item.current { 1.0 } else { 0.92 };
+                            for tline in &item.trans_lines {
+                                self.g.text_scaled_crisp(
+                                    tline,
+                                    r(seg_y, 16.5),
+                                    Font::Small,
+                                    trans_col,
+                                    true,
+                                    trans_scale,
+                                    self.p.light,
+                                );
+                                seg_y += 16.5;
+                            }
+                        }
+
                         let clipped = Rect {
                             left: row_rect.left.max(lyric_region.left),
                             top: row_rect.top.max(lyric_region.top),
@@ -3767,7 +4061,7 @@ impl Canvas<'_> {
                         if clipped.bottom > clipped.top && clipped.right > clipped.left {
                             self.hits.push(Hit {
                                 rect: clipped,
-                                action: Action::SeekTo(line.time_ms as f64 / 1000.),
+                                action: Action::SeekTo(lines[item.idx].time_ms as f64 / 1000.),
                             });
                         }
                     }
@@ -3813,8 +4107,8 @@ impl Canvas<'_> {
         } else {
             format!("偏移 {:+}ms", offset_ms)
         };
-        let minus_r = Rect::xywh(region.left + 6., bar_y, 44., 20.);
-        let plus_r = Rect::xywh(minus_r.right + 4., bar_y, 44., 20.);
+        let minus_r = Rect::xywh(region.left + 6., bar_y, 46., 20.);
+        let plus_r = Rect::xywh(minus_r.right + 4., bar_y, 46., 20.);
         let desktop_r = Rect::xywh(region.right - 76., bar_y, 70., 20.);
         let label_r = Rect::xywh(
             plus_r.right + 4.,
@@ -3823,8 +4117,8 @@ impl Canvas<'_> {
             20.,
         );
         for (rect, text, action, active) in [
-            (minus_r, "-0.1s", Action::LyricOffsetStep(-100), false),
-            (plus_r, "+0.1s", Action::LyricOffsetStep(100), false),
+            (minus_r, "-50ms", Action::LyricOffsetStep(-50), false),
+            (plus_r, "+50ms", Action::LyricOffsetStep(50), false),
             (
                 desktop_r,
                 "桌面歌词",
@@ -3854,6 +4148,12 @@ impl Canvas<'_> {
             self.p.secondary,
             true,
         );
+        if offset_ms != 0 {
+            self.hits.push(Hit {
+                rect: label_r,
+                action: Action::LyricOffsetStep(0),
+            });
+        }
     }
 
     fn audio_outputs_pane(&mut self, s: &RuntimeSnapshot, region: Rect) {
@@ -4193,14 +4493,12 @@ impl Canvas<'_> {
 
     fn hardware(&self, s: &RuntimeSnapshot, r: Rect, large: bool) {
         let stats = &s.system;
-        let count = if stats.battery_percent.is_some() {
+        let count: usize = if stats.battery_percent.is_some() {
             4
         } else {
             3
         };
-        let w = (r.right - r.left) / count as f32;
-        let radius = if large { 23. } else { 11. };
-        for (i, (label, pct, detail, role)) in [
+        let items = [
             (
                 "CPU",
                 Some(stats.cpu_percent),
@@ -4210,7 +4508,14 @@ impl Canvas<'_> {
             (
                 "GPU",
                 stats.gpu_percent,
-                format!("{:.1} GB", stats.gpu_vram_used_gb),
+                if stats.gpu_vram_total_gb > 0.5 {
+                    format!(
+                        "{:.1}/{:.0}G",
+                        stats.gpu_vram_used_gb, stats.gpu_vram_total_gb
+                    )
+                } else {
+                    format!("{:.1} GB", stats.gpu_vram_used_gb)
+                },
                 Semantic::Gpu,
             ),
             (
@@ -4229,19 +4534,71 @@ impl Canvas<'_> {
                 },
                 Semantic::Battery,
             ),
-        ]
-        .into_iter()
-        .take(count)
-        .enumerate()
-        {
+        ];
+        // 窄卡片下改用 macOS Control Center 2×2 紧凑网格，彻底消除 4 列横排 35dp 挤压重叠
+        let total_w = (r.right - r.left).max(60.);
+        let total_h = (r.bottom - r.top).max(64.);
+        if !large && total_w < 260.0 {
+            let cols = 2usize;
+            let rows = count.div_ceil(cols).max(1);
+            let gap = 6.0;
+            let cw = ((total_w - gap * (cols - 1) as f32) / cols as f32).max(48.0);
+            let ch = ((total_h - gap * (rows - 1) as f32) / rows as f32).max(42.0);
+            for (i, (label, pct, _detail, role)) in items.into_iter().take(count).enumerate() {
+                let c = i % cols;
+                let row = i / cols;
+                let pod = Rect::xywh(
+                    r.left + c as f32 * (cw + gap),
+                    r.top + row as f32 * (ch + gap),
+                    cw,
+                    ch,
+                );
+                let ink = self.semantic(role).1;
+                let fraction = (pct.unwrap_or(0.) / 100.).clamp(0., 1.);
+                let value = percent(pct);
+                self.g.tangible_pod(pod, 10.0, self.p.light);
+                self.g.text(
+                    label,
+                    Rect::xywh(pod.left + 8., pod.top + 6., 32., 14.),
+                    Font::MicroMono,
+                    self.p.secondary,
+                    false,
+                );
+                self.g.text_right(
+                    &value,
+                    Rect::xywh(pod.left + 36., pod.top + 5., (cw - 44.).max(24.), 16.),
+                    Font::Mono,
+                    self.p.ink,
+                );
+                let bar_y = (pod.bottom - 10.).max(pod.top + 26.);
+                let bar_w = (cw - 16.).max(20.);
+                self.g.rounded(
+                    Rect::xywh(pod.left + 8., bar_y, bar_w, 4.0),
+                    2.0,
+                    D2D1_COLOR_F {
+                        a: if self.p.light { 0.12 } else { 0.11 },
+                        ..self.p.ink
+                    },
+                );
+                let fw = (bar_w * fraction).clamp(0.0, bar_w);
+                if fw >= 2.0 {
+                    self.g
+                        .rounded(Rect::xywh(pod.left + 8., bar_y, fw, 4.0), 2.0, ink);
+                }
+            }
+            return;
+        }
+        let w = total_w / count as f32;
+        let radius = if large { 22. } else { 15. };
+        for (i, (label, pct, detail, role)) in items.into_iter().take(count).enumerate() {
             let x = r.left + w * (i as f32 + 0.5);
-            let cy = r.top + radius + if large { 9. } else { 5. };
+            let cy = r.top + radius + if large { 8. } else { 6. };
             let value = percent(pct);
-            let pod = Rect::xywh(x - w / 2. + 2., r.top, w - 4., r.bottom - r.top);
+            let pod = Rect::xywh(x - w / 2. + 2., r.top, w - 4., total_h);
             let ink = self.semantic(role).1;
-            let fraction = pct.unwrap_or(0.) / 100.;
+            let fraction = (pct.unwrap_or(0.) / 100.).clamp(0., 1.);
             self.g
-                .tangible_pod(pod, if large { 14. } else { 9. }, self.p.light);
+                .tangible_pod(pod, if large { 14. } else { 10. }, self.p.light);
             self.g
                 .gauge_arc((x, cy), radius, fraction, self.p.border, ink);
             self.g.text(
@@ -4251,7 +4608,7 @@ impl Canvas<'_> {
                 self.p.ink,
                 true,
             );
-            let label_y = cy + radius + if large { 0. } else { 1. };
+            let label_y = cy + radius + 2.;
             self.g.text(
                 if large { label } else { &value },
                 Rect::xywh(pod.left, label_y, w - 4., 14.),
@@ -4259,14 +4616,15 @@ impl Canvas<'_> {
                 self.p.ink,
                 true,
             );
-            if large && !detail.is_empty() {
+            let bar_y = pod.bottom - if large { 11. } else { 9. };
+            if large && !detail.is_empty() && label_y + 29. <= bar_y {
                 self.g.text(
                     &detail,
-                    Rect::xywh(pod.left, label_y + 15., w - 4., 15.),
+                    Rect::xywh(pod.left, label_y + 14., w - 4., 14.),
                     if matches!(role, Semantic::Battery) {
                         Font::Small
                     } else {
-                        Font::Mono
+                        Font::MicroMono
                     },
                     self.p.secondary,
                     true,
@@ -4274,12 +4632,7 @@ impl Canvas<'_> {
             }
             let span = (w * 0.66).min(72.);
             self.g.segmented_bar(
-                Rect::xywh(
-                    x - span / 2.,
-                    pod.bottom - if large { 13. } else { 10. },
-                    span,
-                    if large { 4. } else { 3. },
-                ),
+                Rect::xywh(x - span / 2., bar_y, span, if large { 4. } else { 3. }),
                 fraction,
                 self.p.border,
                 ink,
@@ -4393,21 +4746,25 @@ impl Canvas<'_> {
         if !can_remove {
             return;
         }
-        let rect = Rect::xywh(slot_rect.left - 2., slot_rect.top - 1., 16., 16.);
+        // 将移除「−」锚定在槽位右上角并收紧热区，彻底避开左侧 MiniMedia 26×26 专辑封面
+        let badge_w = 15.0_f32;
+        let left = (slot_rect.right - badge_w + 1.0).max(slot_rect.left + 2.0);
+        let rect = Rect::xywh(left, slot_rect.top - 1.0, badge_w, badge_w);
+        let hit_rect = outset(rect, 2.0);
         let hovered = self
             .frame
             .pointer
-            .is_some_and(|(px, py)| rect.contains(px, py));
+            .is_some_and(|(px, py)| hit_rect.contains(px, py));
         let fill = if hovered {
-            color(0xEF4444, 0.90)
+            color(0xEF4444, 0.92)
         } else {
-            color(if self.p.light { 0x1E293B } else { 0xE2E8F0 }, 0.28)
+            color(if self.p.light { 0x1E293B } else { 0xE2E8F0 }, 0.30)
         };
-        self.g.rounded(rect, 8., fill);
+        self.g.rounded(rect, badge_w * 0.5, fill);
         let cx = (rect.left + rect.right) * 0.5;
         let cy = (rect.top + rect.bottom) * 0.5;
         self.g.rounded(
-            Rect::xywh(cx - 4., cy - 0.9, 8., 1.8),
+            Rect::xywh(cx - 3.8, cy - 0.9, 7.6, 1.8),
             0.9,
             if hovered {
                 color(0xFFFFFF, 1.)
@@ -4416,7 +4773,7 @@ impl Canvas<'_> {
             },
         );
         self.hits.push(Hit {
-            rect: outset(rect, 4.),
+            rect: hit_rect,
             action: Action::EditRemove(target),
         });
     }
@@ -4589,55 +4946,34 @@ impl Canvas<'_> {
         let layer = self.frame.edit.layer.unwrap_or(EditLayer::Home);
         let header_y = r.top + 6.;
         self.g.text(
-            "添加可显示模块（点击加入灵动岛）",
+            "添加可显示模块（点击加入，可滚轮浏览全部）",
             Rect::xywh(r.left + 12., header_y, r.right - r.left - 24., 16.),
             Font::Small,
             self.p.secondary,
             false,
         );
-        let mut x = r.left + 12.;
-        let mut y = r.top + 26.;
         let row_h = 22.;
-        let avail_right = r.right - 12.;
+        let clip_r = Rect::xywh(
+            r.left + 8.,
+            r.top + 24.,
+            (r.right - r.left - 16.).max(40.),
+            (r.bottom - r.top - 28.).max(22.),
+        );
+        let avail_right = clip_r.right - 8.;
+        let mut pills: Vec<(String, f32, Action)> = Vec::new();
         match layer {
             EditLayer::Peek => {
-                let mut any = false;
                 for item in &s.config.personalization.peek_bar.items {
                     if item.enabled || item.kind == PeekModuleKind::Pomodoro {
                         continue;
                     }
-                    any = true;
                     let label = format!("+ {}", peek_kind_label(item.kind));
-                    let w = (label.chars().count() as f32 * 10.5 + 16.).clamp(48., 92.);
-                    if x + w > avail_right {
-                        x = r.left + 12.;
-                        y += row_h + 6.;
-                    }
-                    if y + row_h > r.bottom - 4. {
-                        break;
-                    }
-                    let pill = Rect::xywh(x, y, w, row_h);
-                    self.g.rounded(pill, 8., self.p.well);
-                    self.text(&label, pill, Font::Small, true);
-                    self.hits.push(Hit {
-                        rect: pill,
-                        action: Action::EditAddPeek(item.kind),
-                    });
-                    x += w + 6.;
-                }
-                if !any {
-                    self.g.text(
-                        "全部微模块已添加到胶囊栏",
-                        Rect::xywh(r.left + 12., y, avail_right - r.left - 12., 22.),
-                        Font::Small,
-                        self.p.secondary,
-                        false,
-                    );
+                    let w = (label.chars().count() as f32 * 10.5 + 16.).clamp(48., 96.);
+                    pills.push((label, w, Action::EditAddPeek(item.kind)));
                 }
             }
             EditLayer::Home => {
                 let modules = home_modules_or_legacy(&s.config.personalization.home_layout);
-                let mut any = false;
                 for item in modules {
                     if item.enabled
                         || matches!(
@@ -4647,35 +4983,78 @@ impl Canvas<'_> {
                     {
                         continue;
                     }
-                    any = true;
                     let label = format!("+ {}", home_kind_label(item.kind));
-                    let w = (label.chars().count() as f32 * 11. + 18.).clamp(62., 116.);
-                    if x + w > avail_right {
-                        x = r.left + 12.;
-                        y += row_h + 6.;
-                    }
-                    if y + row_h > r.bottom - 4. {
-                        break;
-                    }
-                    let pill = Rect::xywh(x, y, w, row_h);
-                    self.g.rounded(pill, 8., self.p.well);
-                    self.text(&label, pill, Font::Small, true);
-                    self.hits.push(Hit {
-                        rect: pill,
-                        action: Action::EditAddHome(item.kind),
-                    });
-                    x += w + 6.;
-                }
-                if !any {
-                    self.g.text(
-                        "全部主页模块已开启，点击「−」移除后可空出宽态空间",
-                        Rect::xywh(r.left + 12., y, avail_right - r.left - 12., 22.),
-                        Font::Small,
-                        self.p.secondary,
-                        false,
-                    );
+                    let w = (label.chars().count() as f32 * 11. + 18.).clamp(62., 118.);
+                    pills.push((label, w, Action::EditAddHome(item.kind)));
                 }
             }
+        }
+        if pills.is_empty() {
+            *self.edit_add_max_scroll_out = 0.0;
+            let empty_msg = match layer {
+                EditLayer::Peek => "全部微模块已添加到胶囊栏",
+                EditLayer::Home => "全部主页模块已开启，点击「−」移除后可空出宽态空间",
+            };
+            self.g.text(
+                empty_msg,
+                Rect::xywh(
+                    clip_r.left + 4.,
+                    clip_r.top + 2.,
+                    clip_r.right - clip_r.left - 8.,
+                    22.,
+                ),
+                Font::Small,
+                self.p.secondary,
+                false,
+            );
+            return;
+        }
+        let mut laid_out: Vec<(Rect, String, Action)> = Vec::with_capacity(pills.len());
+        let mut x = clip_r.left + 4.;
+        let mut y = 2.0_f32;
+        for (label, w, action) in pills {
+            if x + w > avail_right && x > clip_r.left + 4. {
+                x = clip_r.left + 4.;
+                y += row_h + 6.;
+            }
+            laid_out.push((Rect::xywh(x, y, w, row_h), label, action));
+            x += w + 6.;
+        }
+        let content_h = y + row_h + 4.;
+        let view_h = (clip_r.bottom - clip_r.top).max(1.);
+        let max_scroll = (content_h - view_h).max(0.0);
+        *self.edit_add_max_scroll_out = max_scroll;
+        let scroll = self.frame.edit.add_scroll.clamp(0.0, max_scroll);
+        self.g.with_clip(clip_r, || {
+            for (local_r, label, action) in laid_out {
+                let pill = Rect::xywh(
+                    local_r.left,
+                    clip_r.top + local_r.top - scroll,
+                    local_r.right - local_r.left,
+                    local_r.bottom - local_r.top,
+                );
+                if pill.bottom < clip_r.top || pill.top > clip_r.bottom {
+                    continue;
+                }
+                self.g.rounded(pill, 8., self.p.well);
+                self.text(&label, pill, Font::Small, true);
+                if pill.bottom > clip_r.top + 4. && pill.top < clip_r.bottom - 4. {
+                    self.hits.push(Hit { rect: pill, action });
+                }
+            }
+        });
+        if max_scroll > 0.5 {
+            let track_h = (view_h - 4.).max(12.);
+            let thumb_h = ((view_h / content_h) * track_h).clamp(14., track_h);
+            let thumb_y = clip_r.top + 2. + (scroll / max_scroll) * (track_h - thumb_h);
+            self.g.rounded(
+                Rect::xywh(clip_r.right - 3.5, thumb_y, 3.0, thumb_h),
+                1.5,
+                D2D1_COLOR_F {
+                    a: 0.34,
+                    ..self.p.ink
+                },
+            );
         }
     }
 
@@ -5007,13 +5386,13 @@ impl Canvas<'_> {
                 .collect(),
             None => all_recent.clone(),
         };
-        let recent = if filtered.is_empty() {
-            &all_recent
+        let (recent, active_filter_app) = if filtered.is_empty() {
+            (&all_recent, None)
         } else {
-            &filtered
+            (&filtered, self.notification_filter)
         };
 
-        if let Some(app) = self.notification_filter {
+        if let Some(app) = active_filter_app {
             let chip = Rect::xywh(
                 18.,
                 123.,
@@ -5083,7 +5462,11 @@ impl Canvas<'_> {
             self.width - 36.,
             (self.height - 22. - NOTIF_LIST_TOP).max(76.),
         );
-        let max_scroll = max_notifications_scroll(s, self.notification_filter);
+        let max_scroll = max_notifications_scroll_with_viewport(
+            s,
+            active_filter_app,
+            viewport.bottom - viewport.top,
+        );
         let scroll = rubber_band_scroll(self.frame.notifications_scroll, max_scroll);
         let bar_gap = if max_scroll > 0.5 { 8. } else { 0. };
         let row_w = (viewport.right - viewport.left - bar_gap).max(120.);
@@ -5256,19 +5639,17 @@ impl Canvas<'_> {
             });
     }
 
-    /// Option B (Minimal Telemetry Waveform) — Zero-box, monochrome-restrained
-    /// Dynamic Island "系统" panel:
-    /// Left 58%: inline CPU/GPU headers + dual Catmull-Rom smooth waveform + integrated RAM bar.
-    /// Right 42%: borderless Network/Disk throughput + 1px hairline + 2.4G/BT peripheral battery list.
-    fn system(&self, s: &RuntimeSnapshot) {
+    /// macOS Sequoia / Tahoe 活动监视器双视图系统监控（按 Stitch 视觉基准与 Apple HIG 打造）：
+    /// 顶部 macOS Segmented Control 在「硬件概览」与「进程排行」间带弹簧丝滑切换。
+    fn system(&mut self, s: &RuntimeSnapshot) {
         let light = self.p.light;
         let left = 20.0;
         let right = self.width - 20.0;
-        let top = 56.0;
-        let bottom = (self.height - 20.0).max(232.0);
+        let header_y = 50.0;
+        let top = header_y + 28.0;
+        let bottom = (self.height - 16.0).max(232.0);
         let total_w = (right - left).max(360.0);
 
-        // Restrained neutral monochrome palette (semantic accents only on critical/charging states)
         let ink_primary = self.p.ink;
         let ink_secondary = self.p.secondary;
         let ink_muted = D2D1_COLOR_F {
@@ -5280,32 +5661,167 @@ impl Canvas<'_> {
             ..ink_primary
         };
         let track_bg = D2D1_COLOR_F {
-            a: if light { 0.12 } else { 0.10 },
+            a: if light { 0.11 } else { 0.10 },
             ..ink_primary
         };
         let pill_bg = D2D1_COLOR_F {
             a: if light { 0.08 } else { 0.09 },
             ..ink_primary
         };
-        let load_accent = |pct: f32, primary: bool| -> D2D1_COLOR_F {
-            if pct >= 94.0 {
-                color(if light { 0xDC2626 } else { 0xF87171 }, 0.96)
-            } else if pct >= 85.0 {
-                color(if light { 0xD97706 } else { 0xFBBF24 }, 0.94)
-            } else if primary {
-                if light {
-                    color(0x111827, 0.90)
-                } else {
-                    color(0xF1F5FF, 0.92)
-                }
-            } else if light {
-                color(0x475569, 0.64)
+        let ram_pct = s.system.memory_percent.clamp(0.0, 100.0);
+        let (pressure_label, pressure_color) = macos_memory_pressure(ram_pct, light);
+
+        // ── Top Bar: Activity Monitor Subtitle + macOS Segmented Control ──────
+        let seg_w = 132.0;
+        let seg_h = 22.0;
+        let seg_x = right - seg_w;
+        let seg_rect = Rect::xywh(seg_x, header_y, seg_w, seg_h);
+        let seg_track = D2D1_COLOR_F {
+            a: if light { 0.085 } else { 0.095 },
+            ..ink_primary
+        };
+        self.g.rounded(seg_rect, 7.0, seg_track);
+        let slide = self.frame.sys_subtab_slide.clamp(0.0, 1.0);
+        let thumb_w = (seg_w - 4.0) * 0.5;
+        let thumb_rect = Rect::xywh(
+            seg_x + 2.0 + slide * thumb_w,
+            header_y + 2.0,
+            thumb_w,
+            seg_h - 4.0,
+        );
+        let thumb_fill = if light {
+            color(0xFFFFFF, 0.88)
+        } else {
+            color(0xFFFFFF, 0.16)
+        };
+        self.g.rounded(thumb_rect, 5.5, thumb_fill);
+        self.g.border_width(
+            thumb_rect,
+            5.5,
+            0.75,
+            D2D1_COLOR_F {
+                a: if light { 0.12 } else { 0.16 },
+                ..ink_primary
+            },
+        );
+        for (idx, lbl) in ["硬件概览", "进程排行"].into_iter().enumerate() {
+            let r = Rect::xywh(seg_x + 2.0 + idx as f32 * thumb_w, header_y, thumb_w, seg_h);
+            let active = self.frame.sys_subtab as usize == idx;
+            self.g.text(
+                lbl,
+                r,
+                Font::Small,
+                if active { ink_primary } else { ink_secondary },
+                true,
+            );
+            self.hits.push(Hit {
+                rect: r,
+                action: Action::SelectSysSubtab(idx as u8),
+            });
+        }
+
+        let summary_w = (seg_x - left - 10.0).max(120.0);
+        let summary_txt = if self.frame.sys_subtab == 1 {
+            let procs = if s.system.process_count > 0 {
+                format!(" · {} 进程", s.system.process_count)
             } else {
-                color(0xB4BED6, 0.68)
+                String::new()
+            };
+            format!(
+                "CPU {:.0}% · 内存压力：{}{}",
+                s.system.cpu_percent.clamp(0.0, 100.0),
+                pressure_label,
+                procs
+            )
+        } else {
+            let cores = s.system.cpu_logical_cores;
+            if cores > 0 {
+                format!("活动监视器 · {cores} 逻辑核心 · 内存压力：{pressure_label}")
+            } else {
+                format!("活动监视器 · 内存压力：{pressure_label}")
+            }
+        };
+        let summary_clipped = truncate_to_width(self.g, &summary_txt, Font::Small, summary_w);
+        self.g.text(
+            &summary_clipped,
+            Rect::xywh(left, header_y + 2.0, summary_w, 18.0),
+            Font::Small,
+            ink_secondary,
+            false,
+        );
+
+        // ── Subtab 1: macOS Activity Monitor Top Processes View ──────────────
+        if self.frame.sys_subtab == 1 {
+            let footer_h = 18.0;
+            let body_bottom = (bottom - footer_h - 6.0).max(top + 88.0);
+            let mid_x = (left + total_w * 0.5).round();
+            self.g
+                .line((mid_x, top + 2.0), (mid_x, body_bottom), 0.85, hairline);
+
+            let cpu_col = Rect::xywh(
+                left,
+                top,
+                (mid_x - left - 14.0).max(130.0),
+                body_bottom - top,
+            );
+            let mem_col = Rect::xywh(
+                mid_x + 14.0,
+                top,
+                (right - mid_x - 14.0).max(130.0),
+                body_bottom - top,
+            );
+
+            self.draw_process_column(
+                cpu_col,
+                "CPU 占用排行",
+                &s.system.top_cpu_processes,
+                true,
+                ink_primary,
+                ink_secondary,
+                ink_muted,
+                track_bg,
+                pill_bg,
+                light,
+            );
+            self.draw_process_column(
+                mem_col,
+                "内存占用排行",
+                &s.system.top_mem_processes,
+                false,
+                ink_primary,
+                ink_secondary,
+                ink_muted,
+                track_bg,
+                pill_bg,
+                light,
+            );
+
+            let up = format_uptime_cn(s.system.uptime_secs);
+            let foot = format!("系统已运行 {up} · 仅展开此视图时每 2 秒按需采样");
+            self.g.text(
+                &truncate_to_width(self.g, &foot, Font::Small, total_w),
+                Rect::xywh(left, bottom - footer_h, total_w, footer_h),
+                Font::Small,
+                ink_muted,
+                false,
+            );
+            return;
+        }
+
+        // ── Subtab 0: macOS Activity Monitor Hardware Overview ───────────────
+        let load_accent = |pct: f32, primary: bool| -> D2D1_COLOR_F {
+            if pct >= 90.0 {
+                color(if light { 0xDC2626 } else { 0xFF453A }, 0.96)
+            } else if pct >= 78.0 {
+                color(if light { 0xD97706 } else { 0xFFD60A }, 0.94)
+            } else if primary {
+                color(if light { 0x007AFF } else { 0x0A84FF }, 0.94)
+            } else {
+                color(if light { 0x5856D6 } else { 0x64D2FF }, 0.86)
             }
         };
 
-        let divider_x = (left + total_w * 0.585).round();
+        let divider_x = (left + total_w * 0.58).round();
         self.g.line(
             (divider_x, top + 2.0),
             (divider_x, bottom - 2.0),
@@ -5313,9 +5829,9 @@ impl Canvas<'_> {
             hairline,
         );
 
-        // ── Left 58.5%: Hero Waveform Zone ───────────────────────────────────
+        // ── Left 58%: CPU/GPU Header + Dual Area Graph + macOS Memory Pressure ─
         let lx0 = left;
-        let lx1 = divider_x - 16.0;
+        let lx1 = divider_x - 14.0;
         let lw = (lx1 - lx0).max(180.0);
 
         let cpu = s.system.cpu_percent.clamp(0.0, 100.0);
@@ -5324,39 +5840,37 @@ impl Canvas<'_> {
         let cpu_stroke = load_accent(cpu, true);
         let gpu_stroke = load_accent(gpu, false);
 
-        // Two-column stacked metric header so CPU %, GHz, GPU %, VRAM, and optional BAT
-        // never collide or truncate even at 100% / large font scale / narrow island widths.
         let hdr = compute_sys_header_layout(lx0, lw, s.system.battery_percent.is_some());
         let hdr_y = top - 2.0;
-        let hdr_cy = hdr_y + 11.0;
-        let sub_y = hdr_y + 21.0;
+        let hdr_cy = hdr_y + 10.5;
+        let sub_y = hdr_y + 20.0;
         let metric_font = if hdr.use_compact_font {
             Font::Mono
         } else {
             Font::BoldMono
         };
 
-        // Column 1: CPU percentage + clock frequency
-        self.g.fill_circle(hdr.cpu_x + 3.5, hdr_cy, 2.6, cpu_stroke);
+        // Column 1: CPU + Live Turbo Clock
+        self.g.fill_circle(hdr.cpu_x + 3.5, hdr_cy, 2.8, cpu_stroke);
         self.g.text(
             &format!("CPU {:.0}%", cpu),
-            Rect::xywh(hdr.cpu_x + 11.0, hdr_y, hdr.cpu_text_w, 22.0),
+            Rect::xywh(hdr.cpu_x + 11.0, hdr_y, hdr.cpu_text_w, 21.0),
             metric_font,
             if cpu >= 85.0 { cpu_stroke } else { ink_primary },
             false,
         );
         if s.system.cpu_freq_ghz > 0.05 {
             self.g.text(
-                &format!("{:.1} GHz", s.system.cpu_freq_ghz),
-                Rect::xywh(hdr.cpu_x + 11.0, sub_y, hdr.cpu_text_w, 16.0),
+                &format!("{:.2} GHz", s.system.cpu_freq_ghz),
+                Rect::xywh(hdr.cpu_x + 11.0, sub_y, hdr.cpu_text_w, 15.0),
                 Font::MicroMono,
                 ink_muted,
                 false,
             );
         }
 
-        // Column 2: GPU percentage + dedicated VRAM
-        self.g.fill_circle(hdr.gpu_x + 3.5, hdr_cy, 2.6, gpu_stroke);
+        // Column 2: GPU + True System Dedicated VRAM
+        self.g.fill_circle(hdr.gpu_x + 3.5, hdr_cy, 2.8, gpu_stroke);
         let gpu_label = if has_gpu {
             format!("GPU {:.0}%", gpu)
         } else {
@@ -5364,7 +5878,7 @@ impl Canvas<'_> {
         };
         self.g.text(
             &gpu_label,
-            Rect::xywh(hdr.gpu_x + 11.0, hdr_y, hdr.gpu_text_w, 22.0),
+            Rect::xywh(hdr.gpu_x + 11.0, hdr_y, hdr.gpu_text_w, 21.0),
             metric_font,
             if has_gpu && gpu >= 85.0 {
                 gpu_stroke
@@ -5373,8 +5887,8 @@ impl Canvas<'_> {
             },
             false,
         );
-        if s.system.gpu_vram_used_gb > 0.05 {
-            let vram_txt = if s.system.gpu_vram_total_gb > 0.5 && hdr.gpu_text_w >= 112.0 {
+        if s.system.gpu_vram_total_gb > 0.25 || s.system.gpu_vram_used_gb > 0.02 {
+            let vram_txt = if s.system.gpu_vram_total_gb > 0.5 && hdr.gpu_text_w >= 96.0 {
                 format!(
                     "{:.1} / {:.0} GB",
                     s.system.gpu_vram_used_gb, s.system.gpu_vram_total_gb
@@ -5384,51 +5898,60 @@ impl Canvas<'_> {
             };
             self.g.text(
                 &vram_txt,
-                Rect::xywh(hdr.gpu_x + 11.0, sub_y, hdr.gpu_text_w, 16.0),
+                Rect::xywh(hdr.gpu_x + 11.0, sub_y, hdr.gpu_text_w, 15.0),
                 Font::MicroMono,
                 ink_muted,
                 false,
             );
         }
 
-        // Optional Column 3: Laptop battery readout (right-aligned, never crowds GPU)
+        // Optional Column 3: Battery
         if let (Some(bat), Some((bat_x, bat_w))) = (s.system.battery_percent, hdr.bat_rect) {
             let bat_col = if bat <= 20 {
-                color(if light { 0xDC2626 } else { 0xF87171 }, 0.96)
+                color(if light { 0xDC2626 } else { 0xFF453A }, 0.96)
             } else if s.system.battery_charging {
-                color(if light { 0x059669 } else { 0x34D399 }, 0.95)
+                color(if light { 0x059669 } else { 0x30D158 }, 0.95)
             } else {
                 ink_secondary
             };
             self.g.text_right(
-                &format!("BAT {bat}%"),
-                Rect::xywh(bat_x, hdr_y + 2.0, bat_w, 18.0),
+                &format!("电池 {bat}%"),
+                Rect::xywh(bat_x, hdr_y + 1.0, bat_w, 18.0),
                 Font::MicroMono,
                 bat_col,
             );
             if s.system.battery_charging {
                 self.g.text_right(
                     "充电中",
-                    Rect::xywh(bat_x, sub_y, bat_w, 16.0),
+                    Rect::xywh(bat_x, sub_y, bat_w, 15.0),
                     Font::Small,
                     bat_col,
                 );
             }
         }
 
-        // Center calm dual-line anti-aliased Bezier waveform
-        let ram_y = bottom - 21.0;
-        let wave_top = sub_y + 20.0;
-        let wave_bottom = (ram_y - 14.0).max(wave_top + 48.0);
+        // Center Activity Monitor Dual Smooth Area Chart (1Hz synchronized history)
+        let ram_y = bottom - 20.0;
+        let wave_top = sub_y + 19.0;
+        let wave_bottom = (ram_y - 12.0).max(wave_top + 42.0);
         let wave_rect = Rect::xywh(lx0, wave_top, lw, wave_bottom - wave_top);
 
         let mid_y = (wave_rect.top + wave_rect.bottom) * 0.5;
+        self.g.line(
+            (wave_rect.left, wave_rect.top + 0.5),
+            (wave_rect.right, wave_rect.top + 0.5),
+            0.5,
+            D2D1_COLOR_F {
+                a: hairline.a * 0.45,
+                ..hairline
+            },
+        );
         self.g.line(
             (wave_rect.left, mid_y),
             (wave_rect.right, mid_y),
             0.6,
             D2D1_COLOR_F {
-                a: hairline.a * 0.48,
+                a: hairline.a * 0.55,
                 ..hairline
             },
         );
@@ -5439,13 +5962,21 @@ impl Canvas<'_> {
             hairline,
         );
 
-        let cpu_hist = &self.frame.sys_cpu_history;
-        let gpu_hist = &self.frame.sys_gpu_history;
+        let cpu_hist = if s.system.history_seeded {
+            &s.system.cpu_history
+        } else {
+            &self.frame.sys_cpu_history
+        };
+        let gpu_hist = if s.system.history_seeded {
+            &s.system.gpu_history
+        } else {
+            &self.frame.sys_gpu_history
+        };
         let peak = cpu_hist
             .iter()
             .chain(gpu_hist.iter())
             .copied()
-            .fold(32.0_f32, |acc, v| acc.max(v * 1.28))
+            .fold(32.0_f32, |acc, v| acc.max(v * 1.25))
             .min(100.0);
 
         if has_gpu {
@@ -5455,8 +5986,15 @@ impl Canvas<'_> {
                 peak,
                 gpu_stroke,
                 1.35,
-                if light { 0.10 } else { 0.11 },
+                if light { 0.11 } else { 0.13 },
             );
+            if let Some(&last_gpu) = gpu_hist.last() {
+                let pad_y = 1.25;
+                let usable_h = (wave_rect.bottom - wave_rect.top - pad_y * 2.0).max(1.0);
+                let ny = (wave_rect.bottom - pad_y) - (last_gpu / peak).clamp(0.0, 1.0) * usable_h;
+                self.g
+                    .fill_circle(wave_rect.right - 1.0, ny, 2.0, gpu_stroke);
+            }
         }
         self.g.sparkline_smooth_area(
             wave_rect,
@@ -5464,121 +6002,153 @@ impl Canvas<'_> {
             peak,
             cpu_stroke,
             1.8,
-            if light { 0.16 } else { 0.19 },
+            if light { 0.16 } else { 0.20 },
         );
-        // Subtle live leading dot on latest CPU sample
         if let Some(&last_cpu) = cpu_hist.last() {
             let pad_y = 1.25;
             let usable_h = (wave_rect.bottom - wave_rect.top - pad_y * 2.0).max(1.0);
             let ny = (wave_rect.bottom - pad_y) - (last_cpu / peak).clamp(0.0, 1.0) * usable_h;
             self.g
-                .fill_circle(wave_rect.right - 1.0, ny, 2.2, cpu_stroke);
+                .fill_circle(wave_rect.right - 1.0, ny, 2.3, cpu_stroke);
         }
 
-        // Bottom integrated RAM strip
-        let ram_pct = s.system.memory_percent.clamp(0.0, 100.0);
-        let ram_fill = load_accent(ram_pct, true);
-        let ram_label_w = 56.0;
+        // Bottom macOS Memory Pressure Gauge (Apple Green / Amber / Red)
+        let ram_label_w = 52.0;
         let ram_val = if s.system.memory_total_gb > 0.1 {
             format!(
-                "{:.0}% · {:.1} / {:.0} GB",
+                "{:.0}% · {:.1}/{:.0} GB",
                 ram_pct, s.system.memory_used_gb, s.system.memory_total_gb
             )
         } else {
             format!("{:.0}% · {:.1} GB", ram_pct, s.system.memory_used_gb)
         };
-        let ram_val_w = 136.0_f32.min(lw * 0.48);
+        let ram_val_w =
+            (self.g.measure_text_width(&ram_val, Font::MicroMono) + 4.0).clamp(76.0, lw * 0.48);
         self.g.text(
-            "内存 RAM",
-            Rect::xywh(lx0, ram_y, ram_label_w, 19.0),
+            "内存压力",
+            Rect::xywh(lx0, ram_y, ram_label_w, 18.0),
             Font::Small,
             ink_secondary,
             false,
         );
         self.g.text_right(
             &ram_val,
-            Rect::xywh(lx1 - ram_val_w, ram_y + 1.0, ram_val_w, 18.0),
+            Rect::xywh(lx1 - ram_val_w, ram_y + 1.0, ram_val_w, 17.0),
             Font::MicroMono,
-            if ram_pct >= 85.0 {
-                ram_fill
+            if ram_pct >= 82.0 {
+                pressure_color
             } else {
                 ink_secondary
             },
         );
-        let bar_x = lx0 + ram_label_w + 8.0;
-        let bar_w = (lx1 - ram_val_w - 10.0 - bar_x).max(36.0);
-        let bar_h = 4.5;
-        let bar_y = ram_y + 7.5;
+        let bar_x = lx0 + ram_label_w + 6.0;
+        let bar_w = (lx1 - ram_val_w - 8.0 - bar_x).max(32.0);
+        let bar_h = 5.0;
+        let bar_y = ram_y + 7.0;
         self.g
-            .rounded(Rect::xywh(bar_x, bar_y, bar_w, bar_h), 2.25, track_bg);
+            .rounded(Rect::xywh(bar_x, bar_y, bar_w, bar_h), 2.5, track_bg);
         let fill_w = (bar_w * (ram_pct / 100.0)).clamp(0.0, bar_w);
         if fill_w >= 2.0 {
             self.g
-                .rounded(Rect::xywh(bar_x, bar_y, fill_w, bar_h), 2.25, ram_fill);
+                .rounded(Rect::xywh(bar_x, bar_y, fill_w, bar_h), 2.5, pressure_color);
         }
 
-        // ── Right 42%: Quiet Borderless Telemetry Column ─────────────────────
-        let rx0 = divider_x + 16.0;
+        // ── Right 42%: Network & Disk Mini-Sparklines + Wireless Peripherals ─
+        let rx0 = divider_x + 14.0;
         let rx1 = right;
-        let rw = (rx1 - rx0).max(160.0);
+        let rw = (rx1 - rx0).max(150.0);
 
-        // Upper group: Network & Disk two-row aligned tabular readouts
-        let io_label_w = 34.0;
-        let col_gap = 6.0;
-        let col_w = ((rw - io_label_w - col_gap) * 0.5).max(58.0);
-        let col1_x = rx0 + io_label_w;
+        let io_label_w = 28.0;
+        let spark_w = if rw >= 220.0 { 36.0 } else { 0.0 };
+        let spark_gap = if spark_w > 0.0 { 6.0 } else { 0.0 };
+        let rates_x = rx0 + io_label_w + spark_w + spark_gap;
+        let rates_w = (rx1 - rates_x).max(110.0);
+        let col_gap = 4.0;
+        let col_w = ((rates_w - col_gap) * 0.5).max(52.0);
+        let col1_x = rates_x;
         let col2_x = col1_x + col_w + col_gap;
 
-        let net_y = top + 2.0;
+        let net_y = top + 1.0;
         self.g.text(
             "网络",
-            Rect::xywh(rx0, net_y, io_label_w, 19.0),
+            Rect::xywh(rx0, net_y, io_label_w, 18.0),
             Font::Small,
             ink_secondary,
             false,
         );
+        if spark_w > 0.0 {
+            let peak_net = s
+                .system
+                .net_down_history
+                .iter()
+                .copied()
+                .fold(64_000.0_f32, f32::max);
+            self.g.sparkline_smooth_area(
+                Rect::xywh(rx0 + io_label_w, net_y + 2.0, spark_w, 14.0),
+                &s.system.net_down_history,
+                peak_net,
+                color(if light { 0x059669 } else { 0x30D158 }, 0.85),
+                1.1,
+                0.14,
+            );
+        }
         self.g.text_right(
-            &format!("↓ {}", format_rate_bps(s.system.download_bps)),
-            Rect::xywh(col1_x, net_y + 1.0, col_w, 18.0),
+            &format!("↓{}", format_rate_bps(s.system.download_bps)),
+            Rect::xywh(col1_x, net_y + 1.0, col_w, 17.0),
             Font::MicroMono,
             ink_primary,
         );
         self.g.text_right(
-            &format!("↑ {}", format_rate_bps(s.system.upload_bps)),
-            Rect::xywh(col2_x, net_y + 1.0, col_w, 18.0),
+            &format!("↑{}", format_rate_bps(s.system.upload_bps)),
+            Rect::xywh(col2_x, net_y + 1.0, col_w, 17.0),
             Font::MicroMono,
             ink_secondary,
         );
 
-        let disk_y = top + 30.0;
+        let disk_y = top + 27.0;
         self.g.text(
             "磁盘",
-            Rect::xywh(rx0, disk_y, io_label_w, 19.0),
+            Rect::xywh(rx0, disk_y, io_label_w, 18.0),
             Font::Small,
             ink_secondary,
             false,
         );
+        if spark_w > 0.0 {
+            let peak_disk = s
+                .system
+                .disk_io_history
+                .iter()
+                .copied()
+                .fold(256_000.0_f32, f32::max);
+            self.g.sparkline_smooth_area(
+                Rect::xywh(rx0 + io_label_w, disk_y + 2.0, spark_w, 14.0),
+                &s.system.disk_io_history,
+                peak_disk,
+                color(if light { 0x0284C7 } else { 0x64D2FF }, 0.85),
+                1.1,
+                0.14,
+            );
+        }
         self.g.text_right(
-            &format!("R {}", format_rate_bps(s.system.disk_read_bps)),
-            Rect::xywh(col1_x, disk_y + 1.0, col_w, 18.0),
+            &format!("R{}", format_rate_bps(s.system.disk_read_bps)),
+            Rect::xywh(col1_x, disk_y + 1.0, col_w, 17.0),
             Font::MicroMono,
             ink_primary,
         );
         self.g.text_right(
-            &format!("W {}", format_rate_bps(s.system.disk_write_bps)),
-            Rect::xywh(col2_x, disk_y + 1.0, col_w, 18.0),
+            &format!("W{}", format_rate_bps(s.system.disk_write_bps)),
+            Rect::xywh(col2_x, disk_y + 1.0, col_w, 17.0),
             Font::MicroMono,
             ink_secondary,
         );
 
-        // Horizontal hairline divider
-        let mid_div_y = top + 66.0;
+        let mid_div_y = top + 56.0;
         self.g
             .line((rx0, mid_div_y), (rx1, mid_div_y), 0.85, hairline);
 
-        // Lower group: Wireless Peripherals (2.4G / BT / USB)
-        let list_top = mid_div_y + 14.0;
-        let list_h = (bottom - list_top).max(52.0);
+        // Lower group: Wireless Peripherals (2.4G / BT / USB) with real DirectWrite width truncation
+        let list_top = mid_div_y + 10.0;
+        let list_h = (bottom - list_top).max(48.0);
         if !s.config.toolbox.enable_bluetooth_battery || s.peripheral_batteries.is_empty() {
             let cy = list_top + list_h * 0.44;
             self.g
@@ -5604,12 +6174,12 @@ impl Canvas<'_> {
             return;
         }
 
-        let max_rows = if list_h >= 94.0 { 3 } else { 2 };
+        let max_rows = if list_h >= 84.0 { 3 } else { 2 };
         let shown = s.peripheral_batteries.len().min(max_rows);
         let row_h = if shown <= 2 {
-            (list_h / 2.25).clamp(28.0, 36.0)
+            (list_h / 2.2).clamp(24.0, 34.0)
         } else {
-            (list_h / 3.1).clamp(24.0, 31.0)
+            (list_h / 3.05).clamp(22.0, 29.0)
         };
         let block_h = row_h * shown as f32;
         let start_y = list_top + ((list_h - block_h) * 0.35).max(0.0);
@@ -5620,9 +6190,9 @@ impl Canvas<'_> {
             let is_charging = dev.charging == xz_core::ChargingState::Charging;
             let low = dev.battery_percent <= 20;
             let dev_accent = if low {
-                color(if light { 0xDC2626 } else { 0xF87171 }, 0.96)
+                color(if light { 0xDC2626 } else { 0xFF453A }, 0.96)
             } else if is_charging {
-                color(if light { 0x059669 } else { 0x34D399 }, 0.95)
+                color(if light { 0x059669 } else { 0x30D158 }, 0.95)
             } else if light {
                 color(0x1E293B, 0.78)
             } else {
@@ -5641,9 +6211,8 @@ impl Canvas<'_> {
                 },
             );
 
-            // Right-aligned percentage + inline mini capsule battery bar
             let pct_w = 34.0;
-            let bar_w = if rw >= 210.0 { 36.0 } else { 26.0 };
+            let bar_w = if rw >= 205.0 { 34.0 } else { 24.0 };
             let bar_x = rx1 - pct_w - bar_w - 6.0;
             let bar_y = cy - 2.25;
             self.g
@@ -5667,7 +6236,7 @@ impl Canvas<'_> {
                 },
             );
 
-            // Device name + subtle protocol pill (2.4G / BT / USB)
+            // 使用真实 DirectWrite 测宽精确截断中文设备名，绝不穿透右侧 2.4G / BT 胶囊
             let tag = match dev.transport {
                 xz_core::PeripheralTransport::Wireless24G => "2.4G",
                 xz_core::PeripheralTransport::Bluetooth => "BT",
@@ -5680,15 +6249,12 @@ impl Canvas<'_> {
                 bar_x - 8.0
             };
             let name_x = rx0 + 21.0;
-            let max_name_w = (right_limit - name_x - tag_w - 6.0).max(36.0);
-            let max_chars = ((max_name_w / 7.2).floor() as usize).clamp(5, 16);
-            let short_name = if dev.name.chars().count() > max_chars {
-                let mut t: String = dev.name.chars().take(max_chars.saturating_sub(1)).collect();
-                t.push('…');
-                t
-            } else {
-                dev.name.clone()
-            };
+            let max_name_w = (right_limit - name_x - tag_w - 6.0).max(28.0);
+            let short_name = truncate_to_width(self.g, &dev.name, Font::Small, max_name_w);
+            let actual_name_w = self
+                .g
+                .measure_text_width(&short_name, Font::Small)
+                .min(max_name_w);
             self.g.text(
                 &short_name,
                 Rect::xywh(name_x, cy - 9.0, max_name_w, 18.0),
@@ -5696,13 +6262,119 @@ impl Canvas<'_> {
                 ink_primary,
                 false,
             );
-            let est_w = (short_name.chars().count() as f32 * 7.2).min(max_name_w);
-            let tag_x = (name_x + est_w + 5.0).min(right_limit - tag_w);
-            if tag_x >= name_x + 20.0 {
+            let tag_x = (name_x + actual_name_w + 5.0).min(right_limit - tag_w);
+            if tag_x >= name_x + 16.0 {
                 let pill = Rect::xywh(tag_x, cy - 7.5, tag_w, 15.0);
                 self.g.rounded(pill, 4.5, pill_bg);
                 self.g.text(tag, pill, Font::MicroMono, ink_muted, true);
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_process_column(
+        &self,
+        rect: Rect,
+        heading: &str,
+        rows: &[xz_core::ProcessUsageItem],
+        is_cpu: bool,
+        ink_primary: D2D1_COLOR_F,
+        ink_secondary: D2D1_COLOR_F,
+        ink_muted: D2D1_COLOR_F,
+        track_bg: D2D1_COLOR_F,
+        pill_bg: D2D1_COLOR_F,
+        light: bool,
+    ) {
+        let w = (rect.right - rect.left).max(120.0);
+        self.g.text(
+            heading,
+            Rect::xywh(rect.left, rect.top, w, 17.0),
+            Font::Small,
+            ink_secondary,
+            false,
+        );
+        let list_top = rect.top + 22.0;
+        let list_h = (rect.bottom - list_top).max(64.0);
+        if rows.is_empty() {
+            self.g.text(
+                "正在按需采样进程活动…",
+                Rect::xywh(rect.left, list_top + list_h * 0.32, w, 18.0),
+                Font::Small,
+                ink_muted,
+                false,
+            );
+            return;
+        }
+        let max_val = if is_cpu {
+            rows.iter()
+                .map(|r| r.cpu_percent)
+                .fold(25.0_f32, f32::max)
+                .min(100.0)
+        } else {
+            rows.iter().map(|r| r.memory_mb).fold(512.0_f32, f32::max)
+        };
+        let row_h = (list_h / 4.0).clamp(24.0, 32.0);
+        for (i, item) in rows.iter().take(4).enumerate() {
+            let ry = list_top + i as f32 * row_h;
+            let cy = ry + row_h * 0.5;
+            // 首字母极简单色圆角徽章
+            let mono_r = Rect::xywh(rect.left, cy - 8.5, 17.0, 17.0);
+            self.g.rounded(mono_r, 5.0, pill_bg);
+            let initial: String = item
+                .name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "P".into());
+            self.g
+                .text(&initial, mono_r, Font::MicroMono, ink_primary, true);
+
+            let val_txt = if is_cpu {
+                format!("{:.1}%", item.cpu_percent.clamp(0.0, 100.0))
+            } else {
+                format_mem_mb(item.memory_mb)
+            };
+            let val_w = 50.0;
+            let bar_w = if w >= 220.0 { 46.0 } else { 32.0 };
+            let bar_x = rect.right - val_w - bar_w - 6.0;
+            let name_x = rect.left + 22.0;
+            let name_w = (bar_x - name_x - 6.0).max(36.0);
+            let clipped = truncate_to_width(self.g, &item.name, Font::Small, name_w);
+            self.g.text(
+                &clipped,
+                Rect::xywh(name_x, cy - 8.5, name_w, 17.0),
+                Font::Small,
+                ink_primary,
+                false,
+            );
+
+            let frac = if is_cpu {
+                (item.cpu_percent / max_val).clamp(0.0, 1.0)
+            } else {
+                (item.memory_mb / max_val).clamp(0.0, 1.0)
+            };
+            let bar_col = if is_cpu {
+                if item.cpu_percent >= 50.0 {
+                    color(if light { 0xD97706 } else { 0xFFD60A }, 0.94)
+                } else {
+                    color(if light { 0x007AFF } else { 0x0A84FF }, 0.90)
+                }
+            } else {
+                color(if light { 0x059669 } else { 0x30D158 }, 0.88)
+            };
+            self.g
+                .rounded(Rect::xywh(bar_x, cy - 2.0, bar_w, 4.0), 2.0, track_bg);
+            let fw = (bar_w * frac).clamp(0.0, bar_w);
+            if fw >= 2.0 {
+                self.g
+                    .rounded(Rect::xywh(bar_x, cy - 2.0, fw, 4.0), 2.0, bar_col);
+            }
+            self.g.text_right(
+                &val_txt,
+                Rect::xywh(rect.right - val_w, cy - 8.5, val_w, 17.0),
+                Font::MicroMono,
+                ink_secondary,
+            );
         }
     }
 
@@ -7396,10 +8068,7 @@ pub(crate) fn current_lyrics(s: &RuntimeSnapshot) -> (LyricsStatus, &[xz_core::L
 }
 
 pub(crate) fn lyric_position_ms(s: &RuntimeSnapshot) -> u64 {
-    s.interpolated_position_ms(
-        std::time::Instant::now(),
-        s.config.personalization.lyric_offset_ms,
-    )
+    s.lyric_position_ms(std::time::Instant::now())
 }
 
 pub(crate) fn visible_lyric_range(len: usize, active: Option<usize>) -> std::ops::Range<usize> {
@@ -7438,6 +8107,183 @@ fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{bytes}B")
     }
+}
+
+fn lyric_halfwidth_units(text: &str) -> usize {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+fn is_lyric_break_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t'
+            | ','
+            | '.'
+            | '!'
+            | '?'
+            | ';'
+            | ':'
+            | '、'
+            | '，'
+            | '。'
+            | '！'
+            | '？'
+            | '；'
+            | '：'
+            | '·'
+            | '—'
+            | '-'
+            | '/'
+    )
+}
+
+/// Splits a long lyric string into up to `max_lines` visually balanced lines, preferring
+/// whitespace/punctuation boundaries near the balanced midpoint to avoid cutting words or
+/// leaving single-character orphan tails.
+fn wrap_lyric_text_balanced(text: &str, max_units: usize, max_lines: usize) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || max_lines <= 1 {
+        return vec![trimmed.to_owned()];
+    }
+    let limit = max_units.max(8);
+    let total = lyric_halfwidth_units(trimmed);
+    if total <= limit {
+        return vec![trimmed.to_owned()];
+    }
+
+    if max_lines == 2 {
+        let chars: Vec<(usize, char, usize)> = trimmed
+            .char_indices()
+            .map(|(bi, ch)| (bi, ch, if ch.is_ascii() { 1 } else { 2 }))
+            .collect();
+        // Aim for a balanced split near half of the line while staying within `limit` on line 1.
+        let target = (total / 2).max(total.saturating_sub(limit)).min(limit);
+        let mut best_split: Option<(usize, i32)> = None;
+        let mut acc = 0usize;
+        for idx in 0..chars.len().saturating_sub(1) {
+            let (bi, ch, w) = chars[idx];
+            acc += w;
+            if acc > limit {
+                break;
+            }
+            let next_bi = chars[idx + 1].0;
+            let rem = total.saturating_sub(acc);
+            if acc < 4 || rem < 4 {
+                continue;
+            }
+            let dist = (acc as i32 - target as i32).abs();
+            // Strongly prefer breaking at whitespace or punctuation so English words stay intact.
+            let penalty = if ch.is_whitespace() {
+                0
+            } else if is_lyric_break_punct(ch) {
+                2
+            } else if !ch.is_ascii() {
+                4
+            } else {
+                12
+            };
+            let overflow_penalty = if rem > limit {
+                (rem - limit) as i32 * 4
+            } else {
+                0
+            };
+            let score = dist + penalty + overflow_penalty;
+            let split_at = if ch.is_whitespace() {
+                next_bi
+            } else {
+                bi + ch.len_utf8()
+            };
+            if best_split.is_none_or(|(_, s)| score < s) {
+                best_split = Some((split_at, score));
+            }
+        }
+        if let Some((split_at, _)) = best_split {
+            let first = trimmed[..split_at].trim();
+            let second = trimmed[split_at..].trim();
+            if !first.is_empty() && !second.is_empty() {
+                return vec![first.to_owned(), second.to_owned()];
+            }
+        }
+    }
+
+    wrap_ai_lines(trimmed, (limit / 2).max(6), max_lines)
+}
+
+/// Splits a `LyricLine` into up to `max_lines` wrapped `LyricLine` segments while preserving
+/// per-word timings (`words`) on each segment so word-level effects stay intact across wraps.
+fn split_lyric_line_for_width(
+    line: &xz_core::LyricLine,
+    max_units: usize,
+    max_lines: usize,
+    line_dur_ms: u64,
+) -> Vec<xz_core::LyricLine> {
+    let wrapped = wrap_lyric_text_balanced(&line.text, max_units, max_lines);
+    if wrapped.len() <= 1 {
+        return vec![line.clone()];
+    }
+    if line.words.is_empty() {
+        // Stagger plain LRC wrapped segments sequentially by character proportion so
+        // word-cascade effects (Flip/Typewriter/Particles/Ink/Snowflake/Sakura) play line 1
+        // first and then seamlessly flow into line 2 instead of firing simultaneously.
+        let total_chars: usize = wrapped
+            .iter()
+            .map(|s| s.chars().filter(|c| !c.is_whitespace()).count().max(1))
+            .sum::<usize>()
+            .max(1);
+        let mut cursor_ms = line.time_ms;
+        return wrapped
+            .into_iter()
+            .map(|seg_text| {
+                let seg_chars = seg_text
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .count()
+                    .max(1);
+                let seg_time = cursor_ms;
+                let seg_dur = (line_dur_ms.saturating_mul(seg_chars as u64)) / total_chars as u64;
+                cursor_ms = cursor_ms.saturating_add(seg_dur.max(220));
+                xz_core::LyricLine {
+                    time_ms: seg_time,
+                    text: seg_text,
+                    translation: None,
+                    words: Vec::new(),
+                }
+            })
+            .collect();
+    }
+
+    // Partition word-timed tokens across the wrapped segments by cumulative non-whitespace char count.
+    let mut out = Vec::with_capacity(wrapped.len());
+    let mut word_cursor = 0usize;
+    for (seg_idx, seg_text) in wrapped.iter().enumerate() {
+        let is_last = seg_idx + 1 == wrapped.len();
+        let target_chars = seg_text.chars().filter(|c| !c.is_whitespace()).count();
+        let mut taken = 0usize;
+        let mut seg_words = Vec::new();
+        while word_cursor < line.words.len() {
+            let w = &line.words[word_cursor];
+            let w_chars = w.text.chars().filter(|c| !c.is_whitespace()).count();
+            if !is_last && !seg_words.is_empty() && taken + w_chars > target_chars {
+                break;
+            }
+            seg_words.push(w.clone());
+            taken += w_chars;
+            word_cursor += 1;
+            if !is_last && taken >= target_chars {
+                break;
+            }
+        }
+        let seg_time = seg_words.first().map_or(line.time_ms, |w| w.start_ms);
+        out.push(xz_core::LyricLine {
+            time_ms: seg_time,
+            text: seg_text.clone(),
+            translation: None,
+            words: seg_words,
+        });
+    }
+    out
 }
 
 fn wrap_ai_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
@@ -7715,9 +8561,18 @@ mod tests {
         );
         s.config.browser_cc.show_on_island = false;
         assert!(active_browser_cc(&s, 12_000).is_none());
-        assert_eq!(browser_cc_badge("YouTube"), ("YT", 0xEF4444));
-        assert_eq!(browser_cc_badge("Bilibili"), ("BILI", 0x00AEEC));
+        assert_eq!(browser_cc_badge("YouTube"), ("YT", 0xFF0000));
+        assert_eq!(browser_cc_badge("Bilibili"), ("BILI", 0xFB7299));
         assert_eq!(browser_cc_badge("Live Captions"), ("LIVE", 0x3B82F6));
+
+        // Dedicated music players (QQ Music, NetEase, etc.) take priority over browser subtitles.
+        s.config.browser_cc.show_on_island = true;
+        s.media.is_playing = true;
+        s.media.source_app = "QQMusic.exe".into();
+        assert!(active_browser_cc(&s, 12_000).is_none());
+        // Once QQ Music pauses, Bilibili/YouTube subtitles immediately resume.
+        s.media.is_playing = false;
+        assert!(active_browser_cc(&s, 12_000).is_some());
     }
 
     #[test]
@@ -7776,6 +8631,64 @@ mod tests {
         let (nbat_x, _) = narrow.bat_rect.unwrap();
         assert!(narrow.gpu_x + 11.0 + narrow.gpu_text_w <= nbat_x);
     }
+
+    #[test]
+    fn balanced_lyric_wrap_preserves_words_and_avoids_orphan_tail() {
+        let en = "Never gonna give you up never gonna let you down";
+        let wrapped_en = wrap_lyric_text_balanced(en, 28, 2);
+        assert_eq!(wrapped_en.len(), 2);
+        assert!(!wrapped_en[0].ends_with('-'));
+        assert_eq!(
+            format!("{} {}", wrapped_en[0], wrapped_en[1]),
+            en,
+            "English wrap must split cleanly on word boundaries"
+        );
+
+        let zh_line = xz_core::LyricLine {
+            time_ms: 1000,
+            text: "窗外的麻雀在电线杆上多嘴你说这一句很有夏天的感觉".into(),
+            translation: None,
+            words: vec![
+                xz_core::LyricWord {
+                    start_ms: 1000,
+                    duration_ms: 500,
+                    text: "窗外的麻雀".into(),
+                },
+                xz_core::LyricWord {
+                    start_ms: 1500,
+                    duration_ms: 500,
+                    text: "在电线杆上多嘴".into(),
+                },
+                xz_core::LyricWord {
+                    start_ms: 2000,
+                    duration_ms: 500,
+                    text: "你说这一句".into(),
+                },
+                xz_core::LyricWord {
+                    start_ms: 2500,
+                    duration_ms: 500,
+                    text: "很有夏天的感觉".into(),
+                },
+            ],
+        };
+        let segs = split_lyric_line_for_width(&zh_line, 26, 2, 3000);
+        assert_eq!(segs.len(), 2);
+        assert!(lyric_halfwidth_units(&segs[1].text) >= 8);
+        let total_words: usize = segs.iter().map(|s| s.words.len()).sum();
+        assert_eq!(total_words, zh_line.words.len());
+
+        // Plain LRC without word timings staggers segment start times sequentially.
+        let plain = xz_core::LyricLine {
+            time_ms: 5000,
+            text: "窗外的麻雀在电线杆上多嘴你说这一句很有夏天的感觉".into(),
+            translation: None,
+            words: Vec::new(),
+        };
+        let p_segs = split_lyric_line_for_width(&plain, 26, 2, 3000);
+        assert_eq!(p_segs.len(), 2);
+        assert_eq!(p_segs[0].time_ms, 5000);
+        assert!(p_segs[1].time_ms > 5500 && p_segs[1].time_ms < 8000);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -7815,5 +8728,85 @@ fn compute_sys_header_layout(lx0: f32, lw: f32, has_battery: bool) -> SysHeaderL
         gpu_text_w,
         bat_rect,
         use_compact_font,
+    }
+}
+
+/// macOS 活动监视器风格内存压力三段色阶（正常绿 / 偏高琥珀 / 紧张红）。
+fn macos_memory_pressure(ram_pct: f32, light: bool) -> (&'static str, D2D1_COLOR_F) {
+    let pct = ram_pct.clamp(0.0, 100.0);
+    if pct >= 82.0 {
+        ("紧张", color(if light { 0xDC2626 } else { 0xFF453A }, 0.96))
+    } else if pct >= 65.0 {
+        ("偏高", color(if light { 0xD97706 } else { 0xFFD60A }, 0.94))
+    } else {
+        ("正常", color(if light { 0x16A34A } else { 0x30D158 }, 0.92))
+    }
+}
+
+/// 基于真实 DirectWrite 测宽截断中英文混排字符串，彻底杜绝中文外设名/进程名穿透右侧胶囊。
+fn truncate_to_width(g: &Graphics, text: &str, font: Font, max_w: f32) -> String {
+    if max_w <= 8.0 || text.is_empty() {
+        return String::new();
+    }
+    if g.measure_text_width(text, font) <= max_w {
+        return text.to_owned();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        if g.measure_text_width(&candidate, font) <= max_w {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    out
+}
+
+fn format_uptime_cn(secs: u64) -> String {
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        format!("{days} 天 {hours} 小时 {mins} 分")
+    } else if hours > 0 {
+        format!("{hours} 小时 {mins} 分")
+    } else {
+        format!("{} 分钟", mins.max(1))
+    }
+}
+
+fn format_mem_mb(mb: f32) -> String {
+    let mb = if mb.is_finite() { mb.max(0.0) } else { 0.0 };
+    if mb >= 1024.0 {
+        format!("{:.1} GB", mb / 1024.0)
+    } else {
+        format!("{mb:.0} MB")
+    }
+}
+
+#[cfg(test)]
+mod sysmon_macos_tests {
+    use super::*;
+
+    #[test]
+    fn macos_memory_pressure_tiers_and_formatters_work() {
+        assert_eq!(macos_memory_pressure(42.0, false).0, "正常");
+        assert_eq!(macos_memory_pressure(72.0, true).0, "偏高");
+        assert_eq!(macos_memory_pressure(88.0, false).0, "紧张");
+        assert_eq!(format_uptime_cn(45), "1 分钟");
+        assert_eq!(format_uptime_cn(3 * 3600 + 18 * 60), "3 小时 18 分");
+        assert_eq!(
+            format_uptime_cn(2 * 86400 + 5 * 3600 + 9 * 60),
+            "2 天 5 小时 9 分"
+        );
+        assert_eq!(format_mem_mb(640.0), "640 MB");
+        assert_eq!(format_mem_mb(2048.0), "2.0 GB");
     }
 }

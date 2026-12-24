@@ -7,7 +7,9 @@ use crate::{
         attach_desktop_owner, filter_windowposchanging, sync_desktop_layer,
         ForegroundDesktopWatcher, WM_SYNC_DESKTOP_LAYER,
     },
-    desktop_widgets::{backdrop_frame_interval_hz, monitor_refresh_hz, widget_frame_interval_hz},
+    desktop_widgets::{
+        backdrop_frame_interval_hz, monitor_handle_at, monitor_refresh_hz, widget_frame_interval_hz,
+    },
     geometry::Rect,
     liuli::resolve_liuli_surface,
     window::{ThreadContext, Timer, TimerResolution},
@@ -762,8 +764,9 @@ impl Widget {
             painter.release_gpu_backdrop();
         }
         let sc = scale(self.dpi);
+        let eff_engine = gp.effective_liquid_glass_engine();
         let optics = crate::liquid_shader::resolve_liquid_optics(
-            gp.liquid_glass_engine,
+            eff_engine,
             gp.liuli_blur_strength,
             gp.glass_refraction,
         );
@@ -879,7 +882,7 @@ impl Widget {
                 .unwrap_or([0.0, 0.0]),
             glint_strength: if self.pointer.is_some() { 0.22 } else { 0.0 },
             live_blend: 1.0,
-            engine: gp.liquid_glass_engine,
+            engine: eff_engine,
             freeze_blur,
             commit_clean_blur,
             ..crate::liquid_shader::LiquidGlassParams::default()
@@ -931,7 +934,7 @@ impl Widget {
                         .unwrap_or([0.0, 0.0]),
                     glint_strength: if self.pointer.is_some() { 0.22 } else { 0.0 },
                     live_blend: 1.0,
-                    engine: gp.liquid_glass_engine,
+                    engine: eff_engine,
                     freeze_blur: fallback_freeze,
                     commit_clean_blur: false,
                     ..crate::liquid_shader::LiquidGlassParams::default()
@@ -1901,32 +1904,37 @@ pub(super) fn run(plugin: PluginCardSnapshot) -> Result<()> {
     let mut last_frame = Instant::now();
     let mut cached_hz = monitor_refresh_hz(widget.position);
     let mut last_hz_check = last_frame;
-    let mut last_hz_pos = widget.position;
+    let mut last_hz_monitor = monitor_handle_at(widget.position);
     let mut device_recovery_attempts = 0u8;
     loop {
         let mut message = MSG::default();
+        // 先排空本帧全部 Win32 消息再合并连续鼠标移动，消除高回报率鼠标拖动抖动
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if message.message == WM_QUIT {
+                return Ok(());
+            }
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
         loop {
-            let got_message =
-                unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool();
-            if got_message {
-                if message.message == WM_QUIT {
-                    return Ok(());
-                }
-                unsafe {
-                    let _ = TranslateMessage(&message);
-                    DispatchMessageW(&message);
+            let raw_events = EVENTS.with_borrow_mut(std::mem::take);
+            if raw_events.is_empty() {
+                break;
+            }
+            let mut events = Vec::with_capacity(raw_events.len());
+            for ev in raw_events {
+                if matches!(ev, Event::Move(_)) && matches!(events.last(), Some(Event::Move(_))) {
+                    *events.last_mut().unwrap() = ev;
+                } else {
+                    events.push(ev);
                 }
             }
-            // PeekMessage can dispatch sent messages even when there is no queued message.
-            let events = EVENTS.with_borrow_mut(std::mem::take);
-            let had_events = !events.is_empty();
             for event in events {
                 if !widget.event(event)? {
                     return Ok(());
                 }
-            }
-            if !got_message && !had_events {
-                break;
             }
         }
         let latest_seq = widget
@@ -1983,19 +1991,26 @@ pub(super) fn run(plugin: PluginCardSnapshot) -> Result<()> {
             && widget
                 .active_backdrop_until
                 .is_some_and(|until| now < until);
-        if widget.position != last_hz_pos
-            || now.saturating_duration_since(last_hz_check) >= Duration::from_secs(2)
+        let cur_monitor = monitor_handle_at(widget.position);
+        let dragging_now = widget.drag.as_ref().is_some_and(|d| d.active);
+        if cur_monitor != last_hz_monitor
+            || (!dragging_now
+                && now.saturating_duration_since(last_hz_check) >= Duration::from_secs(2))
         {
             cached_hz = monitor_refresh_hz(widget.position);
             last_hz_check = now;
-            last_hz_pos = widget.position;
+            last_hz_monitor = cur_monitor;
+        }
+        let backdrop_max_fps = widget.app_cfg.performance.backdrop_max_fps;
+        if let Some(p) = widget.painter.as_mut() {
+            p.set_passive_backdrop_fps(backdrop_max_fps);
         }
         let motion_active = widget.drag.is_some() || widget.animated() || widget.gpu_crossfading;
         let was_active = motion_active || backdrop_active;
         let frame_interval = if motion_active {
             widget_frame_interval_hz(cached_hz)
         } else if backdrop_active {
-            backdrop_frame_interval_hz(cached_hz)
+            backdrop_frame_interval_hz(cached_hz, backdrop_max_fps)
         } else {
             Duration::ZERO
         };
@@ -2046,9 +2061,10 @@ pub(super) fn run(plugin: PluginCardSnapshot) -> Result<()> {
         let wait = if motion_now {
             widget_frame_interval_hz(cached_hz).saturating_sub(last_frame.elapsed())
         } else if backdrop_now {
-            backdrop_frame_interval_hz(cached_hz).saturating_sub(last_frame.elapsed())
+            backdrop_frame_interval_hz(cached_hz, backdrop_max_fps)
+                .saturating_sub(last_frame.elapsed())
         } else if live_backdrop_eligible {
-            Duration::from_millis(65)
+            Duration::from_millis(180)
         } else if widget.can_capture && widget.last_backdrop_seq == 0 {
             Duration::from_millis(80)
         } else if widget.can_capture {
@@ -2056,7 +2072,7 @@ pub(super) fn run(plugin: PluginCardSnapshot) -> Result<()> {
         } else {
             Duration::MAX
         };
-        timer_resolution.set_active(high_rate);
+        timer_resolution.set_active(!timer.is_high_res() && high_rate);
         timer.wait(wait, high_rate)?;
     }
 }

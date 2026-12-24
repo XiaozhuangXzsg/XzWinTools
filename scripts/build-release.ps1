@@ -97,6 +97,13 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "ISCC 编译安装包失败 (exit=$LASTEXITCODE)"
     }
+    if (-not (Test-Path -LiteralPath $SetupExe)) {
+        throw "发版强校验失败：未生成 Windows 安装包 $SetupExe"
+    }
+    $SetupSize = (Get-Item -LiteralPath $SetupExe).Length
+    if ($SetupSize -lt 1048576) {
+        throw "发版强校验失败：安装包体积异常 ($SetupSize bytes): $SetupExe"
+    }
 
     # 4. 生成 SHA256SUMS.txt
     $SumLines = @()

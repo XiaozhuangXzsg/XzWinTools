@@ -327,7 +327,7 @@ pub struct QuickToggles {
     pub pinned: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct MediaSnapshot {
     pub is_playing: bool,
     pub title: String,
@@ -336,8 +336,24 @@ pub struct MediaSnapshot {
     pub source_app: String,
     pub duration_sec: f64,
     pub position_sec: f64,
-    pub thumbnail_bytes: Vec<u8>,
+    pub thumbnail_bytes: std::sync::Arc<[u8]>,
     pub artwork_hash: u64,
+}
+
+impl Default for MediaSnapshot {
+    fn default() -> Self {
+        Self {
+            is_playing: false,
+            title: String::new(),
+            artist: String::new(),
+            album: String::new(),
+            source_app: String::new(),
+            duration_sec: 0.0,
+            position_sec: 0.0,
+            thumbnail_bytes: std::sync::Arc::from([]),
+            artwork_hash: 0,
+        }
+    }
 }
 
 /// Fast 64-bit FNV-1a hash for artwork bytes deduplication and cache keying.
@@ -404,6 +420,124 @@ impl Default for MediaPositionSample {
     }
 }
 
+/// Subtle baseline lead applied to SMTC lyric timestamps to compensate for
+/// player timeline reporting latency, WASAPI audio buffer, and lyric entrance transitions.
+/// Kept separate from `interpolated_position_ms` so media scrub progress stays exact.
+pub const LYRIC_SYNC_BASELINE_LEAD_MS: i32 = 160;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum MediaSourceTier {
+    /// Browser video/streaming players (Bilibili, YouTube, Chrome/Edge/Firefox, etc.)
+    BrowserVideo = 0,
+    /// General local media players or unrecognized SMTC sources
+    OtherMedia = 1,
+    /// Dedicated music players (QQ Music, NetEase Cloud Music, Apple Music, Spotify, etc.)
+    DedicatedMusic = 2,
+}
+
+/// Classifies an SMTC `source_app` / AUMID into priority tiers so dedicated music players
+/// take precedence over background browser video tabs on the Dynamic Island.
+const MUSIC_PLAYER_NAMES: &[&str] = &[
+    "qqmusic",
+    "cloudmusic",
+    "netease",
+    "kugou",
+    "kuwo",
+    "qishui",
+    "soda",
+    "spotify",
+    "applemusic",
+    "apple.music",
+    "itunes",
+    "lx-music",
+    "yesplaymusic",
+    "musicbee",
+    "foobar2000",
+    "aimp",
+    "tidal",
+    "deezer",
+    "zunemusic",
+    "groove",
+    "audirvana",
+    "roon",
+    "cider",
+    "listen1",
+    "saltplayer",
+    "qq音乐",
+    "网易云",
+    "酷狗",
+    "酷我",
+    "汽水音乐",
+];
+
+const BROWSER_VIDEO_HINTS: &[&str] = &[
+    "chrome",
+    "msedge",
+    "firefox",
+    "mozilla",
+    "brave",
+    "opera",
+    "vivaldi",
+    "360se",
+    "360chrome",
+    "quark",
+    "centbrowser",
+    "waterfox",
+    "floorp",
+    "librewolf",
+    "zen.exe",
+    "bilibili",
+    "youtube",
+];
+
+const VIDEO_PLAYER_HINTS: &[&str] = &[
+    "potplayer",
+    "vlc",
+    "mpv",
+    "movies",
+    "video",
+    "mpc-hc",
+    "mpc-be",
+    "iina",
+    "kodi",
+];
+
+fn looks_like_firefox_hex_aumid(lower: &str) -> bool {
+    // Firefox 在 Windows SMTC 下常暴露为 16 位十六进制哈希（例如 308046B0AF4A39CB）
+    let token = lower.rsplit(['\\', '/', '!']).next().unwrap_or(lower);
+    token.len() == 16
+        && token.bytes().all(|b| b.is_ascii_hexdigit())
+        && token.bytes().any(|b| b.is_ascii_digit())
+        && token.bytes().any(|b| matches!(b, b'a'..=b'f'))
+}
+
+pub fn classify_media_source(source_app: &str) -> MediaSourceTier {
+    let lower = source_app.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return MediaSourceTier::OtherMedia;
+    }
+    let is_arc_browser = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| part == "arc");
+    if is_arc_browser
+        || looks_like_firefox_hex_aumid(&lower)
+        || BROWSER_VIDEO_HINTS.iter().any(|hint| lower.contains(hint))
+    {
+        return MediaSourceTier::BrowserVideo;
+    }
+    if VIDEO_PLAYER_HINTS.iter().any(|hint| lower.contains(hint)) {
+        return MediaSourceTier::OtherMedia;
+    }
+    if lower.contains("music") || MUSIC_PLAYER_NAMES.iter().any(|hint| lower.contains(hint)) {
+        return MediaSourceTier::DedicatedMusic;
+    }
+    MediaSourceTier::OtherMedia
+}
+
+pub fn is_dedicated_music_source(source_app: &str) -> bool {
+    classify_media_source(source_app) == MediaSourceTier::DedicatedMusic
+}
+
 impl MediaPositionSample {
     pub fn interpolated_position_ms(
         self,
@@ -453,6 +587,54 @@ fn phase_a_position_interpolates_and_clamps() {
         timing.interpolated_position_ms(&media, now + Duration::from_secs(2), 0),
         5000
     );
+}
+
+#[test]
+fn lyric_position_applies_baseline_lead_and_user_offset() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let mut snap = RuntimeSnapshot::empty(AppConfig::default());
+    snap.media.is_playing = true;
+    snap.media.position_sec = 10.0;
+    snap.media.duration_sec = 60.0;
+    snap.system.media_position = MediaPositionSample {
+        position_sampled_at: Some(now),
+        playback_rate: 1.0,
+    };
+    assert_eq!(
+        snap.lyric_position_ms(now + Duration::from_millis(500)),
+        10_500 + LYRIC_SYNC_BASELINE_LEAD_MS as u64
+    );
+    snap.config.personalization.lyric_offset_ms = -50;
+    assert_eq!(
+        snap.lyric_position_ms(now + Duration::from_millis(500)),
+        10_500 + (LYRIC_SYNC_BASELINE_LEAD_MS - 50) as u64
+    );
+}
+
+#[test]
+fn media_source_priority_ranks_dedicated_music_above_browsers() {
+    assert_eq!(
+        classify_media_source("QQMusic.exe"),
+        MediaSourceTier::DedicatedMusic
+    );
+    assert_eq!(
+        classify_media_source("cloudmusic.exe"),
+        MediaSourceTier::DedicatedMusic
+    );
+    assert_eq!(
+        classify_media_source("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"),
+        MediaSourceTier::DedicatedMusic
+    );
+    assert_eq!(
+        classify_media_source("msedge.exe"),
+        MediaSourceTier::BrowserVideo
+    );
+    assert_eq!(
+        classify_media_source("Chrome"),
+        MediaSourceTier::BrowserVideo
+    );
+    assert!(classify_media_source("QQMusic.exe") > classify_media_source("chrome.exe"));
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -525,6 +707,16 @@ pub struct LyricsSnapshot {
     pub track_key: String,
     pub status: LyricsStatus,
     pub lines: Vec<LyricLine>,
+    /// User offset already baked into `lines` by `xz-bridges::lyrics` so the renderer
+    /// can apply only the unbaked delta + `LYRIC_SYNC_BASELINE_LEAD_MS` without double-shifting.
+    pub applied_offset_ms: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcessUsageItem {
+    pub name: String,
+    pub cpu_percent: f32,
+    pub memory_mb: f32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -537,11 +729,16 @@ pub struct SystemSnapshot {
         std::sync::Arc<std::collections::BTreeMap<String, NotificationDetails>>,
     pub cpu_percent: f32,
     pub cpu_freq_ghz: f32,
+    pub cpu_logical_cores: u16,
+    pub uptime_secs: u64,
+    pub process_count: u32,
     pub gpu_percent: Option<f32>,
     pub gpu_vram_used_gb: f32,
     pub gpu_vram_total_gb: f32,
+    pub gpu_vram_percent: Option<f32>,
     pub memory_used_gb: f32,
     pub memory_total_gb: f32,
+    pub memory_available_gb: f32,
     pub memory_percent: f32,
     pub download_mbps: f32,
     pub upload_mbps: f32,
@@ -555,6 +752,15 @@ pub struct SystemSnapshot {
     pub mic_active: bool,
     pub volume_percent: u8,
     pub muted: bool,
+    /// 与后台 1Hz 采集严格同拍的 32 点趋势历史（消除渲染层 650ms 采样错拍）
+    pub cpu_history: [f32; 32],
+    pub gpu_history: [f32; 32],
+    pub net_down_history: [f32; 32],
+    pub disk_io_history: [f32; 32],
+    pub history_seeded: bool,
+    /// 按需采集的 Top 4 进程占用排行（仅在展开系统监控「进程排行」视图时更新）
+    pub top_cpu_processes: Vec<ProcessUsageItem>,
+    pub top_mem_processes: Vec<ProcessUsageItem>,
 }
 
 #[derive(Clone, Debug, Hash, PartialEq)]
@@ -671,8 +877,16 @@ impl SpringChannel {
         }
     }
 
+    fn safe_dt(dt_sec: f32) -> f32 {
+        if dt_sec.is_finite() {
+            dt_sec.clamp(0.001, 0.05)
+        } else {
+            0.016
+        }
+    }
+
     pub fn step(&mut self, dt_sec: f32, stiffness: f32, damping: f32) -> bool {
-        let dt = dt_sec.clamp(0.001, 0.05);
+        let dt = Self::safe_dt(dt_sec);
         self.integrate(dt, stiffness, damping);
         self.settle(0.15, 0.35)
     }
@@ -683,7 +897,7 @@ impl SpringChannel {
     }
 
     fn integrate_tuned(&mut self, dt_sec: f32, stiffness: f32, damping_ratio: f32) {
-        let dt = dt_sec.clamp(0.001, 0.05);
+        let dt = Self::safe_dt(dt_sec);
         let n = (dt * 240.0).ceil().clamp(1.0, 16.0) as u32;
         let h = dt / n as f32;
         let c = 2.0 * damping_ratio * stiffness.sqrt();
@@ -738,6 +952,7 @@ pub struct NotchAnimator {
     pub press_recoil: SpringChannel,
     pub content_offset_y: SpringChannel,
     pub pulse: SpringChannel,
+    base_width: f32,
     target_state: NotchState,
 }
 
@@ -755,6 +970,7 @@ impl NotchAnimator {
             press_recoil: SpringChannel::new(0.0),
             content_offset_y: SpringChannel::new(-6.0),
             pulse: SpringChannel::new(0.0),
+            base_width: p.island_width,
             target_state: NotchState::Dormant,
         };
         animator.set_target(NotchState::Dormant, p);
@@ -773,7 +989,13 @@ impl NotchAnimator {
 
     pub fn set_target(&mut self, state: NotchState, p: &PersonalizationConfig) {
         self.target_state = state;
-        self.width = SpringChannel::new(p.island_width);
+        // 仅当用户配置基准宽度 island_width 实际改变时即时同步；常规每帧调用仅更新 target，不打断 HUD/字幕临时撑宽弹簧
+        if (p.island_width - self.base_width).abs() > 0.01 {
+            self.base_width = p.island_width;
+            self.width = SpringChannel::new(p.island_width);
+        } else {
+            self.width.target = p.island_width;
+        }
         let capsule = p.island_style == IslandStyle::Capsule;
         self.detach.target = if capsule { 1.0 } else { 0.0 };
         let (height, ear, bottom, opacity, offset) = match state {
@@ -1066,6 +1288,19 @@ impl RuntimeSnapshot {
         self.system
             .media_position
             .interpolated_position_ms(&self.media, now, offset_ms)
+    }
+
+    /// Lyric-synchronized playback timestamp combining the subtle baseline lead compensation
+    /// (`LYRIC_SYNC_BASELINE_LEAD_MS`) with any unbaked user offset delta (avoiding double-shifting
+    /// once `xz-bridges::lyrics` has applied `lyric_offset_ms` into `lyrics.lines`).
+    pub fn lyric_position_ms(&self, now: std::time::Instant) -> u64 {
+        let pending_delta = self
+            .config
+            .personalization
+            .lyric_offset_ms
+            .saturating_sub(self.lyrics.applied_offset_ms);
+        let total_offset = pending_delta.saturating_add(LYRIC_SYNC_BASELINE_LEAD_MS);
+        self.interpolated_position_ms(now, total_offset)
     }
 
     pub fn with_config(config: AppConfig) -> Self {
@@ -1365,49 +1600,8 @@ mod tests {
     }
 }
 
-const MUSIC_PLAYER_NAMES: &[&str] = &[
-    "qqmusic",
-    "cloudmusic",
-    "netease",
-    "kugou",
-    "kuwo",
-    "sodamusic",
-    "spotify",
-    "applemusic",
-    "itunes",
-    "lx-music",
-    "foobar2000",
-    "musicbee",
-    "yesplaymusic",
-    "aimp",
-    "listen1",
-];
-const NON_MUSIC_SOURCES: &[&str] = &[
-    "chrome",
-    "msedge",
-    "firefox",
-    "brave",
-    "opera",
-    "vivaldi",
-    "bilibili",
-    "potplayer",
-    "vlc",
-    "mpv",
-    "movies",
-    "video",
-    "mpc-hc",
-    "mpc-be",
-    "iina",
-    "kodi",
-];
-
 pub fn is_music_player_source(source_app: &str) -> bool {
-    let source = source_app.to_lowercase();
-    let arc = source
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| part == "arc");
-    !arc && !NON_MUSIC_SOURCES.iter().any(|name| source.contains(name))
-        && (source.contains("music") || MUSIC_PLAYER_NAMES.iter().any(|name| source.contains(name)))
+    is_dedicated_music_source(source_app)
 }
 
 pub fn clean_media_metadata(title: &str, artist: &str, source_app: &str) -> (String, String) {
@@ -1514,4 +1708,41 @@ fn width_step_moves_toward_target_and_settles() {
     }
     assert!(!anim.is_animating());
     assert_eq!(anim.width.value, anim.width.target);
+}
+
+#[cfg(test)]
+#[test]
+fn unified_media_source_classifier_and_spring_guards_work() {
+    for src in ["qishui.exe", "TIDAL.exe", "Cider", "SaltPlayer", "Roon"] {
+        assert!(is_music_player_source(src), "{src}");
+        assert_eq!(classify_media_source(src), MediaSourceTier::DedicatedMusic);
+    }
+    assert_eq!(
+        classify_media_source("308046B0AF4A39CB"),
+        MediaSourceTier::BrowserVideo
+    );
+    assert_eq!(
+        classify_media_source("kodi.exe"),
+        MediaSourceTier::OtherMedia
+    );
+    assert!(!is_music_player_source("kodi.exe"));
+
+    let mut spring = SpringChannel::new(10.0);
+    spring.target = 40.0;
+    spring.step(f32::NAN, 180.0, 22.0);
+    spring.step_tuned(f32::INFINITY, 260.0, 0.8);
+    assert!(spring.value.is_finite() && spring.velocity.is_finite());
+
+    let p = PersonalizationConfig {
+        island_width: 360.0,
+        ..PersonalizationConfig::default()
+    };
+    let mut anim = NotchAnimator::new(&p);
+    anim.width.target = 440.0;
+    anim.step(0.016);
+    let mid = anim.width.value;
+    assert!(mid > 360.0);
+    // 每帧调用 set_target 不能把已经行进中的宽度位置抹回 p.island_width
+    anim.set_target(NotchState::HoverPeek, &p);
+    assert_eq!(anim.width.value, mid);
 }

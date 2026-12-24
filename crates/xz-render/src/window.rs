@@ -743,6 +743,24 @@ impl Host {
         let _ = unsafe { ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
     }
 
+    fn is_visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
+    fn raise_topmost(&self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
     fn region(&self, position: Placement, shape: &Shape) {
         // Pad the native window region for paint. Shape::contains still tests only the shell.
         let scale = position.scale();
@@ -1051,6 +1069,12 @@ impl PressTracker {
     }
 }
 
+struct RemovingSlotAnim {
+    target: EditTarget,
+    rect: Rect,
+    spring: SpringChannel,
+}
+
 struct SlotMotion {
     x: SpringChannel,
     y: SpringChannel,
@@ -1300,6 +1324,7 @@ struct Interaction {
     edit_overlay: SpringChannel,
     edit_overlay_anchor_x: f32,
     edit_overlay_is_add: bool,
+    removing_slots: Vec<RemovingSlotAnim>,
     volume_scrub_open: SpringChannel,
     last_volume_scrub: Option<VolumeScrubFrame>,
     widgets_popover: bool,
@@ -1326,6 +1351,8 @@ struct Interaction {
     sys_gpu_history: [f32; 32],
     sys_history_seeded: bool,
     sys_history_tick: u32,
+    sys_subtab: u8,
+    sys_subtab_slide: SpringChannel,
     last_sys_sample: Instant,
 }
 
@@ -1562,6 +1589,7 @@ impl Interaction {
             edit_overlay: SpringChannel::new(0.),
             edit_overlay_anchor_x: 280.,
             edit_overlay_is_add: false,
+            removing_slots: Vec::new(),
             volume_scrub_open: SpringChannel::new(0.),
             last_volume_scrub: None,
             widgets_popover: false,
@@ -1588,6 +1616,8 @@ impl Interaction {
             sys_gpu_history: [0.0; 32],
             sys_history_seeded: false,
             sys_history_tick: 0,
+            sys_subtab: 0,
+            sys_subtab_slide: SpringChannel::new(0.0),
             last_sys_sample: Instant::now() - Duration::from_secs(2),
         }
     }
@@ -1818,12 +1848,16 @@ impl Interaction {
             Slot::Peek(_) => {
                 if !self.edit.active {
                     self.edit.active = true;
+                    self.edit.entered_at = Some(now);
+                    self.edit.add_scroll = 0.0;
                 }
                 self.edit.layer = Some(EditLayer::Peek);
             }
             Slot::Column(_) => {
                 if !self.edit.active {
                     self.edit.active = true;
+                    self.edit.entered_at = Some(now);
+                    self.edit.add_scroll = 0.0;
                 }
                 self.edit.layer = Some(EditLayer::Home);
             }
@@ -1878,6 +1912,9 @@ impl Interaction {
         if tab != NotchTab::AiChat {
             self.ai_input_focused = false;
             self.ai_input.clear_ime_comp();
+        }
+        if changed_tab && tab == NotchTab::System {
+            xz_bridges::system::wake_system_worker();
         }
         s.active_tab = tab;
         self.page = 0;
@@ -2062,8 +2099,13 @@ impl Interaction {
             if peek == p.peek_bar && home == p.home_layout {
                 return;
             }
-            match xz_core::save_config(&s.config) {
-                Ok(()) => environment::broadcast_reload_config(),
+            let next_peek = p.peek_bar.clone();
+            let next_home = p.home_layout.clone();
+            match xz_core::update_config(|cfg| {
+                cfg.personalization.peek_bar = next_peek;
+                cfg.personalization.home_layout = next_home;
+            }) {
+                Ok(_) => environment::broadcast_reload_config(),
                 Err(error) => {
                     eprintln!("XzIsland layout save failed: {error}");
                     let p = &mut s.config.personalization;
@@ -2095,6 +2137,7 @@ impl Interaction {
             if outside_click && self.edit.active {
                 self.edit = EditState::default();
                 self.edit_overlay.target = 0.;
+                persist_personalization(s);
                 self.hits.clear();
             } else {
                 self.leave = None;
@@ -2371,17 +2414,20 @@ impl Interaction {
                     }
                 }
                 if self.edit.active {
-                    // Remove badges take absolute precedence over adjacent dividers and slot drags:
-                    // commit immediately on press so a single click always removes the module cleanly
-                    // without ever getting swallowed by micro-jitter or PressTracker drag thresholds.
+                    // 进入编辑态后 300ms 内防长按松手连带误删；之后保持单击即删零阻力
+                    let remove_guarded = self.edit.entered_at.is_some_and(|t| {
+                        now.saturating_duration_since(t) < Duration::from_millis(300)
+                    });
                     if let Some(target) = self.hits.iter().rev().find_map(|hit| match hit.action {
                         Action::EditRemove(target) if hit.rect.contains(local.0, local.1) => {
                             Some(target)
                         }
                         _ => None,
                     }) {
-                        self.handle_edit_click(s, &Action::EditRemove(target));
-                        self.hits.clear();
+                        if !remove_guarded {
+                            self.handle_edit_click(s, &Action::EditRemove(target));
+                            self.hits.clear();
+                        }
                         return Effect::None;
                     }
                     if let Some(hit) =
@@ -2842,6 +2888,7 @@ impl Interaction {
                     });
                     // Intelligent directional drag trend for Peek modules: even with only 1-2
                     // modules remaining, dragging left/center/right snaps cleanly to that zone.
+                    let mut moved_peek_zone = false;
                     if let Some(tracker) = &self.tracker {
                         if tracker.dragging && tracker.last_swap.is_none() {
                             if let Some(Slot::Peek(idx)) = tracker.slot {
@@ -2883,12 +2930,16 @@ impl Interaction {
                                             target_zone,
                                             end,
                                         );
+                                        moved_peek_zone = true;
                                     }
                                 }
                             }
                         }
                     }
-                    self.track_drag(now, s);
+                    // 仅在未发生跨区数组移位时才执行 track_drag，防止旧 idx 与移位后 items 错换
+                    if !moved_peek_zone {
+                        self.track_drag(now, s);
+                    }
                     self.finish_press(s);
                     if let Some((x, y)) = click {
                         return self.event(Event::Click(x - pos.x, y - pos.y), pos, s, cards);
@@ -2969,6 +3020,13 @@ impl Interaction {
                 }
             }
             Event::Wheel(delta, _, y) if self.tracker.is_none() => {
+                if self.edit.active && self.edit.add_drawer_open {
+                    let delta_dp = f32::from(delta) / 120. * 30.0;
+                    let max_s = self.edit.add_max_scroll.max(0.0);
+                    self.edit.add_scroll =
+                        (self.edit.add_scroll.min(max_s) - delta_dp).clamp(0.0, max_s);
+                    return Effect::None;
+                }
                 if self.widgets_popover && s.state == NotchState::ExpandedPanel {
                     let delta_dp = f32::from(delta) / 120. * 46.0;
                     let max_s = self.widgets_popover_max_scroll.max(0.0);
@@ -3312,6 +3370,15 @@ impl Interaction {
                             self.select_tab(s, *tab);
                             self.hits.clear();
                         }
+                        Action::SelectSysSubtab(sub) => {
+                            let target = (*sub).min(1);
+                            self.sys_subtab = target;
+                            self.sys_subtab_slide.target = f32::from(target);
+                            if target == 1 {
+                                xz_bridges::system::wake_system_worker();
+                            }
+                            self.hits.clear();
+                        }
                         Action::TabScrub => {
                             if let Some(scrub) = TabScrub::at(&self.hits, (x, y)) {
                                 self.select_tab(s, scrub.tab_at(scrub.position(x)));
@@ -3538,8 +3605,12 @@ impl Interaction {
                             return Effect::None;
                         }
                         Action::LyricOffsetStep(delta) => {
-                            let next = (s.config.personalization.lyric_offset_ms + *delta)
-                                .clamp(-5000, 5000);
+                            let next = if *delta == 0 {
+                                0
+                            } else {
+                                (s.config.personalization.lyric_offset_ms + *delta)
+                                    .clamp(-5000, 5000)
+                            };
                             s.config.personalization.lyric_offset_ms = next;
                             persist_personalization(s);
                             self.hits.clear();
@@ -3636,8 +3707,10 @@ impl Interaction {
                                 .position(|(m, _)| *m == s.config.ai.model)
                                 .unwrap_or(0);
                             let next = presets[(cur + 1) % presets.len()].0.to_owned();
-                            s.config.ai.model = next;
-                            let _ = xz_core::save_config(&s.config);
+                            s.config.ai.model = next.clone();
+                            let _ = xz_core::update_config(|cfg| {
+                                cfg.ai.model = next;
+                            });
                             self.hits.clear();
                         }
                         Action::AiOpenWidget => {
@@ -3828,8 +3901,11 @@ fn sync_home_columns(layout: &mut xz_core::HomeLayoutConfig) {
 }
 
 fn persist_personalization(s: &RuntimeSnapshot) {
-    match xz_core::save_config(&s.config) {
-        Ok(()) => environment::broadcast_reload_config(),
+    let p = s.config.personalization.clone();
+    match xz_core::update_config(|cfg| {
+        cfg.personalization = p;
+    }) {
+        Ok(_) => environment::broadcast_reload_config(),
         Err(error) => eprintln!("XzIsland edit config save failed: {error}"),
     }
 }
@@ -3947,6 +4023,46 @@ fn set_module_weight(s: &mut RuntimeSnapshot, target: EditTarget, weight: f32) {
 }
 
 impl Interaction {
+    fn push_removing_slot(&mut self, target: EditTarget, rect: Rect) {
+        self.removing_slots.retain(|item| item.target != target);
+        if self.removing_slots.len() >= 4 {
+            self.removing_slots.remove(0);
+        }
+        self.removing_slots.push(RemovingSlotAnim {
+            target,
+            rect,
+            spring: SpringChannel {
+                value: 100.0,
+                target: 0.0,
+                velocity: -190.0,
+            },
+        });
+    }
+
+    fn step_removing_slots(&mut self, dt: f32, motion: bool) {
+        if !motion {
+            self.removing_slots.clear();
+            return;
+        }
+        for anim in &mut self.removing_slots {
+            anim.spring.step_tuned(dt, 440.0, 0.86);
+        }
+        self.removing_slots
+            .retain(|anim| anim.spring.value > 1.5 && anim.spring.is_moving());
+    }
+
+    fn removing_slot_frames(&self) -> [Option<crate::renderer::RemovingSlotFrame>; 4] {
+        let mut out = [None; 4];
+        for (dst, anim) in out.iter_mut().zip(self.removing_slots.iter()) {
+            *dst = Some(crate::renderer::RemovingSlotFrame {
+                target: anim.target,
+                rect: anim.rect,
+                progress: (anim.spring.value / 100.0).clamp(0.0, 1.0),
+            });
+        }
+        out
+    }
+
     fn handle_edit_click(&mut self, s: &mut RuntimeSnapshot, action: &Action) {
         let mut persist = true;
         match action {
@@ -3958,6 +4074,7 @@ impl Interaction {
                 self.edit.add_drawer_open = !self.edit.add_drawer_open;
                 if self.edit.add_drawer_open {
                     self.edit.settings_open = false;
+                    self.edit.add_scroll = 0.0;
                     self.edit_overlay_is_add = true;
                     self.edit_overlay.target = 100.;
                     self.edit_overlay.velocity = 240.;
@@ -3967,34 +4084,53 @@ impl Interaction {
                 persist = false;
             }
             Action::EditAddPeek(kind) => {
-                if let Some(item) = s
+                if let Some((idx, item)) = s
                     .config
                     .personalization
                     .peek_bar
                     .items
                     .iter_mut()
-                    .find(|item| item.kind == *kind)
+                    .enumerate()
+                    .find(|(_, item)| item.kind == *kind)
                 {
                     item.enabled = true;
+                    self.removing_slots
+                        .retain(|r| r.target != EditTarget::Peek(idx));
+                    if s.config.personalization.enable_liquid_motion {
+                        let ch = &mut self.slots[Slot::Peek(idx).index()];
+                        ch.scale.value = 74.0;
+                        ch.scale.target = 100.0;
+                        ch.scale.velocity = 260.0;
+                    }
                 }
                 self.edit.add_drawer_open = false;
             }
             Action::EditAddHome(kind) => {
                 ensure_home_modules_populated(s);
-                if let Some(item) = s
+                if let Some((idx, item)) = s
                     .config
                     .personalization
                     .home_layout
                     .modules
                     .iter_mut()
-                    .find(|item| item.kind == *kind)
+                    .enumerate()
+                    .find(|(_, item)| item.kind == *kind)
                 {
                     item.enabled = true;
+                    self.removing_slots
+                        .retain(|r| r.target != EditTarget::Home(idx));
+                    if s.config.personalization.enable_liquid_motion {
+                        let ch = &mut self.slots[Slot::Column(idx).index()];
+                        ch.scale.value = 78.0;
+                        ch.scale.target = 100.0;
+                        ch.scale.velocity = 240.0;
+                    }
                 }
                 sync_home_columns(&mut s.config.personalization.home_layout);
                 self.edit.add_drawer_open = false;
             }
             Action::EditRemove(target) => {
+                let motion_on = s.config.personalization.enable_liquid_motion;
                 match *target {
                     EditTarget::Peek(idx) => {
                         let count = s
@@ -4006,9 +4142,71 @@ impl Interaction {
                             .filter(|i| i.enabled)
                             .count();
                         if count > 1 {
+                            let old_slots: Vec<(usize, Rect)> = self
+                                .hits
+                                .iter()
+                                .filter_map(|h| match h.action {
+                                    Action::Slot(Slot::Peek(i)) => Some((i, h.rect)),
+                                    _ => None,
+                                })
+                                .collect();
+                            let removed_rect =
+                                old_slots.iter().find(|(i, _)| *i == idx).map(|(_, r)| *r);
+                            let was_enabled = s
+                                .config
+                                .personalization
+                                .peek_bar
+                                .items
+                                .get(idx)
+                                .is_some_and(|it| it.enabled);
                             if let Some(item) = s.config.personalization.peek_bar.items.get_mut(idx)
                             {
                                 item.enabled = false;
+                            }
+                            if motion_on && was_enabled {
+                                if let Some(rect) = removed_rect {
+                                    self.push_removing_slot(EditTarget::Peek(idx), rect);
+                                }
+                                if !old_slots.is_empty() {
+                                    let min_left = old_slots
+                                        .iter()
+                                        .map(|(_, r)| r.left)
+                                        .fold(f32::INFINITY, f32::min);
+                                    let max_right = old_slots
+                                        .iter()
+                                        .map(|(_, r)| r.right)
+                                        .fold(f32::NEG_INFINITY, f32::max);
+                                    let avail = (max_right - min_left).max(60.0);
+                                    let solved = crate::island_edit::solve_peek_slots(
+                                        &s.config.personalization.peek_bar.items,
+                                        avail,
+                                        4.,
+                                        34.,
+                                        6.,
+                                        &s.config.toolbox,
+                                        s.system.battery_percent.is_some(),
+                                        !s.bluetooth_devices.is_empty(),
+                                        s.privacy.camera_active || s.privacy.mic_active,
+                                        true,
+                                    );
+                                    for slot in solved {
+                                        if let Some((_, old_r)) =
+                                            old_slots.iter().find(|(i, _)| *i == slot.config_index)
+                                        {
+                                            let old_cx = center(*old_r).0;
+                                            let new_cx = min_left + center(slot.rect).0;
+                                            let dx = (old_cx - new_cx).clamp(-260.0, 260.0);
+                                            if dx.abs() > 0.5 {
+                                                let ch = &mut self.slots
+                                                    [Slot::Peek(slot.config_index).index()];
+                                                ch.x.value += dx;
+                                                ch.x.target = 0.0;
+                                                ch.scale.value = 102.4;
+                                                ch.scale.target = 100.0;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -4023,12 +4221,80 @@ impl Interaction {
                             .filter(|i| i.enabled)
                             .count();
                         if count > 1 {
+                            let old_slots: Vec<(usize, Rect)> = self
+                                .hits
+                                .iter()
+                                .filter_map(|h| match h.action {
+                                    Action::Slot(Slot::Column(i)) => Some((i, h.rect)),
+                                    _ => None,
+                                })
+                                .collect();
+                            let removed_rect =
+                                old_slots.iter().find(|(i, _)| *i == idx).map(|(_, r)| *r);
+                            let was_enabled = s
+                                .config
+                                .personalization
+                                .home_layout
+                                .modules
+                                .get(idx)
+                                .is_some_and(|it| it.enabled);
                             if let Some(item) =
                                 s.config.personalization.home_layout.modules.get_mut(idx)
                             {
                                 item.enabled = false;
                             }
                             sync_home_columns(&mut s.config.personalization.home_layout);
+                            if motion_on && was_enabled {
+                                if let Some(rect) = removed_rect {
+                                    self.push_removing_slot(EditTarget::Home(idx), rect);
+                                }
+                                if !old_slots.is_empty() {
+                                    let min_left = old_slots
+                                        .iter()
+                                        .map(|(_, r)| r.left)
+                                        .fold(f32::INFINITY, f32::min);
+                                    let max_right = old_slots
+                                        .iter()
+                                        .map(|(_, r)| r.right)
+                                        .fold(f32::NEG_INFINITY, f32::max);
+                                    let min_top = old_slots
+                                        .iter()
+                                        .map(|(_, r)| r.top)
+                                        .fold(f32::INFINITY, f32::min);
+                                    let max_bottom = old_slots
+                                        .iter()
+                                        .map(|(_, r)| r.bottom)
+                                        .fold(f32::NEG_INFINITY, f32::max);
+                                    let body = Rect {
+                                        left: min_left,
+                                        top: min_top,
+                                        right: max_right.max(min_left + 80.0),
+                                        bottom: max_bottom.max(min_top + 40.0),
+                                    };
+                                    let solved = crate::island_edit::solve_home_slots(
+                                        &s.config.personalization.home_layout.modules,
+                                        body,
+                                        8.,
+                                        true,
+                                    );
+                                    for slot in solved {
+                                        if let Some((_, old_r)) =
+                                            old_slots.iter().find(|(i, _)| *i == slot.config_index)
+                                        {
+                                            let dx = (center(*old_r).0 - center(slot.rect).0)
+                                                .clamp(-320.0, 320.0);
+                                            if dx.abs() > 0.5 {
+                                                let ch = &mut self.slots
+                                                    [Slot::Column(slot.config_index).index()];
+                                                ch.x.value += dx;
+                                                ch.x.target = 0.0;
+                                                ch.scale.value = 102.0;
+                                                ch.scale.target = 100.0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -4494,16 +4760,14 @@ fn open_shelf_item(path: &str, reveal: bool) {
 }
 
 fn update_config(runtime: &SharedRuntime, update: impl FnOnce(&mut AppConfig)) {
-    if let Ok(mut s) = runtime_lock(runtime) {
-        let mut next = s.config.clone();
-        update(&mut next);
-        match xz_core::save_config(&next) {
-            Ok(()) => {
-                s.config = next;
-                environment::broadcast_reload_config();
+    match xz_core::update_config(update) {
+        Ok(latest) => {
+            if let Ok(mut s) = runtime_lock(runtime) {
+                s.config = latest;
             }
-            Err(error) => eprintln!("XzIsland configuration save failed: {error}"),
+            environment::broadcast_reload_config();
         }
+        Err(error) => eprintln!("XzIsland configuration save failed: {error}"),
     }
 }
 
@@ -4575,7 +4839,7 @@ fn snapshot_for_render(
             source_app: s.media.source_app.clone(),
             duration_sec: s.media.duration_sec,
             position_sec: s.media.position_sec,
-            thumbnail_bytes: Vec::new(),
+            thumbnail_bytes: std::sync::Arc::from([]),
             artwork_hash: s.media.artwork_hash,
         },
         media_sessions: s.media_sessions.clone(),
@@ -4593,6 +4857,7 @@ fn snapshot_for_render(
             xz_core::LyricsSnapshot {
                 track_key: s.lyrics.track_key.clone(),
                 status: s.lyrics.status,
+                applied_offset_ms: s.lyrics.applied_offset_ms,
                 lines: s.lyrics.lines[renderer::visible_lyric_range(s.lyrics.lines.len(), active)]
                     .to_vec(),
             }
@@ -4665,7 +4930,7 @@ fn frame_signature(
     if let Some(sample) = sample {
         sample.width.hash(&mut hash);
         sample.height.hash(&mut hash);
-        sample.bgra.hash(&mut hash);
+        sample.seq.hash(&mut hash);
     }
     (
         now_ms
@@ -4701,6 +4966,7 @@ fn frame_signature(
         frame.edit.active,
         frame.edit.layer.map(|l| l as u8),
         frame.edit.add_drawer_open,
+        (frame.edit.add_scroll * 4.0).round() as i32,
         frame.edit.settings_open,
         frame.edit.selected.map(|sel| match sel {
             EditTarget::Peek(i) => (0u8, i),
@@ -4724,6 +4990,7 @@ fn frame_signature(
             item.kind as u8,
             item.enabled,
             item.size_tier as u8,
+            item.zone as u8,
             item.width_weight.to_bits(),
         )
             .hash(&mut hash);
@@ -4770,9 +5037,16 @@ fn frame_signature(
         s.config.personalization.liuli_rim_glow.to_bits(),
         s.config.personalization.liquid_glass_opacity.to_bits(),
         s.config.personalization.glass_refraction.to_bits(),
-        s.config.personalization.liquid_glass_engine as u8,
+        s.config.personalization.effective_liquid_glass_engine() as u8,
     )
         .hash(&mut hash);
+    for rem in frame.edit.removing.into_iter().flatten() {
+        let (kind_tag, idx) = match rem.target {
+            EditTarget::Peek(i) => (1u8, i),
+            EditTarget::Home(i) => (2u8, i),
+        };
+        (kind_tag, idx, (rem.progress * 1000.0).round() as i32).hash(&mut hash);
+    }
     let sys = &s.system;
     (
         sys.battery_percent,
@@ -4839,6 +5113,19 @@ fn frame_signature(
             }
             NotchTab::System => {
                 frame.sys_history_tick.hash(&mut hash);
+                frame.sys_subtab.hash(&mut hash);
+                (frame.sys_subtab_slide * 100.0)
+                    .round()
+                    .to_bits()
+                    .hash(&mut hash);
+                s.system.uptime_secs.hash(&mut hash);
+                s.system.process_count.hash(&mut hash);
+                s.system.cpu_percent.to_bits().hash(&mut hash);
+                s.system.gpu_percent.map(f32::to_bits).hash(&mut hash);
+                s.system.gpu_vram_used_gb.to_bits().hash(&mut hash);
+                s.system.download_bps.to_bits().hash(&mut hash);
+                s.system.top_cpu_processes.len().hash(&mut hash);
+                s.system.top_mem_processes.len().hash(&mut hash);
             }
             NotchTab::Plugins => {}
             NotchTab::AiChat => {
@@ -4920,6 +5207,7 @@ pub(crate) fn run(
     let mut last_signature = None;
     let mut popup: Option<Popup> = None;
     let mut wheel_hook = BrowserWheelHook::default();
+    let _fg_wake_guard = ForegroundWakeGuard::install(host.hwnd);
     let mut file_drag_hovering = false;
     let mut file_drag_restore_state: Option<NotchState> = None;
     let mut prev_left_down = false;
@@ -5050,6 +5338,8 @@ pub(crate) fn run(
                 }
                 Event::Wake(RenderWakeup::ReloadConfig | RenderWakeup::ReloadPlugins) => {
                     if matches!(event, Event::Wake(RenderWakeup::ReloadConfig)) {
+                        renderer::invalidate_widget_config_cache();
+                        xz_bridges::notify_config_changed();
                         let mut s = runtime_lock(&runtime)?;
                         interaction.finish_press(&mut s);
                         s.config = xz_core::load_config();
@@ -5198,15 +5488,20 @@ pub(crate) fn run(
             next_display = now + DISPLAY_CHECK;
             let _ = crate::widget_host::check_and_recover_widget_host();
             let fullscreen = environment::is_fullscreen_active();
-            let next = {
+            let (prev_fullscreen, next) = {
                 let mut s = runtime_lock(&runtime)?;
+                let prev = s.fullscreen_active;
                 s.fullscreen_active = fullscreen;
-                if interaction.tracker.is_some() && !force_geometry {
+                let pl = if interaction.tracker.is_some() && !force_geometry {
                     placement
                 } else {
                     Placement::select(&s, mouse, Some(placement), force_geometry)?
-                }
+                };
+                (prev, pl)
             };
+            if prev_fullscreen != fullscreen {
+                dirty = true;
+            }
             let resized = (next.width, next.height, next.dpi)
                 != (placement.width, placement.height, placement.dpi);
             if next != placement {
@@ -5222,7 +5517,9 @@ pub(crate) fn run(
                 let need_recreate =
                     graphics.is_none() || active_gpu_pref != config.performance.gpu_preference;
                 if need_recreate {
-                    drop(graphics.take());
+                    if let Some(mut old) = graphics.take() {
+                        old.detach_composition_target();
+                    }
                     graphics = Some(create(placement, &config)?);
                     active_gpu_pref = config.performance.gpu_preference;
                     gpu_liquid_failed = false;
@@ -5235,7 +5532,9 @@ pub(crate) fn run(
                         )
                         .is_err()
                     {
-                        drop(graphics.take());
+                        if let Some(mut old) = graphics.take() {
+                            old.detach_composition_target();
+                        }
                         graphics = Some(create(placement, &config)?);
                         active_gpu_pref = config.performance.gpu_preference;
                         gpu_liquid_failed = false;
@@ -5295,6 +5594,8 @@ pub(crate) fn run(
             state,
             style,
             mut budget,
+            island_visible_cfg,
+            fullscreen_active_now,
             hidden,
             paused,
             passthrough,
@@ -5317,9 +5618,11 @@ pub(crate) fn run(
             let toolbox_changed =
                 !surface_dragging && interaction.tick_toolbox(&mut s, now, now_ms);
             s.monitor_refresh_hz = placement.refresh;
-            let hidden = !s.config.general.island_visible
-                || s.config.display.hide_in_fullscreen && s.fullscreen_active;
-            let paused = s.config.performance.fullscreen_pause && s.fullscreen_active;
+            let island_visible_cfg = s.config.general.island_visible;
+            let fullscreen_active_now = s.fullscreen_active;
+            let hidden =
+                !island_visible_cfg || s.config.display.hide_in_fullscreen && fullscreen_active_now;
+            let paused = s.config.performance.fullscreen_pause && fullscreen_active_now;
             let center = placement.width as f32 / placement.scale() * 0.5;
             let half_width = animator.current().width.min(placement.max_notch_width) * 0.5;
             let notch_rect = notch_overlap_rect(placement, half_width * 2.);
@@ -5541,6 +5844,7 @@ pub(crate) fn run(
                             item.enabled && item.kind == xz_core::PeekModuleKind::Clock
                         })));
             let animated = interaction.edit.active
+                || !interaction.removing_slots.is_empty()
                 || popup.as_ref().is_some_and(Popup::is_animating)
                 || interaction.edit_overlay.is_moving()
                 || interaction.volume_scrub_open.is_moving()
@@ -5560,6 +5864,7 @@ pub(crate) fn run(
                     &interaction.plugin_list_scroll,
                     &interaction.plugin_detail_scroll,
                     &interaction.plugin_detail_slide,
+                    &interaction.sys_subtab_slide,
                     &interaction.lyric_scroll,
                     &interaction.lyric_pop,
                 ]
@@ -5632,6 +5937,8 @@ pub(crate) fn run(
                 s.state,
                 p.island_style,
                 budget,
+                island_visible_cfg,
+                fullscreen_active_now,
                 hidden,
                 paused,
                 passthrough,
@@ -5788,6 +6095,12 @@ pub(crate) fn run(
             host.show(false);
             hardware_hidden = true;
             dirty = true;
+        } else if !hidden && (hardware_hidden || (inspect_display && !host.is_visible())) {
+            // Self-heal whenever exiting fullscreen or if Windows/shell unexpectedly hid the HWND:
+            // force an immediate redraw and restore top-most visibility so the island never vanishes.
+            dirty = true;
+            hardware_hidden = true;
+            host.raise_topmost();
         }
         let (is_ai_tab, is_ai_generating) = runtime_lock(&runtime)
             .map(|s| (s.active_tab == NotchTab::AiChat, s.ai_generating))
@@ -5856,7 +6169,8 @@ pub(crate) fn run(
             });
         let render = !hidden
             && !paused
-            && ((dirty && render_paced)
+            && (hardware_hidden
+                || (dirty && render_paced)
                 || (!surface_dragging || animated) && interval.is_some() && now >= next_frame);
         if render {
             let dt = now.duration_since(last_step).as_secs_f32();
@@ -5973,9 +6287,12 @@ pub(crate) fn run(
             }
             if motion {
                 interaction.plugin_detail_slide.step_tuned(dt, 360., 0.82);
+                interaction.sys_subtab_slide.step_tuned(dt, 460., 0.96);
             } else {
                 interaction.plugin_detail_slide =
                     SpringChannel::new(interaction.plugin_detail_slide.target);
+                interaction.sys_subtab_slide =
+                    SpringChannel::new(interaction.sys_subtab_slide.target);
             }
             for channel in [&mut interaction.lyric_scroll, &mut interaction.lyric_pop] {
                 if motion {
@@ -6005,6 +6322,7 @@ pub(crate) fn run(
                 interaction.click_bounce = SpringChannel::new(100.);
                 interaction.tab_enter = SpringChannel::new(100.);
             }
+            interaction.step_removing_slots(dt, motion);
             if interaction.volume_scrub_open.value <= 0.01
                 && interaction.volume_scrub_open.target <= 0.01
             {
@@ -6033,7 +6351,11 @@ pub(crate) fn run(
                     let cpu = s.system.cpu_percent;
                     let gpu = s.system.gpu_percent.unwrap_or(0.0);
                     let on_sys_tab = s.active_tab == NotchTab::System;
+                    let proc_active = content_state == NotchState::ExpandedPanel
+                        && on_sys_tab
+                        && interaction.sys_subtab == 1;
                     drop(s);
+                    xz_bridges::system::set_process_monitor_active(proc_active);
                     if interaction.record_sys_history(cpu, gpu, now)
                         && content_state == NotchState::ExpandedPanel
                         && on_sys_tab
@@ -6041,6 +6363,8 @@ pub(crate) fn run(
                         dirty = true;
                     }
                 }
+            } else {
+                xz_bridges::system::set_process_monitor_active(false);
             }
             let frame = Frame {
                 immersive_music,
@@ -6085,6 +6409,8 @@ pub(crate) fn run(
                 sys_cpu_history: interaction.sys_cpu_history,
                 sys_gpu_history: interaction.sys_gpu_history,
                 sys_history_tick: interaction.sys_history_tick,
+                sys_subtab: interaction.sys_subtab,
+                sys_subtab_slide: interaction.sys_subtab_slide.value.clamp(0.0, 1.0),
                 tab_slide: interaction.tab_slide.value / 100.,
                 lyrics_mode: interaction.lyrics_mode,
                 lyrics_blend: (interaction.lyrics_blend.value / 100.).clamp(0., 1.),
@@ -6099,10 +6425,12 @@ pub(crate) fn run(
                     jiggle_phase: interaction.edit.jiggle_phase,
                     selected: interaction.edit.selected,
                     add_drawer_open: interaction.edit.add_drawer_open,
+                    add_scroll: interaction.edit.add_scroll,
                     settings_open: interaction.edit.settings_open,
                     overlay_progress: (interaction.edit_overlay.value / 100.).clamp(0., 1.05),
                     overlay_anchor_x: interaction.edit_overlay_anchor_x,
                     overlay_is_add: interaction.edit_overlay_is_add,
+                    removing: interaction.removing_slot_frames(),
                 },
                 state: content_state,
                 bounds: shape.bounds,
@@ -6152,33 +6480,56 @@ pub(crate) fn run(
             };
 
             let use_cpu_backdrop = !liquid || gpu_liquid_failed;
+            let island_backdrop_rect =
+                |bounds: Rect, geom: &xz_core::NotchGeometry, sc: f32, pos: [i32; 2]| {
+                    let flush = bounds.top <= 0.5 && geom.ear_radius > 0.5;
+                    let ear_dp = if flush { geom.ear_radius.max(0.0) } else { 0.0 };
+                    [
+                        pos[0] + ((bounds.left - ear_dp).max(0.0) * sc).floor() as i32,
+                        pos[1] + (bounds.top * sc).floor() as i32,
+                        pos[0] + ((bounds.right + ear_dp) * sc).ceil() as i32,
+                        pos[1] + (bounds.bottom * sc).ceil() as i32,
+                    ]
+                };
             let draw = |g: &mut Graphics, previous_signature| {
                 let live_changed = !surface_dragging
                     && !dirty
                     && frame.theme == ThemeMode::LiquidGlass
                     && frame.want_live_gpu
-                    && g.poll_gpu_backdrop([
-                        frame.window_screen_pos_px[0]
-                            + (frame.bounds.left * frame.dpi_scale).floor() as i32,
-                        frame.window_screen_pos_px[1]
-                            + (frame.bounds.top * frame.dpi_scale).floor() as i32,
-                        frame.window_screen_pos_px[0]
-                            + (frame.bounds.right * frame.dpi_scale).ceil() as i32,
-                        frame.window_screen_pos_px[1]
-                            + (frame.bounds.bottom * frame.dpi_scale).ceil() as i32,
-                    ]);
+                    && g.poll_gpu_backdrop(island_backdrop_rect(
+                        frame.bounds,
+                        &shape.geom,
+                        frame.dpi_scale,
+                        frame.window_screen_pos_px,
+                    ));
                 let (snapshot, artwork, signature, backdrop_sample, ai_generating) = {
                     let s = runtime_lock(&runtime)?;
+                    let peek_shows_media =
+                        s.config.personalization.peek_bar.items.iter().any(|item| {
+                            item.enabled
+                                && matches!(
+                                    item.kind,
+                                    xz_core::PeekModuleKind::MiniMedia
+                                        | xz_core::PeekModuleKind::Waveform
+                                )
+                        });
+                    // 覆盖 Waveform 槽位，确保仅开波形槽切歌时也同步更新专辑主色
                     let show_art = (frame.state == NotchState::HoverPeek
-                        && (frame.immersive_music
-                            || s.config.personalization.peek_bar.items.iter().any(|item| {
-                                item.enabled && item.kind == xz_core::PeekModuleKind::MiniMedia
-                            })))
+                        && (frame.immersive_music || peek_shows_media))
                         || (frame.state == NotchState::ExpandedPanel
                             && (s.active_tab == NotchTab::Home || frame.lyrics_blend > 0.));
+                    let track_sig = format!(
+                        "{}|{}|{}|{}",
+                        s.media.source_app, s.media.title, s.media.artist, s.media.album
+                    );
+                    // O(1) 整数哈希比对，消除高刷帧持锁对封面原图全字节算 FNV-1a
                     let art_changed = !surface_dragging
                         && show_art
-                        && g.artwork_changed(&s.media.thumbnail_bytes);
+                        && g.artwork_changed_for_track(
+                            &track_sig,
+                            s.media.artwork_hash,
+                            &s.media.thumbnail_bytes,
+                        );
                     let capture = backdrop.frame.lock().unwrap_or_else(|e| e.into_inner());
                     let sample = if use_cpu_backdrop {
                         capture.as_ref().filter(|f| {
@@ -6191,10 +6542,16 @@ pub(crate) fn run(
                     } else {
                         None
                     };
+                    // 仅当前视图确实依赖媒体波形/歌词/进度条时才因播放中禁用跳帧
+                    let media_view_active = s.media.is_playing
+                        && ((frame.state == NotchState::HoverPeek
+                            && (frame.immersive_music || peek_shows_media))
+                            || (frame.state == NotchState::ExpandedPanel
+                                && (s.active_tab == NotchTab::Home || frame.lyrics_blend > 0.)));
                     let signature = (!animated
                         && pointer.is_none()
                         && interaction.tracker.is_none()
-                        && !s.media.is_playing
+                        && !media_view_active
                         && !(s.system.mic_active && !s.system.mic_muted)
                         && s.hud.is_none()
                         && glow_since.is_none()
@@ -6226,7 +6583,13 @@ pub(crate) fn run(
                         frame.lyrics_mode || frame.lyrics_blend > 0.,
                         frame.immersive_music,
                     );
-                    let artwork = art_changed.then(|| s.media.thumbnail_bytes.clone());
+                    let artwork = art_changed.then(|| {
+                        (
+                            track_sig,
+                            s.media.artwork_hash,
+                            s.media.thumbnail_bytes.clone(),
+                        )
+                    });
                     let ai_generating = s.ai_generating;
                     drop(s);
                     let backdrop_sample = if let Some(sample) = sample {
@@ -6245,8 +6608,8 @@ pub(crate) fn run(
                     };
                     (snapshot, artwork, signature, backdrop_sample, ai_generating)
                 };
-                if let Some(artwork) = artwork {
-                    g.update_artwork(&artwork);
+                if let Some((track_sig, art_hash, bytes)) = artwork {
+                    g.update_artwork_for_track(&track_sig, art_hash, &bytes);
                 }
                 let cards = plugins
                     .lock()
@@ -6258,6 +6621,7 @@ pub(crate) fn run(
                     gpu_liquid_light: None,
                     ai_max_scroll: interaction.ai_max_scroll,
                     widgets_popover_max_scroll: interaction.widgets_popover_max_scroll,
+                    edit_add_max_scroll: interaction.edit.add_max_scroll,
                 };
                 let page_count = renderer::pages_filtered(
                     &snapshot,
@@ -6281,7 +6645,7 @@ pub(crate) fn run(
                     Some(&interaction.lyric_fx),
                     &mut draw_out,
                 );
-                res.map(|hits| Some((hits, signature, draw_out, ai_generating)))
+                res.map(|hits| Some((hits, signature, draw_out, ai_generating, live_changed)))
             };
             let frame_start = Instant::now();
             let g = graphics
@@ -6297,7 +6661,9 @@ pub(crate) fn run(
                     result
                 }
                 Err(error) if should_recreate(error.code()) => {
-                    drop(graphics.take());
+                    if let Some(mut old) = graphics.take() {
+                        old.detach_composition_target();
+                    }
                     let config = runtime_lock(&runtime)?.config.clone();
                     let mut last_err = error;
                     let mut recovered = None;
@@ -6324,7 +6690,10 @@ pub(crate) fn run(
                 }
                 Err(error) => return Err(error),
             };
-            if let Some((hits, signature, draw_out, ai_generating)) = presented {
+            if let Some((hits, signature, draw_out, ai_generating, live_changed)) = presented {
+                if live_changed {
+                    active_backdrop_until = Some(now + Duration::from_millis(450));
+                }
                 if liquid && content_state != NotchState::Dormant {
                     gpu_liquid_failed = !draw_out.gpu_liquid_drawn;
                 }
@@ -6332,13 +6701,15 @@ pub(crate) fn run(
                 if liquid && draw_out.gpu_liquid_drawn && adaptive_liquid && !surface_dragging {
                     if let Some(gpu_luma) = draw_out.gpu_liquid_luminance {
                         let prev_light = island_liquid_light;
+                        let synced_in_frame = draw_out.gpu_liquid_light.is_some();
                         let next_light = draw_out.gpu_liquid_light.unwrap_or_else(|| {
                             renderer::resolve_island_liquid_light(gpu_luma, prev_light)
                         });
                         island_liquid_luma = gpu_luma;
                         island_liquid_luma_ready = true;
                         island_liquid_light = next_light;
-                        if next_light != prev_light {
+                        // renderer::draw 已在同帧同步完成底膜重绘时不再强置 dirty 触发次帧第三次重绘
+                        if next_light != prev_light && !synced_in_frame {
                             theme_changed_redraw = true;
                         }
                     }
@@ -6375,6 +6746,11 @@ pub(crate) fn run(
                 interaction.widgets_popover_scroll = interaction
                     .widgets_popover_scroll
                     .clamp(0.0, draw_out.widgets_popover_max_scroll);
+                interaction.edit.add_max_scroll = draw_out.edit_add_max_scroll;
+                interaction.edit.add_scroll = interaction
+                    .edit
+                    .add_scroll
+                    .clamp(0.0, draw_out.edit_add_max_scroll);
                 last_signature = signature;
                 let next_shape = shape;
                 let changed_shape = HIT_SHAPE.with_borrow(|shape| {
@@ -6403,6 +6779,7 @@ pub(crate) fn run(
                 }
                 last_glint = if liquid { glint_pointer } else { None };
                 dirty = theme_changed_redraw;
+                last_live_poll = now;
             } else if last_draw.is_some_and(|last| now - last > Duration::from_millis(1200)) {
                 let mut s = runtime_lock(&runtime)?;
                 s.perf.current_fps = 0.;
@@ -6412,6 +6789,15 @@ pub(crate) fn run(
             next_frame = now + interval.unwrap_or(DORMANT_POLL);
         }
 
+        let backdrop_max_fps = runtime_lock(&runtime)
+            .map(|s| s.config.performance.backdrop_max_fps)
+            .unwrap_or(60)
+            .clamp(20, 120);
+        if hidden || paused {
+            if let Some(g) = graphics.as_mut() {
+                g.release_gpu_backdrop();
+            }
+        }
         let backdrop_live_eligible = liquid
             && can_capture
             && !hidden
@@ -6419,19 +6805,29 @@ pub(crate) fn run(
             && !surface_dragging
             && content_state != NotchState::Dormant;
         let backdrop_active = active_backdrop_until.is_some_and(|until| now < until);
+        let passive_poll_ms = (1000 / u64::from(backdrop_max_fps)).max(8);
         if backdrop_live_eligible
             && !dirty
-            && (backdrop_active || last_live_poll.elapsed() >= Duration::from_millis(65))
+            && last_live_poll != now
+            && (backdrop_active
+                || last_live_poll.elapsed() >= Duration::from_millis(passive_poll_ms.max(48)))
         {
             last_live_poll = now;
             if let Some(g) = graphics.as_mut() {
+                g.set_passive_backdrop_fps(backdrop_max_fps);
                 let sc = placement.scale();
                 let cur_shape = placement.shape(&animator, motion, interaction.drag_stretch.value);
                 let rect = cur_shape.bounds;
+                let flush = rect.top <= 0.5 && cur_shape.geom.ear_radius > 0.5;
+                let ear_dp = if flush {
+                    cur_shape.geom.ear_radius.max(0.0)
+                } else {
+                    0.0
+                };
                 let widget_rect = [
-                    placement.x + (rect.left * sc).floor() as i32,
+                    placement.x + ((rect.left - ear_dp).max(0.0) * sc).floor() as i32,
                     placement.y + (rect.top * sc).floor() as i32,
-                    placement.x + (rect.right * sc).ceil() as i32,
+                    placement.x + ((rect.right + ear_dp) * sc).ceil() as i32,
                     placement.y + (rect.bottom * sc).ceil() as i32,
                 ];
                 if g.poll_gpu_backdrop(widget_rect) {
@@ -6442,15 +6838,19 @@ pub(crate) fn run(
         }
         let open_poll =
             Duration::from_nanos(1_000_000_000 / u64::from(placement.refresh.clamp(60, 360)));
-        let live_backdrop_poll = open_poll.max(Duration::from_nanos(1_000_000_000 / 60));
+        let live_backdrop_poll = open_poll.max(Duration::from_nanos(
+            1_000_000_000 / u64::from(backdrop_max_fps),
+        ));
         let backdrop_active = active_backdrop_until.is_some_and(|until| now < until);
         let popup_anim = popup.as_ref().is_some_and(Popup::is_animating);
-        let cadence = if popup_anim {
+        let interactive_high_rate =
+            popup_anim || animated || near_strip || interaction.tracker.is_some();
+        let cadence = if interactive_high_rate {
             open_poll
         } else if backdrop_active && backdrop_live_eligible {
             live_backdrop_poll
         } else if (hidden || paused) && !file_drag_hovering && popup.is_none() {
-            Duration::MAX
+            hidden_or_paused_cadence(island_visible_cfg, fullscreen_active_now)
         } else if popup.is_some()
             || (interaction.tracker.is_none()
                 && !near_strip
@@ -6464,6 +6864,8 @@ pub(crate) fn run(
         let elapsed = Instant::now();
         let remaining = if popup_anim {
             open_poll
+        } else if interactive_high_rate {
+            next_frame.saturating_duration_since(elapsed).min(open_poll)
         } else if backdrop_active && backdrop_live_eligible {
             next_frame
                 .saturating_duration_since(elapsed)
@@ -6484,6 +6886,101 @@ pub(crate) fn run(
         )?;
     }
     Ok(())
+}
+
+/// Pure helper computing the main event-loop wait cadence while hidden or paused.
+///
+/// Crucially: when the island is hidden/paused because of a **fullscreen** window
+/// (`fullscreen_active == true`) while `island_visible == true`, we MUST NOT sleep for
+/// `Duration::MAX` (infinite wait) because a `SW_HIDE` window receives no mouse/paint
+/// messages after the user exits fullscreen — doing so caused the island to vanish permanently.
+/// Instead, cap wait at `DISPLAY_CHECK` (plus an instant `EVENT_SYSTEM_FOREGROUND` wake hook).
+fn hidden_or_paused_cadence(island_visible: bool, fullscreen_active: bool) -> Duration {
+    if island_visible && fullscreen_active {
+        DISPLAY_CHECK
+    } else {
+        Duration::MAX
+    }
+}
+
+type IslandWinEventProc = unsafe extern "system" fn(
+    h_win_event_hook: *mut std::ffi::c_void,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    id_event_thread: u32,
+    dwms_event_time: u32,
+);
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod_win_event_proc: *mut std::ffi::c_void,
+        pfn_win_event_proc: IslandWinEventProc,
+        id_process: u32,
+        id_thread: u32,
+        dw_flags: u32,
+    ) -> *mut std::ffi::c_void;
+    fn UnhookWinEvent(h_win_event_hook: *mut std::ffi::c_void) -> i32;
+}
+
+static FOREGROUND_WAKE_HWND: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn island_foreground_wake_proc(
+    _hook: *mut std::ffi::c_void,
+    _event: u32,
+    _hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let raw = FOREGROUND_WAKE_HWND.load(Ordering::Relaxed);
+    if raw != 0 {
+        let _ = PostMessageW(HWND(raw as *mut _), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Out-of-context WinEvent guard that immediately wakes the Dynamic Island thread whenever
+/// the foreground window changes (so exiting fullscreen restores the island in <30ms).
+struct ForegroundWakeGuard {
+    hook: *mut std::ffi::c_void,
+}
+
+impl ForegroundWakeGuard {
+    fn install(hwnd: HWND) -> Self {
+        const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+        const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+        const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+        FOREGROUND_WAKE_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                std::ptr::null_mut(),
+                island_foreground_wake_proc,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            )
+        };
+        Self { hook }
+    }
+}
+
+impl Drop for ForegroundWakeGuard {
+    fn drop(&mut self) {
+        FOREGROUND_WAKE_HWND.store(0, Ordering::Relaxed);
+        if !self.hook.is_null() {
+            unsafe {
+                let _ = UnhookWinEvent(self.hook);
+            }
+            self.hook = std::ptr::null_mut();
+        }
+    }
 }
 
 fn should_recreate(code: HRESULT) -> bool {
@@ -7671,6 +8168,7 @@ mod tests {
         snapshot.lyrics = xz_core::LyricsSnapshot {
             track_key: xz_bridges::lyrics::track_key(&snapshot.media.title, &snapshot.media.artist),
             status: xz_core::LyricsStatus::Synced,
+            applied_offset_ms: 0,
             lines: xz_bridges::lyrics::parse_lrc(
                 "[00:01.00]第一行\n[00:03.00]第二行\n[00:05.00]第三行",
             ),
@@ -8087,6 +8585,48 @@ mod tests {
     }
 
     #[test]
+    fn peek_edit_remove_badge_respects_300ms_entry_guard() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.config.personalization.island_style = IslandStyle::Capsule;
+        s.state = NotchState::HoverPeek;
+        let target_idx = s
+            .config
+            .personalization
+            .peek_bar
+            .items
+            .iter()
+            .enumerate()
+            .find_map(|(i, it)| it.enabled.then_some(i))
+            .unwrap();
+        let mut interaction = Interaction::new();
+        let t0 = Instant::now();
+        interaction.edit.active = true;
+        interaction.edit.layer = Some(EditLayer::Peek);
+        interaction.edit.entered_at = Some(t0);
+        interaction.hits = vec![Hit {
+            rect: Rect::xywh(160.0, 0.0, 19.0, 19.0),
+            action: Action::EditRemove(EditTarget::Peek(target_idx)),
+        }];
+        let pos = panel_placement();
+        // 刚进入编辑态 120ms 内误点应被拦截
+        interaction.event(
+            Event::Down(168, 8, t0 + Duration::from_millis(120)),
+            pos,
+            &mut s,
+            &[],
+        );
+        assert!(s.config.personalization.peek_bar.items[target_idx].enabled);
+        // 超过 300ms 后单击立即可移除
+        interaction.event(
+            Event::Down(168, 8, t0 + Duration::from_millis(320)),
+            pos,
+            &mut s,
+            &[],
+        );
+        assert!(!s.config.personalization.peek_bar.items[target_idx].enabled);
+    }
+
+    #[test]
     fn notifications_actions_and_deliberate_button_clicks_work_reliably() {
         let mut s = RuntimeSnapshot::with_config(AppConfig::default());
         s.state = NotchState::ExpandedPanel;
@@ -8323,5 +8863,73 @@ mod tests {
             &[],
         );
         assert!(matches!(eff2, Effect::DragOutShelf(0, ref p) if p == "C:\\temp\\demo.txt"));
+    }
+
+    #[test]
+    fn fullscreen_hidden_never_sleeps_indefinitely_and_manual_hide_still_sleeps() {
+        // When hidden/paused because of a fullscreen window while the user kept the island enabled,
+        // the wait cadence MUST remain bounded so exiting fullscreen always brings the island back.
+        assert_eq!(hidden_or_paused_cadence(true, true), DISPLAY_CHECK);
+        // When the user explicitly disabled the island from tray/settings, 0 FPS infinite sleep holds.
+        assert_eq!(hidden_or_paused_cadence(false, false), Duration::MAX);
+        assert_eq!(hidden_or_paused_cadence(false, true), Duration::MAX);
+    }
+
+    #[test]
+    fn edit_remove_spawns_exit_animation_and_neighbor_reflow_spring() {
+        let mut s = RuntimeSnapshot::with_config(AppConfig::default());
+        s.config.personalization.enable_liquid_motion = true;
+        let enabled_indices: Vec<usize> = s
+            .config
+            .personalization
+            .peek_bar
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(i, it)| it.enabled.then_some(i))
+            .collect();
+        assert!(enabled_indices.len() >= 2);
+        let removed_idx = enabled_indices[0];
+        let neighbor_idx = enabled_indices[1];
+
+        let mut interaction = Interaction::new();
+        interaction.edit.active = true;
+        interaction.edit.layer = Some(EditLayer::Peek);
+        interaction.hits = enabled_indices
+            .iter()
+            .enumerate()
+            .map(|(k, &idx)| Hit {
+                rect: Rect::xywh(16.0 + k as f32 * 96.0, 4.0, 90.0, 34.0),
+                action: Action::Slot(Slot::Peek(idx)),
+            })
+            .collect();
+
+        interaction.handle_edit_click(&mut s, &Action::EditRemove(EditTarget::Peek(removed_idx)));
+        assert!(!s.config.personalization.peek_bar.items[removed_idx].enabled);
+        assert_eq!(interaction.removing_slots.len(), 1);
+        assert_eq!(
+            interaction.removing_slots[0].target,
+            EditTarget::Peek(removed_idx)
+        );
+        assert!(
+            interaction.slots[Slot::Peek(neighbor_idx).index()]
+                .x
+                .value
+                .abs()
+                > 0.5,
+            "neighbor slot should receive horizontal reflow spring offset on sibling removal"
+        );
+
+        // 步进至收尾：退场动画自然归零并清空
+        for _ in 0..90 {
+            interaction.step_removing_slots(1.0 / 120.0, true);
+        }
+        assert!(interaction.removing_slots.is_empty());
+
+        // 关闭流体动效时删除不产生动画
+        s.config.personalization.enable_liquid_motion = false;
+        let next_idx = enabled_indices[1];
+        interaction.handle_edit_click(&mut s, &Action::EditRemove(EditTarget::Peek(next_idx)));
+        assert!(interaction.removing_slots.is_empty());
     }
 }
